@@ -13,6 +13,9 @@ import { historyParts, unionRowsWithPart } from "../lib/telemetry-read";
 /** Dedicated daily Observer cron (see the branch in runScheduled). */
 export const OBSERVER_CRON = '41 0 * * *';
 
+/** Dedicated 6-hourly cube_healer cron (see the branch in runScheduled). */
+export const CUBE_HEALER_CRON = '47 */6 * * *';
+
 interface CronJobResult {
   job: string;
   status: 'success' | 'error' | 'skipped';
@@ -48,6 +51,16 @@ export async function handleScheduled(event: ScheduledEvent, env: Env, ctx: Exec
 }
 
 async function runScheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
+  // ─── Duplicate-delivery guard (every trigger) ───
+  // Cloudflare occasionally delivers one cron twice for the same
+  // scheduledTime (2026-11-27/28: the `7 * * * *` mesh ran twice, both
+  // copies within ms, and overloaded D1). One atomic INSERT … ON CONFLICT DO
+  // NOTHING per (event.cron, event.scheduledTime) lets exactly one delivery
+  // through. Covers EVERY trigger, Navigator included; fails open on any
+  // error. See lib/cron-tick-claim.ts.
+  const { guardCronTick } = await import('../lib/cron-tick-claim');
+  if (!(await guardCronTick(env, ctx, event.cron, event.scheduledTime))) return;
+
   // ─── Navigator: lightweight sub-hour agent (*/5 * * * *, 30s CPU ceiling) ───
   // Runs on its own cron — independent of Flight Control's dispatch. FC only
   // observes Navigator's health, it does not manage when or how it runs.
@@ -144,12 +157,17 @@ async function runScheduled(event: ScheduledEvent, env: Env, ctx: ExecutionConte
     return;
   }
 
-  // ─── Cube healer tick: 30-day bulk rebuild (12 */6 * * *, 6-hourly at :12) ───
+  // ─── Cube healer tick: hot/cold heal (47 */6 * * *, 6-hourly at :47) ───
   // Heals retroactive enrichment drift that Navigator's current+prev-hour
   // refresh can't catch. Demoted from */20 to 6-hourly in Wave 1A to reduce
   // D1 writer contention. Overlaps "prev hour" with Navigator — safe because
   // INSERT OR REPLACE is idempotent.
-  if (event.cron === '12 */6 * * *') {
+  // Moved from :12 to :47 on 2026-11-29: at :12 it stacked on the
+  // hour%4==0 NEXUS dispatch and (00/12) strategist :10 + sparrow :11 and
+  // tripped D1's overload window. CRON-AUDIT (CLAUDE.md §6): exact
+  // event.cron match; cube_healer's only time gate is pickHealScope's UTC
+  // HOUR 0 check (cold heal at 00:47), no minute gate anywhere.
+  if (event.cron === CUBE_HEALER_CRON) {
     // Phase 2.3 of agent audit: cube_healer is now a standard
     // AgentModule dispatched through executeAgent — same lifecycle
     // (agent_runs row, FC supervision, circuit breaker) as every
@@ -158,7 +176,7 @@ async function runScheduled(event: ScheduledEvent, env: Env, ctx: ExecutionConte
       const { executeAgent } = await import('../lib/agentRunner');
       // PR-BM: thread scheduledTime so cube_healer can pick hot (2d)
       // vs cold (14d) window based on cron tick. Cold heal lands at
-      // the 00:12 UTC tick once per day; other ticks run hot.
+      // the 00:47 UTC tick once per day; other ticks run hot.
       await executeAgent(
         env,
         cubeHealerAgent,
@@ -217,7 +235,7 @@ async function runScheduled(event: ScheduledEvent, env: Env, ctx: ExecutionConte
   // Running enricher under its own cron trigger gives it a fresh Worker
   // invocation with the full 5-min CPU + 15-min wall budget, completely
   // decoupled from the orchestrator's contention. Same pattern Cube Healer
-  // uses (12 */6 * * *). :08 placement chosen so it lands right after the
+  // uses (47 */6 * * *). :08 placement chosen so it lands right after the
   // orchestrator's :07 tick — same hour cadence as before.
   if (event.cron === '8 * * * *') {
     try {
@@ -645,7 +663,7 @@ async function runScheduled(event: ScheduledEvent, env: Env, ctx: ExecutionConte
   //
   // Was `if (hour === 0)` inline-awaited at the TAIL of runThreatFeedScan in
   // the :07 tick — the heaviest tick of the day (cube_healer cold heal at
-  // :12, brand_scores :16, daily_snapshots :28, nrd_hagezi :29 all around
+  // :12 until 2026-11-29, now :47; brand_scores :16, daily_snapshots :28, nrd_hagezi :29 all around
   // it). On 2026-11-10 the 00:07 tick died before reaching it (analyst
   // orphaned) and no observer row was written at all. Own invocation = fresh
   // budget, same once-a-day run (owner decision 2026-11-10). 00:41: minute 41
