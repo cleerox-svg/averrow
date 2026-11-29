@@ -87,7 +87,7 @@ export const CUBE_HEALER_ANALYZE_SQL = 'ANALYZE brands';
 // ─── Heal window selection ───────────────────────────────────────
 // Hot vs cold scope (PR-BM): hot covers the most recent 2 days,
 // cold covers the full 14-day safety net. Tick at UTC hour===0
-// (the 00:12 cron) picks cold; all other ticks pick hot.
+// (the 00:47 cron) picks cold; all other ticks pick hot.
 
 export const HOT_HEAL_WINDOW_DAYS = 2;
 export const COLD_HEAL_WINDOW_DAYS = 14;
@@ -117,8 +117,9 @@ export function degradedCubes(results: ReadonlyArray<{ table: CubeName; failed: 
  * write-budget reduction strategy.
  */
 export function pickHealScope(scheduledTime: Date): 'hot' | 'cold' {
-  // Cold heal runs once per UTC day at the 00:12 cron tick. All other
-  // ticks (06:12, 12:12, 18:12) run hot. UTC alignment matches the
+  // Cold heal runs once per UTC day at the 00:47 cron tick. All other
+  // ticks (06:47, 12:47, 18:47) run hot. HOUR-only gate — the cron moved
+  // from :12 to :47 on 2026-11-29 without touching this. UTC alignment matches the
   // platform's daily-snapshot + briefing email schedule.
   return scheduledTime.getUTCHours() === 0 ? 'cold' : 'hot';
 }
@@ -510,7 +511,7 @@ export const cubeHealerAgent: AgentModule = {
     const mostlyFailed = degradedCubes(healOutcomes);
 
     // ── Takedown outcome rollup (B2) ────────────────────────────
-    // Once per UTC day, on the cold (hour-0, 00:12) tick only. HOUR-only gate
+    // Once per UTC day, on the cold (hour-0, 00:47) tick only. HOUR-only gate
     // via pickHealScope — never a minute check (CLAUDE.md §6 cron-audit rule).
     let takedownRollup: { sourceRows: number; cells: number; rowsWritten: number; staleDeleted: number } | null = null;
     if (scope === 'cold') {

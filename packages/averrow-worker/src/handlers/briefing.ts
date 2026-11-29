@@ -839,7 +839,7 @@ export async function fetchComprehensiveBriefing(
     //     1.55M rows of idx_threats_ip_source_feed — twice. One pass over
     //     threat_cube_status (~45K rows). The cube is not the live table: it
     //     is rebuilt for the current/previous hour every 5 min and healed
-    //     over the last 2 days (14 on the 00:12 run), so it can lag new rows
+    //     over the last 2 days (14 on the 00:47 run), so it can lag new rows
     //     and keep counting rows deleted outside that window — 2026-11-08:
     //     78,311 cube vs 78,138 table (+0.2%). Headline figure, not an audit.
     () => safeFirst(

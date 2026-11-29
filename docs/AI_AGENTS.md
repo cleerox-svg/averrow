@@ -667,10 +667,10 @@ The Seed Strategist analyzes spam trap performance and identifies coverage gaps:
 | Property | Value |
 |----------|-------|
 | **File** | `packages/averrow-worker/src/agents/cube-healer.ts` |
-| **Trigger** | Scheduled — every 6 hours (`12 */6 * * *`) |
+| **Trigger** | Scheduled — every 6 hours at :47 (`47 */6 * * *`; moved from `12 */6 * * *` on 2026-11-29 to de-stack it from NEXUS / strategist / sparrow) |
 | **Purpose** | Retroactive drift remediation for OLAP cube tables |
 
-The Cube Healer heals the hour-bucketed OLAP cubes (`threat_cube_geo`, `_provider`, `_brand`, `_status`, `_arcs`, `_velocity`) over an hour-snapped window: 2 days on the 06/12/18 UTC ticks, 14 days on the 00:12 UTC (cold) tick — `threat_cube_velocity` uses 90 days on the cold tick. Each cube heals one DAY per atomic `db.batch()` of [stale-row sweep, guarded `ON CONFLICT DO UPDATE` upsert], so a D1 limit rolls back one day, not the window. This bounds drift from Cartographer's retroactive enrichment and status changes.
+The Cube Healer heals the hour-bucketed OLAP cubes (`threat_cube_geo`, `_provider`, `_brand`, `_status`, `_arcs`, `_velocity`) over an hour-snapped window: 2 days on the 06/12/18 UTC ticks, 14 days on the 00:47 UTC (cold) tick (hour-0 gate, `pickHealScope`) — `threat_cube_velocity` uses 90 days on the cold tick. Each cube heals one DAY per atomic `db.batch()` of [stale-row sweep, guarded `ON CONFLICT DO UPDATE` upsert], so a D1 limit rolls back one day, not the window. This bounds drift from Cartographer's retroactive enrichment and status changes.
 
 - **Scope** — Excludes the current partial hour (Navigator's territory). The previous-hour overlap is intentional and safe; both writers are idempotent.
 - **Velocity stamping (Observatory Phase B)** — before the heals, one ≤500-row page stamps `threats.weaponization_hours/flag` (`runVelocityStampPage`, `lib/velocity-writer.ts`; KV keyset cursor `velocity_stamp:cursor` over the partial index `idx_threats_velocity_unstamped`). Metadata only — never gates triage.
@@ -787,7 +787,7 @@ The hourly mesh cron is `7 * * * *`. All time gates below use hour-only checks o
 | Seed Strategist | Daily at 06:00 UTC (inside Observer briefing job) | Inline await | Yes | No |
 | Narrator | Daily at 06:00 UTC (after Observer briefing) | `executeAgent` | Yes | No |
 | Trustbot | On demand (`/api/trustbot/chat`) | Manual | No | No |
-| Cube Healer | Every 6 hours (`12 */6 * * *`) | Dedicated cron | No | No |
+| Cube Healer | Every 6 hours (`47 */6 * * *`) | Dedicated cron | No | No |
 | Page Capture | Every 10 minutes (`*/10 * * * *`) | Dedicated cron | No (no AI) | No |
 | Site Script Watch | Every 10 minutes (`*/10 * * * *`, after Page Capture, budget permitting) | Same cron invocation, `executeAgent` | No (no AI) | No |
 | Navigator | Every 5 minutes (`*/5 * * * *`) | Dedicated cron | No | No |

@@ -729,13 +729,21 @@ cartographer: 9 * * * *     (hourly at :09 — guaranteed maintenance run with o
                              KV-cached 24h (`carto:provider_campaigns:<id>`) with a 150K
                              estimated-row budget on misses per run; an uncached provider
                              over budget is deferred, not scored.
+                             Phase 2 / Phase 5 D1 reads retry overload errors within the run
+                             budget (`cartographerD1`, overload backoff); a phase that still
+                             fails is recorded in `phase_failures` and the run returns
+                             `degraded` (→ `partial`), never `failed` — three overload
+                             failures auto-paused it for 39h on 2026-11-27. Phase 5's KV
+                             stamp is written only when every period succeeded.
                              Dedicated cron added in PR-F after 24% failure rate
                              observed at the orchestrator's :07-:12 window.)
 strategist:   10 */6 * * * (every 6h at :10 — relocated from orchestrator in PR-Q because
                              the hour%6===0 inline-await dispatch was routinely starved
                              by analyst's 113s ahead of it)
 sparrow:      11 */6 * * * (every 6h at :11 — same rationale as strategist)
-cube-healer:  12 */6 * * *  (every 6 hours at :12 — 2-day hot heal; the 00:12 UTC run is a 14-day cold heal)
+cube-healer:  47 */6 * * *  (every 6 hours at :47 — moved from :12 on 2026-11-29 to de-stack it from
+                             NEXUS (:07+, hour%4) / strategist :10 / sparrow :11; 2-day hot heal; the
+                             00:47 UTC run is a 14-day cold heal, hour-0 gate in `pickHealScope`)
 app_store:    13 */6 * * * (every 6h at :13 — dedicated cron PR-Q)
 dark_web:     14 */6 * * * (every 6h at :14 — dedicated cron PR-Q)
 social:       15 */6 * * * (every 6h at :15 — dispatches social_discovery + social_monitor
@@ -899,8 +907,9 @@ observer:     41 0 * * *    (daily at 00:41 UTC — the scheduled Observer brief
                              (one daily Haiku narrative + the Sunday weekly report, gate
                              `hour < 7` still holds). :41 is off the */5 and */10 grids, used by
                              no other trigger, and after the 00:07-00:36 heavy window (mesh,
-                             cube_healer cold heal, brand_scores, daily_snapshots + budget,
-                             nrd_hagezi). `handleScheduled` early-returns on exact
+                             brand_scores, daily_snapshots + budget, nrd_hagezi); the
+                             cube_healer cold heal follows it at 00:47 (moved from 00:12,
+                             2026-11-29). `handleScheduled` early-returns on exact
                              `event.cron === OBSERVER_CRON` above the mesh guard →
                              `executeAgent` (agent_runs + agent_events). No minute/hour gates.
                              FC stall recovery is its catch-up path: every non-event run (cron, FC
@@ -991,6 +1000,18 @@ dead code. This rule exists because Wave 1A shifted the orchestrator from `:00`
 to `:07` without updating minute gates, silently killing the entire agent mesh
 for 22 hours. All orchestrator gates now use hour-only checks. If sub-hourly
 scheduling is needed, use Navigator (`*/5`) or add a dedicated cron trigger.
+
+**Duplicate deliveries (2026-11-29).** Cloudflare occasionally delivers the
+same cron twice within milliseconds (seen 4× on 2026-11-27/28 for `7 * * * *`;
+the doubled mesh overloaded D1). Every scheduled invocation therefore first
+claims (`event.cron`, `event.scheduledTime`) in `cron_tick_claims`
+(`lib/cron-tick-claim.ts`, migration 0339) with one
+`INSERT … ON CONFLICT DO NOTHING`; a delivery whose insert changes 0 rows logs
+`orchestrator_duplicate_tick_skipped` and returns. The claim fails open (any
+error or a slow write → the tick runs) and is never retried (a lost response
+would read as a duplicate). Rows older than 7 days are purged after each
+`7 * * * *` claim. A new cron path needs no extra wiring — the claim sits at
+the top of `runScheduled`, before every branch.
 
 ### Execution patterns:
 - **Workflow dispatch:** NEXUS runs as a Cloudflare Workflow (`NEXUS_RUN`), dispatched from the orchestrator cron at `hour % 4 === 0` via `dispatchWorkflow()` in `lib/workflow-dispatch.ts` (KV cooldown on platform errors, FC supervisor watches the last-dispatch stamp). The agent module (`agents/nexus.ts`) stays available as the manual trigger fallback at `/api/internal/agents/nexus/run`. Cartographer runs as the agent module from its dedicated `9 * * * *` cron; FC `scaleAgents` no longer starts it inside the `:07` tick (2026-11-09 — it logs `scaling_deferred`). The workflow path exists but is manual / enrichment-only — see `docs/runbooks/workflow-dispatch.md`. Both NEXUS paths finish with a connected-components post-pass (`lib/cluster-components.ts`, S2.4/D5a) that groups the six lanes' per-key `infrastructure_clusters` rows into `component_id`s via specific-evidence bridges only — additive, doesn't touch `threats.cluster_id` or attribution. The six threats-table lanes are ONE implementation in `lib/nexus-threat-lanes.ts`, called by both paths, with parity pinned by `test/nexus-lane-parity.test.ts`. Never re-inline lane SQL into either file.
@@ -1388,7 +1409,7 @@ as `averrow`) did rename — see §2.
 - **threat_cube_arcs** — country × brand arc corridors by hour (country_code, target_brand_id, threat_type, severity, source_feed) with source_lat/source_lng centroid + first_seen/last_seen aggregates. Powers `/api/observatory/arcs` + `/api/observatory/brand-arcs`. Added in PR-Z.
 - **threat_cube_velocity** — fast-weaponization aggregates by hour (country_code, flag `very_fast`|`fast`) over ACTIVE threats' `weaponization_flag` (migration 0300). Powers `/api/observatory/velocity-nodes` + `/timeline?velocity=`. **Heal-only** — NOT rebuilt by Navigator: the flag is stamped after ingest (cube_healer's ≤500-row incremental page, `runVelocityStampPage`, KV keyset cursor over the partial index `idx_threats_velocity_unstamped`; plus the admin backfill), so the live hours carry no flags. cube_healer heals it 2 days hot / **90 days** cold, reading only flagged rows through the partial covering index `idx_threats_velocity_fast_created` (the source predicate `status = 'active' AND weaponization_flag IN ('very_fast', 'fast')` is defined once as `VELOCITY_SOURCE_FILTER` in `lib/cube-builder.ts` and interpolated into both the heal upsert and the stale sweep — change it there only, and keep it equal to the index's partial WHERE or the planner falls back to `idx_threats_status_created`). There is no per-hour builder function for this cube; cube_healer is its only writer. Metadata only — never gates triage.
 - For aggregate counts (by country, provider, brand, severity, type) **always query cubes instead of raw threats table**
-- Cubes are rebuilt every 5 min (current + prev hour) by Navigator, and healed by cube-healer every 6 hours (2-day window; 14 days on the 00:12 UTC run), one atomic `[stale sweep, upsert]` batch per DAY per cube (`healCube` / `healDayChunks`) so a D1 limit rolls back one day, not the whole window
+- Cubes are rebuilt every 5 min (current + prev hour) by Navigator, and healed by cube-healer every 6 hours (2-day window; 14 days on the 00:47 UTC run), one atomic `[stale sweep, upsert]` batch per DAY per cube (`healCube` / `healDayChunks`) so a D1 limit rolls back one day, not the whole window
 - Each rebuild (the `build*CubeForHour` builders and cube-healer) is one atomic `db.batch()` of a stale-row sweep (`cubeStaleSweepSQL`, `lib/cube-builder.ts`) plus the guarded upsert, so groups that vanished from the source (threats went inactive or moved group) are deleted instead of keeping their last count. The cube-healer window is hour-snapped (`healWindow`, `agents/cube-healer.ts`): `[top of hour − N days, top of current hour)`.
 - Cube builder: `src/lib/cube-builder.ts` — `buildGeoCubeForHour()`, `buildProviderCubeForHour()`, `buildBrandCubeForHour()`, `buildStatusCubeForHour()`, `buildArcsCubeForHour()` (velocity has none — heal-only, see above)
 - cube-healer finishes a run **degraded** (`AgentResult.degraded` → `agent_runs.status='partial'`, `completed_at` set) when more than half of any cube's day chunks failed; every geo day failing still throws (→ `failed`)
@@ -1703,6 +1724,9 @@ threat_cube_brand         ← OLAP cube: hourly brand aggregates
 threat_cube_arcs          ← OLAP cube: hourly country × brand arc corridors (PR-Z)
 threat_cube_velocity      ← OLAP cube: hourly country × weaponization flag (very_fast|fast), heal-only (migration 0300)
 takedown_outcome_daily    ← Daily takedown outcome rollup by country / provider, rolling 90d, cube_healer hour-0 (migration 0299)
+cron_tick_claims          ← One row per (scheduled_time, cron) delivery claim (migration 0339); a duplicate cron
+                            delivery's INSERT changes 0 rows and the invocation returns. Purged at 7 days.
+                            Only writer: lib/cron-tick-claim.ts
 spamhaus_asn_drop         ← Spamhaus ASN-DROP reference rows (migration 0327), one per ASN (`AS<digits>`), `removed_at` NULL = listed; written only by the `spamhaus_asn_drop`
                             feed (daily; never threats, itemsNew=0); read by `GET /api/providers/:id`. Credit The Spamhaus Project in-product
 infoblox_reference        ← Infoblox Threat Intel published domains / IPs + `infoblox_reference_files` (Infoblox's actor / campaign label per file, ETag / sha change guard) (migration 0336, feed `infoblox_reference`, CC BY 4.0, credit `INFOBLOX_CREDIT`); staff-only context (`infoblox_reference` on `GET /api/threats/:id`), never threats / alerts / triage / attribution, labels never shown to customers

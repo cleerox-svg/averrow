@@ -5,7 +5,7 @@
 // (country | provider) × key, the submitted / taken_down / refused / expired
 // / pending counts and the median submit→taken-down hours.
 //
-// Dispatch: the cube_healer agent, on its UTC hour-0 tick only (the 00:12
+// Dispatch: the cube_healer agent, on its UTC hour-0 tick only (the 00:47
 // cold heal) — an HOUR-only gate (CLAUDE.md §6 cron-audit rule). cube_healer
 // owns the agent_runs / agent_events lifecycle; this module never throws past
 // its caller's try/catch for anything but a D1 error.
