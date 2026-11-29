@@ -20,6 +20,17 @@ import type { Env } from "../src/types";
 const callOrder: string[] = [];
 
 const executeAgentCalls: string[] = [];
+// The duplicate-delivery guard (lib/cron-tick-claim.ts) is covered by
+// test/cron-tick-claim.test.ts; here every delivery claims, so a test may
+// replay the same scheduledTime and the generic D1 stub's `changes: 0`
+// doesn't read as a duplicate.
+const { guardCronTickSpy } = vi.hoisted(() => ({
+  guardCronTickSpy: vi.fn(async (_env: unknown, _ctx: unknown, _cron: string, _t: number) => true),
+}));
+vi.mock("../src/lib/cron-tick-claim", () => ({
+  guardCronTick: guardCronTickSpy,
+}));
+
 vi.mock("../src/lib/agentRunner", async () => {
   const actual = await vi.importActual<typeof import("../src/lib/agentRunner")>(
     "../src/lib/agentRunner",
@@ -238,6 +249,14 @@ describe("orchestrator tick — feed ingestion precedes the bounded inline geo p
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("every tick goes through the duplicate-delivery claim, keyed by (event.cron, scheduledTime)", async () => {
+    const { handleScheduled } = await import("../src/cron/orchestrator");
+    const event = eventAtHour(4);
+    await handleScheduled(event, makeEnv(), ctx);
+    expect(guardCronTickSpy).toHaveBeenCalledTimes(1);
+    expect(guardCronTickSpy.mock.calls[0]!.slice(2)).toEqual(["7 * * * *", event.scheduledTime]);
   });
 
   it("invokes runAllFeeds before enrichThreatsGeo (and NEXUS dispatch before both)", async () => {

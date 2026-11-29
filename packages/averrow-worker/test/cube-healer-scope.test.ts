@@ -22,6 +22,13 @@ describe("pickHealScope", () => {
     expect(pickHealScope(new Date("2026-05-21T00:12:00Z"))).toBe("cold");
   });
 
+  it("the 47 */6 cron (moved off :12 on 2026-11-29): 00:47 is cold, 06/12/18:47 hot", () => {
+    expect(pickHealScope(new Date("2026-11-29T00:47:00Z"))).toBe("cold");
+    expect(pickHealScope(new Date("2026-11-29T06:47:00Z"))).toBe("hot");
+    expect(pickHealScope(new Date("2026-11-29T12:47:00Z"))).toBe("hot");
+    expect(pickHealScope(new Date("2026-11-29T18:47:00Z"))).toBe("hot");
+  });
+
   it("picks 'hot' at every non-zero UTC hour", () => {
     expect(pickHealScope(new Date("2026-05-21T06:12:00Z"))).toBe("hot");
     expect(pickHealScope(new Date("2026-05-21T12:12:00Z"))).toBe("hot");

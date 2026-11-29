@@ -41,6 +41,7 @@ import { THREATS_WITHOUT_PROVIDER_COUNT_SQL } from "../lib/threat-rescan-predica
 // constraint in migration 0121 enforces match at the DB level.
 import { ALERT_TYPES } from "@averrow/shared";
 import { telemetryStore } from "../lib/db-route";
+import { withD1Retry, D1_OVERLOAD_RETRY_BASE_MS, isTransientD1Error } from "../lib/d1-retry";
 
 // ─── ip-api.com batch types ───────────────────────────────────────
 
@@ -181,6 +182,40 @@ async function lookupRegistrar(env: Env, domain: string): Promise<{ registrar: s
 // carries on.
 export const CARTOGRAPHER_RUN_BUDGET_MS = 8 * 60_000;
 
+/**
+ * Run an idempotent Phase 2 / Phase 5 D1 statement, riding out D1's 10 s
+ * overload window ("D1 DB is overloaded") with the overload backoff
+ * (3 s / 6 s / 12 s, lib/d1-retry.ts) — but never starting a retry whose
+ * sleep would end past `deadline` (the run budget's end). Other transient
+ * D1 errors get the short default backoff; anything else re-throws at once.
+ * A TRANSIENT D1 error still failing after the retries (overload, network
+ * reset — `isTransientD1Error`) is caught by the phase, recorded in the run's
+ * `phase_failures`, and the run finishes `degraded` (→ 'partial' with
+ * completed_at), not `failed`: 2026-11 three single-read overload throws in
+ * Phase 2 / 5 failed whole runs and auto-paused cartographer for 39 h. Any
+ * other error (schema bug, TypeError, CHECK) is re-thrown by the phase and
+ * fails the run loudly, tripping the breaker as before.
+ */
+export function cartographerD1<T>(fn: () => Promise<T>, deadline: number, label: string): Promise<T> {
+  return withD1Retry(fn, {
+    retries: 3,
+    overloadBaseMs: D1_OVERLOAD_RETRY_BASE_MS,
+    deadline,
+    label: `cartographer ${label}`,
+  });
+}
+
+/** True for a D1 error worth degrading on (transient: overload, reset, network) — everything else must fail the run. */
+export function isTransientD1Failure(err: unknown): boolean {
+  return isTransientD1Error(err instanceof Error ? err.message : String(err));
+}
+
+/** Phase-failure entry for the run summary: `<phase>: <error text>` (error text capped). */
+export function cartographerPhaseFailure(phase: string, err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  return `${phase}: ${msg.slice(0, 300)}`;
+}
+
 /** Max RDAP lookups ATTEMPTED per run (successes are separately capped at 10). */
 export const RDAP_MAX_ATTEMPTS_PER_RUN = 20;
 export const RDAP_MAX_SUCCESSES_PER_RUN = 10;
@@ -254,6 +289,8 @@ export async function loadProviderCampaignCounts(
   env: Env,
   providers: ReadonlyArray<{ id: string; total_threat_count: number }>,
   rowBudget: number = PROVIDER_CAMPAIGN_COUNT_ROW_BUDGET,
+  /** Epoch ms: D1 overload retries never sleep past it (the run budget's end). */
+  deadline: number = Date.now() + CARTOGRAPHER_RUN_BUDGET_MS,
 ): Promise<Map<string, number>> {
   const counts = new Map<string, number>();
   if (providers.length === 0) return counts;
@@ -275,13 +312,13 @@ export async function loadProviderCampaignCounts(
   const { fetch } = planCampaignCountFetch(misses, rowBudget);
   if (fetch.length === 0) return counts;
 
-  const rows = await env.DB.prepare(`
+  const rows = await cartographerD1(() => env.DB.prepare(`
     SELECT hosting_provider_id, COUNT(DISTINCT campaign_id) AS campaign_count
     FROM threats
     WHERE hosting_provider_id IN (${fetch.map(() => '?').join(',')})
       AND campaign_id IS NOT NULL
     GROUP BY hosting_provider_id
-  `).bind(...fetch).all<{ hosting_provider_id: string; campaign_count: number }>();
+  `).bind(...fetch).all<{ hosting_provider_id: string; campaign_count: number }>(), deadline, "phase2 campaign counts");
   const fetched = new Map(rows.results.map((r) => [r.hosting_provider_id, r.campaign_count]));
 
   await Promise.all(fetch.map(async (id) => {
@@ -359,6 +396,15 @@ export const cartographerAgent: AgentModule = {
     const budgetSpent = (): boolean => cartographerBudgetSpent(runStart, Date.now());
     /** Phases (or phase tails) skipped because the budget ran out. */
     const budgetSkipped: string[] = [];
+    /** End of the run budget: D1 retries never sleep past it. */
+    const runDeadline = runStart + CARTOGRAPHER_RUN_BUDGET_MS;
+    /**
+     * Phases 2 / 5 that hit a TRANSIENT D1 error past its retries (overload,
+     * reset): `<phase>: <error>`. Non-empty → the run returns `degraded`
+     * (finalized 'partial' with completed_at). Non-transient errors are
+     * re-thrown and fail the run.
+     */
+    const phaseFailures: string[] = [];
 
     // ─── Phase 0: ip-api.com batch enrichment for unenriched threats ───
     // Process up to 3 batches of 500 (1,500 threats) per cron tick. 2026-05-12
@@ -836,7 +882,25 @@ export const cartographerAgent: AgentModule = {
     };
     const phase2Skipped = budgetSpent();
     if (phase2Skipped) budgetSkipped.push("phase2 provider scoring");
-    const providers: { results: ScoringProviderRow[] } = phase2Skipped ? { results: [] } : await env.DB.prepare(
+    // Phase 2 outputs read by the run summary below. Defaults hold when the
+    // phase is skipped or throws part-way (the summary then shows how far
+    // it got; `phase_failures` says why).
+    let providers: { results: ScoringProviderRow[] } = { results: [] };
+    let scorableCount = 0;
+    let campaignDeferred = 0;
+    let insightsEmitted = 0;
+    const totalProviders: { n: number | null } = { n: null };
+    const threatsWithProvider: { n: number | null } = { n: null };
+    const threatsWithoutProvider: { n: number | null } = { n: null };
+    const threatsTotal: { n: number | null } = { n: null };
+    // FC dispatches backlog/geo-backlog instances with triggeredBy
+    // 'flight_control' (agents/flightControl.ts scaleAgents); the
+    // dedicated `9 * * * *` cron dispatches with 'cron'
+    // (cron/orchestrator.ts). Anything that is not an FC backlog
+    // instance is the single designated computer for this tick.
+    const isMaintenanceRun = ctx.triggeredBy !== 'flight_control';
+    if (!phase2Skipped) try {
+    providers = await cartographerD1(() => env.DB.prepare(
       `SELECT hp.id, hp.name, hp.asn, hp.active_threat_count, hp.total_threat_count,
               hp.avg_response_time, hp.trend_7d, hp.trend_30d, hp.last_score
        FROM hosting_providers hp
@@ -847,7 +911,7 @@ export const cartographerAgent: AgentModule = {
            OR ABS(hp.active_threat_count - COALESCE(hp.last_score_threat_count, 0)) > 10
          )
        ORDER BY hp.active_threat_count DESC LIMIT 50`
-    ).all<ScoringProviderRow>();
+    ).all<ScoringProviderRow>(), runDeadline, "phase2 providers");
 
     // Diagnostic counts — used for cartographer's per-run summary
     // logging only (see the summary line + agent_outputs details
@@ -894,12 +958,7 @@ export const cartographerAgent: AgentModule = {
     // Rule of thumb for future counters here: a raw `threats` scan in
     // this block is only ever allowed on the maintenance instance.
     const DIAG_COUNT_TTL = 21600; // 6h — log-line drift-tolerant
-    // FC dispatches backlog/geo-backlog instances with triggeredBy
-    // 'flight_control' (agents/flightControl.ts scaleAgents); the
-    // dedicated `9 * * * *` cron dispatches with 'cron'
-    // (cron/orchestrator.ts). Anything that is not an FC backlog
-    // instance is the single designated computer for this tick.
-    const isMaintenanceRun = ctx.triggeredBy !== 'flight_control';
+    // (isMaintenanceRun is declared above the Phase 2 try — Phase 5 uses it too.)
 
     // Providers rollup: COUNT + SUM in one 11.6K-row pass over
     // hosting_providers, replacing the 622K-row threats scan. Cheap
@@ -907,15 +966,15 @@ export const cartographerAgent: AgentModule = {
     // ~1.2M rows/day instead of 62.3M.
     const providerRollup = await cachedValue<{ providers: number; with_provider: number }>(
       env, 'count.hosting_providers.rollup', DIAG_COUNT_TTL, async () => {
-        const row = await env.DB.prepare(
+        const row = await cartographerD1(() => env.DB.prepare(
           `SELECT COUNT(*) AS providers,
                   COALESCE(SUM(total_threat_count), 0) AS with_provider
            FROM hosting_providers`
-        ).first<{ providers: number; with_provider: number }>();
+        ).first<{ providers: number; with_provider: number }>(), runDeadline, "phase2 provider rollup");
         return { providers: row?.providers ?? 0, with_provider: row?.with_provider ?? 0 };
       });
-    const totalProviders: { n: number | null } = { n: providerRollup.providers };
-    const threatsWithProvider: { n: number | null } = { n: providerRollup.with_provider };
+    totalProviders.n = providerRollup.providers;
+    threatsWithProvider.n = providerRollup.with_provider;
 
     // No pre-computed source for "has an IP but no provider yet", so it
     // stays a raw threats count — restricted to the maintenance instance.
@@ -923,15 +982,13 @@ export const cartographerAgent: AgentModule = {
     // idx_threats_ip_no_provider (migration 0322), which holds only the
     // matching rows; it used to walk every NULL-provider entry of
     // idx_threats_provider (~644K rows/call, mostly IP-less domain threats).
-    const threatsWithoutProvider: { n: number | null } = {
-      n: isMaintenanceRun
+    threatsWithoutProvider.n = isMaintenanceRun
         ? await cachedCount(env, 'count.threats.without_provider', DIAG_COUNT_TTL, async () => {
             const row = await withIndexHintFallback(THREATS_WITHOUT_PROVIDER_COUNT_SQL, (q) =>
-              env.DB.prepare(q).first<{ n: number }>());
+              cartographerD1(() => env.DB.prepare(q).first<{ n: number }>(), runDeadline, "phase2 without-provider count"));
             return row?.n ?? 0;
           })
-        : await peekCount(env, 'count.threats.without_provider', DIAG_COUNT_TTL),
-    };
+        : await peekCount(env, 'count.threats.without_provider', DIAG_COUNT_TTL);
 
     // count.threats.active is a SHARED key — handlers/dashboard.ts and
     // handlers/admin/stats.ts both read AND write it at the same 21600s
@@ -941,19 +998,16 @@ export const cartographerAgent: AgentModule = {
     // owners' behaviour is untouched (same key, same envelope, same
     // TTL — peekCount only reads). When nothing has warmed it the log
     // line shows `null`, which is honest; it is a log line.
-    const threatsTotal: { n: number | null } = {
-      n: await peekCount(env, 'count.threats.active', DIAG_COUNT_TTL),
-    };
-
-    let insightsEmitted = 0;
+    threatsTotal.n = await peekCount(env, 'count.threats.active', DIAG_COUNT_TTL);
 
     // Campaign counts — an input to the score, so needed for every scored
     // provider. Per-provider KV cache (24h) + a row budget on the misses
     // computed this run; see PROVIDER_CAMPAIGN_COUNT_ROW_BUDGET.
-    const campaignCountByProvider = await loadProviderCampaignCounts(env, providers.results);
+    const campaignCountByProvider = await loadProviderCampaignCounts(env, providers.results, undefined, runDeadline);
     // Providers whose count is still unknown are deferred to a later run.
     const scorable = providers.results.filter((p) => campaignCountByProvider.has(p.id));
-    const campaignDeferred = providers.results.length - scorable.length;
+    scorableCount = scorable.length;
+    campaignDeferred = providers.results.length - scorable.length;
 
     // One deterministic pass per provider. computeHeuristicScore is the
     // sole score (AI_STRATEGY_2026-10 Phase 1 removed the Haiku
@@ -989,12 +1043,13 @@ export const cartographerAgent: AgentModule = {
     const emittingIds = scored.filter((s) => s.emit).map((s) => s.provider.id);
     const breakdownsByProvider = new Map<string, Record<string, number>>();
     if (emittingIds.length > 0) {
-      const typeRows = await env.DB.prepare(`
+      const typeRows = await cartographerD1(() => env.DB.prepare(`
         SELECT hosting_provider_id, threat_type, SUM(threat_count) AS count
         FROM threat_cube_provider
         WHERE hosting_provider_id IN (${emittingIds.map(() => '?').join(',')})
         GROUP BY hosting_provider_id, threat_type
-      `).bind(...emittingIds).all<{ hosting_provider_id: string; threat_type: string | null; count: number }>();
+      `).bind(...emittingIds).all<{ hosting_provider_id: string; threat_type: string | null; count: number }>(),
+        runDeadline, "phase2 type breakdown");
       for (const row of typeRows.results) {
         if (!row.threat_type || row.threat_type === 'unknown') continue;
         const existing = breakdownsByProvider.get(row.hosting_provider_id) ?? {};
@@ -1047,6 +1102,14 @@ export const cartographerAgent: AgentModule = {
     }
 
     console.log(`[cartographer] phase2: ${providers.results.length} providers eligible for scoring (gate: 6h OR ±10 threat delta), ${scorable.length} scored, ${campaignDeferred} deferred (campaign-count budget)`);
+    } catch (err) {
+      // Transient D1 error (overload past its retries): record it and move
+      // on — the run finishes degraded, not failed. Anything else is a bug:
+      // re-throw so the run fails and the breaker sees it.
+      if (!isTransientD1Failure(err)) throw err;
+      phaseFailures.push(cartographerPhaseFailure("phase2 provider scoring", err));
+      console.error("[cartographer] provider scoring phase error:", err);
+    }
 
     // ─── Phase 3: Email security posture scans — 50 brands per cycle, oldest first ───
     let emailScanned = 0;
@@ -1258,20 +1321,40 @@ export const cartographerAgent: AgentModule = {
     const phase5OverBudget = phase5Due && budgetSpent();
     if (phase5OverBudget) budgetSkipped.push("phase5 provider stats");
     if (phase5Due && !phase5OverBudget) {
-      statsCreated = await aggregateProviderStats(env);
+      let phase5Ok = false;
+      try {
+        const stats = await aggregateProviderStats(env, runDeadline);
+        statsCreated = stats.entries;
+        if (stats.failedPeriods.length > 0) {
+          phaseFailures.push(`phase5 provider stats: ${stats.failedPeriods.join("; ").slice(0, 300)}`);
+        } else {
+          phase5Ok = true;
+        }
+      } catch (err) {
+        // Same rule as Phase 2: only a transient D1 error degrades the run.
+        if (!isTransientD1Failure(err)) throw err;
+        phaseFailures.push(cartographerPhaseFailure("phase5 provider stats", err));
+        console.error("[cartographer] provider stats phase error:", err);
+      }
+      // Stamp only a complete run: a failed (or partly failed) Phase 5
+      // stays due, so the next run retries it.
       // TTL must outlive the WIDEST throttle window: a 3600s stamp expired
       // before the 150-min backlog window elapsed, so every backlog
       // instance after the first hour read `null` and re-ran the rollup.
-      await env.CACHE.put(PROVIDER_STATS_LAST_RUN_KEY, String(Date.now()), {
-        expirationTtl: PROVIDER_STATS_STAMP_TTL_S,
-      });
+      if (phase5Ok) {
+        try {
+          await env.CACHE.put(PROVIDER_STATS_LAST_RUN_KEY, String(Date.now()), {
+            expirationTtl: PROVIDER_STATS_STAMP_TTL_S,
+          });
+        } catch { /* best-effort: a missing stamp only re-runs Phase 5 */ }
+      }
     }
     itemsCreated += statsCreated;
 
     // Emit diagnostic output so cartographer never shows 0 outputs silently
     outputs.push({
       type: "diagnostic",
-      summary: `Cartographer: ${batchGeoResponded} ip-api responses (${batchGeoLocated} geo-located), ${scorable.length} providers scored (rules, ${insightsEmitted} insights), ${statsCreated} stat entries, ${emailScanned} email security scans, ${dmarcGeoEnriched} DMARC IPs geo-enriched, ${fmtDiagCount(threatsWithProvider.n)}/${fmtDiagCount(threatsTotal.n)} threats have provider`,
+      summary: `Cartographer: ${batchGeoResponded} ip-api responses (${batchGeoLocated} geo-located), ${scorableCount} providers scored (rules, ${insightsEmitted} insights), ${statsCreated} stat entries, ${emailScanned} email security scans, ${dmarcGeoEnriched} DMARC IPs geo-enriched, ${fmtDiagCount(threatsWithProvider.n)}/${fmtDiagCount(threatsTotal.n)} threats have provider`,
       // agent_outputs.severity CHECK allows critical/high/medium/low/info
       // (migration 0061).
       severity: providers.results.length === 0 ? "medium" : "info",
@@ -1284,7 +1367,7 @@ export const cartographerAgent: AgentModule = {
         rdap_enriched: rdapEnriched,
         providers_with_threats: providers.results.length,
         total_providers: totalProviders.n,
-        heuristic_scored: scorable.length,
+        heuristic_scored: scorableCount,
         providers_deferred_campaign_budget: campaignDeferred,
         provider_insights_emitted: insightsEmitted,
         stats_entries: statsCreated,
@@ -1302,22 +1385,30 @@ export const cartographerAgent: AgentModule = {
         run_budget_ms: CARTOGRAPHER_RUN_BUDGET_MS,
         run_elapsed_ms: Date.now() - runStart,
         budget_skipped: budgetSkipped,
+        phase_failures: phaseFailures,
       },
     });
+
+    // Degraded = the run did real work and is FINISHED — executeAgent
+    // records it 'partial' with completed_at set (never an orphan, never
+    // 'failed', so a D1 overload does not count toward the auto-pause
+    // breaker); the next hourly run picks up what was skipped or failed.
+    const degradedParts: string[] = [];
+    if (budgetSkipped.length > 0) {
+      degradedParts.push(`wall-clock budget (${Math.round(CARTOGRAPHER_RUN_BUDGET_MS / 60_000)} min) spent — skipped: ${budgetSkipped.join(", ")}`);
+    }
+    if (phaseFailures.length > 0) {
+      degradedParts.push(`phase failures — ${phaseFailures.join(" | ")}`);
+    }
 
     return {
       itemsProcessed,
       itemsCreated,
       itemsUpdated,
-      output: { providersScored: scorable.length, statsEntries: statsCreated, ipApiBatchEnriched: batchGeoResponded, ipApiGeoLocated: batchGeoLocated },
+      output: { providersScored: scorableCount, statsEntries: statsCreated, ipApiBatchEnriched: batchGeoResponded, ipApiGeoLocated: batchGeoLocated },
       tokensUsed: 0,
       agentOutputs: outputs,
-      // Budget ran out: the run did real work and is FINISHED — executeAgent
-      // records it 'partial' with completed_at set (never an orphan); the
-      // next hourly run picks up what was skipped.
-      ...(budgetSkipped.length > 0
-        ? { degraded: { reason: `wall-clock budget (${Math.round(CARTOGRAPHER_RUN_BUDGET_MS / 60_000)} min) spent — skipped: ${budgetSkipped.join(", ")}` } }
-        : {}),
+      ...(degradedParts.length > 0 ? { degraded: { reason: degradedParts.join("; ") } } : {}),
     };
   },
 };
@@ -1607,6 +1698,8 @@ export async function providerCountriesForPeriod(
   periodKey: string,
   periodWhere: string,
   providerIds: string[],
+  /** Epoch ms: D1 overload retries never sleep past it (the run budget's end). */
+  deadline: number = Date.now() + CARTOGRAPHER_RUN_BUDGET_MS,
 ): Promise<Record<string, string>> {
   const ids = [...new Set(providerIds)];
   if (ids.length === 0) return {};
@@ -1625,7 +1718,7 @@ export async function providerCountriesForPeriod(
   if (misses.length === 0) return out;
 
   const placeholders = misses.map(() => "?").join(",");
-  const rows = await env.DB.prepare(`
+  const rows = await cartographerD1(() => env.DB.prepare(`
       SELECT hosting_provider_id,
              GROUP_CONCAT(DISTINCT country_code) as countries
       FROM threats
@@ -1633,7 +1726,7 @@ export async function providerCountriesForPeriod(
         AND country_code IS NOT NULL
         AND ${periodWhere}
       GROUP BY hosting_provider_id
-    `).bind(...misses).all<{ hosting_provider_id: string; countries: string | null }>();
+    `).bind(...misses).all<{ hosting_provider_id: string; countries: string | null }>(), deadline, `phase5 countries ${periodKey}`);
   const found = new Map(rows.results.map((r) => [r.hosting_provider_id, r.countries ?? ""]));
 
   await Promise.all(misses.map(async (id) => {
@@ -1646,9 +1739,22 @@ export async function providerCountriesForPeriod(
   return out;
 }
 
-async function aggregateProviderStats(env: Env): Promise<number> {
+/**
+ * Phase 5. Every read and the per-period upsert batch go through
+ * cartographerD1 (overload backoff, bounded by `deadline`). A read that still
+ * fails throws (the caller degrades the run on a transient D1 error and
+ * re-throws anything else); a period whose upsert batch fails with a
+ * transient D1 error is listed in `failedPeriods` and the other periods
+ * continue, while a non-transient batch error is re-thrown. On any failure
+ * the caller leaves the KV stamp unwritten so the next run retries.
+ */
+async function aggregateProviderStats(
+  env: Env,
+  deadline: number,
+): Promise<{ entries: number; failedPeriods: string[] }> {
   const db = env.DB;
   let totalEntries = 0;
+  const failedPeriods: string[] = [];
 
   const periods = [
     { key: "today", where: "created_at >= date('now', 'start of day')", priorWhere: "created_at >= date('now', '-1 day', 'start of day') AND created_at < date('now', 'start of day')" },
@@ -1658,9 +1764,9 @@ async function aggregateProviderStats(env: Env): Promise<number> {
   ];
 
   // Pre-load provider names to avoid N+1 in the stats loop
-  const providerNameRows = await db.prepare(
+  const providerNameRows = await cartographerD1(() => db.prepare(
     "SELECT id, name FROM hosting_providers"
-  ).all<{ id: string; name: string }>();
+  ).all<{ id: string; name: string }>(), deadline, "phase5 provider names");
   const providerNameMap = new Map<string, string>();
   for (const r of providerNameRows.results) {
     providerNameMap.set(r.id, r.name);
@@ -1685,7 +1791,7 @@ async function aggregateProviderStats(env: Env): Promise<number> {
           ? "hour_bucket >= datetime('now', '-7 days')"
           : "hour_bucket >= datetime('now', '-30 days')";
 
-    const providerRows = await db.prepare(`
+    const providerRows = await cartographerD1(() => db.prepare(`
       SELECT
         hosting_provider_id,
         SUM(threat_count) as threat_count,
@@ -1702,14 +1808,14 @@ async function aggregateProviderStats(env: Env): Promise<number> {
       hosting_provider_id: string; threat_count: number;
       critical_count: number; high_count: number;
       phishing_count: number; malware_count: number;
-    }>();
+    }>(), deadline, `phase5 provider rows ${period.key}`);
 
     // Resolve countries only for the 50 providers we actually care about,
     // KV-cached per period + provider (providerCountriesForPeriod).
     const countryMap = new Map<string, string>();
     if (providerRows.results.length > 0) {
       const ids = providerRows.results.map(r => r.hosting_provider_id);
-      const countries = await providerCountriesForPeriod(env, period.key, period.where, ids);
+      const countries = await providerCountriesForPeriod(env, period.key, period.where, ids, deadline);
       for (const [id, list] of Object.entries(countries)) countryMap.set(id, list);
     }
 
@@ -1722,12 +1828,12 @@ async function aggregateProviderStats(env: Env): Promise<number> {
           ? "hour_bucket >= datetime('now', '-14 days') AND hour_bucket < datetime('now', '-7 days')"
           : "hour_bucket >= datetime('now', '-60 days') AND hour_bucket < datetime('now', '-30 days')";
 
-      const priorRows = await db.prepare(`
+      const priorRows = await cartographerD1(() => db.prepare(`
         SELECT hosting_provider_id, SUM(threat_count) as count
         FROM threat_cube_provider
         WHERE ${cubePriorWhere}
         GROUP BY hosting_provider_id
-      `).all<{ hosting_provider_id: string; count: number }>();
+      `).all<{ hosting_provider_id: string; count: number }>(), deadline, `phase5 prior rows ${period.key}`);
       for (const r of priorRows.results) {
         priorMap.set(r.hosting_provider_id, r.count);
       }
@@ -1786,13 +1892,19 @@ async function aggregateProviderStats(env: Env): Promise<number> {
 
     if (periodWrites.length > 0) {
       try {
-        await db.batch(periodWrites);
+        // Idempotent ON CONFLICT upserts (the random id only matters on
+        // first insert), so a retried batch is safe.
+        await cartographerD1(() => db.batch(periodWrites), deadline, `phase5 stats batch ${period.key}`);
         totalEntries += periodWrites.length;
       } catch (err) {
+        // Transient (overload past retries) → this period is skipped and
+        // listed; the other periods continue. Anything else fails the run.
+        if (!isTransientD1Failure(err)) throw err;
+        failedPeriods.push(`${period.key}: ${(err instanceof Error ? err.message : String(err)).slice(0, 120)}`);
         console.error(`[cartographer] stats batch failed for period ${period.key}:`, err);
       }
     }
   }
 
-  return totalEntries;
+  return { entries: totalEntries, failedPeriods };
 }

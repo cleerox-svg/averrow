@@ -50,6 +50,17 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { Env } from "../src/types";
 
+// The duplicate-delivery guard (lib/cron-tick-claim.ts) is covered by
+// test/cron-tick-claim.test.ts; here every delivery claims, so a test may
+// replay the same scheduledTime and the generic D1 stub's `changes: 0`
+// doesn't read as a duplicate.
+const { guardCronTickSpy } = vi.hoisted(() => ({
+  guardCronTickSpy: vi.fn(async (_env: unknown, _ctx: unknown, _cron: string, _t: number) => true),
+}));
+vi.mock("../src/lib/cron-tick-claim", () => ({
+  guardCronTick: guardCronTickSpy,
+}));
+
 // ─── Chokepoint #1: every AgentModule dispatch funnels through executeAgent ───
 const executeAgentCalls: string[] = [];
 vi.mock("../src/lib/agentRunner", async () => {
@@ -277,6 +288,14 @@ describe("S3.4b — orchestrator hour-gate dispatch table (src/cron/orchestrator
   beforeEach(() => {
     executeAgentCalls.length = 0;
     vi.clearAllMocks();
+  });
+
+  it("every tick goes through the duplicate-delivery claim, keyed by (event.cron, scheduledTime)", async () => {
+    const { handleScheduled } = await import("../src/cron/orchestrator");
+    const event = eventAtHour(4);
+    await handleScheduled(event, makeEnv(), ctx);
+    expect(guardCronTickSpy).toHaveBeenCalledTimes(1);
+    expect(guardCronTickSpy.mock.calls[0]!.slice(2)).toEqual(["7 * * * *", event.scheduledTime]);
   });
 
   it("locks the modular gates (NEXUS + enrichment %4===0, attributor %4===1, sentinel-social %6===0, news_watcher %6===2) across the full 0-23 hour cycle", async () => {

@@ -297,7 +297,7 @@ PR-E moves enricher to its own `8 * * * *` cron trigger so it runs in a dedicate
 
 ### 1. New cron entry visible in CF dashboard
 
-After `wrangler deploy` from master, the Worker's Cron Triggers list should show 5 entries: `*/5 * * * *`, `7 * * * *`, **`8 * * * *`**, `12 */6 * * *`, `13 13 * * *`.
+After `wrangler deploy` from master, the Worker's Cron Triggers list should show 5 entries: `*/5 * * * *`, `7 * * * *`, **`8 * * * *`**, `12 */6 * * *`, `13 13 * * *`. (Historical snapshot: cube-healer has since moved to `47 */6 * * *`; `wrangler.toml` is the current list.)
 
 ### 2. Enricher fires every hour at :08
 

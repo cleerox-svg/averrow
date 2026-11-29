@@ -34,6 +34,8 @@ import {
   RDAP_MAX_SUCCESSES_PER_RUN,
   PROVIDER_CAMPAIGN_COUNT_KV_PREFIX,
   PROVIDER_CAMPAIGN_COUNT_TTL_S,
+  cartographerD1,
+  PROVIDER_STATS_LAST_RUN_KEY,
 } from "../src/agents/cartographer";
 
 afterEach(() => {
@@ -249,5 +251,106 @@ describe("cartographer execute() run budget", () => {
     expect(scoredIds.sort()).toEqual(["big", "small"]);
     const summary = result.agentOutputs?.find((o) => String(o.summary).startsWith("Cartographer:"));
     expect(summary?.details).toMatchObject({ heuristic_scored: 2, providers_deferred_campaign_budget: 1 });
+  });
+});
+
+// ─── 5. Phase 2 / Phase 5 survive D1 errors (2026-11-29) ──────────
+//
+// Prod: a single "D1 DB is overloaded" read in Phase 2 (the providers
+// SELECT) or Phase 5 (aggregateProviderStats) threw the whole run → three
+// 'failed' runs → auto-paused for 39h. Now: overload errors are retried with
+// the overload backoff inside the run budget, and anything still failing is
+// recorded in `phase_failures` with the run returned `degraded` (→ 'partial'
+// with completed_at), never thrown.
+
+function failingDb(match: RegExp, error: () => Error, opts: { failTimes?: number } = {}) {
+  const base = executeDb();
+  let failures = 0;
+  const wrap = (s: Record<string, unknown>, sql: string): Record<string, unknown> => ({
+    ...s,
+    bind: (...args: unknown[]) => wrap((s.bind as (...a: unknown[]) => Record<string, unknown>)(...args), sql),
+    all: async () => {
+      if (match.test(sql) && (opts.failTimes === undefined || failures < opts.failTimes)) {
+        failures++;
+        throw error();
+      }
+      return (s.all as () => Promise<unknown>)();
+    },
+  });
+  const db = {
+    prepare: (sql: string) => wrap((base.db.prepare as (q: string) => Record<string, unknown>)(sql), sql),
+    batch: base.db.batch.bind(base.db),
+  } as unknown as D1Database;
+  return { db, failures: () => failures };
+}
+
+describe("cartographer Phase 2 / Phase 5 failure handling", () => {
+  it("cartographerD1 retries an overload error and returns the later result", async () => {
+    vi.useFakeTimers();
+    try {
+      let n = 0;
+      const p = cartographerD1(async () => {
+        if (n++ === 0) throw new Error("D1 DB is overloaded. Too many resources consumed within a 10 second window");
+        return 42;
+      }, Date.now() + 60_000, "test");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await p).toBe(42);
+      expect(n).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cartographerD1 does not sleep past the run deadline", async () => {
+    let n = 0;
+    await expect(cartographerD1(async () => {
+      n++;
+      throw new Error("D1 DB is overloaded");
+    }, Date.now() + 100, "test")).rejects.toThrow(/overloaded/);
+    expect(n).toBe(1);
+  });
+
+  it("Phase 2 non-transient error (schema bug) FAILS the run — not absorbed", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(5_000_000);
+    const { db } = failingDb(/FROM hosting_providers hp\s+WHERE hp\.total_threat_count > 0/, () => new Error("no such column: hp.bogus"));
+    const { kv } = fakeKv();
+    await expect(cartographerAgent.execute(ctxFor({ DB: db, CACHE: kv } as unknown as Env)))
+      .rejects.toThrow(/no such column: hp\.bogus/);
+  });
+
+  it("Phase 2 overload past the run deadline → run degraded (not thrown), Phase 5 still runs and stamps", async () => {
+    let calls = 0;
+    vi.spyOn(Date, "now").mockImplementation(() => (calls++ === 0 ? 1_000_000 : 1_000_000 + CARTOGRAPHER_RUN_BUDGET_MS - 1));
+    const { db } = failingDb(/FROM hosting_providers hp\s+WHERE hp\.total_threat_count > 0/, () => new Error("D1 DB is overloaded. Too many resources consumed within a 10 second window"));
+    const { kv, puts } = fakeKv();
+    const result = await cartographerAgent.execute(ctxFor({ DB: db, CACHE: kv } as unknown as Env));
+
+    expect(result.degraded?.reason).toMatch(/phase failures — phase2 provider scoring: D1 DB is overloaded/);
+    const summary = result.agentOutputs?.find((o) => String(o.summary).startsWith("Cartographer:"));
+    expect((summary?.details as { phase_failures: string[] }).phase_failures).toHaveLength(1);
+    expect(puts.some((p) => p.key === PROVIDER_STATS_LAST_RUN_KEY)).toBe(true);
+  });
+
+  it("Phase 5 non-transient read error FAILS the run — not absorbed", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(5_000_000);
+    const { db } = failingDb(/SELECT id, name FROM hosting_providers/, () => new TypeError("cannot read properties of undefined"));
+    const { kv, puts } = fakeKv();
+    await expect(cartographerAgent.execute(ctxFor({ DB: db, CACHE: kv } as unknown as Env)))
+      .rejects.toThrow(/cannot read properties/);
+    expect(puts.some((p) => p.key === PROVIDER_STATS_LAST_RUN_KEY)).toBe(false);
+  });
+
+  it("Phase 5 overload past the run deadline → degraded with the overload text, stamp not written", async () => {
+    // Every Date.now() after the start sits 1 ms before the deadline: the
+    // budget checks pass, but no 3 s retry fits → the overload error surfaces.
+    let calls = 0;
+    vi.spyOn(Date, "now").mockImplementation(() => (calls++ === 0 ? 1_000_000 : 1_000_000 + CARTOGRAPHER_RUN_BUDGET_MS - 1));
+    const { db, failures } = failingDb(/FROM threat_cube_provider\s+WHERE/, () => new Error("D1 DB is overloaded. Too many resources consumed within a 10 second window"));
+    const { kv, puts } = fakeKv();
+    const result = await cartographerAgent.execute(ctxFor({ DB: db, CACHE: kv } as unknown as Env));
+
+    expect(failures()).toBe(1);
+    expect(result.degraded?.reason).toMatch(/phase5 provider stats: D1 DB is overloaded/);
+    expect(puts.some((p) => p.key === PROVIDER_STATS_LAST_RUN_KEY)).toBe(false);
   });
 });

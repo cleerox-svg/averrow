@@ -351,7 +351,7 @@ async function handleFetch(request: Request, env: Env, ctx: ExecutionContext): P
       // Out-of-band rebuild for the dark-web + app-store brand summary
       // cubes. Cheap and idempotent — INSERT OR REPLACE keyed on
       // brand_id. Use when you don't want to wait for cube_healer's
-      // next 6-hour tick (cron `12 */6 * * *`).
+      // next 6-hour tick (cron `47 */6 * * *`).
       if (url.pathname === '/api/internal/cubes/brand-summaries/rebuild' && request.method === 'POST') {
         const internalSecret = (env as unknown as Record<string, unknown>).AVERROW_INTERNAL_SECRET as string | undefined;
         const authHeader = request.headers.get('Authorization');

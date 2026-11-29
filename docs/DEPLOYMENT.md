@@ -284,7 +284,7 @@ npx wrangler deploy --env staging  # Deploy to staging
 Configured in `wrangler.toml`:
 ```toml
 [triggers]
-crons = ["7 * * * *", "*/5 * * * *", "12 */6 * * *"]
+crons = ["7 * * * *", "*/5 * * * *", "47 */6 * * *"]  # excerpt — full list in wrangler.toml
 ```
 
 Three cron schedules (staggered to avoid D1 writer collisions at `:00`):
@@ -293,7 +293,7 @@ Three cron schedules (staggered to avoid D1 writer collisions at `:00`):
 |----------|---------|---------|
 | `*/5 * * * *` | navigator | DNS resolution, OLAP cube refresh (current + prev hour), KV cache pre-warming |
 | `7 * * * *` | orchestrator | Hourly mesh — feed scans, agent dispatch, Workflow dispatch |
-| `12 */6 * * *` | cube-healer | 30-day bulk cube rebuild (drift remediation) |
+| `47 */6 * * *` | cube-healer | 2-day hot / 14-day cold (00:47) cube heal (drift remediation) |
 
 The orchestrator (`src/cron/orchestrator.ts`) routes jobs using hour-only gates on `event.scheduledTime.getUTCHours()` (no minute gates — see `CLAUDE.md §6`):
 

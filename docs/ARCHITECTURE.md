@@ -316,7 +316,7 @@ hour-only time gates, never minute gates (see the cron-audit rule in CLAUDE.md Â
 | `9 * * * *` | cartographer | Guaranteed hourly maintenance run (own budget since PR-F). Cartographer's only scheduled path since 2026-11-09: FC `scaleAgents` no longer fires backlog instances inside the `:07` orchestrator invocation (it logs a `scaling_deferred` row instead); one run drains â‰¤1,500 unenriched rows |
 | `10 */6 * * *` | strategist | Campaign correlation (relocated from orchestrator, PR-Q) |
 | `11 */6 * * *` | sparrow | Takedown automation (PR-Q) |
-| `12 */6 * * *` | cube-healer | Full 30-day retroactive cube rebuild |
+| `47 */6 * * *` | cube-healer | Retroactive cube heal: 2-day hot, 14-day cold at 00:47 (moved from `:12` 2026-11-29) |
 | `13 */6 * * *` | app_store monitor | App-store impersonation scan (PR-Q) |
 | `13 13 * * *` | daily briefing | Own invocation so the ~40-query briefing doesn't compete with the hourly mesh |
 | `14 */6 * * *` | dark_web monitor | Paste/ransomware-DLS scan (PR-Q) |
