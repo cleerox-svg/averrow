@@ -9,11 +9,11 @@
  */
 
 import { nameSimilarity } from "./impersonation-scorer";
-import { searchITunesApps, type ITunesApp } from "../feeds/itunes";
+import { searchITunesApps, ITunesHttpError, type ITunesApp } from "../feeds/itunes";
 import { createAlert } from "../lib/alerts";
 import { logger } from "../lib/logger";
 import { checkCostGuard } from "../lib/haiku";
-import { callAnthropicText, AnthropicError } from "../lib/anthropic";
+import { callAnthropicText, AnthropicError, isAiTaskAllowed } from "../lib/anthropic";
 import { HOT_PATH_HAIKU } from "../lib/ai-models";
 import { computeBrandExposureScore } from "../lib/brand-scoring";
 import type { Env } from "../types";
@@ -269,9 +269,32 @@ function buildBrandContext(brand: BrandRow): BrandContext {
 }
 
 /**
+ * Outcome of the iTunes search step for one brand. `failed` means the
+ * search itself threw (non-OK HTTP, network error, timeout, bad JSON) —
+ * the brand was NOT scanned, which is different from `empty` (Apple
+ * answered with zero apps).
+ */
+export interface AppStoreSearchOutcome {
+  status: "ok" | "empty" | "failed";
+  apps_returned: number;
+  /** Error message incl. status line + body snippet; null unless failed. */
+  error: string | null;
+  /** HTTP status of a non-OK answer; null for ok/empty or a non-HTTP failure. */
+  http_status: number | null;
+}
+
+export interface AppStoreBrandScan {
+  results: AppStoreScanResult[];
+  search: AppStoreSearchOutcome;
+}
+
+/**
  * Run the iOS App Store monitor for a single brand.
  * Searches iTunes for the brand name, classifies each hit, upserts into
  * `app_store_listings`, and creates HIGH/CRITICAL alerts.
+ *
+ * Returns the scan rows only; use `scanAppStoreForBrand` when the caller
+ * needs to know whether the search itself failed.
  *
  * Caller drives ownership checks; this function trusts the brand row.
  */
@@ -280,6 +303,18 @@ export async function runAppStoreMonitorForBrand(
   brand: BrandRow,
   opts: { userId?: string | null; triggeredBy?: string } = {},
 ): Promise<AppStoreScanResult[]> {
+  return (await scanAppStoreForBrand(env, brand, opts)).results;
+}
+
+/**
+ * `runAppStoreMonitorForBrand` plus the search outcome. A failed search
+ * still returns (no throw) with `results: []` and `search.status='failed'`.
+ */
+export async function scanAppStoreForBrand(
+  env: Env,
+  brand: BrandRow,
+  opts: { userId?: string | null; triggeredBy?: string } = {},
+): Promise<AppStoreBrandScan> {
   const ctx = buildBrandContext(brand);
   const results: AppStoreScanResult[] = [];
 
@@ -287,13 +322,28 @@ export async function runAppStoreMonitorForBrand(
   try {
     apps = await searchITunesApps(brand.name, { limit: SEARCH_LIMIT });
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
     logger.warn("app_store_monitor_search_error", {
       brand_id: brand.id,
       brand_name: brand.name,
-      error: err instanceof Error ? err.message : String(err),
+      error: message,
     });
-    return results;
+    return {
+      results,
+      search: {
+        status: "failed",
+        apps_returned: 0,
+        error: message,
+        http_status: err instanceof ITunesHttpError ? err.status : null,
+      },
+    };
   }
+  const search: AppStoreSearchOutcome = {
+    status: apps.length === 0 ? "empty" : "ok",
+    apps_returned: apps.length,
+    error: null,
+    http_status: null,
+  };
 
   // Resolve alert recipient once — same fallback as social-monitor.
   let alertUserId = opts.userId ?? null;
@@ -457,7 +507,7 @@ export async function runAppStoreMonitorForBrand(
     triggered_by: opts.triggeredBy ?? "unknown",
   });
 
-  return results;
+  return { results, search };
 }
 
 // ─── AI Fallback (Haiku) ────────────────────────────────────────
@@ -635,13 +685,21 @@ export async function assessSuspiciousListingAI(
 export async function runAppStoreAIAssessmentBatch(
   env: Env,
   opts: { brandId?: string; limit?: number; runId?: string | null } = {},
-): Promise<{ processed: number; upgraded: number; errors: number }> {
+): Promise<{ processed: number; upgraded: number; errors: number; skipped_disabled: boolean }> {
   const limit = Math.max(1, Math.min(50, opts.limit ?? 10));
+
+  // app_store_monitor is not on prod's AI_CLAUDE_TASKS allowlist, so every
+  // callAnthropic would throw AiDisabledError before any network — and the
+  // same rows (ai_assessed_at never set) would be "reviewed" again every
+  // run. Skip the whole batch quietly instead (no D1 read either).
+  if (!isAiTaskAllowed(env, "app_store_monitor")) {
+    return { processed: 0, upgraded: 0, errors: 0, skipped_disabled: true };
+  }
 
   const blocked = await checkCostGuard(env, false);
   if (blocked) {
     logger.info("app_store_ai_assess_cost_guard", { reason: blocked });
-    return { processed: 0, upgraded: 0, errors: 0 };
+    return { processed: 0, upgraded: 0, errors: 0, skipped_disabled: false };
   }
 
   const where = opts.brandId
@@ -697,7 +755,7 @@ export async function runAppStoreAIAssessmentBatch(
     errors,
   });
 
-  return { processed, upgraded, errors };
+  return { processed, upgraded, errors, skipped_disabled: false };
 }
 
 // ─── Batch Runner (Cron) ────────────────────────────────────────
@@ -722,18 +780,37 @@ async function ensureAppStoreSchedule(env: Env, brandId: string): Promise<void> 
   ).run();
 }
 
-/**
- * Run the app-store monitor for every monitored brand that is due for a
- * check. Called from the cron orchestrator on the `hour % 6 === 0` tick,
- * after the social monitor.
- */
-export async function runAppStoreMonitorBatch(env: Env): Promise<{
+/** Retry delay for a brand whose search failed — it was not scanned, so
+ *  it must not be pushed out a full check interval. Due brands with an older
+ *  next_check sort first, so a retrying brand does not starve the queue. */
+const SEARCH_FAILURE_RETRY_HOURS = 1;
+/** Keep the first error short enough for agent_outputs.details. */
+const FIRST_ERROR_MAX_CHARS = 400;
+
+export type AppStoreMonitorBatchStats = {
+  /** Brands whose search succeeded and scan completed. */
   brands_processed: number;
   rows_upserted: number;
   alerts_created: number;
   ai_processed: number;
   ai_upgraded: number;
-}> {
+  /** True when app_store_monitor is not an allowed AI task — no AI review ran. */
+  ai_skipped_disabled: boolean;
+  searches_attempted: number;
+  searches_failed: number;
+  /** Search answered OK with zero apps. */
+  searches_empty: number;
+  search_first_error: string | null;
+  /** Failed searches by HTTP status; a non-HTTP failure counts as "no_response". */
+  search_failure_status_counts: Record<string, number>;
+};
+
+/**
+ * Run the app-store monitor for every monitored brand that is due for a
+ * check. Called by the app_store_monitor agent on its dedicated
+ * 6-hourly cron (minute 13).
+ */
+export async function runAppStoreMonitorBatch(env: Env): Promise<AppStoreMonitorBatchStats> {
   const now = new Date().toISOString();
 
   // Seed schedule rows for every monitored brand that lacks one. Cheap
@@ -767,37 +844,61 @@ export async function runAppStoreMonitorBatch(env: Env): Promise<{
     LIMIT ?
   `).bind(now, BATCH_LIMIT).all<BrandRow>();
 
+  const stats: AppStoreMonitorBatchStats = {
+    brands_processed: 0, rows_upserted: 0, alerts_created: 0,
+    ai_processed: 0, ai_upgraded: 0, ai_skipped_disabled: false,
+    searches_attempted: 0, searches_failed: 0, searches_empty: 0,
+    search_first_error: null, search_failure_status_counts: {},
+  };
+
   if (dueBrands.results.length === 0) {
     logger.info("app_store_monitor_batch", { message: "No brands due", checked_at: now });
-    return {
-      brands_processed: 0, rows_upserted: 0, alerts_created: 0,
-      ai_processed: 0, ai_upgraded: 0,
-    };
+    return stats;
   }
 
   logger.info("app_store_monitor_batch_start", { brands_count: dueBrands.results.length });
 
-  let brandsProcessed = 0;
-  let rowsUpserted = 0;
-  let alertsCreated = 0;
+  const advanceSchedule = (brandId: string) => env.DB.prepare(`
+    UPDATE brand_monitor_schedule
+    SET last_checked = ?,
+        next_check = datetime(?, '+' || check_interval_hours || ' hours')
+    WHERE brand_id = ? AND monitor_type = 'appstore' AND platform = 'ios' AND enabled = 1
+  `).bind(now, now, brandId).run();
 
   for (const brand of dueBrands.results) {
     try {
-      const results = await runAppStoreMonitorForBrand(env, brand, { triggeredBy: "cron" });
-      rowsUpserted += results.length;
-      alertsCreated += results.filter((r) => r.alert_id !== null).length;
+      stats.searches_attempted++;
+      const { results, search } = await scanAppStoreForBrand(env, brand, { triggeredBy: "cron" });
+
+      if (search.status === "failed") {
+        stats.searches_failed++;
+        if (stats.search_first_error === null) {
+          stats.search_first_error = (search.error ?? "unknown error").slice(0, FIRST_ERROR_MAX_CHARS);
+        }
+        const key = search.http_status != null ? String(search.http_status) : "no_response";
+        stats.search_failure_status_counts[key] = (stats.search_failure_status_counts[key] ?? 0) + 1;
+
+        // Not scanned: leave last_checked alone and retry soon instead of
+        // pushing the brand out a full check interval.
+        // brand_monitor_schedule has no updated_at column (migration 0036).
+        await env.DB.prepare(`
+          UPDATE brand_monitor_schedule
+          SET next_check = datetime(?, '+' || ? || ' hours')
+          WHERE brand_id = ? AND monitor_type = 'appstore' AND platform = 'ios' AND enabled = 1
+        `).bind(now, SEARCH_FAILURE_RETRY_HOURS, brand.id).run();
+        continue;
+      }
+
+      if (search.status === "empty") stats.searches_empty++;
+      stats.rows_upserted += results.length;
+      stats.alerts_created += results.filter((r) => r.alert_id !== null).length;
 
       // brand_monitor_schedule has no updated_at column (migration 0036).
       // Referencing it throws "no such column" and silently freezes next_check
       // (every schedule advance fails) — keep this UPDATE to existing columns only.
-      await env.DB.prepare(`
-        UPDATE brand_monitor_schedule
-        SET last_checked = ?,
-            next_check = datetime(?, '+' || check_interval_hours || ' hours')
-        WHERE brand_id = ? AND monitor_type = 'appstore' AND platform = 'ios' AND enabled = 1
-      `).bind(now, now, brand.id).run();
+      await advanceSchedule(brand.id);
 
-      brandsProcessed++;
+      stats.brands_processed++;
     } catch (err) {
       logger.error("app_store_monitor_batch_brand_error", {
         brand_id: brand.id,
@@ -805,31 +906,18 @@ export async function runAppStoreMonitorBatch(env: Env): Promise<{
         error: err instanceof Error ? err.message : String(err),
       });
       // Still advance the schedule so one broken brand doesn't block the queue.
-      await env.DB.prepare(`
-        UPDATE brand_monitor_schedule
-        SET last_checked = ?,
-            next_check = datetime(?, '+' || check_interval_hours || ' hours')
-        WHERE brand_id = ? AND monitor_type = 'appstore' AND platform = 'ios' AND enabled = 1
-      `).bind(now, now, brand.id).run().catch(() => {});
+      await advanceSchedule(brand.id).catch(() => {});
     }
   }
 
-  // Drain AI queue after the deterministic scan — gated by cost guard.
+  // Drain AI queue after the deterministic scan — gated by the AI task
+  // allowlist and the cost guard.
   const ai = await runAppStoreAIAssessmentBatch(env, { limit: 15 });
+  stats.ai_processed = ai.processed;
+  stats.ai_upgraded = ai.upgraded;
+  stats.ai_skipped_disabled = ai.skipped_disabled;
 
-  logger.info("app_store_monitor_batch_complete", {
-    brands_processed: brandsProcessed,
-    rows_upserted: rowsUpserted,
-    alerts_created: alertsCreated,
-    ai_processed: ai.processed,
-    ai_upgraded: ai.upgraded,
-  });
+  logger.info("app_store_monitor_batch_complete", { ...stats });
 
-  return {
-    brands_processed: brandsProcessed,
-    rows_upserted: rowsUpserted,
-    alerts_created: alertsCreated,
-    ai_processed: ai.processed,
-    ai_upgraded: ai.upgraded,
-  };
+  return stats;
 }
