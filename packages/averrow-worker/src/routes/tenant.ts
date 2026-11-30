@@ -6,7 +6,7 @@ import { refuseStaffTenantWrite } from "../lib/tenant-staff-guard";
 import {
   handleGetOwnOrg, handleListOrgMembers, handleOrgInvite,
   handleRemoveOrgMember, handleUpdateOrgMember,
-  handleAssignOrgBrand, handleRemoveOrgBrand, handleListOrgBrands,
+  handleAssignOrgBrand, handleRemoveOrgBrand, handleSetOrgBrandPrimary, handleListOrgBrands,
   handleListOrgInvites, handleRevokeOrgInvite, handleResendOrgInvite, handleTransferOwnership,
   handleUpdateWebhook, handleRegenerateSecret, handleTestWebhook, handleGetWebhookConfig,
   handleListApiKeys, handleCreateApiKey, handleRevokeApiKey,
@@ -113,6 +113,11 @@ export function registerTenantRoutes(router: RouterType<IRequest>): void {
     const ctx = await requireOrgMember(request, env);
     if (!isAuthContext(ctx)) return ctx;
     return handleRemoveOrgBrand(request, env, request.params["orgId"] ?? "", request.params["brandId"] ?? "", ctx);
+  });
+  router.patch("/api/orgs/:orgId/brands/:brandId", async (request: Request & { params: Record<string, string> }, env: Env) => {
+    const ctx = await requireOrgMember(request, env);
+    if (!isAuthContext(ctx)) return ctx;
+    return handleSetOrgBrandPrimary(request, env, request.params["orgId"] ?? "", request.params["brandId"] ?? "", ctx);
   });
   router.get("/api/orgs/:orgId/brands", async (request: Request & { params: Record<string, string> }, env: Env) => {
     const ctx = await requireOrgMember(request, env);

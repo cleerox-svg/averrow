@@ -68,7 +68,7 @@ function read(rel: string): string {
 const DDL = `
   CREATE TABLE brands (id TEXT PRIMARY KEY, name TEXT, canonical_domain TEXT, tier TEXT);
   CREATE TABLE org_brands (org_id TEXT, brand_id TEXT);
-  CREATE TABLE org_members (org_id TEXT, user_id TEXT, role TEXT, created_at TEXT);
+  CREATE TABLE org_members (org_id TEXT, user_id TEXT, role TEXT, status TEXT NOT NULL DEFAULT 'active', created_at TEXT);
   CREATE TABLE alerts (
     id TEXT PRIMARY KEY, brand_id TEXT, source_type TEXT, source_id TEXT, alert_type TEXT
   );

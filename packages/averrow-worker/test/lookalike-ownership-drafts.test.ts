@@ -17,6 +17,7 @@ vi.mock("../src/agents/sparrow", () => ({
 }));
 vi.mock("../src/lib/alert-backfill", () => ({
   backfillAlertsForBrand: async () => ({}),
+  scheduleBrandAlertBackfill: async () => undefined,
 }));
 
 import { scheduleOwnedLookalikeDrafts, runOwnedLookalikeDrafts } from "../src/lib/lookalike-ownership-drafts";
@@ -155,7 +156,12 @@ describe("every org_brands insert path schedules ownership drafting", () => {
   for (const [file, n] of SITES) {
     it(file, () => {
       const src = read(file);
-      expect((src.match(/INSERT INTO org_brands/g) ?? []).length).toBe(n);
+      // organizations.ts inserts through its insertOrgBrand helper (one
+      // literal INSERT, one call per path); leadConversion.ts inline.
+      const inserts = file.endsWith("organizations.ts")
+        ? (src.match(/await insertOrgBrand\(env,/g) ?? []).length
+        : (src.match(/INSERT INTO org_brands/g) ?? []).length;
+      expect(inserts).toBe(n);
       expect((src.match(/scheduleOwnedLookalikeDrafts\(env, workerCtx,/g) ?? []).length).toBe(n);
       // Every call passes the org that inserted the claim (org-scoped drafting).
       expect((src.match(/scheduleOwnedLookalikeDrafts\(env, workerCtx, [\w.]+, orgId, '/g) ?? []).length).toBe(n);

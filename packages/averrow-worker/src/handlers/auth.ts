@@ -19,6 +19,12 @@ import { renderMagicLinkConfirmPage } from "../templates/magic-link-confirm";
 import type { AuthErrorCode } from "@averrow/shared";
 import type { Env, UserRole } from "../types";
 import { OPS_BASE, OPS_HOME, TENANT_HOME } from "../lib/app-paths";
+import { scheduleOrgAlertBackfill } from "../lib/alert-backfill";
+import { store } from "../lib/db-registry";
+
+/** Org roles the claim-time alert backfill can own alerts as
+ *  (lib/alert-backfill.ts owner lookup). */
+const ALERT_OWNER_ORG_ROLES: ReadonlySet<string> = new Set(["owner", "admin", "analyst"]);
 
 // ─── OAuth: initiate login ──────────────────────────────────────
 
@@ -88,7 +94,7 @@ export async function handleOAuthInviteLogin(request: Request, env: Env): Promis
 
 // ─── OAuth: callback ────────────────────────────────────────────
 
-export async function handleOAuthCallback(request: Request, env: Env): Promise<Response> {
+export async function handleOAuthCallback(request: Request, env: Env, workerCtx?: WaitUntilContext): Promise<Response> {
   const origin = request.headers.get("Origin");
   const url = new URL(request.url);
   const code = url.searchParams.get("code");
@@ -130,7 +136,7 @@ export async function handleOAuthCallback(request: Request, env: Env): Promise<R
   // whatever response the rest of the flow produces.
   const response = await completeOAuthCallback(
     request, env, code, storedState,
-    env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET,
+    env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET, workerCtx,
   );
   return clearOAuthStateCookie(response, request);
 }
@@ -146,6 +152,7 @@ async function completeOAuthCallback(
   storedState: string,
   googleClientId: string,
   googleClientSecret: string,
+  workerCtx?: WaitUntilContext,
 ): Promise<Response> {
   // Exchange code for tokens
   const redirectUri = getRedirectUri(request);
@@ -168,7 +175,7 @@ async function completeOAuthCallback(
   const inviteToken = isInviteFlow ? storedState.slice("__invite__:".length) : null;
 
   if (isInviteFlow && inviteToken) {
-    return handleInviteAcceptance(request, env, googleUser, inviteToken, CANONICAL_ORIGIN);
+    return handleInviteAcceptance(request, env, googleUser, inviteToken, CANONICAL_ORIGIN, workerCtx);
   }
 
   // Regular login — look up existing user by google_sub
@@ -537,6 +544,7 @@ export async function handleInviteAcceptance(
   googleUser: { sub: string; email: string; name: string },
   inviteToken: string,
   siteOrigin: string,
+  workerCtx?: WaitUntilContext,
 ): Promise<Response> {
   const tokenHash = await hashToken(inviteToken);
   const invite = await env.DB.prepare(
@@ -725,12 +733,36 @@ export async function handleInviteAcceptance(
 
   // Create org membership if invite has org context. Runs BEFORE the invite
   // is marked accepted so a refusal below leaves it pending.
+  let joinedOrgAsAlertOwner = false;
   if (invite.org_id) {
     // No tenant staff, enforced IN SQL: the staff guards above ran on an
     // earlier read, and a concurrent admin role PATCH can make this user
     // staff in between — then the INSERT selects no row. (INSERT OR IGNORE
     // also yields 0 rows for an existing (org_id, user_id) row, so a 0 is
     // attributed to the staff guard only if the user is staff now.)
+    //
+    // Read BEFORE the insert whether the org already had an active member
+    // able to own backfilled alerts: if it did, its claim-time backfill
+    // already ran with an owner and this acceptance must not re-queue every
+    // brand. Only an alert-owner role needs the read.
+    const inviteOrgRole = invite.org_role || "viewer";
+    // A failed read must never fail sign-in: default to "no owner yet" —
+    // re-queueing the org's brands is idempotent.
+    let orgHadAlertOwner = true;
+    if (ALERT_OWNER_ORG_ROLES.has(inviteOrgRole)) {
+      try {
+        orgHadAlertOwner = (await store(env, "core").prepare(
+          `SELECT 1 AS x FROM org_members
+            WHERE org_id = ? AND status = 'active' AND role IN ('owner', 'admin', 'analyst')
+            LIMIT 1`,
+        ).bind(invite.org_id).first<{ x: number }>()) !== null;
+      } catch (err) {
+        orgHadAlertOwner = false;
+        logger.warn("invite_accept_alert_owner_read_failed", {
+          org_id: invite.org_id, error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     const inserted = await env.DB.prepare(`
       INSERT OR IGNORE INTO org_members (org_id, user_id, role, status, invited_by, invited_at, accepted_at, provisioned_by)
       SELECT ?, ?, ?, 'active', (SELECT invited_by FROM invitations WHERE id = ?), datetime('now'), datetime('now'), 'invite'
@@ -752,6 +784,11 @@ export async function handleInviteAcceptance(
         return redirectToLoginWithError(siteOrigin, "invite_account_conflict");
       }
     }
+    // A newly seated owner/admin/analyst can own backfilled alerts (the
+    // owner lookup in lib/alert-backfill.ts) — see the scheduling below.
+    joinedOrgAsAlertOwner = Number(inserted.meta?.changes ?? 0) > 0
+      && ALERT_OWNER_ORG_ROLES.has(inviteOrgRole)
+      && !orgHadAlertOwner;
 
     // Lead conversion (leadConversion.ts) seats the converting super_admin as
     // a TEMPORARY 'owner' (provisioned_by='lead_conversion') so the org has an
@@ -792,6 +829,15 @@ export async function handleInviteAcceptance(
     details: { role: invite.role, email: googleUser.email, org_id: invite.org_id },
     request,
   });
+
+  // The org's claim-time alert backfill (org create / assign brand) is a
+  // no-op while the org has no ACTIVE owner/admin/analyst member — the normal
+  // state for an org staff created before inviting the customer admin. This
+  // is that org's FIRST such member, so queue every org brand for Navigator's
+  // bounded drain (lib/alert-backfill.ts): deferred, best-effort, idempotent.
+  if (joinedOrgAsAlertOwner && invite.org_id) {
+    await scheduleOrgAlertBackfill(env, workerCtx, invite.org_id, "invite_accept");
+  }
 
   return issueSession(request, env, userId, googleUser.email, invite.role as UserRole, siteOrigin);
 }
@@ -1606,23 +1652,56 @@ export async function handleMintUiPreviewJwt(request: Request, env: Env): Promis
         const org = await env.DB.prepare("SELECT id FROM organizations WHERE id = ?")
           .bind(orgIdNum).first<{ id: number }>();
         if (!org) return json({ success: false, error: "org_id not found" }, 404, origin);
+        // Upsert the seat for THIS org: a previously removed seat is
+        // re-activated, and the role is forced back to 'viewer' (least
+        // privilege — the preview seat is never more than a viewer).
         await env.DB.prepare(
-          `INSERT OR IGNORE INTO org_members (org_id, user_id, role, status, provisioned_by, invited_at, accepted_at)
-           VALUES (?, ?, 'viewer', 'active', 'ui_preview', datetime('now'), datetime('now'))`,
+          `INSERT INTO org_members (org_id, user_id, role, status, provisioned_by, invited_at, accepted_at)
+           VALUES (?, ?, 'viewer', 'active', 'ui_preview', datetime('now'), datetime('now'))
+           ON CONFLICT (org_id, user_id) DO UPDATE SET
+             role = 'viewer', status = 'active', deprovisioned_at = NULL,
+             accepted_at = COALESCE(org_members.accepted_at, datetime('now'))`,
         ).bind(orgIdNum, preset.id).run();
       }
     }
 
-    // Resolve org context for the JWT so org-scoped queries work.
-    const membership = await env.DB.prepare(`
-      SELECT om.org_id, om.role AS org_role
-      FROM org_members om
-      JOIN organizations o ON o.id = om.org_id
-      WHERE om.user_id = ? AND om.status = 'active'
-      LIMIT 1
-    `).bind(preset.id).first<{ org_id: number; org_role: string }>();
+    // Resolve org context for the JWT so org-scoped queries work. With an
+    // explicit org_id the token is for THAT org (the preview user may hold
+    // seats in others); without one, the first active seat as before.
+    const core = store(env, "core");
+    const membership = orgIdNum !== undefined
+      ? await core.prepare(`
+          SELECT om.org_id, om.role AS org_role
+          FROM org_members om
+          JOIN organizations o ON o.id = om.org_id
+          WHERE om.user_id = ? AND om.org_id = ? AND om.status = 'active'
+          LIMIT 1
+        `).bind(preset.id, orgIdNum).first<{ org_id: number; org_role: string }>()
+      : await core.prepare(`
+          SELECT om.org_id, om.role AS org_role
+          FROM org_members om
+          JOIN organizations o ON o.id = om.org_id
+          WHERE om.user_id = ? AND om.status = 'active'
+          LIMIT 1
+        `).bind(preset.id).first<{ org_id: number; org_role: string }>();
 
-    const orgScope = await loadOrgScopeForToken(env.DB, preset.id, role);
+    // The embedded brand scope is built from the SAME membership row as the
+    // JWT's org_id, so the two can never disagree (loadOrgScopeForToken
+    // re-reads "the first active seat" on its own). Same shape as it:
+    // staff → no scope (global); client without a seat → org 0, no brands.
+    if (orgIdNum !== undefined && !membership) {
+      return json({ success: false, error: "Preview seat for org_id is not active" }, 503, origin);
+    }
+    let orgScope: { org_id: number; brand_ids: string[] } | undefined;
+    if (isPlatformStaff(role)) {
+      orgScope = undefined;
+    } else if (membership) {
+      const brands = await core.prepare("SELECT brand_id FROM org_brands WHERE org_id = ?")
+        .bind(membership.org_id).all<{ brand_id: string }>();
+      orgScope = { org_id: membership.org_id, brand_ids: (brands.results ?? []).map((b) => b.brand_id) };
+    } else {
+      orgScope = { org_id: 0, brand_ids: [] };
+    }
 
     const jwt = await signJWT(
       {

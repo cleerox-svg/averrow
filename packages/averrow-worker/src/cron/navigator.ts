@@ -46,6 +46,7 @@ import { purgeExpiredBrandScans, type BrandScanPurgeResult } from '../lib/brand-
 import { purgeExpiredContactRate, type ContactRatePurgeResult } from '../lib/contact-rate';
 import { runDmarcRollupCatchUp, type DmarcRollupCatchUpResult } from '../lib/dmarc-source-rollup';
 import { purgeExpiredDmarcData, type DmarcPurgeResult } from '../lib/dmarc-retention';
+import { drainAlertBackfillQueue, type AlertBackfillDrainResult } from '../lib/alert-backfill';
 import { reconcileDarkWeb } from '../lib/dark-web-reconciler';
 import { reapOrphanFeedPullHistory } from '../lib/feed-pull-reaper';
 import { reapOrphanAgentRuns } from '../lib/agent-runs-reaper';
@@ -557,6 +558,8 @@ interface NavigatorImplResult {
   dmarcRollupCatchUpResult: DmarcRollupCatchUpResult | null;
   /** DMARC aggregate-report retention — every tick; null when skipped. */
   dmarcPurgeResult: DmarcPurgeResult | null;
+  /** Claim-time alert backfill drain — every tick; null when skipped. */
+  alertBackfillDrainResult: AlertBackfillDrainResult | null;
 }
 
 async function runNavigatorImpl(
@@ -582,6 +585,7 @@ async function runNavigatorImpl(
   let contactRatePurgeResult: ContactRatePurgeResult | null = null;
   let dmarcRollupCatchUpResult: DmarcRollupCatchUpResult | null = null;
   let dmarcPurgeResult: DmarcPurgeResult | null = null;
+  let alertBackfillDrainResult: AlertBackfillDrainResult | null = null;
   let status: 'success' | 'partial' | 'failed' = 'success';
   let errorMessage: string | undefined;
 
@@ -793,6 +797,19 @@ async function runNavigatorImpl(
     // Never throws.
     if (!isOverCap()) {
       dmarcRollupCatchUpResult = await runDmarcRollupCatchUp(env);
+    }
+
+    // ── 2i. Claim-time alert backfill drain (every tick) ──
+    // Org claim / invite acceptance queue a brand in KV
+    // (`alert_backfill:pending:<brandId>`, lib/alert-backfill.ts) instead of
+    // running its ~700-row backfill inline. One KV list per tick when idle;
+    // otherwise ONE brand per tick, ≤ ALERT_BACKFILL_DRAIN_MAX_CREATES
+    // createAlert attempts and ≤ 10 s (clipped to the soft cap left); the key
+    // stays until a run finishes. No time gate. Never throws.
+    if (!isOverCap()) {
+      alertBackfillDrainResult = await drainAlertBackfillQueue(env, {
+        softCapMs: Math.max(0, NAVIGATOR_SOFT_CAP_MS - (Date.now() - start)),
+      });
     }
   } catch (err) {
     status = 'failed';
@@ -1263,6 +1280,7 @@ async function runNavigatorImpl(
     contactRatePurgeResult,
     dmarcRollupCatchUpResult,
     dmarcPurgeResult,
+    alertBackfillDrainResult,
   };
 }
 
@@ -1534,6 +1552,16 @@ export const navigatorAgent: AgentModule = {
         summary: `dmarc-rollup-catchup: stale_reset=${dc.staleReset} pending=${dc.pending} rolled_up=${dc.rolledUp} abandoned=${dc.abandoned} failed=${dc.failed}${dc.error ? ` err="${dc.error.slice(0, 120)}"` : ''}`,
         severity: dc.error ? 'medium' : 'info',
         details: { ...dc },
+      });
+    }
+    // Alert backfill drain: only when a brand was processed or it failed.
+    const ab = result.alertBackfillDrainResult;
+    if (ab && (ab.brand_id || ab.error)) {
+      agentOutputs.push({
+        type: 'diagnostic',
+        summary: `alert-backfill-drain: brand=${ab.brand_id ?? '-'} created=${ab.created} errors=${ab.errors} incomplete=${ab.incomplete ? 'yes' : 'no'} removed=${ab.removed ? 'yes' : 'no'}${ab.error ? ` err="${ab.error.slice(0, 120)}"` : ''}`,
+        severity: ab.error || ab.errors > 0 ? 'medium' : 'info',
+        details: { ...ab },
       });
     }
 

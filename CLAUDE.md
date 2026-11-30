@@ -709,6 +709,16 @@ navigator:    */5 * * * *    (every 5 min — DNS resolution, cube refresh, KV c
                                ipinfo; per-report try/catch; every try bumps rollup_attempts and past 5
                                the report is stamped terminal with `rollup_abandoned` in process_error;
                                skipped over the soft cap)
+                              (every tick, bounded, stage 2i: lib/alert-backfill.ts drainAlertBackfillQueue —
+                               claim-time alert backfills are queued in KV (`alert_backfill:pending:<brandId>`,
+                               7-day TTL) by org create, assign brand, lead conversion and invite acceptance
+                               (the org's first active owner/admin/analyst only), never run inline. One KV
+                               list per tick when idle; otherwise ONE brand per tick, ≤
+                               `ALERT_BACKFILL_DRAIN_MAX_CREATES` (40) createAlert attempts and ≤ 10 s
+                               (`ALERT_BACKFILL_DRAIN_MAX_MS`, clipped to the soft cap left); skipped over the
+                               soft cap. The key is removed when a run completes, the org has no owner yet
+                               (invite acceptance re-queues) or after `ALERT_BACKFILL_MAX_ATTEMPTS` (200)
+                               drains; otherwise its attempt counter is bumped and the next tick continues)
 orchestrator: 7 * * * *     (hourly at :07 — feeds, agent dispatch, Workflows)
 enricher:     8 * * * *     (hourly at :08 — own invocation so it doesn't share CPU
                              with the orchestrator's analyst inline-await. Decoupled
