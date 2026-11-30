@@ -19,6 +19,7 @@ export const AUTH_ERROR_CODES = [
   // Account state
   'account_deactivated',
   'no_account',
+  'org_suspended',
   // Google sign-in
   'oauth_failed',
   'email_unverified',
@@ -40,6 +41,7 @@ export const AUTH_ERROR_COPY: Record<AuthErrorCode, string> = {
   link_expired:            'That sign-in link expired. Request a new one below.',
   account_deactivated:     'This account has been deactivated.',
   no_account:              'There is no Averrow account for that sign-in. Access is by invitation — ask your administrator to invite you.',
+  org_suspended:           "Access for your organization is suspended. Contact your organization's administrator or Averrow support.",
   oauth_failed:            'Google sign-in did not complete. Try again.',
   email_unverified:        'Your Google account email is not verified. Verify it with Google, then try again.',
   invite_invalid:          'That invitation is invalid or has already been used. Ask for a new invitation.',

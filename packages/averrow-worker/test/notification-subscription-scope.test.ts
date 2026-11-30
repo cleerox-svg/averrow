@@ -46,7 +46,7 @@ const BRAND_UNCLAIMED = "brand_unclaimed"; // catalog brand, no org
 
 function setup(): { raw: SqliteDb; env: Env } {
   const raw = openDerivedDb([
-    "users", "brands", "org_members", "org_brands", "notification_subscriptions",
+    "users", "brands", "organizations", "org_members", "org_brands", "notification_subscriptions",
     "notification_preferences", "notification_preferences_v2", "notifications",
     "notification_deliveries", "notification_type_mutes",
   ]);
@@ -63,6 +63,9 @@ function setup(): { raw: SqliteDb; env: Env } {
   for (const id of [BRAND_A, BRAND_B, BRAND_UNCLAIMED]) {
     insert("brands", { id, name: `Name of ${id}`, canonical_domain: `${id}.example` });
   }
+  // Both orgs are active (SUBSCRIBER_MAY_WATCH_BRAND_SQL requires it).
+  insert("organizations", { id: ORG_A, name: "Org A", slug: "org-a", status: "active" });
+  insert("organizations", { id: ORG_B, name: "Org B", slug: "org-b", status: "active" });
   insert("org_members", { org_id: ORG_A, user_id: "usr_a", role: "analyst", status: "active" });
   insert("org_members", { org_id: ORG_B, user_id: "usr_b", role: "analyst", status: "active" });
   insert("org_brands", { org_id: ORG_A, brand_id: BRAND_A });

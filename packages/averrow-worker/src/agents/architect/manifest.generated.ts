@@ -77,7 +77,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 85,
-      "last_modified": "2026-11-30T05:16:35.849Z"
+      "last_modified": "2026-11-30T13:26:56.011Z"
     },
     {
       "name": "attributor",
@@ -211,7 +211,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 1911,
-      "last_modified": "2026-11-30T04:33:48.883Z"
+      "last_modified": "2026-11-30T04:23:45.637Z"
     },
     {
       "name": "ct-monitor",
@@ -250,7 +250,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 690,
-      "last_modified": "2026-11-30T04:33:48.883Z"
+      "last_modified": "2026-11-30T04:23:45.637Z"
     },
     {
       "name": "curator",
@@ -356,7 +356,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 3878,
-      "last_modified": "2026-11-30T04:33:48.883Z"
+      "last_modified": "2026-11-30T04:23:45.641Z"
     },
     {
       "name": "geo-campaign-assessment",
@@ -494,12 +494,14 @@ export const REPO_MANIFEST: RepoInventory = {
         "DB",
         "notification_preferences_v2",
         "notifications",
+        "org_members",
+        "organizations",
         "users"
       ],
       "writes": [],
       "ai_models_referenced": [],
-      "loc": 187,
-      "last_modified": "2026-11-24T06:04:11.731Z"
+      "loc": 209,
+      "last_modified": "2026-11-30T18:22:21.886Z"
     },
     {
       "name": "observer",
@@ -759,6 +761,7 @@ export const REPO_MANIFEST: RepoInventory = {
         "dark_web_mentions",
         "lookalike_domains",
         "org_brands",
+        "organizations",
         "social_mentions",
         "social_profiles",
         "takedown_authorizations",
@@ -777,8 +780,8 @@ export const REPO_MANIFEST: RepoInventory = {
         "url_scan_results"
       ],
       "ai_models_referenced": [],
-      "loc": 1789,
-      "last_modified": "2026-11-30T04:33:48.887Z"
+      "loc": 1808,
+      "last_modified": "2026-11-30T18:23:37.531Z"
     },
     {
       "name": "strategist",
@@ -1046,7 +1049,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "unknown",
       "schedule": null,
       "loc": 314,
-      "last_modified": "2026-11-30T04:33:48.887Z"
+      "last_modified": "2026-11-30T04:23:45.641Z"
     },
     {
       "name": "greynoise",
@@ -1078,7 +1081,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 190,
-      "last_modified": "2026-11-30T05:16:24.050Z"
+      "last_modified": "2026-11-30T13:26:56.011Z"
     },
     {
       "name": "malwarebazaar",

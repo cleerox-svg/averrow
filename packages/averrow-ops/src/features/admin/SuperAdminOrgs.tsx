@@ -5,6 +5,8 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { useAuth } from '@/lib/auth';
 import { SectionLabel } from '@/components/ui/SectionLabel';
 import { Button } from '@/components/ui/Button';
+import { Banner, ConfirmDialog } from '@averrow/shared/ui';
+import { useToast } from '@/components/ui/Toast';
 import { Input } from '@/components/ui/Input';
 import { Select } from '@/components/ui/Select';
 import {
@@ -49,7 +51,7 @@ const planBadgeVariant = (plan: string): 'info' | 'success' | 'medium' | 'defaul
 
 const statusBadgeVariant = (status: string): 'success' | 'critical' | 'default' => {
   if (status === 'active') return 'success';
-  if (status === 'suspended' || status === 'deactivated') return 'critical';
+  if (status === 'suspended') return 'critical';
   return 'default';
 };
 
@@ -707,6 +709,9 @@ function DetailAbuseMailboxTab({ orgId }: { orgId: string }) {
   );
 }
 
+/** The only statuses the admin PATCH accepts. */
+type OrgStatusAction = 'active' | 'suspended';
+
 function DetailSettingsTab({ orgId, org }: { orgId: string; org: AdminOrg }) {
   const [name, setName] = useState(org.name);
   const [plan, setPlan] = useState(org.plan);
@@ -724,10 +729,22 @@ function DetailSettingsTab({ orgId, org }: { orgId: string; org: AdminOrg }) {
     });
   };
 
-  const handleDeactivate = () => {
-    if (window.confirm(`Are you sure you want to deactivate "${org.name}"? This will suspend all access.`)) {
-      updateOrg.mutate({ orgId, status: 'suspended' });
-    }
+  const { showToast } = useToast();
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [revocationPending, setRevocationPending] = useState(false);
+  const suspended = org.status === 'suspended';
+  const nextStatus: OrgStatusAction = suspended ? 'active' : 'suspended';
+
+  const handleStatusChange = async () => {
+    const { res } = await updateOrg.mutateAsync({ orgId, status: nextStatus });
+    if (!res.success) throw new Error(res.error ?? 'Could not update the organization');
+    showToast(
+      nextStatus === 'suspended' ? `${org.name} suspended` : `${org.name} reactivated`,
+      'success',
+    );
+    const extra = res as { revocation_pending?: boolean };
+    // Persistent (not a toast): the operator has a follow-up to do.
+    setRevocationPending(nextStatus === 'suspended' && extra.revocation_pending === true);
   };
 
   return (
@@ -783,16 +800,48 @@ function DetailSettingsTab({ orgId, org }: { orgId: string; org: AdminOrg }) {
         </div>
       </Card>
 
-      {/* Danger Zone */}
-      <Card className="border-accent/20">
-        <SectionLabel className="mb-3 text-accent">Danger Zone</SectionLabel>
-        <Button variant="danger" size="sm" onClick={handleDeactivate} disabled={org.status === 'suspended'}>
-          {org.status === 'suspended' ? 'Organization Suspended' : 'Deactivate Organization'}
+      {/* Danger Zone while active; plain status card once suspended */}
+      <Card className={suspended ? undefined : 'border-[color:var(--sev-critical-border)]'}>
+        <SectionLabel className={suspended ? 'mb-3' : 'mb-3 text-[color:var(--sev-critical)]'}>
+          {suspended ? 'Organization status' : 'Danger Zone'}
+        </SectionLabel>
+        {revocationPending && (
+          <div className="mb-3">
+            <Banner density="compact" tone="medium" role="status" title="Some sessions were not signed out">
+              Suspended, but some sessions were not signed out. Use Sign out everywhere (Users &amp; Access) for the affected users to finish.
+            </Banner>
+          </div>
+        )}
+        <Button
+          variant={suspended ? 'secondary' : 'danger'}
+          size="sm"
+          aria-haspopup="dialog"
+          aria-describedby={`org-status-help-${orgId}`}
+          onClick={() => setConfirmOpen(true)}
+        >
+          {suspended ? 'Reactivate organization' : 'Suspend organization'}
         </Button>
-        <p className="text-[10px] text-white/55 mt-2">
-          This will suspend all access for organization members.
+        <p id={`org-status-help-${orgId}`} className="text-type-small text-[color:var(--text-tertiary)] mt-2">
+          {suspended
+            ? 'This organization is suspended. Reactivating restores member access.'
+            : 'Suspending blocks all access for organization members. Averrow keeps monitoring its brands.'}
         </p>
       </Card>
+
+      <ConfirmDialog
+        open={confirmOpen}
+        onOpenChange={setConfirmOpen}
+        title={suspended ? `Reactivate ${org.name}?` : `Suspend ${org.name}?`}
+        description={suspended
+          ? 'Members can sign in again, invitations can be sent and accepted, and webhooks, integrations and notifications resume.'
+          : "Members are signed out of this organization and can't sign back in. Pending invites can't be accepted. Webhooks, integrations, digests and notifications stop. Averrow keeps monitoring the brands."}
+        consequence={suspended
+          ? 'Members signed out by the suspension need to sign in again.'
+          : 'You can reactivate the organization at any time.'}
+        confirmLabel={suspended ? 'Reactivate organization' : 'Suspend organization'}
+        tone={suspended ? 'primary' : 'danger'}
+        onConfirm={handleStatusChange}
+      />
     </div>
   );
 }

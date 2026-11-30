@@ -44,12 +44,15 @@ vi.mock("../src/lib/org-events", () => ({ emitOrgEvent: vi.fn(async () => undefi
 import {
   createTakedownsFromLookalikes, createTakedownsFromLookalikesForBrand, resolveOwningOrgId, runPhaseGAutoSubmit,
 } from "../src/agents/sparrow";
-import { hasSqlite, openDerivedDb, d1FromSqlite, fakeKv, type SqliteDb } from "./sqlite-d1-harness";
+import { hasSqlite, openDerivedDb, d1FromSqlite, fakeKv, autoActiveOrgs, type SqliteDb } from "./sqlite-d1-harness";
 
 type Insert = (table: string, row: Record<string, unknown>) => void;
 
 function setup(): { raw: SqliteDb; insert: Insert; env: Env } {
-  const raw = openDerivedDb(["lookalike_domains", "brands", "org_brands", "takedown_requests", "takedown_evidence"]);
+  const raw = openDerivedDb(["lookalike_domains", "brands", "organizations", "org_brands", "takedown_requests", "takedown_evidence"]);
+  // Ownership only counts for an ACTIVE org (owningOrgIdSql); every claimant
+  // seeded here is active unless a test says otherwise.
+  autoActiveOrgs(raw, ["org_brands"]);
   const insert: Insert = (table, row) => {
     const cols = Object.keys(row);
     raw.prepare(`INSERT INTO ${table} (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`)
@@ -260,8 +263,9 @@ describe.skipIf(!hasSqlite())("Phase G re-checks the brand claim before submitti
   function phaseGSetup(): { raw: SqliteDb; env: Env } {
     const raw = openDerivedDb([
       "takedown_requests", "takedown_submissions", "takedown_authorizations", "takedown_providers",
-      "org_brands", "org_modules", "org_members", "users",
+      "org_brands", "org_modules", "org_members", "users", "organizations",
     ]);
+    autoActiveOrgs(raw, ["org_brands", "takedown_requests"]);
     const scope = {
       modules: ["domain"], max_takedowns_per_month: null, escalation: "manual_only",
       auto_followup_breached_sla_hours: null, mode: "auto",

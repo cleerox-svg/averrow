@@ -57,7 +57,7 @@ import {
   handleAdminUpdateTakedown, handleAdminSubmitTakedown, handleUpdateTakedown,
 } from "../src/handlers/takedowns";
 import { runPhaseGAutoSubmit, runPhaseHAutoFollowup } from "../src/agents/sparrow";
-import { hasSqlite, openDerivedDb, d1FromSqlite, fakeKv, sqliteTimestampHoursAgo, type SqliteDb } from "./sqlite-d1-harness";
+import { hasSqlite, openDerivedDb, d1FromSqlite, fakeKv, sqliteTimestampHoursAgo, autoActiveOrgs, type SqliteDb } from "./sqlite-d1-harness";
 import type { Env } from "../src/types";
 import type { AuthContext } from "../src/middleware/auth";
 
@@ -79,8 +79,10 @@ let audits: Array<{ action: string; outcome: string; details: Record<string, unk
 function setup(mode: Mode, opts: { slaHours?: number } = {}): void {
   raw = openDerivedDb([
     "takedown_requests", "takedown_submissions", "takedown_authorizations", "takedown_providers",
-    "org_brands", "org_modules", "org_members", "users",
+    "org_brands", "org_modules", "org_members", "users", "organizations",
   ]);
+  // Phase G / H require the authorizing org to be active.
+  autoActiveOrgs(raw, ["org_brands", "takedown_requests"]);
   const scope = {
     modules: ["domain"], max_takedowns_per_month: null, escalation: "manual_only",
     auto_followup_breached_sla_hours: opts.slaHours ?? null, mode,

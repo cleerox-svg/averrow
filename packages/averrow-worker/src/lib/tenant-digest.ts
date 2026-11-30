@@ -19,6 +19,7 @@
 
 import type { Env } from "../types";
 import { logger } from "./logger";
+import { ACTIVE_ORG_SQL } from "./active-org-sql";
 import {
   buildTenantDigestEmail,
   sendDigestEmail,
@@ -68,7 +69,11 @@ export interface DigestRunResult {
   outcomes: OrgDigestOutcome[];
 }
 
-/** Orgs × digest-enabled brands. JSON true → json_extract returns 1. */
+/**
+ * Active orgs × digest-enabled brands. JSON true → json_extract returns 1.
+ * A suspended / deactivated org (`ACTIVE_ORG_SQL`) gets no digest: it is a
+ * customer-facing outbound path, stopped while the org is not active.
+ */
 async function findDigestBrands(env: Env): Promise<DigestBrandRow[]> {
   const rows = await env.DB.prepare(
     `SELECT ob.org_id, o.name AS org_name,
@@ -77,6 +82,7 @@ async function findDigestBrands(env: Env): Promise<DigestBrandRow[]> {
      JOIN organizations o ON o.id = ob.org_id
      JOIN brands b ON b.id = ob.brand_id
      WHERE json_extract(ob.monitoring_config_json, '$.weekly_digest') = 1
+       AND ${ACTIVE_ORG_SQL}
      ORDER BY ob.org_id, b.name`,
   ).all<DigestBrandRow>();
   return rows.results ?? [];
@@ -151,7 +157,10 @@ async function collectOrgTakedowns(env: Env, orgId: number): Promise<OrgDigestDa
   };
 }
 
-/** Active org members whose intelligence_digest preference is on (default on). */
+/**
+ * Active org members (active seat AND active user) whose intelligence_digest
+ * preference is on (default on). A removed / invited seat gets nothing.
+ */
 async function findRecipients(env: Env, orgId: number): Promise<string[]> {
   const rows = await env.DB.prepare(
     `SELECT u.email
@@ -159,6 +168,7 @@ async function findRecipients(env: Env, orgId: number): Promise<string[]> {
      JOIN users u ON u.id = om.user_id
      LEFT JOIN notification_preferences np ON np.user_id = u.id
      WHERE om.org_id = ?
+       AND om.status = 'active'
        AND u.status = 'active'
        AND u.email IS NOT NULL
        AND COALESCE(np.intelligence_digest, 1) = 1

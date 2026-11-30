@@ -8,6 +8,8 @@
  */
 
 import { hashToken } from "../lib/hash";
+import { audit } from "../lib/audit";
+import { AUTH_ERROR_COPY } from "@averrow/shared";
 import { renderInviteAcceptPage, renderInviteErrorPage } from "../templates/invite-accept";
 import type { Env } from "../types";
 
@@ -33,14 +35,14 @@ export async function handleInviteLanding(request: Request, env: Env): Promise<R
 
   const invite = await env.DB.prepare(
     `SELECT i.id, i.email, i.role, i.status, i.expires_at, i.org_id, i.org_role,
-            o.name AS org_name
+            o.name AS org_name, o.status AS org_status
      FROM invitations i
      LEFT JOIN organizations o ON o.id = i.org_id
      WHERE i.token_hash = ?`,
   ).bind(tokenHash).first<{
     id: string; email: string; role: string; status: string;
     expires_at: string; org_id: number | null; org_role: string | null;
-    org_name: string | null;
+    org_name: string | null; org_status: string | null;
   }>();
 
   if (!invite) {
@@ -60,6 +62,20 @@ export async function handleInviteLanding(request: Request, env: Env): Promise<R
       await env.DB.prepare("UPDATE invitations SET status = 'expired' WHERE id = ?").bind(invite.id).run();
     }
     return htmlResponse(renderInviteErrorPage("This invitation has expired. Please ask your administrator to send a new invitation."), 410);
+  }
+
+  // Org suspension: the invite stays pending but can't be used until the org
+  // is reactivated (a missing org row is treated the same way).
+  if (invite.org_id !== null && invite.org_status !== "active") {
+    await audit(env, {
+      action: "invite_refused_org_suspended",
+      resourceType: "invitation",
+      resourceId: invite.id,
+      details: { via: "landing", org_id: invite.org_id },
+      outcome: "denied",
+      request,
+    });
+    return htmlResponse(renderInviteErrorPage(AUTH_ERROR_COPY.org_suspended), 409);
   }
 
   // Build the OAuth invite URL

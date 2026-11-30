@@ -10,6 +10,7 @@
 import type { AlertTypeKey, AlertSeverity } from '@averrow/shared';
 import type { Env } from '../types';
 import { emitOrgEvent } from './org-events';
+import { ACTIVE_ORG_SQL } from './active-org-sql';
 import { trackAlertEvent } from './alert-events';
 import { logger } from './logger';
 import type { AutoTriageDecision, LookalikeAlertDetails } from './alert-triage';
@@ -111,7 +112,9 @@ export async function emitAlertCreatedEvent(env: Env, input: AlertCreatedEventIn
     // One read: owning org(s) + brand label. Org-private alerts bind the
     // single owning org; brand-wide alerts take every org_brands row
     // (ORDER BY org_id so the cap below is deterministic). A brand no org
-    // owns returns zero rows — no separate brands read.
+    // owns returns zero rows — no separate brands read. Suspended orgs are
+    // excluded HERE (ACTIVE_ORG_SQL), before the ALERT_EVENT_MAX_ORGS cap, so
+    // they can't use up slots of active claimants (emitOrgEvent re-checks).
     const orgFilter = input.orgId != null ? ' AND ob.org_id = ?' : '';
     const binds: unknown[] = input.orgId != null
       ? [input.brandId, input.orgId, ALERT_EVENT_MAX_ORGS + 1]
@@ -119,8 +122,9 @@ export async function emitAlertCreatedEvent(env: Env, input: AlertCreatedEventIn
     const res = await env.DB.prepare(
       `SELECT DISTINCT ob.org_id AS org_id, b.name AS brand_name, b.canonical_domain AS brand_domain
          FROM org_brands ob
+         JOIN organizations o ON o.id = ob.org_id
          LEFT JOIN brands b ON b.id = ob.brand_id
-        WHERE ob.brand_id = ?${orgFilter}
+        WHERE ob.brand_id = ?${orgFilter} AND ${ACTIVE_ORG_SQL}
         ORDER BY ob.org_id
         LIMIT ?`,
     ).bind(...binds).all<{ org_id: number; brand_name: string | null; brand_domain: string | null }>();

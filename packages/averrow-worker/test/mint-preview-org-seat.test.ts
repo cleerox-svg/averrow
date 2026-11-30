@@ -56,6 +56,14 @@ describe.skipIf(!hasSqlite())("mint-ui-preview-jwt tenant org_id", () => {
     expect(c.org_role).toBe("viewer");
   });
 
+  it("refuses a suspended org (409) and writes no seat", async () => {
+    const { raw, env } = rig();
+    raw.exec("UPDATE organizations SET status = 'suspended' WHERE id = 5");
+    const res = await mint(env, "surface=tenant&org_id=5");
+    expect(res.status).toBe(409);
+    expect(seat(raw, 5)).toBeUndefined();
+  });
+
   it("without org_id keeps the first-active-seat behaviour", async () => {
     const { env } = rig();
     await claims(await mint(env, "surface=tenant&org_id=1"));

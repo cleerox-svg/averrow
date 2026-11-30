@@ -11,6 +11,8 @@ import { forcedLogoutKey, isForcedOut, parseForcedLogout } from "../lib/forced-l
 import { loadOrgScopeForToken, isPlatformStaff, type AuthContext } from "../middleware/auth";
 import { ACTIVE_ORG_SQL, listActiveMemberships, pickActiveOrg, resolveActiveOrg, type ActiveMembership } from "../lib/active-org";
 import { cachedCount } from "../lib/cached-count";
+import { hasOnlyInactiveOrgSeats, isInviteOrgActive } from "../lib/org-status";
+import { orgSuspendedError } from "../lib/org-suspended-copy";
 import { countTenantOpenAlerts, tenantOpenAlertsCountKey, TENANT_OPEN_ALERTS_TTL_S } from "../lib/tenant-open-alerts";
 import { PLACEHOLDER_EXEMPT_SQL, STAFF_ROLE_LIST_SQL, USER_HAS_CUSTOMER_MEMBERSHIP_SQL } from "../lib/lead-conversion-placeholder";
 import {
@@ -72,8 +74,8 @@ export async function handleOAuthInviteLogin(request: Request, env: Env): Promis
   // Validate the invite exists and is pending
   const tokenHash = await hashToken(inviteToken);
   const invite = await env.DB.prepare(
-    "SELECT id, email, status, expires_at FROM invitations WHERE token_hash = ?",
-  ).bind(tokenHash).first<{ id: string; email: string; status: string; expires_at: string }>();
+    "SELECT id, email, status, expires_at, org_id FROM invitations WHERE token_hash = ?",
+  ).bind(tokenHash).first<{ id: string; email: string; status: string; expires_at: string; org_id: number | null }>();
 
   if (!invite || invite.status !== "pending") {
     return json({ success: false, error: "Invalid or consumed invite" }, 400, request.headers.get("Origin"));
@@ -81,6 +83,19 @@ export async function handleOAuthInviteLogin(request: Request, env: Env): Promis
   if (new Date(invite.expires_at) < new Date()) {
     await env.DB.prepare("UPDATE invitations SET status = 'expired' WHERE id = ?").bind(invite.id).run();
     return json({ success: false, error: "Invite has expired" }, 410, request.headers.get("Origin"));
+  }
+  // Org suspension: the invite stays pending but can't be used until the org
+  // is reactivated (acceptance re-checks — handleInviteAcceptance).
+  if (!(await isInviteOrgActive(store(env, "core"), invite.org_id))) {
+    await audit(env, {
+      action: "invite_refused_org_suspended",
+      resourceType: "invitation",
+      resourceId: invite.id,
+      details: { via: "oauth_invite_start", org_id: invite.org_id },
+      outcome: "denied",
+      request,
+    });
+    return json({ success: false, error: "Organization is suspended", code: "org_suspended" }, 409, request.headers.get("Origin"));
   }
 
   // Encode invite token hash into state so callback can find it
@@ -363,6 +378,21 @@ export async function handleRefreshToken(request: Request, env: Env): Promise<Re
     sessionOrgId: session.active_org_id,
     openLast: session.tenant_open_last === 1,
   });
+  // Org suspension — same rule as issueSession, enforced here independently
+  // of the forced_logout gate (a failed / pruned KV stamp must not let a
+  // session whose only seats are suspended keep minting tokens): revoke this
+  // refresh session and refuse.
+  if (!isPlatformStaff(session.role) && resolved.memberships.length === 0
+      && await hasOnlyInactiveOrgSeats(store(env, "core"), session.user_id)) {
+    await store(env, "core").prepare(
+      "UPDATE sessions SET revoked_at = datetime('now') WHERE id = ? AND revoked_at IS NULL",
+    ).bind(session.id).run();
+    await audit(env, {
+      action: "refresh_refused_org_suspended", userId: session.user_id,
+      resourceType: "session", resourceId: session.id, outcome: "denied", request,
+    });
+    return clearRefreshCookie(json({ success: false, error: orgSuspendedError(), code: "org_suspended" }, 403, origin));
+  }
   const activeOrgId = resolved.org?.org_id ?? null;
   const orgScope = await loadOrgScopeForToken(store(env, "core"), session.role as UserRole, activeOrgId);
   // What the session should remember. A pending selection caused by a stale
@@ -871,6 +901,23 @@ export async function handleInviteAcceptance(
     return redirectToLoginWithError(siteOrigin, "invite_email_mismatch");
   }
 
+  // Org suspension: refuse BEFORE any user row or seat is created. The invite
+  // stays pending and works again once the org is reactivated. (A suspension
+  // landing after this read seats the member in a suspended org; issueSession
+  // then never resolves that org, and refuses the sign-in outright when it is
+  // the user's only seat.)
+  if (!(await isInviteOrgActive(store(env, "core"), invite.org_id))) {
+    await audit(env, {
+      action: "invite_accept_refused_org_suspended",
+      resourceType: "invitation",
+      resourceId: invite.id,
+      details: { email: googleUser.email, org_id: invite.org_id },
+      outcome: "denied",
+      request,
+    });
+    return redirectToLoginWithError(siteOrigin, "org_suspended");
+  }
+
   // Check if user already exists. Match email case-insensitively (users.email
   // is not unique and historical rows were stored as typed, e.g. `Bob@x.com`)
   // and read EVERY matching row: the staff guards below must see a staff row
@@ -1066,8 +1113,24 @@ export async function handleInviteAcceptance(
       INSERT OR IGNORE INTO org_members (org_id, user_id, role, status, invited_by, invited_at, accepted_at, provisioned_by)
       SELECT ?, ?, ?, 'active', (SELECT invited_by FROM invitations WHERE id = ?), datetime('now'), datetime('now'), 'invite'
       WHERE NOT EXISTS (SELECT 1 FROM users WHERE id = ? AND role IN (${STAFF_ROLE_LIST_SQL}))
-    `).bind(invite.org_id, userId, invite.org_role || "viewer", invite.id, userId).run();
+        AND EXISTS (SELECT 1 FROM organizations o WHERE o.id = ? AND ${ACTIVE_ORG_SQL})
+    `).bind(invite.org_id, userId, invite.org_role || "viewer", invite.id, userId, invite.org_id).run();
     if (!Number(inserted.meta?.changes ?? 0)) {
+      // Org suspended between the pre-check above and this INSERT: no seat
+      // was written. Refuse before the placeholder cleanup, the invite update
+      // and the alert-backfill queue below; the invite stays pending.
+      if (!(await isInviteOrgActive(store(env, "core"), invite.org_id))) {
+        await audit(env, {
+          action: "invite_accept_refused_org_suspended",
+          userId,
+          resourceType: "invitation",
+          resourceId: invite.id,
+          details: { email: googleUser.email, org_id: invite.org_id, concurrent: true },
+          outcome: "denied",
+          request,
+        });
+        return redirectToLoginWithError(siteOrigin, "org_suspended");
+      }
       const now = await env.DB.prepare("SELECT role FROM users WHERE id = ?")
         .bind(userId).first<{ role: string }>();
       if (now && isPlatformStaff(now.role)) {
@@ -1203,6 +1266,17 @@ export async function issueSession(
       openLast = pref?.tenant_open_last === 1;
     }
     activeOrg = pickActiveOrg(memberships, { preferredOrgId, openLast }).org;
+    // Org suspension (lib/org-status.ts): a customer whose only seats are in
+    // suspended orgs gets no session at all. Covers every sign-in path that
+    // mints here (Google OAuth, magic link, passkey, invite acceptance). A
+    // client with no seat anywhere is unchanged (signs in, sees no org).
+    if (memberships.length === 0 && await hasOnlyInactiveOrgSeats(store(env, "core"), userId)) {
+      await audit(env, { action: "login_refused_org_suspended", userId, details: { method }, outcome: "denied", request });
+      if (mode === "json") {
+        return json({ success: false, error: orgSuspendedError(), code: "org_suspended" }, 403, request.headers.get("Origin"));
+      }
+      return redirectToLoginWithError(siteOrigin, "org_suspended");
+    }
   }
   const activeOrgId = activeOrg?.org_id ?? null;
 
@@ -1974,9 +2048,11 @@ export async function handleMintUiPreviewJwt(request: Request, env: Env): Promis
         if (!Number.isFinite(orgIdNum)) {
           return json({ success: false, error: "org_id must be numeric" }, 400, origin);
         }
-        const org = await env.DB.prepare("SELECT id FROM organizations WHERE id = ?")
-          .bind(orgIdNum).first<{ id: number }>();
+        const org = await env.DB.prepare("SELECT id, status FROM organizations WHERE id = ?")
+          .bind(orgIdNum).first<{ id: number; status: string | null }>();
         if (!org) return json({ success: false, error: "org_id not found" }, 404, origin);
+        // A suspended org can't be previewed as a tenant (no seat is written).
+        if (org.status !== "active") return json({ success: false, error: "org_id is suspended" }, 409, origin);
         // Upsert the seat for THIS org: a previously removed seat is
         // re-activated, and the role is forced back to 'viewer' (least
         // privilege — the preview seat is never more than a viewer).

@@ -15,7 +15,7 @@ import {
 } from "../src/lib/abuse-mailbox-determination";
 import { runAbuseClassifierBackfill } from "../src/lib/abuse-mailbox-classifier";
 import {
-  hasSqlite, openDerivedDb, d1FromSqlite, fakeKv, sqliteTimestampHoursAgo, sqlContaining,
+  hasSqlite, openDerivedDb, d1FromSqlite, fakeKv, sqliteTimestampHoursAgo, sqlContaining, autoActiveOrgs,
   type SqliteDb, type StatementLogEntry,
 } from "./sqlite-d1-harness";
 
@@ -47,12 +47,14 @@ const ATTACKER_SUBJECT_TOKEN = "zz-attacker-subject-token";
 function setup(log: StatementLogEntry[] = []): { raw: SqliteDb; env: Env } {
   const raw = openDerivedDb([
     "abuse_inbox_messages", "threats", "brands", "named_threats", "email_optouts",
-    "brand_safe_domains", "agent_activity_log",
+    "brand_safe_domains", "agent_activity_log", "organizations",
   ]);
+  // The determination is sent only while the row's org is active.
+  autoActiveOrgs(raw, ["abuse_inbox_messages"]);
   // Notifications, branding and other tables are outside the unit.
   const db = d1FromSqlite(raw, {
     log,
-    swallow: (sql) => /notification|org_abuse_branding|abuse_branding|users|org_members|FROM organizations/i.test(sql),
+    swallow: (sql) => /notification|org_abuse_branding|abuse_branding|users|org_members|FROM organizations WHERE slug/i.test(sql),
   });
   const env = { DB: db, CACHE: fakeKv(), AI_MODE: "rules_only", RESEND_API_KEY: "re_test" } as unknown as Env;
   return { raw, env };

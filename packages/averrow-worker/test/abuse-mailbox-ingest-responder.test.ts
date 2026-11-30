@@ -57,7 +57,11 @@ function makeEnv(captured: CapturedRun[], workflow?: { create: ReturnType<typeof
       all: async () => ({ results: [] }),
       first: async () => (sql.includes("FROM org_abuse_aliases")
         ? { org_id: 42, alias: "verify-acme@averrow.com" }
-        : null),
+        // org 42 is active, so the ack is allowed (isOrgActiveForDelivery,
+        // lib/org-status.ts — no CACHE binding here, so it reads D1).
+        : sql.includes("SELECT status FROM organizations WHERE id = ?")
+          ? { status: "active" }
+          : null),
     };
   }
   return {

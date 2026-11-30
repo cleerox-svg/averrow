@@ -1268,6 +1268,34 @@ platform data on the ops surface; there are no tenant-affiliated staff.
   uniqueness, so an org admin could otherwise claim any brand and read its
   data); everyone else is 403. The primary toggle (`PATCH …/brands/:brandId`)
   only reorders and stays `requireOrgAdmin`.
+- **Org suspension (owner request 2026-11-30).** `PATCH
+  /api/admin/organizations/:orgId` (`handleUpdateOrg`, super_admin) accepts
+  `status` ∈ `active` | `suspended` only (else 400); `lib/org-status.ts` is the
+  single `isOrgActive` implementation. Suspension disables TENANT access and
+  customer-facing outbound; the platform keeps monitoring (org_members,
+  org_brands, tier, modules, alert creation, ops alerts untouched).
+  - Access: sign-in / refresh / switch-org never resolve a non-active org
+    (`ACTIVE_ORG_SQL`, `lib/active-org-sql.ts`); a client whose only seats are
+    suspended is refused `org_suspended` (login redirect `?error=org_suspended`,
+    JSON 403 for passkey; refresh also revokes the session). `requireOrgMember`
+    403s every `/api/orgs/:orgId/*` route `code: "org_suspended"` except
+    `hasGlobalReadScope` (super_admin, auditor). Suspending revokes the
+    non-staff members' sessions (`forced_logout` stamp, or only this org's
+    sessions if they have another active org). Invites to the org can't be
+    created/resent/accepted but stay pending and work again on reactivation.
+  - Outbound stops: webhooks/integrations (`lib/org-events.ts`), digests and
+    org-tagged notifications to clients, Sparrow Phase G (auto-submit) / H
+    (follow-up), abuse-mailbox acks and determinations. Ingest and
+    classification continue; takedown drafts keep org ownership. Staff
+    hand-submit (`POST /api/admin/takedowns/:id/submit`) is deliberately NOT gated.
+  - Status cache: KV `org_status:<id>`, 60 s trust window, overwritten
+    write-through by the PATCH (residual ≤60 s stale race). Tenant guard falls
+    back to D1 and answers 503 if both fail; delivery paths use
+    `isOrgActiveForDelivery` (fails closed = no send).
+  - Audit actions: `org_suspended`, `org_reactivated`,
+    `org_suspension_revocation_retry` / `_failed`, `login_refused_org_suspended`,
+    `refresh_refused_org_suspended`, `invite_refused_org_suspended`,
+    `invite_accept_refused_org_suspended`. Detail: `docs/API_REFERENCE.md`.
 - `DELETE /api/admin/invites/:id` (and the `GET` list) cover STAFF invites
   only (`org_id IS NULL`); an org invite is 404 there and is revoked via
   the tenant route, which applies the owner-seat rule.
