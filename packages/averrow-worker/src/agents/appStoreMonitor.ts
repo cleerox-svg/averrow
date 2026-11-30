@@ -8,7 +8,8 @@
  * 2026-11-30: 20/20 searches HTTP 429 before our first call). A GitHub
  * Actions workflow (`.github/workflows/app-store-search.yml`) searches and
  * posts the results to `POST /api/internal/app-store/ingest`, which runs
- * this agent with trigger `api` and `input.mode = "ingest"`. Two modes:
+ * this agent with trigger `api` via `runAppStoreIngestAgent` (the only way
+ * in — caller input never selects the mode). Two modes:
  *
  *   ingest  — classify / upsert / alert / schedule (+ KV backoff ladder)
  *             for the posted batch, drain the AI review queue, stamp the
@@ -19,36 +20,89 @@
  */
 
 import type { AgentModule, AgentResult, AgentContext, AgentOutputEntry } from "../lib/agentRunner";
-import type { AppStoreIngestItem } from "../scanners/app-store-monitor";
+import type { Env } from "../types";
+import type {
+  AppStoreBrandOutcome,
+  AppStoreIngestItem,
+  AppStoreSearchResultInput,
+} from "../scanners/app-store-monitor";
 
-/** Input the ingest handler passes to executeAgent. */
-export interface AppStoreIngestInput {
-  mode: "ingest";
+/** A validated runner batch: brand ids + search results only, never brand data. */
+export interface AppStoreIngestBatch {
   /** The runner's id for this workflow run (GitHub run id + attempt). */
   run_id: string;
-  items: AppStoreIngestItem[];
+  results: AppStoreSearchResultInput[];
 }
 
-function isIngestInput(input: Record<string, unknown>): input is Record<string, unknown> & AppStoreIngestInput {
-  return input.mode === "ingest" && typeof input.run_id === "string" && Array.isArray(input.items);
+/**
+ * Module-private ingest channel. ctx.input is caller-controlled (e.g. the
+ * admin `POST /api/agents/:name/trigger` passes its body straight through),
+ * so it must never select the ingest path or carry the batch. Only
+ * `runAppStoreIngestAgent` — called by the OIDC-gated ingest handler after
+ * validation — can register a batch; the key is an object identity that no
+ * JSON body can reproduce. Anything else in ctx.input is ignored and the
+ * run is the health check.
+ */
+const INGEST_TOKEN_KEY = "_app_store_ingest_token";
+const pendingIngests = new WeakMap<object, AppStoreIngestBatch>();
+
+function takeIngestBatch(input: Record<string, unknown>): AppStoreIngestBatch | null {
+  const token = input[INGEST_TOKEN_KEY];
+  if (token === null || typeof token !== "object") return null;
+  const batch = pendingIngests.get(token) ?? null;
+  pendingIngests.delete(token);
+  return batch;
 }
 
-async function runIngest(ctx: AgentContext, input: AppStoreIngestInput): Promise<AgentResult> {
+/**
+ * Run the app_store_monitor agent on a validated runner batch (trigger
+ * `api`). The ONLY way into the ingest path; callers must have verified the
+ * GitHub OIDC token and validated the body (handlers/appStoreSearchIngest.ts).
+ */
+export async function runAppStoreIngestAgent(env: Env, batch: AppStoreIngestBatch) {
+  const { executeAgent } = await import("../lib/agentRunner");
+  const token = {};
+  pendingIngests.set(token, batch);
+  try {
+    return await executeAgent(env, appStoreMonitorAgent, { [INGEST_TOKEN_KEY]: token }, "github_actions", "api");
+  } finally {
+    pendingIngests.delete(token);
+  }
+}
+
+async function runIngest(ctx: AgentContext, batch: AppStoreIngestBatch): Promise<AgentResult> {
   const { env } = ctx;
   const {
     ingestAppStoreSearchResults,
+    loadIngestableAppStoreBrands,
+    anyAppStoreBrandDue,
     recordAppStoreIngestSuccess,
   } = await import("../scanners/app-store-monitor");
 
   const startedAt = new Date().toISOString();
-  const { stats, outcomes } = await ingestAppStoreSearchResults(env, input.items, {
+
+  // Brand rows always come from D1 by id, re-checked here (monitored, due,
+  // name = term) — the batch carries ids and search results only.
+  const brands = await loadIngestableAppStoreBrands(env, batch.results.map((r) => r.brand_id), startedAt);
+  const byId = new Map(brands.map((b) => [b.id, b]));
+  const items: AppStoreIngestItem[] = [];
+  const rejected: AppStoreBrandOutcome[] = [];
+  for (const r of batch.results) {
+    const brand = byId.get(r.brand_id);
+    if (brand && brand.name === r.term) items.push({ brand, search: r.search });
+    else rejected.push({ brand_id: r.brand_id, outcome: "rejected", rows_upserted: 0, alerts_created: 0 });
+  }
+
+  const { stats, outcomes } = await ingestAppStoreSearchResults(env, items, {
     runId: ctx.runId,
     nowIso: startedAt,
   });
 
-  // A batch that scanned at least one brand (or a heartbeat with nothing
-  // due) proves the off-platform search is alive. All-failed does not.
-  if (stats.brands_processed > 0 || input.items.length === 0) {
+  // A batch that scanned at least one brand proves the off-platform search
+  // is alive. An empty heartbeat only does when nothing is due right now
+  // (otherwise the runner skipped work). All-failed never does.
+  const heartbeatOk = batch.results.length === 0 && !(await anyAppStoreBrandDue(env, startedAt));
+  if (stats.brands_processed > 0 || heartbeatOk) {
     await recordAppStoreIngestSuccess(env, startedAt);
   }
 
@@ -64,16 +118,17 @@ async function runIngest(ctx: AgentContext, input: AppStoreIngestInput): Promise
   const searchPart = stats.searches_failed > 0
     ? `, ${stats.searches_failed}/${stats.searches_attempted} searches failed (first: ${stats.search_first_error ?? "unknown"})`
     : "";
+  const rejectedPart = rejected.length > 0 ? `, ${rejected.length} rejected on re-check` : "";
 
   const outputs: AgentOutputEntry[] = [];
-  if (stats.searches_attempted > 0) {
+  if (stats.searches_attempted > 0 || rejected.length > 0) {
     outputs.push({
       type: "diagnostic",
-      summary: `App-store ingest (runner ${input.run_id}): ${stats.brands_processed}/${stats.searches_attempted} brands scanned, ${stats.rows_upserted} listings upserted, ${stats.alerts_created} alerts, ${aiPart}${searchPart}`,
+      summary: `App-store ingest (runner ${batch.run_id}): ${stats.brands_processed}/${stats.searches_attempted} brands scanned, ${stats.rows_upserted} listings upserted, ${stats.alerts_created} alerts, ${aiPart}${searchPart}${rejectedPart}`,
       severity: allSearchesFailed
         ? "high"
-        : stats.alerts_created > 0 || stats.searches_failed > 0 ? "medium" : "info",
-      details: { ...stats, runner_run_id: input.run_id },
+        : stats.alerts_created > 0 || stats.searches_failed > 0 || rejected.length > 0 ? "medium" : "info",
+      details: { ...stats, runner_run_id: batch.run_id, rejected: rejected.length },
     });
   }
 
@@ -81,7 +136,13 @@ async function runIngest(ctx: AgentContext, input: AppStoreIngestInput): Promise
     itemsProcessed: stats.brands_processed,
     itemsCreated: stats.rows_upserted,
     itemsUpdated: 0,
-    output: { mode: "ingest", runner_run_id: input.run_id, ...stats, outcomes },
+    output: {
+      mode: "ingest",
+      runner_run_id: batch.run_id,
+      ...stats,
+      heartbeat_counted: heartbeatOk,
+      outcomes: [...outcomes, ...rejected],
+    },
     agentOutputs: outputs,
     ...(allSearchesFailed
       ? { degraded: { reason: `all ${stats.searches_attempted} iTunes searches failed: ${stats.search_first_error ?? "unknown error"}` } }
@@ -135,6 +196,9 @@ export const appStoreMonitorAgent: AgentModule = {
   pipelinePosition: 17,
 
   async execute(ctx: AgentContext): Promise<AgentResult> {
-    return isIngestInput(ctx.input) ? runIngest(ctx, ctx.input) : runHealthCheck(ctx);
+    // Mode is chosen ONLY by a batch registered through runAppStoreIngestAgent;
+    // any other input (admin trigger body, cron {}) runs the health check.
+    const batch = takeIngestBatch(ctx.input);
+    return batch ? runIngest(ctx, batch) : runHealthCheck(ctx);
   },
 };

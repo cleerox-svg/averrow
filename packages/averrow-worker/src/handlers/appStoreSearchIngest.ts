@@ -22,8 +22,7 @@ import {
   APPSTORE_INGEST_MAX_BRANDS,
   loadIngestableAppStoreBrands,
   selectDueAppStoreBrands,
-  type AppStoreIngestItem,
-  type PrefetchedAppStoreSearch,
+  type AppStoreSearchResultInput,
 } from "../scanners/app-store-monitor";
 import { normalizeITunesApp, sanitizeITunesRawApp, type ITunesApp, type ITunesRawApp } from "../feeds/itunes";
 import { logger } from "../lib/logger";
@@ -89,11 +88,7 @@ export async function handleAppStoreDue(
 
 // ─── POST /api/internal/app-store/ingest ──────────────────────────
 
-export interface ParsedIngestResult {
-  brand_id: string;
-  term: string;
-  search: PrefetchedAppStoreSearch;
-}
+export type ParsedIngestResult = AppStoreSearchResultInput;
 
 export interface ParsedIngestBody {
   run_id: string;
@@ -206,15 +201,12 @@ export async function handleAppStoreIngest(
     const byId = new Map(brands.map((b) => [b.id, b]));
 
     const rejected: Array<{ brand_id: string; reason: string }> = [];
-    const items: AppStoreIngestItem[] = [];
     for (const r of results) {
       const brand = byId.get(r.brand_id);
       if (!brand) {
         rejected.push({ brand_id: r.brand_id, reason: "unknown, not monitored, or not due" });
       } else if (brand.name !== r.term) {
         rejected.push({ brand_id: r.brand_id, reason: "term does not match the brand name" });
-      } else {
-        items.push({ brand, search: r.search });
       }
     }
     // All-or-nothing: the runner only posts brands `due` handed it, so any
@@ -223,15 +215,9 @@ export async function handleAppStoreIngest(
       return fail(422, "results include brands that may not be ingested", { rejected: rejected.slice(0, 50) });
     }
 
-    const { executeAgent } = await import("../lib/agentRunner");
-    const { appStoreMonitorAgent } = await import("../agents/appStoreMonitor");
-    const run = await executeAgent(
-      env,
-      appStoreMonitorAgent,
-      { mode: "ingest", run_id, items },
-      "github_actions",
-      "api",
-    );
+    // Ids + search results only: the agent re-loads every brand row from D1.
+    const { runAppStoreIngestAgent } = await import("../agents/appStoreMonitor");
+    const run = await runAppStoreIngestAgent(env, { run_id, results });
 
     if (run.status === "circuit_open") {
       return fail(503, `app_store_monitor is paused: ${run.reason ?? "circuit open"}`, { agent_run_id: run.runId });

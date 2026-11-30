@@ -896,7 +896,14 @@ export type AppStoreMonitorBatchStats = {
   search_failure_status_counts: Record<string, number>;
 };
 
-/** One brand's search result as posted by the off-platform runner. */
+/** One brand's validated search result as posted by the off-platform runner (ids only — never brand data). */
+export interface AppStoreSearchResultInput {
+  brand_id: string;
+  term: string;
+  search: PrefetchedAppStoreSearch;
+}
+
+/** A search result paired with its brand row, LOADED FROM D1 by id (never caller-supplied). */
 export interface AppStoreIngestItem {
   brand: BrandRow;
   search: PrefetchedAppStoreSearch;
@@ -904,8 +911,9 @@ export interface AppStoreIngestItem {
 
 export interface AppStoreBrandOutcome {
   brand_id: string;
-  /** scanned / empty = processed; search_failed = not scanned (backoff); error = processing threw. */
-  outcome: "scanned" | "empty" | "search_failed" | "error";
+  /** scanned / empty = processed; search_failed = not scanned (backoff); error = processing threw;
+   *  rejected = no longer monitored / due / name-matching when the agent re-checked it (nothing written). */
+  outcome: "scanned" | "empty" | "search_failed" | "error" | "rejected";
   rows_upserted: number;
   alerts_created: number;
   /** search_failed only: consecutive failures so far and the backoff applied (null = normal interval). */
@@ -960,6 +968,21 @@ export async function selectDueAppStoreBrands(env: Env, nowIso: string, limit: n
     LIMIT ?
   `).bind(nowIso, capped).all<BrandRow>();
   return rows.results;
+}
+
+/**
+ * True when at least one brand is due right now (read-only: no seeding).
+ * An empty heartbeat may only prove the runner healthy when this is false.
+ */
+export async function anyAppStoreBrandDue(env: Env, nowIso: string): Promise<boolean> {
+  const row = await env.DB.prepare(`
+    SELECT 1 AS due
+    FROM brand_monitor_schedule bms
+    WHERE ${APPSTORE_DUE_SQL}
+      AND EXISTS (SELECT 1 FROM monitored_brands mb WHERE mb.brand_id = bms.brand_id)
+    LIMIT 1
+  `).bind(nowIso).first<{ due: number }>();
+  return row !== null;
 }
 
 /** Max brands per ingest request (keeps the IN list far under D1's 100-bind cap). */
