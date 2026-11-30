@@ -61,7 +61,7 @@ describe('SuperAdminOrgs suspend / reactivate', () => {
     renderPage();
     await userEvent.click(await screen.findByRole('tab', { name: /settings/i }));
     await userEvent.click(await screen.findByRole('button', { name: 'Suspend organization' }));
-    expect(await screen.findByText(/can't sign in to it/i)).toBeTruthy();
+    expect(await screen.findByText(/can't sign back in/i)).toBeTruthy();
     expect(patch).not.toHaveBeenCalled();
     const buttons = screen.getAllByRole('button', { name: 'Suspend organization' });
     await userEvent.click(buttons[buttons.length - 1]);
@@ -71,13 +71,14 @@ describe('SuperAdminOrgs suspend / reactivate', () => {
 
   it('reactivates a suspended org with status "active" and surfaces the revocation warning', async () => {
     mockOrg('suspended');
-    patch.mockResolvedValue({ success: true, data: {}, revocation_pending: true, warning: 'Revocation pending: run force-logout again' });
+    patch.mockResolvedValue({ success: true, data: {}, revocation_pending: true });
     renderPage();
     await userEvent.click(await screen.findByRole('tab', { name: /settings/i }));
     await userEvent.click(await screen.findByRole('button', { name: 'Reactivate organization' }));
     const buttons = screen.getAllByRole('button', { name: 'Reactivate organization' });
     await userEvent.click(buttons[buttons.length - 1]);
     await waitFor(() => expect(patch).toHaveBeenCalledWith('/api/admin/organizations/org1', { status: 'active' }));
-    await waitFor(() => expect(mocks.showToast).toHaveBeenCalledWith('Revocation pending: run force-logout again', 'info'));
+    expect(await screen.findByText(/Use Sign out everywhere/i)).toBeTruthy();
+    expect(screen.getByText('Organization status')).toBeTruthy();
   });
 });

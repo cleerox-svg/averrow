@@ -5,7 +5,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { useAuth } from '@/lib/auth';
 import { SectionLabel } from '@/components/ui/SectionLabel';
 import { Button } from '@/components/ui/Button';
-import { ConfirmDialog } from '@averrow/shared/ui';
+import { Banner, ConfirmDialog } from '@averrow/shared/ui';
 import { useToast } from '@/components/ui/Toast';
 import { Input } from '@/components/ui/Input';
 import { Select } from '@/components/ui/Select';
@@ -731,6 +731,7 @@ function DetailSettingsTab({ orgId, org }: { orgId: string; org: AdminOrg }) {
 
   const { showToast } = useToast();
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [revocationPending, setRevocationPending] = useState(false);
   const suspended = org.status === 'suspended';
   const nextStatus: OrgStatusAction = suspended ? 'active' : 'suspended';
 
@@ -741,10 +742,9 @@ function DetailSettingsTab({ orgId, org }: { orgId: string; org: AdminOrg }) {
       nextStatus === 'suspended' ? `${org.name} suspended` : `${org.name} reactivated`,
       'success',
     );
-    const extra = res as { revocation_pending?: boolean; warning?: string };
-    if (extra.revocation_pending) {
-      showToast(extra.warning ?? 'Some sessions could not be revoked yet. Run force-logout again.', 'info');
-    }
+    const extra = res as { revocation_pending?: boolean };
+    // Persistent (not a toast): the operator has a follow-up to do.
+    setRevocationPending(nextStatus === 'suspended' && extra.revocation_pending === true);
   };
 
   return (
@@ -800,17 +800,28 @@ function DetailSettingsTab({ orgId, org }: { orgId: string; org: AdminOrg }) {
         </div>
       </Card>
 
-      {/* Danger Zone */}
-      <Card className="border-[color:var(--sev-critical-border)]">
-        <SectionLabel className="mb-3 text-[color:var(--sev-critical)]">Danger Zone</SectionLabel>
+      {/* Danger Zone while active; plain status card once suspended */}
+      <Card className={suspended ? undefined : 'border-[color:var(--sev-critical-border)]'}>
+        <SectionLabel className={suspended ? 'mb-3' : 'mb-3 text-[color:var(--sev-critical)]'}>
+          {suspended ? 'Organization status' : 'Danger Zone'}
+        </SectionLabel>
+        {revocationPending && (
+          <div className="mb-3">
+            <Banner density="compact" tone="medium" role="status" title="Some sessions were not signed out">
+              Suspended, but some sessions were not signed out. Use Sign out everywhere (Users &amp; Access) for the affected users to finish.
+            </Banner>
+          </div>
+        )}
         <Button
           variant={suspended ? 'secondary' : 'danger'}
           size="sm"
+          aria-haspopup="dialog"
+          aria-describedby={`org-status-help-${orgId}`}
           onClick={() => setConfirmOpen(true)}
         >
           {suspended ? 'Reactivate organization' : 'Suspend organization'}
         </Button>
-        <p className="text-[10px] text-[color:var(--text-tertiary)] mt-2">
+        <p id={`org-status-help-${orgId}`} className="text-type-small text-[color:var(--text-tertiary)] mt-2">
           {suspended
             ? 'This organization is suspended. Reactivating restores member access.'
             : 'Suspending blocks all access for organization members. Averrow keeps monitoring its brands.'}
@@ -822,11 +833,11 @@ function DetailSettingsTab({ orgId, org }: { orgId: string; org: AdminOrg }) {
         onOpenChange={setConfirmOpen}
         title={suspended ? `Reactivate ${org.name}?` : `Suspend ${org.name}?`}
         description={suspended
-          ? 'Member access, invitations and notifications resume.'
-          : "Members are signed out of this tenant and can't sign in to it. Pending invites can't be accepted. Webhooks, integrations, digests and customer notifications stop."}
+          ? 'Members can sign in again, invitations can be sent and accepted, and webhooks, integrations and notifications resume.'
+          : "Members are signed out of this organization and can't sign back in. Pending invites can't be accepted. Webhooks, integrations, digests and notifications stop. Averrow keeps monitoring the brands."}
         consequence={suspended
-          ? undefined
-          : "Averrow keeps monitoring the organization's brands. You can reactivate it any time."}
+          ? 'Members signed out by the suspension need to sign in again.'
+          : 'You can reactivate the organization at any time.'}
         confirmLabel={suspended ? 'Reactivate organization' : 'Suspend organization'}
         tone={suspended ? 'primary' : 'danger'}
         onConfirm={handleStatusChange}
