@@ -10,6 +10,7 @@ import { sendTestWebhook } from "../lib/webhooks";
 import { validateOutboundWebhookUrl } from "../lib/url-guard";
 import { syncOrgModulesToPlan } from "../lib/entitlements";
 import { store } from "../lib/db-registry";
+import { scheduleBrandAlertBackfill } from "../lib/alert-backfill";
 import { scheduleOwnedLookalikeDrafts } from "../lib/lookalike-ownership-drafts";
 import { ORG_PUBLIC_SELECT_SQL, orgPublicSelectSql, toPublicOrg, redactWebhookUrl } from "../lib/org-public";
 import type { Env } from "../types";
@@ -94,6 +95,26 @@ async function memberWriteConflict(
   return json({ success: false, error: CONCURRENT_CHANGE_CONFLICT }, 409, origin);
 }
 
+/**
+ * Insert an org_brands row. With `isPrimary`, the org's other primaries are
+ * cleared in the SAME batch (single primary per org; a UNIQUE conflict rolls
+ * the clear back too). Throws on a duplicate like the bare INSERT did.
+ */
+async function insertOrgBrand(env: Env, orgId: string, brandId: string, isPrimary: boolean): Promise<void> {
+  const db = store(env, "core");
+  const insert = db.prepare(
+    "INSERT INTO org_brands (org_id, brand_id, is_primary) VALUES (?, ?, ?)",
+  ).bind(orgId, brandId, isPrimary ? 1 : 0);
+  if (!isPrimary) {
+    await insert.run();
+    return;
+  }
+  await db.batch([
+    db.prepare("UPDATE org_brands SET is_primary = 0 WHERE org_id = ? AND is_primary <> 0").bind(orgId),
+    insert,
+  ]);
+}
+
 // ─── Admin: Create Organization (super_admin) ────────────────
 
 export async function handleCreateOrg(
@@ -166,15 +187,21 @@ export async function handleCreateOrg(
   // Same semantics as handleUpdateOrg: a super-admin choosing a plan means
   // "this org gets this plan", so billing_status is overridden to 'active'.
   // Skipped when no plan resolved (a new org has nothing to suspend). Never
-  // fails the create — the admin can retry via /sync-plan-modules.
+  // fails the create: a sync error is logged and reported as
+  // `module_sync_failed: true`; retry with POST
+  // /api/admin/orgs/:orgId/sync-plan-modules body { "billing_status": "active" }
+  // (a no-body call keeps the org's own billing_status — 'unbilled' for a
+  // new org — and would suspend the modules instead).
+  let moduleSyncFailed = false;
   if (resolvedPlanId) {
     try {
       await syncOrgModulesToPlan(env, Number(orgId), {
         planId:                resolvedPlanId,
         billingStatusOverride: "active",
       });
-    } catch {
-      // non-fatal (see above)
+    } catch (err) {
+      moduleSyncFailed = true;
+      console.error(`[org_create] module sync failed org=${orgId} plan=${resolvedPlanId}:`, err);
     }
   }
 
@@ -182,18 +209,10 @@ export async function handleCreateOrg(
   if (body.brands && body.brands.length > 0) {
     for (const brand of body.brands) {
       try {
-        await env.DB.prepare(
-          "INSERT INTO org_brands (org_id, brand_id, is_primary) VALUES (?, ?, ?)",
-        ).bind(orgId, brand.brand_id, brand.is_primary ? 1 : 0).run();
-        // NX2: backfill 90 days of alerts on claim, deferred via waitUntil.
-        // See handleConvertLeadToTenant for the rationale.
-        if (workerCtx) {
-          const { backfillAlertsForBrand } = await import("../lib/alert-backfill");
-          workerCtx.waitUntil(
-            backfillAlertsForBrand(env, brand.brand_id).catch(err =>
-              console.error('[org_create] alert backfill failed:', err)),
-          );
-        }
+        await insertOrgBrand(env, orgId, brand.brand_id, brand.is_primary === true);
+        // NX2: backfill 90 days of alerts on claim — queued for Navigator
+        // (lib/alert-backfill.ts), never run inline.
+        await scheduleBrandAlertBackfill(env, workerCtx, brand.brand_id, "org_create");
         // Owned now → start lookalike takedown drafting immediately
         // (best-effort, deferred, never throws).
         scheduleOwnedLookalikeDrafts(env, workerCtx, brand.brand_id, orgId, 'org_create');
@@ -291,7 +310,11 @@ export async function handleCreateOrg(
 
   return json({
     success: true,
-    data: { ...toPublicOrg(org), invite: inviteData },
+    data: {
+      ...toPublicOrg(org),
+      invite: inviteData,
+      ...(moduleSyncFailed ? { module_sync_failed: true } : {}),
+    },
   }, 201, origin);
 }
 
@@ -833,9 +856,7 @@ export async function handleAssignOrgBrand(
   }
 
   try {
-    await env.DB.prepare(
-      "INSERT INTO org_brands (org_id, brand_id, is_primary) VALUES (?, ?, ?)",
-    ).bind(orgId, body.brand_id, body.is_primary ? 1 : 0).run();
+    await insertOrgBrand(env, orgId, body.brand_id, body.is_primary === true);
 
     // Enroll in the monitoring watchlist so the dark-web + app-store scanners
     // pick the brand up (their needsSeed step then creates the per-platform
@@ -847,15 +868,9 @@ export async function handleAssignOrgBrand(
     ).bind(body.brand_id, ctx.userId).run().catch((err) =>
       console.error('[assign_org_brand] monitored_brands enroll failed:', err));
 
-    // NX2: same backfill-on-claim as handleCreateOrg / handleConvertLeadToTenant.
-    // Deferred via waitUntil so the response returns instantly; idempotent.
-    if (workerCtx) {
-      const { backfillAlertsForBrand } = await import("../lib/alert-backfill");
-      workerCtx.waitUntil(
-        backfillAlertsForBrand(env, body.brand_id).catch(err =>
-          console.error('[assign_org_brand] alert backfill failed:', err)),
-      );
-    }
+    // NX2: same backfill-on-claim as handleCreateOrg / handleConvertLeadToTenant,
+    // queued for Navigator (lib/alert-backfill.ts); idempotent.
+    await scheduleBrandAlertBackfill(env, workerCtx, body.brand_id, "assign_org_brand");
     // Owned now → start lookalike takedown drafting immediately
     // (best-effort, deferred, never throws).
     scheduleOwnedLookalikeDrafts(env, workerCtx, body.brand_id, orgId, 'assign_org_brand');

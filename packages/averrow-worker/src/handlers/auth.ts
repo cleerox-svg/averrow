@@ -740,6 +740,19 @@ export async function handleInviteAcceptance(
     // staff in between — then the INSERT selects no row. (INSERT OR IGNORE
     // also yields 0 rows for an existing (org_id, user_id) row, so a 0 is
     // attributed to the staff guard only if the user is staff now.)
+    //
+    // Read BEFORE the insert whether the org already had an active member
+    // able to own backfilled alerts: if it did, its claim-time backfill
+    // already ran with an owner and this acceptance must not re-queue every
+    // brand. Only an alert-owner role needs the read.
+    const inviteOrgRole = invite.org_role || "viewer";
+    const orgHadAlertOwner = ALERT_OWNER_ORG_ROLES.has(inviteOrgRole)
+      ? (await store(env, "core").prepare(
+          `SELECT 1 AS x FROM org_members
+            WHERE org_id = ? AND status = 'active' AND role IN ('owner', 'admin', 'analyst')
+            LIMIT 1`,
+        ).bind(invite.org_id).first<{ x: number }>()) !== null
+      : true;
     const inserted = await env.DB.prepare(`
       INSERT OR IGNORE INTO org_members (org_id, user_id, role, status, invited_by, invited_at, accepted_at, provisioned_by)
       SELECT ?, ?, ?, 'active', (SELECT invited_by FROM invitations WHERE id = ?), datetime('now'), datetime('now'), 'invite'
@@ -764,7 +777,8 @@ export async function handleInviteAcceptance(
     // A newly seated owner/admin/analyst can own backfilled alerts (the
     // owner lookup in lib/alert-backfill.ts) — see the scheduling below.
     joinedOrgAsAlertOwner = Number(inserted.meta?.changes ?? 0) > 0
-      && ALERT_OWNER_ORG_ROLES.has(invite.org_role || "viewer");
+      && ALERT_OWNER_ORG_ROLES.has(inviteOrgRole)
+      && !orgHadAlertOwner;
 
     // Lead conversion (leadConversion.ts) seats the converting super_admin as
     // a TEMPORARY 'owner' (provisioned_by='lead_conversion') so the org has an
@@ -807,11 +821,12 @@ export async function handleInviteAcceptance(
   });
 
   // The org's claim-time alert backfill (org create / assign brand) is a
-  // no-op while the org has no owner/admin/analyst member — the normal state
-  // for an org staff created before inviting the customer admin. Re-run it
-  // now for every org brand: deferred, best-effort, idempotent.
+  // no-op while the org has no ACTIVE owner/admin/analyst member — the normal
+  // state for an org staff created before inviting the customer admin. This
+  // is that org's FIRST such member, so queue every org brand for Navigator's
+  // bounded drain (lib/alert-backfill.ts): deferred, best-effort, idempotent.
   if (joinedOrgAsAlertOwner && invite.org_id) {
-    scheduleOrgAlertBackfill(env, workerCtx, invite.org_id, "invite_accept");
+    await scheduleOrgAlertBackfill(env, workerCtx, invite.org_id, "invite_accept");
   }
 
   return issueSession(request, env, userId, googleUser.email, invite.role as UserRole, siteOrigin);
@@ -1660,18 +1675,22 @@ export async function handleMintUiPreviewJwt(request: Request, env: Env): Promis
           LIMIT 1
         `).bind(preset.id).first<{ org_id: number; org_role: string }>();
 
-    // The embedded brand scope must match the JWT's org. loadOrgScopeForToken
-    // takes the user's first active seat, so scope an explicit org here.
+    // The embedded brand scope is built from the SAME membership row as the
+    // JWT's org_id, so the two can never disagree (loadOrgScopeForToken
+    // re-reads "the first active seat" on its own). Same shape as it:
+    // staff → no scope (global); client without a seat → org 0, no brands.
+    if (orgIdNum !== undefined && !membership) {
+      return json({ success: false, error: "Preview seat for org_id is not active" }, 503, origin);
+    }
     let orgScope: { org_id: number; brand_ids: string[] } | undefined;
-    if (orgIdNum !== undefined) {
-      if (!membership) {
-        return json({ success: false, error: "Preview seat for org_id is not active" }, 503, origin);
-      }
+    if (isPlatformStaff(role)) {
+      orgScope = undefined;
+    } else if (membership) {
       const brands = await core.prepare("SELECT brand_id FROM org_brands WHERE org_id = ?")
         .bind(membership.org_id).all<{ brand_id: string }>();
       orgScope = { org_id: membership.org_id, brand_ids: (brands.results ?? []).map((b) => b.brand_id) };
     } else {
-      orgScope = await loadOrgScopeForToken(env.DB, preset.id, role);
+      orgScope = { org_id: 0, brand_ids: [] };
     }
 
     const jwt = await signJWT(

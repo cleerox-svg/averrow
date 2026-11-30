@@ -36,10 +36,30 @@ export interface BackfillSummary {
   by_source: Record<string, { scanned: number; created: number; skipped: number; errors: number }>;
   duration_ms: number;
   /** Set when the run did nothing on purpose. `no_org_owner`: no org claiming
-   *  the brand has an owner/admin/analyst member to own the alerts yet — the
-   *  backfill re-runs when such an invite is accepted
+   *  the brand has an ACTIVE owner/admin/analyst member to own the alerts yet
+   *  — the backfill is re-queued when such an invite is accepted
    *  (`scheduleOrgAlertBackfill`, handlers/auth.ts). */
   skipped_reason?: 'no_org_owner';
+  /** True when the run stopped at its budget (`maxCreates` / `deadlineMs`)
+   *  with rows left to file; re-running continues (already-filed alerts are
+   *  skipped by the dedup read). */
+  incomplete?: boolean;
+}
+
+/** Bounds for one backfill run. Unset = unbounded (the admin/manual path). */
+export interface BackfillBudget {
+  /** Max createAlert attempts this run (each is a handful of D1 statements). */
+  maxCreates?: number;
+  /** Epoch ms after which no further alert is attempted. */
+  deadlineMs?: number;
+}
+
+/** Per-run mutable state: the budget and the per-source dedup sets. */
+interface RunCtl {
+  budget: BackfillBudget;
+  attempts: number;
+  /** `${source_id}|${alert_type}` already present per source_type. */
+  seen: Map<string, Set<string>>;
 }
 
 const SOURCES = [
@@ -54,41 +74,150 @@ const SOURCES = [
 
 type SourceType = typeof SOURCES[number];
 
+// ─── Pending queue (KV) ────────────────────────────────────────────
+//
+// A full backfill can be ~700 source rows × (dedup + createAlert's 3-5
+// statements) — far past one invocation's D1 statement budget and the
+// post-response waitUntil window, so it is never run inline any more. Claim
+// paths (org create, assign brand, lead conversion) and invite acceptance
+// enqueue the brand; Navigator drains ONE brand per tick under a small
+// budget (`drainAlertBackfillQueue`, cron/navigator.ts) and keeps the key
+// until a run finishes. No migration: one KV key per pending brand.
+
+export const ALERT_BACKFILL_PENDING_PREFIX = 'alert_backfill:pending:';
+/** A pending brand that never finishes is dropped after this long. */
+const PENDING_TTL_S = 7 * 24 * 3600;
+/** …or after this many drain attempts (each one makes progress or errors). */
+export const ALERT_BACKFILL_MAX_ATTEMPTS = 200;
+/** createAlert attempts per Navigator tick (~5 D1 statements each). */
+export const ALERT_BACKFILL_DRAIN_MAX_CREATES = 40;
+/** Wall-clock cap for one drain run, inside Navigator's own soft cap. */
+export const ALERT_BACKFILL_DRAIN_MAX_MS = 10_000;
+
+interface PendingEntry {
+  reason: string;
+  enqueued_at: string;
+  attempts: number;
+}
+
+/** Queue `brandId` for a backfill. Best-effort: never throws. */
+export async function enqueueBrandAlertBackfill(env: Env, brandId: string, reason: string): Promise<boolean> {
+  try {
+    const entry: PendingEntry = { reason, enqueued_at: new Date().toISOString(), attempts: 0 };
+    await env.CACHE.put(ALERT_BACKFILL_PENDING_PREFIX + brandId, JSON.stringify(entry), { expirationTtl: PENDING_TTL_S });
+    return true;
+  } catch (err) {
+    console.error(`[alert-backfill] enqueue ${reason}: brand=${brandId} failed:`, err);
+    return false;
+  }
+}
+
 /**
- * Re-run the claim-time backfill for every brand of `orgId`, deferred via
- * `ctx.waitUntil` (best-effort: never throws, never blocks the caller).
- * Brands run one at a time so the deferred work stays one D1 statement at a
- * time. Idempotent through `insertOnce`, so re-running for brands that were
- * already backfilled only skips duplicates.
- *
- * Used when an org gains its first member able to own alerts (an accepted
- * owner/admin/analyst invite): the claim-time run for an org created with
- * no such member returned `skipped_reason: 'no_org_owner'` and nothing else
- * would ever re-run it.
+ * Claim-time hook (org create / assign brand / lead conversion): queue the
+ * brand for Navigator. Deferred via waitUntil when a ctx is given, else
+ * awaited (one KV write). Never throws.
  */
-export function scheduleOrgAlertBackfill(
+export async function scheduleBrandAlertBackfill(
+  env: Env,
+  ctx: Pick<ExecutionContext, 'waitUntil'> | undefined,
+  brandId: string,
+  reason: string,
+): Promise<void> {
+  const p = enqueueBrandAlertBackfill(env, brandId, reason).then(() => undefined);
+  if (ctx) ctx.waitUntil(p);
+  else await p;
+}
+
+/**
+ * Queue every brand of `orgId` (invite acceptance: the org just gained its
+ * first member able to own alerts, so the claim-time runs that returned
+ * `no_org_owner` must happen now). One D1 read + one KV write per brand,
+ * deferred via waitUntil when a ctx is given. Never throws.
+ */
+export async function scheduleOrgAlertBackfill(
   env: Env,
   ctx: Pick<ExecutionContext, 'waitUntil'> | undefined,
   orgId: number | string,
   reason: string,
-): void {
-  if (!ctx) return;
-  ctx.waitUntil((async () => {
+): Promise<void> {
+  const p = (async () => {
     try {
       const { results } = await store(env, 'core').prepare(
         `SELECT brand_id FROM org_brands WHERE org_id = ?`,
       ).bind(orgId).all<{ brand_id: string }>();
       for (const { brand_id } of results ?? []) {
-        try {
-          await backfillAlertsForBrand(env, brand_id);
-        } catch (err) {
-          console.error(`[alert-backfill] ${reason}: brand=${brand_id} org=${orgId} failed:`, err);
-        }
+        await enqueueBrandAlertBackfill(env, brand_id, reason);
       }
     } catch (err) {
       console.error(`[alert-backfill] ${reason}: org=${orgId} brand list failed:`, err);
     }
-  })());
+  })();
+  if (ctx) ctx.waitUntil(p);
+  else await p;
+}
+
+export interface AlertBackfillDrainResult {
+  /** Brand processed this tick, or null when the queue was empty. */
+  brand_id: string | null;
+  created: number;
+  errors: number;
+  incomplete: boolean;
+  /** Key removed: finished, no owner yet, or attempts exhausted. */
+  removed: boolean;
+  /** Set when the drain itself failed (KV / D1). */
+  error?: string;
+}
+
+/**
+ * Navigator stage: take ONE pending brand and backfill it under a small
+ * budget. The key is removed when the run finishes (or there is no owner —
+ * invite acceptance re-queues — or attempts are exhausted); otherwise its
+ * attempt counter is bumped and the next tick continues. One KV list per
+ * tick when idle. Never throws.
+ */
+export async function drainAlertBackfillQueue(
+  env: Env,
+  opts: { softCapMs: number; now?: () => number },
+): Promise<AlertBackfillDrainResult> {
+  const now = opts.now ?? Date.now;
+  const out: AlertBackfillDrainResult = { brand_id: null, created: 0, errors: 0, incomplete: false, removed: false };
+  try {
+    const listed = await env.CACHE.list({ prefix: ALERT_BACKFILL_PENDING_PREFIX, limit: 1 });
+    const key = listed.keys[0]?.name;
+    if (!key) return out;
+    const brandId = key.slice(ALERT_BACKFILL_PENDING_PREFIX.length);
+    out.brand_id = brandId;
+
+    let entry: PendingEntry = { reason: 'unknown', enqueued_at: new Date(now()).toISOString(), attempts: 0 };
+    const raw = await env.CACHE.get(key);
+    if (raw) {
+      try { entry = { ...entry, ...(JSON.parse(raw) as Partial<PendingEntry>) }; } catch { /* keep defaults */ }
+    }
+
+    const runMs = Math.max(0, Math.min(opts.softCapMs, ALERT_BACKFILL_DRAIN_MAX_MS));
+    const summary = await backfillAlertsForBrand(env, brandId, 90, {
+      maxCreates: ALERT_BACKFILL_DRAIN_MAX_CREATES,
+      deadlineMs: now() + runMs,
+    });
+    out.created = summary.created;
+    out.errors = summary.errors;
+    out.incomplete = summary.incomplete === true;
+
+    const attempts = (Number(entry.attempts) || 0) + 1;
+    if (!out.incomplete || summary.skipped_reason === 'no_org_owner' || attempts >= ALERT_BACKFILL_MAX_ATTEMPTS) {
+      if (out.incomplete && attempts >= ALERT_BACKFILL_MAX_ATTEMPTS) {
+        console.warn(`[alert-backfill] drain: brand=${brandId} dropped after ${attempts} attempts (still incomplete)`);
+      }
+      await env.CACHE.delete(key);
+      out.removed = true;
+    } else {
+      await env.CACHE.put(key, JSON.stringify({ ...entry, attempts }), { expirationTtl: PENDING_TTL_S });
+    }
+  } catch (err) {
+    out.error = err instanceof Error ? err.message : String(err);
+    console.error('[alert-backfill] drain failed:', out.error);
+  }
+  return out;
 }
 
 function emptyBucket() {
@@ -99,7 +228,9 @@ export async function backfillAlertsForBrand(
   env: Env,
   brandId: string,
   sinceDays: number = 90,
+  budget: BackfillBudget = {},
 ): Promise<BackfillSummary> {
+  const ctl: RunCtl = { budget, attempts: 0, seen: new Map() };
   const start = Date.now();
   const summary: BackfillSummary = {
     brand_id: brandId,
@@ -124,6 +255,7 @@ export async function backfillAlertsForBrand(
       JOIN org_members om ON om.org_id = ob.org_id
      WHERE ob.brand_id = ?
        AND om.role IN ('owner', 'admin', 'analyst')
+       AND om.status = 'active'
      ORDER BY om.role = 'owner' DESC, om.role = 'admin' DESC, om.created_at ASC
      LIMIT 1
   `).bind(brandId).first<{ user_id: string }>();
@@ -139,7 +271,7 @@ export async function backfillAlertsForBrand(
   const userId = owner.user_id;
 
   // ─── threats → threat_feed_match / phishing_detected ─────────────────
-  await runSource(env, summary, 'threat', async () => {
+  await runSource(ctl, summary, 'threat', async () => {
     const rows = await env.DB.prepare(`
       SELECT id, threat_type, severity, source_feed, indicator, created_at
         FROM threats
@@ -165,7 +297,7 @@ export async function backfillAlertsForBrand(
         sourceType: 'threat',
         sourceId: r.id,
         details: { feed: r.source_feed, threat_type: r.threat_type, indicator: r.indicator, observed_at: r.created_at },
-      }, summary, 'threat');
+      }, summary, 'threat', ctl);
     }
   });
 
@@ -201,7 +333,7 @@ export async function backfillAlertsForBrand(
   // below the floor still arrive on the tenant's domains surface with
   // their persisted verdict — the data is the deliverable, the alert is
   // the notification.
-  await runSource(env, summary, 'lookalike_scanner', async () => {
+  await runSource(ctl, summary, 'lookalike_scanner', async () => {
     const rows = await env.DB.prepare(`
       SELECT id, domain, permutation_type, threat_level, created_at
         FROM lookalike_domains
@@ -245,12 +377,12 @@ export async function backfillAlertsForBrand(
           // same alert type, the same way the page pass marks its own.
           discovered_by: 'claim_backfill',
         },
-      }, summary, 'lookalike_scanner');
+      }, summary, 'lookalike_scanner', ctl);
     }
   });
 
   // ─── ct_certificates → ct_certificate_issued ─────────────────────────
-  await runSource(env, summary, 'ct_certificate', async () => {
+  await runSource(ctl, summary, 'ct_certificate', async () => {
     const rows = await env.DB.prepare(`
       SELECT id, common_name, issuer_name, not_before
         FROM ct_certificates
@@ -273,12 +405,12 @@ export async function backfillAlertsForBrand(
         sourceType: 'ct_certificate',
         sourceId: r.id,
         details: { common_name: r.common_name, issuer: r.issuer_name, not_before: r.not_before },
-      }, summary, 'ct_certificate');
+      }, summary, 'ct_certificate', ctl);
     }
   });
 
   // ─── social_profiles (impersonation/suspicious) → social_impersonation ──
-  await runSource(env, summary, 'social_profile', async () => {
+  await runSource(ctl, summary, 'social_profile', async () => {
     const rows = await env.DB.prepare(`
       SELECT id, platform, handle, classification, classification_confidence, classified_at
         FROM social_profiles
@@ -306,12 +438,12 @@ export async function backfillAlertsForBrand(
           platform: r.platform, handle: r.handle,
           classification: r.classification, confidence: r.classification_confidence,
         },
-      }, summary, 'social_profile');
+      }, summary, 'social_profile', ctl);
     }
   });
 
   // ─── app_store_listings → app_store_impersonation ────────────────────
-  await runSource(env, summary, 'app_store_listing', async () => {
+  await runSource(ctl, summary, 'app_store_listing', async () => {
     const rows = await env.DB.prepare(`
       SELECT id, store, app_name, developer_name, first_seen
         FROM app_store_listings
@@ -336,12 +468,12 @@ export async function backfillAlertsForBrand(
         sourceType: 'app_store_listing',
         sourceId: r.id,
         details: { store: r.store, app_name: r.app_name, developer: r.developer_name, first_seen: r.first_seen },
-      }, summary, 'app_store_listing');
+      }, summary, 'app_store_listing', ctl);
     }
   });
 
   // ─── dark_web_mentions → dark_web_mention ────────────────────────────
-  await runSource(env, summary, 'dark_web_mention', async () => {
+  await runSource(ctl, summary, 'dark_web_mention', async () => {
     const rows = await env.DB.prepare(`
       SELECT id, source, severity, snippet, observed_at
         FROM dark_web_mentions
@@ -365,7 +497,7 @@ export async function backfillAlertsForBrand(
         sourceType: 'dark_web_mention',
         sourceId: r.id,
         details: { source: r.source, observed_at: r.observed_at },
-      }, summary, 'dark_web_mention');
+      }, summary, 'dark_web_mention', ctl);
     }
   });
 
@@ -373,7 +505,7 @@ export async function backfillAlertsForBrand(
   // The spam-trap producer fires only a notification today (see NX1),
   // not an alert. Backfill DOES create alert rows here so the tenant
   // sees the impersonation history in the Signals tab.
-  await runSource(env, summary, 'spam_trap', async () => {
+  await runSource(ctl, summary, 'spam_trap', async () => {
     const rows = await env.DB.prepare(`
       SELECT id, from_address, spoofed_domain, severity, captured_at
         FROM spam_trap_captures
@@ -397,7 +529,7 @@ export async function backfillAlertsForBrand(
         sourceType: 'spam_trap',
         sourceId: String(r.id),
         details: { from: r.from_address, spoofed_domain: r.spoofed_domain, captured_at: r.captured_at },
-      }, summary, 'spam_trap');
+      }, summary, 'spam_trap', ctl);
     }
   });
 
@@ -408,11 +540,16 @@ export async function backfillAlertsForBrand(
 // ─── Helpers ───────────────────────────────────────────────────────
 
 async function runSource(
-  _env: Env,
+  ctl: RunCtl,
   summary: BackfillSummary,
   source: SourceType,
   fn: () => Promise<void>,
 ): Promise<void> {
+  // Budget spent: later sources are not even read; the next run resumes.
+  if (budgetSpent(ctl)) {
+    summary.incomplete = true;
+    return;
+  }
   try {
     await fn();
   } catch (err) {
@@ -426,31 +563,51 @@ async function runSource(
   }
 }
 
+function budgetSpent(ctl: RunCtl): boolean {
+  const { maxCreates, deadlineMs } = ctl.budget;
+  if (maxCreates !== undefined && ctl.attempts >= maxCreates) return true;
+  if (deadlineMs !== undefined && Date.now() >= deadlineMs) return true;
+  return false;
+}
+
 async function insertOnce(
   env: Env,
   userId: string,
   params: Omit<CreateAlertParams, 'userId' | 'bypassTierGate'>,
   summary: BackfillSummary,
   source: SourceType,
+  ctl: RunCtl,
 ): Promise<void> {
   try {
     // Idempotency: NX2 doesn't add a UNIQUE constraint on (brand_id,
     // source_type, source_id, alert_type) because the table has
     // historical rows we can't guarantee are clean. Code-side dedup
     // keeps backfill safe to re-run for the same brand without
-    // requiring a migration.
-    const existing = await env.DB.prepare(
-      `SELECT 1 FROM alerts
-        WHERE brand_id = ? AND source_type = ? AND source_id = ? AND alert_type = ?
-        LIMIT 1`
-    ).bind(params.brandId, params.sourceType ?? null, params.sourceId ?? null, params.alertType)
-     .first<{ '1': number }>();
-    if (existing) {
+    // requiring a migration. One read per (brand, source_type) per run —
+    // not one per row — so a budgeted re-run spends its budget on NEW
+    // alerts and always makes progress.
+    const sourceType = params.sourceType ?? '';
+    let seen = ctl.seen.get(sourceType);
+    if (!seen) {
+      const { results } = await env.DB.prepare(
+        `SELECT source_id, alert_type FROM alerts WHERE brand_id = ? AND source_type = ?`,
+      ).bind(params.brandId, sourceType).all<{ source_id: string | null; alert_type: string }>();
+      seen = new Set((results ?? []).map((r) => `${r.source_id ?? ''}|${r.alert_type}`));
+      ctl.seen.set(sourceType, seen);
+    }
+    const key = `${params.sourceId ?? ''}|${params.alertType}`;
+    if (seen.has(key)) {
       summary.skipped_duplicate++;
       summary.by_source[source]!.skipped++;
       return;
     }
+    if (budgetSpent(ctl)) {
+      summary.incomplete = true;
+      return;
+    }
+    ctl.attempts++;
     const id = await createAlert(env.DB, { ...params, userId, bypassTierGate: true });
+    seen.add(key);
     if (id) {
       summary.created++;
       summary.by_source[source]!.created++;
