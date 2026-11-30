@@ -259,6 +259,10 @@ The Averrow worker sends only the codes in `AUTH_ERROR_CODES`
 `errorCopy`): every sign-in failure (OAuth callback, invite acceptance, magic
 link) 302s to `/ops/login?error=<code>`; the tenant app has no login of its own.
 Add a code there (with its copy) before the worker can send it.
+`org_suspended` is one of them: a client whose only org seats are in a
+suspended org (sign-in, or invite acceptance into one) lands on
+`/ops/login?error=org_suspended`; passkey sign-in and `POST /api/auth/refresh`
+answer JSON 403 `code: "org_suspended"` instead.
 
 ### Brand-locked theme (added 2026-06, login audit F2)
 
