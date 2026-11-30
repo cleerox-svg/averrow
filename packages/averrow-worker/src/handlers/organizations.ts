@@ -827,7 +827,27 @@ export async function handleUpdateOrgMember(
   return json({ success: true, data: { message: "Member role updated" } }, 200, origin);
 }
 
-// ─── Org Admin: Assign Brand ──────────────────────────────────
+// ─── Super Admin: Assign Brand ────────────────────────────────
+
+/**
+ * Owner decision 2026-11-30: ONLY a platform `super_admin` may add or remove
+ * an organization's brands. `org_brands` has no brand_id uniqueness, so an org
+ * owner/admin who could claim a brand could claim ANY brand (even one another
+ * org holds) and then read its threats / alerts / lookalikes / takedowns
+ * through the tenant routes and queue its 90-day alert backfill. Every other
+ * caller (org owner/admin, client, and every other staff role: admin,
+ * analyst, auditor, ...) gets a 403. The route keeps `requireOrgMember` as the
+ * outer net; this check is the gate. (Setting the primary brand only reorders
+ * an org's existing brands and stays `requireOrgAdmin`.)
+ */
+export const ORG_BRAND_CHANGE_FORBIDDEN_ERROR =
+  "Only Averrow can add or remove an organization's brands. Contact support.";
+
+function refuseNonSuperAdminBrandChange(ctx: AuthContext, origin: string | null): Response | null {
+  if (ctx.role === "super_admin") return null;
+  return json({ success: false, error: ORG_BRAND_CHANGE_FORBIDDEN_ERROR }, 403, origin);
+}
+
 
 export async function handleAssignOrgBrand(
   request: Request,
@@ -838,11 +858,8 @@ export async function handleAssignOrgBrand(
 ): Promise<Response> {
   const origin = request.headers.get("Origin");
 
-  if (ctx.role !== "super_admin") {
-    if (ctx.orgId !== orgId) return json({ success: false, error: "Not a member of this organization" }, 403, origin);
-    const level = ORG_ROLE_HIERARCHY[ctx.orgRole ?? ""] ?? 0;
-    if (level < (ORG_ROLE_HIERARCHY.admin ?? 3)) return json({ success: false, error: "Requires org role: admin or higher" }, 403, origin);
-  }
+  const denied = refuseNonSuperAdminBrandChange(ctx, origin);
+  if (denied) return denied;
 
   const body = await request.json().catch(() => null) as {
     brand_id?: string;
@@ -901,7 +918,7 @@ export async function handleAssignOrgBrand(
   return json({ success: true, data: { message: "Brand assigned" } }, 201, origin);
 }
 
-// ─── Org Admin: Remove Brand ──────────────────────────────────
+// ─── Super Admin: Remove Brand ────────────────────────────────
 
 export async function handleRemoveOrgBrand(
   request: Request,
@@ -912,11 +929,8 @@ export async function handleRemoveOrgBrand(
 ): Promise<Response> {
   const origin = request.headers.get("Origin");
 
-  if (ctx.role !== "super_admin") {
-    if (ctx.orgId !== orgId) return json({ success: false, error: "Not a member of this organization" }, 403, origin);
-    const level = ORG_ROLE_HIERARCHY[ctx.orgRole ?? ""] ?? 0;
-    if (level < (ORG_ROLE_HIERARCHY.admin ?? 3)) return json({ success: false, error: "Requires org role: admin or higher" }, 403, origin);
-  }
+  const denied = refuseNonSuperAdminBrandChange(ctx, origin);
+  if (denied) return denied;
 
   const result = await env.DB.prepare(
     "DELETE FROM org_brands WHERE org_id = ? AND brand_id = ?",
@@ -945,8 +959,10 @@ export async function handleRemoveOrgBrand(
  * Makes this brand the org's single primary brand: one batch clears every
  * other brand's flag and sets this one. Only `is_primary: true` is accepted
  * (an org always keeps a primary once one is chosen; to move it, mark a
- * different brand) — anything else is 400. Same gate as assign / remove
- * brand (`requireOrgAdmin`: super_admin, or an org admin/owner of THIS org).
+ * different brand) — anything else is 400. Gate: `requireOrgAdmin`
+ * (super_admin, or an org admin/owner of THIS org). Looser than assign /
+ * remove brand (super_admin only, owner decision 2026-11-30) on purpose: it
+ * only reorders brands the org already holds and never claims one.
  * `is_primary` only drives sort order in tenant module views.
  */
 export async function handleSetOrgBrandPrimary(
