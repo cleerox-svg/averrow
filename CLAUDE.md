@@ -1263,6 +1263,11 @@ platform data on the ops surface; there are no tenant-affiliated staff.
   demotes the CALLER's own owner row (orgs can hold several owners); its
   promote/demote are state-guarded and chained in one batch, so a
   concurrently removed target → 409 with nothing changed.
+- Org brands (`POST /api/orgs/:orgId/brands`, `DELETE …/brands/:brandId`):
+  super_admin only — owner decision 2026-11-30 (`org_brands` has no brand_id
+  uniqueness, so an org admin could otherwise claim any brand and read its
+  data); everyone else is 403. The primary toggle (`PATCH …/brands/:brandId`)
+  only reorders and stays `requireOrgAdmin`.
 - `DELETE /api/admin/invites/:id` (and the `GET` list) cover STAFF invites
   only (`org_id IS NULL`); an org invite is 404 there and is revoked via
   the tenant route, which applies the owner-seat rule.
