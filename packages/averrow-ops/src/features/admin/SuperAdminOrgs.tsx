@@ -14,7 +14,7 @@ import {
 import {
   useAdminOrgs, useAdminOrgDetail, useCreateOrg,
   useAdminUpdateOrg, useAdminOrgInvite, useAdminRemoveOrgMember,
-  useAdminAssignBrand, useAdminRemoveBrand,
+  useAdminAssignBrand, useAdminRemoveBrand, useAdminSetPrimaryBrand,
   useBrandSearch,
 } from '@/hooks/useAdminOrgs';
 import type { AdminOrg, BrandSearchResult, CreateOrgPayload } from '@/hooks/useAdminOrgs';
@@ -417,6 +417,7 @@ function DetailBrandsTab({ orgId, brands, maxBrands }: {
   const { data: searchResults } = useBrandSearch(searchQuery);
   const assignBrand = useAdminAssignBrand(orgId);
   const removeBrand = useAdminRemoveBrand(orgId);
+  const setPrimary = useAdminSetPrimaryBrand(orgId);
 
   const assignedIds = new Set(brands.map(b => String(b.brand_id)));
 
@@ -471,6 +472,11 @@ function DetailBrandsTab({ orgId, brands, maxBrands }: {
         <PageState kind="empty" layout="card" title="No brands assigned" description="Add brands to start monitoring threats for this organization." />
       ) : (
         <div className="space-y-3">
+          {setPrimary.isError && (
+            <p role="alert" className="text-[11px] text-accent font-mono">
+              Couldn't change primary brand: {setPrimary.error instanceof Error ? setPrimary.error.message : String(setPrimary.error)}
+            </p>
+          )}
           {brands.map((b) => (
             <Card key={b.brand_id}>
               <div className="flex items-center justify-between gap-3">
@@ -486,15 +492,28 @@ function DetailBrandsTab({ orgId, brands, maxBrands }: {
                   </div>
                   <div className="text-[11px] text-[color:var(--text-tertiary)] font-mono mt-0.5">{b.canonical_domain}</div>
                 </div>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="text-accent/60"
-                  onClick={() => removeBrand.mutate(b.brand_id)}
-                  disabled={removeBrand.isPending}
-                >
-                  Remove
-                </Button>
+                <div className="flex items-center gap-1 shrink-0 flex-wrap justify-end">
+                  {b.is_primary !== 1 && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => setPrimary.mutate(b.brand_id)}
+                      disabled={setPrimary.isPending}
+                      aria-label={`Make ${b.brand_name} the primary brand`}
+                    >
+                      {setPrimary.isPending && setPrimary.variables === b.brand_id ? 'Saving…' : 'Make primary'}
+                    </Button>
+                  )}
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="text-accent/60"
+                    onClick={() => removeBrand.mutate(b.brand_id)}
+                    disabled={removeBrand.isPending}
+                  >
+                    Remove
+                  </Button>
+                </div>
               </div>
             </Card>
           ))}
