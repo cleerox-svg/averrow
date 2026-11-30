@@ -21,6 +21,7 @@
 
 import type { Env } from "../types";
 import { createAlert } from "./alerts";
+import { store } from "./db-registry";
 import type { CreateAlertParams } from "./alerts";
 import { clearsLookalikeAlertFloor } from "./lookalike-alert-policy";
 import type { PageThreatLevel } from "./page-phishing-scorer";
@@ -34,6 +35,11 @@ export interface BackfillSummary {
   errors: number;
   by_source: Record<string, { scanned: number; created: number; skipped: number; errors: number }>;
   duration_ms: number;
+  /** Set when the run did nothing on purpose. `no_org_owner`: no org claiming
+   *  the brand has an owner/admin/analyst member to own the alerts yet — the
+   *  backfill re-runs when such an invite is accepted
+   *  (`scheduleOrgAlertBackfill`, handlers/auth.ts). */
+  skipped_reason?: 'no_org_owner';
 }
 
 const SOURCES = [
@@ -47,6 +53,43 @@ const SOURCES = [
 ] as const;
 
 type SourceType = typeof SOURCES[number];
+
+/**
+ * Re-run the claim-time backfill for every brand of `orgId`, deferred via
+ * `ctx.waitUntil` (best-effort: never throws, never blocks the caller).
+ * Brands run one at a time so the deferred work stays one D1 statement at a
+ * time. Idempotent through `insertOnce`, so re-running for brands that were
+ * already backfilled only skips duplicates.
+ *
+ * Used when an org gains its first member able to own alerts (an accepted
+ * owner/admin/analyst invite): the claim-time run for an org created with
+ * no such member returned `skipped_reason: 'no_org_owner'` and nothing else
+ * would ever re-run it.
+ */
+export function scheduleOrgAlertBackfill(
+  env: Env,
+  ctx: Pick<ExecutionContext, 'waitUntil'> | undefined,
+  orgId: number | string,
+  reason: string,
+): void {
+  if (!ctx) return;
+  ctx.waitUntil((async () => {
+    try {
+      const { results } = await store(env, 'core').prepare(
+        `SELECT brand_id FROM org_brands WHERE org_id = ?`,
+      ).bind(orgId).all<{ brand_id: string }>();
+      for (const { brand_id } of results ?? []) {
+        try {
+          await backfillAlertsForBrand(env, brand_id);
+        } catch (err) {
+          console.error(`[alert-backfill] ${reason}: brand=${brand_id} org=${orgId} failed:`, err);
+        }
+      }
+    } catch (err) {
+      console.error(`[alert-backfill] ${reason}: org=${orgId} brand list failed:`, err);
+    }
+  })());
+}
 
 function emptyBucket() {
   return { scanned: 0, created: 0, skipped: 0, errors: 0 };
@@ -85,8 +128,12 @@ export async function backfillAlertsForBrand(
      LIMIT 1
   `).bind(brandId).first<{ user_id: string }>();
   if (!owner?.user_id) {
-    // No org owner resolvable; nothing to backfill to.
+    // No org owner resolvable; nothing to backfill to. Normal for an org
+    // staff created before its customer admin accepted the invite — invite
+    // acceptance re-runs the backfill (scheduleOrgAlertBackfill).
+    summary.skipped_reason = 'no_org_owner';
     summary.duration_ms = Date.now() - start;
+    console.warn(`[alert-backfill] skipped brand=${brandId}: no owner/admin/analyst org member yet`);
     return summary;
   }
   const userId = owner.user_id;
