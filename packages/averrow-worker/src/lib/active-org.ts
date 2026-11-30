@@ -5,7 +5,7 @@
 // and this module is the single place that decides which one. Login
 // (issueSession), refresh and POST /api/auth/switch-org all go through
 // `resolveActiveOrg` / `listActiveMemberships`; nothing else may pick "the
-// user's org" with an unordered `LIMIT 1` (test/active-org.test.ts greps for
+// user's org" with an unordered `LIMIT 1` (test/tenant-switching.test.ts greps for
 // it).
 //
 // A membership counts only while the seat is active AND the organization is

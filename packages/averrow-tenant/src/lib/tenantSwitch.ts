@@ -1,13 +1,14 @@
 // Tenant switching (option B). One login can belong to several tenant orgs;
 // the server remembers the chosen one on the session (POST /api/auth/switch-org
-// issues a new access token + refreshes the cookie session for that org).
+// issues a new access token and updates the session's active org; the
+// refresh cookie is not rotated).
 //
 // The client side of a switch is deliberately blunt: new token in memory, wipe
 // every cache, tell the other tabs, then a FULL page load of /tenant/. A
 // reload is the only way to be sure no module-level state, in-flight request
 // or cached row from the previous tenant survives.
 
-import { apiPost, ApiHttpError, setToken } from './api';
+import { apiPost, ApiHttpError, setToken, signalAuthLost } from './api';
 import { queryClient } from './queryClient';
 
 /** localStorage key AuthProvider caches the user under (see lib/auth.tsx). */
@@ -59,6 +60,7 @@ export function switchOrgErrorMessage(e: unknown): string {
     if (e.status === 404) return "You're no longer a member of that tenant.";
     if (e.status === 403) return "Staff accounts can't switch tenants.";
     if (e.status === 401) return 'Your session has ended. Sign in again.';
+    if (e.status === 429) return 'Too many tenant switches — wait a minute and try again.';
   }
   return e instanceof Error && e.message ? e.message : "Couldn't switch tenant. Try again.";
 }
@@ -129,6 +131,10 @@ export async function switchOrg(orgId: number, remember?: boolean, redirectTo?: 
     });
     data = res.data;
   } catch (e) {
+    // apiPost already refreshed the access token once on a 401 and retried once
+    // (e.g. "Access token about to expire; refresh first"). A 401 that is still
+    // here means the session is dead: end it through the existing auth flow.
+    if (e instanceof ApiHttpError && e.status === 401) signalAuthLost();
     throw new Error(switchOrgErrorMessage(e));
   }
   if (!data?.access_token) throw new Error("Couldn't switch tenant. Try again.");

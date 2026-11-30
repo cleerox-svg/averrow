@@ -12,22 +12,30 @@ export function faviconUrlFor(domain: string, size = 64): string {
   return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=${size}`;
 }
 
+// Probe results by candidate pair, so a re-render, the menu opening or the next
+// tile list never re-probes (and never flashes the initial) for a known logo.
+const resolvedCache = new Map<string, string | null>();
+const cacheKey = (logo: string | null, domain: string | null) => `${logo ?? ''}|${domain ?? ''}`;
+
 export function TenantAvatar({
   org, size = 40, className,
 }: { org: Pick<SharedAuthOrganizationSummary, 'name' | 'primary_brand'>; size?: number; className?: string }) {
   const logo = org.primary_brand?.logo_url ?? null;
   const domain = org.primary_brand?.canonical_domain ?? null;
-  const [resolved, setResolved] = useState<string | null>(null);
+  const [resolved, setResolved] = useState<string | null>(() => resolvedCache.get(cacheKey(logo, domain)) ?? null);
 
   useEffect(() => {
     const candidates = [logo, domain ? faviconUrlFor(domain) : null].filter((u): u is string => !!u);
+    const key = cacheKey(logo, domain);
     let cancelled = false;
+    if (resolvedCache.has(key)) { setResolved(resolvedCache.get(key) ?? null); return; }
     setResolved(null);
     const tryAt = (i: number) => {
-      if (cancelled || i >= candidates.length) return;
+      if (i >= candidates.length) { resolvedCache.set(key, null); return; }
+      if (cancelled) return;
       const probe = new Image();
       probe.referrerPolicy = 'no-referrer';
-      probe.onload = () => { if (!cancelled) setResolved(candidates[i] ?? null); };
+      probe.onload = () => { resolvedCache.set(key, candidates[i] ?? null); if (!cancelled) setResolved(candidates[i] ?? null); };
       probe.onerror = () => tryAt(i + 1);
       probe.src = candidates[i] as string;
     };

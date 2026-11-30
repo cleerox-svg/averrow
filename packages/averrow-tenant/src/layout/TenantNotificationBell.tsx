@@ -41,6 +41,8 @@ export function useTenantUnreadSummary(open = false) {
   return { count, hasCritical, list };
 }
 
+const MARK_READ_WAIT_MS = 1000;
+
 type BellItem = Notification & { contextLabel: string | null };
 
 export function TenantNotificationBell() {
@@ -65,16 +67,29 @@ export function TenantNotificationBell() {
   );
 
   const handleActivate = (n: BellItem, close: () => void, replace: boolean) => {
-    if (n.state === 'unread') markRead.mutate(n.id);
     const path = safeTenantPath(n.link);
     const otherOrg = multiOrg && n.org_id != null && n.contextLabel !== null && n.org_id !== currentOrgId;
     if (otherOrg && n.org_id != null) {
+      const orgId = n.org_id;
       setSwitchError(null);
-      switchOrg(n.org_id, undefined, path).catch((e: unknown) => {
-        setSwitchError(e instanceof Error ? e.message : "Couldn't switch tenant. Try again.");
-      });
+      void (async () => {
+        // The switch is a full navigation and would abort an in-flight mark-read:
+        // let it finish first, but never hold the switch for more than a second.
+        if (n.state === 'unread') {
+          await Promise.race([
+            markRead.mutateAsync(n.id).catch(() => undefined),
+            new Promise((r) => setTimeout(r, MARK_READ_WAIT_MS)),
+          ]);
+        }
+        try {
+          await switchOrg(orgId, undefined, path);
+        } catch (e) {
+          setSwitchError(e instanceof Error ? e.message : "Couldn't switch tenant. Try again.");
+        }
+      })();
       return;
     }
+    if (n.state === 'unread') markRead.mutate(n.id);
     if (path) {
       navigate(path, replace ? { replace: true } : undefined);
       close();
@@ -88,11 +103,16 @@ export function TenantNotificationBell() {
       panelUnreadCount={list.data?.unread_count ?? 0}
       hasCritical={hasCritical}
       loading={!list.data && !list.isError}
-      error={list.isError || !!switchError}
+      error={list.isError}
       errorHasStaleData={!!list.data}
-      onRetry={() => { setSwitchError(null); void list.refetch(); }}
+      onRetry={() => { void list.refetch(); }}
       onMarkAllRead={() => markAllRead.mutate()}
       onActivate={(n, { close, replace }) => handleActivate(n, close, replace)}
+      renderBanner={() => switchError ? (
+        <p role="alert" className="mx-4 mt-3 rounded-[10px] border border-[var(--sev-critical-border)] bg-[var(--sev-critical-bg)] px-3 py-2 text-[13px] text-[var(--sev-critical-text)]">
+          {switchError}
+        </p>
+      ) : null}
       rowActions="none"
       footerLinks={[
         { key: 'all', label: 'View all', href: '/notifications', tone: 'primary' },

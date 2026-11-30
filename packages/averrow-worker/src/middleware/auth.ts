@@ -42,6 +42,12 @@ export interface AuthContext {
    * hand-built contexts in tests and helpers stay valid.
    */
   sessionId?: string | null;
+  /**
+   * The presenting token's `exp` (unix seconds). Optional so hand-built
+   * contexts stay valid; POST /api/auth/switch-org caps the token it mints
+   * at this value so a switch never extends a session (absent → refused).
+   */
+  tokenExp?: number;
 }
 
 /**
@@ -185,6 +191,7 @@ async function requireAuthInternal(
     embeddedScope: payload.org_scope,
     enrollOnly,
     sessionId: typeof payload.sid === "string" && payload.sid ? payload.sid : null,
+    tokenExp: payload.exp,
   };
 }
 
@@ -564,6 +571,12 @@ export async function getOrgScope(
  * `orgId` is the org the token is minted for, as decided by
  * `resolveActiveOrg` (lib/active-org.ts) — the SAME decision that sets the
  * token's `org_id` / `org_role`, so the claims and the scope never disagree.
+ *
+ * SECURITY: `orgId` must ALREADY be validated as an active seat of the
+ * token's user in an active org (resolveActiveOrg / listActiveMemberships /
+ * the switch-org seat check). This function trusts it and only reads that
+ * org's brands — passing an unvalidated id (e.g. from a request body) would
+ * mint a token scoped to someone else's brands.
  *
  * Returns undefined for every staff role (`isPlatformStaff` — their scope
  * is global by role, so the JWT omits the field). For `client` users it

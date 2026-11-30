@@ -96,3 +96,20 @@ describe('TenantSwitcher', () => {
     expect(await screen.findByText('picker page')).toBeInTheDocument();
   });
 });
+
+describe('TenantSwitcher pending state', () => {
+  it('shows Switching to X… with aria-busy while the switch runs, and recovers on failure', async () => {
+    let reject!: (e: Error) => void;
+    vi.mocked(switchOrg).mockReturnValue(new Promise<void>((_, r) => { reject = r; }));
+    const user = userEvent.setup();
+    renderSwitcher();
+    await user.click(screen.getByRole('button', { name: /Switch tenant/ }));
+    await user.click(await screen.findByTestId('tenant-option-6'));
+    const busy = screen.getByRole('button', { name: 'Switching to Harbor Pay' });
+    expect(busy).toHaveAttribute('aria-busy', 'true');
+    expect(busy).toHaveTextContent('Switching to Harbor Pay…');
+    reject(new Error('nope'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('nope');
+    expect(screen.getByRole('button', { name: /Switch tenant/ })).not.toHaveAttribute('aria-busy');
+  });
+});

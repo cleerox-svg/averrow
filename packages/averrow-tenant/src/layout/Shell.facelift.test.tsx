@@ -78,7 +78,7 @@ describe('tenant shell facelift', () => {
         </MemoryRouter>
       </QueryClientProvider>,
     );
-    for (const t of ['Organization', 'Workspace', 'Modules', 'Unlock', 'Account', 'Trial', 'Upgrade']) {
+    for (const t of ['Tenant', 'Workspace', 'Modules', 'Unlock', 'Account', 'Trial', 'Upgrade']) {
       expect(screen.getByText(t)).toBeInTheDocument();
     }
   });

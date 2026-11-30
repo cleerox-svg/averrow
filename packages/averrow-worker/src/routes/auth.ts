@@ -2,7 +2,7 @@ import { Router } from "itty-router";
 import type { RouterType, IRequest } from "itty-router";
 import type { Env } from "../types";
 import { requireAuth, requireAuthAllowEnroll, isAuthContext } from "../middleware/auth";
-import { rateLimit } from "../middleware/rateLimit";
+import { rateLimit, rateLimitCustom, type RateLimitConfig } from "../middleware/rateLimit";
 import {
   handleOAuthLogin, handleOAuthInviteLogin, handleOAuthCallback,
   handleRefreshToken, handleLogout, handleMe, handleSwitchOrg,
@@ -19,6 +19,9 @@ import {
 import { handleGetProfile, handleUpdateProfile } from "../handlers/profile";
 import { handleValidateInvite } from "../handlers/invites";
 import { handleInviteLanding } from "../handlers/invite-landing";
+
+/** POST /api/auth/switch-org: 20 switches per minute per user. */
+const SWITCH_ORG_RATE_LIMIT: RateLimitConfig = { key: "switch_org", maxRequests: 20, windowSeconds: 60 };
 
 export function registerAuthRoutes(router: RouterType<IRequest>): void {
   // Invite landing page (public — renders accept UI before OAuth redirect)
@@ -96,6 +99,9 @@ export function registerAuthRoutes(router: RouterType<IRequest>): void {
   router.post("/api/auth/switch-org", async (request: Request, env: Env) => {
     const ctx = await requireAuth(request, env);
     if (!isAuthContext(ctx)) return ctx;
+    // Per-user throttle (existing KV limiter, fails open).
+    const limited = await rateLimitCustom(request, env, SWITCH_ORG_RATE_LIMIT, ctx.userId);
+    if (limited) return limited;
     return handleSwitchOrg(request, env, ctx);
   });
 

@@ -22,7 +22,7 @@ vi.mock('@/lib/notifications', async (importOriginal) => {
     ...actual,
     useTenantUnreadCount: vi.fn(),
     useTenantNotifications: vi.fn(),
-    useTenantMarkRead: () => ({ mutate: markRead }),
+    useTenantMarkRead: () => ({ mutate: markRead, mutateAsync: markReadAsync }),
     useTenantMarkAllRead: () => ({ mutate: markAllRead }),
   };
 });
@@ -30,6 +30,7 @@ import { useTenantUnreadCount, useTenantNotifications } from '@/lib/notification
 import { switchOrg } from '@/lib/tenantSwitch';
 
 const markRead = vi.fn();
+const markReadAsync = vi.fn().mockResolvedValue(undefined);
 const markAllRead = vi.fn();
 
 const note = (o: Partial<Notification> = {}): Notification => ({
@@ -62,6 +63,7 @@ function renderBar() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  markReadAsync.mockResolvedValue(undefined);
   mockUser = userWith();
   setData(0, []);
   window.matchMedia = vi.fn((query: string) => ({
@@ -104,7 +106,18 @@ describe('TopBar', () => {
     expect(labels.map((l) => l.textContent)).toEqual(['Northwind Wallet', 'Harbor Pay']);
     await user.click(screen.getByText('Other one'));
     expect(switchOrg).toHaveBeenCalledWith(6, undefined, '/alerts/12');
-    expect(markRead).toHaveBeenCalledWith('b');
+    expect(markReadAsync).toHaveBeenCalledWith('b');
+  });
+
+  it('shows a failed tenant switch as an inline alert, not as a load error', async () => {
+    vi.mocked(switchOrg).mockRejectedValueOnce(new Error("You're no longer a member of that tenant."));
+    setData(1, [note({ org_id: 6, link: '/alerts/12' })]);
+    const user = userEvent.setup();
+    renderBar();
+    await user.click(screen.getByRole('button', { name: /notification/i }));
+    await user.click(await screen.findByText('Digest ready'));
+    expect(await screen.findByRole('alert')).toHaveTextContent("You're no longer a member of that tenant.");
+    expect(screen.queryByText(/Couldn't load notifications/)).not.toBeInTheDocument();
   });
 
   it('opens a current-tenant notification in-app, without switching', async () => {

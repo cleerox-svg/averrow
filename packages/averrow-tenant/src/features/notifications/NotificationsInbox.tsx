@@ -48,7 +48,7 @@ export function Notifications() {
     <div className="max-w-4xl space-y-6">
       <header>
         <h1 className="text-[28px] font-bold text-[var(--text-primary)] tracking-tight">Notifications</h1>
-        <p className="mt-1 text-sm text-white/55">
+        <p className="mt-1 text-sm text-[var(--text-tertiary)]">
           Personal feed: alert digests, briefings, and platform updates for your account.
         </p>
       </header>
@@ -134,39 +134,39 @@ function NotificationRow({
 }) {
   const isUnread = n.state === 'unread';
   const Border =
-    n.severity === 'critical' ? 'border-l-sev-critical' :
-    n.severity === 'high'     ? 'border-l-amber'        :
-    n.severity === 'medium'   ? 'border-l-amber/50'     :
-                                'border-l-white/[0.08]';
+    n.severity === 'critical' ? 'border-l-[var(--sev-critical)]' :
+    n.severity === 'high'     ? 'border-l-[var(--sev-high)]'     :
+    n.severity === 'medium'   ? 'border-l-[var(--sev-medium)]'   :
+                                'border-l-[var(--border-base)]';
 
   return (
     <article
       className={cn(
-        'rounded-r-xl rounded-l-none border-l-2 bg-bg-card p-4 transition-colors',
+        'rounded-r-xl rounded-l-none border-l-2 bg-bg-card p-4 transition-colors motion-reduce:transition-none',
         Border,
-        isUnread ? 'bg-white/[0.03]' : '',
+        isUnread ? 'bg-[color-mix(in_srgb,var(--primary)_5%,transparent)]' : '',
       )}
     >
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex items-center gap-2 flex-wrap mb-1">
             {isUnread && <span className="w-1.5 h-1.5 rounded-full bg-primary" aria-label="unread" />}
-            <span className="text-[10px] font-mono uppercase tracking-wider text-white/55">
+            <span className="text-[12px] text-[var(--text-tertiary)]">
               {n.type.replace(/_/g, ' ')}
             </span>
-            <span className="text-[10px] font-mono uppercase tracking-wider text-white/55">·</span>
-            <span className="text-[10px] font-mono uppercase tracking-wider text-white/55">{n.severity}</span>
+            <span aria-hidden="true" className="text-[12px] text-[var(--text-tertiary)]">·</span>
+            <span className="text-[12px] text-[var(--text-tertiary)]">{n.severity}</span>
           </div>
-          <h3 className="text-sm font-semibold text-white/90">{n.title}</h3>
+          <h3 className="text-sm font-semibold text-[var(--text-primary)]">{n.title}</h3>
           {orgName && (
             <p className="mt-1 inline-flex max-w-full items-center gap-1 rounded-full border border-[var(--border-base)] px-2 py-0.5 text-[12px] text-[var(--text-secondary)]">
               <Building2 size={12} aria-hidden="true" className="shrink-0" />
               <span className="truncate">{orgName}</span>
             </p>
           )}
-          <p className="text-[12px] text-white/55 mt-1 leading-relaxed">{n.message}</p>
+          <p className="text-[13px] text-[var(--text-secondary)] mt-1 leading-relaxed">{n.message}</p>
           {n.recommended_action && (
-            <p className="text-[11px] text-primary-text mt-2 font-mono">→ {n.recommended_action}</p>
+            <p className="text-[12px] text-[var(--primary-text)] mt-2">→ {n.recommended_action}</p>
           )}
           {onOpenInOrg && (
             <button
@@ -179,7 +179,7 @@ function NotificationRow({
             </button>
           )}
         </div>
-        <span className="text-[10px] font-mono text-white/55 flex-shrink-0">
+        <span className="text-[12px] font-mono text-[var(--text-tertiary)] flex-shrink-0">
           {relativeTime(n.created_at)}
         </span>
       </div>
@@ -206,10 +206,10 @@ function RollupCard({
   icon: LucideIcon;
   tone: 'neutral' | 'warn';
 }) {
-  const accent = tone === 'warn' ? 'text-amber' : 'text-white/85';
+  const accent = tone === 'warn' ? 'text-[var(--sev-medium-text)]' : 'text-[var(--text-primary)]';
   return (
-    <div className="rounded-xl border border-white/[0.06] bg-bg-card p-4">
-      <div className="flex items-center gap-2 text-[10px] uppercase tracking-widest font-mono text-white/55 mb-1">
+    <div className="rounded-xl border border-[var(--border-base)] bg-bg-card p-4">
+      <div className="flex items-center gap-2 text-[12px] font-medium text-[var(--text-tertiary)] mb-1">
         <Icon size={11} /><span>{label}</span>
       </div>
       <div className={`text-3xl font-bold tabular-nums ${accent}`}>{value}</div>

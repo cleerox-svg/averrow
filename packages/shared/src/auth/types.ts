@@ -22,9 +22,10 @@ export interface SharedAuthOrganizationSummary extends SharedAuthUserOrganizatio
   } | null;
   /** Open alerts in that tenant; null when not computed. */
   open_alerts: number | null;
-  /** Number of brands the tenant monitors (org_brands rows). Always sent by
-   *  the worker; optional so cache entries written before it validate. */
-  brand_count?: number;
+  /** Number of brands the tenant monitors (org_brands rows). Like
+   *  `primary_brand` / `open_alerts`, computed only when the user has ≥ 2
+   *  tenants (null otherwise). Optional so older cache entries validate. */
+  brand_count?: number | null;
 }
 
 export interface SharedAuthUser {

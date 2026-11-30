@@ -9,9 +9,9 @@ import { audit } from "../lib/audit";
 import { logger } from "../lib/logger";
 import { forcedLogoutKey, isForcedOut, parseForcedLogout } from "../lib/forced-logout";
 import { loadOrgScopeForToken, isPlatformStaff, type AuthContext } from "../middleware/auth";
-import { listActiveMemberships, pickActiveOrg, resolveActiveOrg, type ActiveMembership } from "../lib/active-org";
+import { ACTIVE_ORG_SQL, listActiveMemberships, pickActiveOrg, resolveActiveOrg, type ActiveMembership } from "../lib/active-org";
 import { cachedCount } from "../lib/cached-count";
-import { countTenantOpenAlerts, tenantOpenAlertsCountKey } from "../lib/tenant-open-alerts";
+import { countTenantOpenAlerts, tenantOpenAlertsCountKey, TENANT_OPEN_ALERTS_TTL_S } from "../lib/tenant-open-alerts";
 import { PLACEHOLDER_EXEMPT_SQL, STAFF_ROLE_LIST_SQL, USER_HAS_CUSTOMER_MEMBERSHIP_SQL } from "../lib/lead-conversion-placeholder";
 import {
   generateMagicLinkToken, hashMagicLinkToken, checkRateLimit,
@@ -365,12 +365,20 @@ export async function handleRefreshToken(request: Request, env: Env): Promise<Re
   });
   const activeOrgId = resolved.org?.org_id ?? null;
   const orgScope = await loadOrgScopeForToken(store(env, "core"), session.role as UserRole, activeOrgId);
+  // What the session should remember. A pending selection caused by a stale
+  // session org KEEPS that stale id as the marker, so a later refresh (even
+  // with tenant_open_last on) still requires a selection instead of silently
+  // opening the last-used tenant; only switch-org (or the seat coming back)
+  // resolves it.
+  const storedOrgId = resolved.org
+    ? resolved.org.org_id
+    : (resolved.selectionRequired ? (session.active_org_id ?? null) : null);
 
   // Rotate refresh token — issue new, remember the just-rotated hash so a
   // later replay of it is caught by the reuse-detection branch above.
-  // active_org_id is rewritten to the resolved org (cleared when a selection
-  // is pending) only if it still holds the value read above, so a concurrent
-  // POST /api/auth/switch-org is never overwritten by a racing refresh.
+  // active_org_id is rewritten (storedOrgId above) only if it still holds the
+  // value read above, so a concurrent POST /api/auth/switch-org is never
+  // overwritten by a racing refresh.
   const newRefreshToken = generateRefreshToken();
   const newRefreshHash = await hashToken(newRefreshToken);
 
@@ -379,7 +387,7 @@ export async function handleRefreshToken(request: Request, env: Env): Promise<Re
             expires_at = datetime('now', '+7 days'),
             active_org_id = CASE WHEN active_org_id IS ? THEN ? ELSE active_org_id END
       WHERE id = ?`,
-  ).bind(newRefreshHash, tokenHash, session.active_org_id ?? null, activeOrgId, session.id).run();
+  ).bind(newRefreshHash, tokenHash, session.active_org_id ?? null, storedOrgId, session.id).run();
 
   // Issue new access token. H-3: re-evaluate the enrollment gate on every
   // rotation from the session's recorded auth_method, so a privileged
@@ -463,8 +471,9 @@ export interface MeOrganizationSummary {
   primary_brand: { id: string; name: string; canonical_domain: string | null; logo_url: string | null } | null;
   /** Open alerts (tenant-dashboard definition); null unless the user has ≥ 2 orgs. */
   open_alerts: number | null;
-  /** Number of brands the org monitors (org_brands rows). */
-  brand_count: number;
+  /** Number of brands the org monitors (org_brands rows); null unless the
+   *  user has ≥ 2 orgs. */
+  brand_count: number | null;
 }
 
 /** The `data` object of GET /api/auth/me (also returned as `data.me` by
@@ -539,17 +548,22 @@ async function loadOrgBrandFacts(
 }
 
 /**
- * The tenant-picker summaries. `open_alerts` is computed only for a user with
- * ≥ 2 orgs (the picker is only shown then), each through `cachedCount`
- * (`count.alerts.open.org:<id>`, 120 s) using the tenant dashboard's exact
- * open-alert predicate (lib/tenant-open-alerts.ts). A failed count is null.
+ * The tenant-picker summaries. The picker data (`primary_brand`,
+ * `brand_count`, `open_alerts`) is computed only for a user with ≥ 2 orgs —
+ * the picker is only shown then — so a single-org /me costs no extra read.
+ * `open_alerts` goes through `cachedCount` (`count.alerts.open.org:<id>`,
+ * TENANT_OPEN_ALERTS_TTL_S) with the tenant dashboard's open-alert predicate
+ * (lib/tenant-open-alerts.ts). A failed count is null.
  */
 async function buildOrgSummaries(env: Env, memberships: ActiveMembership[]): Promise<MeOrganizationSummary[]> {
   if (memberships.length === 0) return [];
-  const facts = await loadOrgBrandFacts(store(env, "core"), memberships.map((m) => m.org_id));
-  const counts: Array<number | null> = memberships.length >= 2
+  const picker = memberships.length >= 2;
+  const facts = picker
+    ? await loadOrgBrandFacts(store(env, "core"), memberships.map((m) => m.org_id))
+    : new Map<number, { primary: MeOrganizationSummary["primary_brand"]; count: number }>();
+  const counts: Array<number | null> = picker
     ? await Promise.all(memberships.map((m) =>
-        cachedCount(env, tenantOpenAlertsCountKey(m.org_id), 120,
+        cachedCount(env, tenantOpenAlertsCountKey(m.org_id), TENANT_OPEN_ALERTS_TTL_S,
           () => countTenantOpenAlerts(store(env, "core"), m.org_id)).catch(() => null)))
     : memberships.map(() => null);
   return memberships.map((m, i) => ({
@@ -560,7 +574,7 @@ async function buildOrgSummaries(env: Env, memberships: ActiveMembership[]): Pro
     role: m.org_role,
     primary_brand: facts.get(m.org_id)?.primary ?? null,
     open_alerts: counts[i] ?? null,
-    brand_count: facts.get(m.org_id)?.count ?? 0,
+    brand_count: picker ? (facts.get(m.org_id)?.count ?? 0) : null,
   }));
 }
 
@@ -656,6 +670,10 @@ export async function handleMe(
 
 // ─── POST /api/auth/switch-org ──────────────────────────────────
 
+/** Below this much remaining access-token lifetime a switch is refused
+ *  (401): the client refreshes through the cookie path, then switches. */
+export const SWITCH_ORG_MIN_REMAINING_S = 60;
+
 /**
  * Tenant switching, option B. Re-points the caller's refresh session at
  * another org they hold an active seat in and mints a fresh access token
@@ -665,7 +683,19 @@ export async function handleMe(
  * Body `{ org_id: number, remember?: boolean }`. `remember` (when sent)
  * writes users.tenant_open_last. Customers only: staff 403, enrollment-scoped
  * 403, no `sid` 400, not an active seat in an active org 404 (one response
- * for non-member / removed / deactivated / nonexistent), session revoked 401.
+ * for non-member / removed / deactivated / nonexistent).
+ *
+ * A switch NEVER extends a session (security review 2026-11-30): only a
+ * bearer token is presented here, so
+ *   - the minted token expires exactly when the presenting token does (its
+ *     remaining lifetime; < SWITCH_ORG_MIN_REMAINING_S left → 401, the client
+ *     refreshes through the cookie path first);
+ *   - the session must be live by the SAME rules refresh enforces: not
+ *     revoked, `expires_at` in the future, and younger than
+ *     ABSOLUTE_SESSION_TTL (past it the session is revoked, as refresh does);
+ *   - the session write re-checks the seat in SQL, so a seat removed (or an
+ *     org deactivated) between the read and the write is a 404 and nothing
+ *     is written.
  */
 export async function handleSwitchOrg(request: Request, env: Env, ctx: AuthContext): Promise<Response> {
   const origin = request.headers.get("Origin");
@@ -701,31 +731,63 @@ export async function handleSwitchOrg(request: Request, env: Env, ctx: AuthConte
     return json({ success: false, error: "Not a member of this organization" }, 404, origin);
   }
 
-  // One batch. The session write is the gate: the seat stamp and the
-  // preference write only apply while that session is live, so a revoked
-  // session changes nothing.
-  const liveSession = "EXISTS (SELECT 1 FROM sessions WHERE id = ? AND user_id = ? AND revoked_at IS NULL)";
+  // The minted token never outlives the presenting one.
+  const nowS = Math.floor(Date.now() / 1000);
+  const remainingS = typeof ctx.tokenExp === "number" ? ctx.tokenExp - nowS : 0;
+  if (remainingS < SWITCH_ORG_MIN_REMAINING_S) {
+    return json({ success: false, error: "Access token about to expire; refresh first" }, 401, origin);
+  }
+
+  // One batch, every write gated on (a) the session being live by refresh's
+  // rules and (b) the seat still being an active seat in an active org —
+  // re-checked here, not trusted from the read above.
+  const ageModifier = `-${ABSOLUTE_SESSION_TTL} seconds`;
+  const sessionLive = `id = ? AND user_id = ? AND revoked_at IS NULL
+        AND expires_at > datetime('now') AND issued_at > datetime('now', ?)`;
+  const seatLive = `EXISTS (SELECT 1 FROM org_members om JOIN organizations o ON o.id = om.org_id
+        WHERE om.org_id = ? AND om.user_id = ? AND om.status = 'active' AND ${ACTIVE_ORG_SQL})`;
+  const liveBinds = [ctx.sessionId, ctx.userId, ageModifier, orgId, ctx.userId];
   const core = store(env, "core");
   const statements = [
     core.prepare(
-      "UPDATE sessions SET active_org_id = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL",
-    ).bind(orgId, ctx.sessionId, ctx.userId),
+      `UPDATE sessions SET active_org_id = ? WHERE ${sessionLive} AND ${seatLive}`,
+    ).bind(orgId, ...liveBinds),
     core.prepare(
       `UPDATE org_members SET last_active_at = datetime('now')
-        WHERE org_id = ? AND user_id = ? AND status = 'active' AND ${liveSession}`,
-    ).bind(orgId, ctx.userId, ctx.sessionId, ctx.userId),
+        WHERE org_id = ? AND user_id = ? AND status = 'active'
+          AND EXISTS (SELECT 1 FROM sessions WHERE ${sessionLive}) AND ${seatLive}`,
+    ).bind(orgId, ctx.userId, ...liveBinds),
   ];
   if (remember !== undefined) {
     statements.push(core.prepare(
-      `UPDATE users SET tenant_open_last = ? WHERE id = ? AND ${liveSession}`,
-    ).bind(remember ? 1 : 0, ctx.userId, ctx.sessionId, ctx.userId));
+      `UPDATE users SET tenant_open_last = ?
+        WHERE id = ? AND EXISTS (SELECT 1 FROM sessions WHERE ${sessionLive}) AND ${seatLive}`,
+    ).bind(remember ? 1 : 0, ctx.userId, ...liveBinds));
   }
   const results = await core.batch(statements);
   if (!Number(results[0]?.meta?.changes ?? 0)) {
-    return json({ success: false, error: "Session invalidated" }, 401, origin);
+    // Nothing was written. Tell a dead session (401) from a vanished seat (404).
+    const sess = await core.prepare(
+      `SELECT revoked_at,
+              expires_at > datetime('now') AS not_expired,
+              issued_at <= datetime('now', ?) AS too_old
+         FROM sessions WHERE id = ? AND user_id = ?`,
+    ).bind(ageModifier, ctx.sessionId, ctx.userId)
+      .first<{ revoked_at: string | null; not_expired: number; too_old: number }>();
+    if (!sess || sess.revoked_at !== null || !sess.not_expired) {
+      return json({ success: false, error: "Session invalidated" }, 401, origin);
+    }
+    if (sess.too_old) {
+      // Same as refresh past the absolute limit: end the session.
+      await core.prepare("UPDATE sessions SET revoked_at = datetime('now') WHERE id = ? AND revoked_at IS NULL")
+        .bind(ctx.sessionId).run();
+      await audit(env, { action: "org_switch_absolute_limit", userId: ctx.userId, outcome: "failure", request });
+      return json({ success: false, error: "Session expired. Please log in again." }, 401, origin);
+    }
+    return json({ success: false, error: "Not a member of this organization" }, 404, origin);
   }
 
-  const orgScope = await loadOrgScopeForToken(store(env, "core"), ctx.role, orgId);
+  const orgScope = await loadOrgScopeForToken(core, ctx.role, orgId);
   const accessToken = await signJWT(
     {
       sub: ctx.userId,
@@ -737,10 +799,13 @@ export async function handleSwitchOrg(request: Request, env: Env, ctx: AuthConte
       sid: ctx.sessionId,
     },
     env.JWT_SECRET,
-    ACCESS_TOKEN_TTL,
+    remainingS,
   );
 
-  const me = await buildMePayload(env, ctx.userId, false, { tokenOrgId: orgId });
+  // The seat was just stamped as the most recently used: same order a fresh
+  // listActiveMemberships read would return, without the second read.
+  const reordered = [target, ...memberships.filter((m) => m.org_id !== orgId)];
+  const me = await buildMePayload(env, ctx.userId, false, { tokenOrgId: orgId, memberships: reordered });
   if (!me) {
     return json({ success: false, error: "User not found" }, 404, origin);
   }
@@ -756,7 +821,7 @@ export async function handleSwitchOrg(request: Request, env: Env, ctx: AuthConte
 
   const response = json({
     success: true,
-    data: { access_token: accessToken, expires_in: ACCESS_TOKEN_TTL, me },
+    data: { access_token: accessToken, expires_in: remainingS, me },
   }, 200, origin);
   // Bearer token + profile in the body: never cacheable.
   response.headers.set("Cache-Control", "no-store");

@@ -6,7 +6,7 @@ import { audit } from "../lib/audit";
 import { emitOrgEvent } from "../lib/org-events";
 import { cachedValue } from "../lib/cached-value";
 import { scopeCacheSegment } from "../lib/scope-cache-key";
-import { countTenantOpenAlerts } from "../lib/tenant-open-alerts";
+import { countTenantOpenAlerts, invalidateTenantOpenAlertsCount } from "../lib/tenant-open-alerts";
 import type { Env, MonitoringConfigBody } from "../types";
 import { verifyOrgAccess, canPerformHITL, isPlatformStaff, ORG_ROLE_HIERARCHY } from "../middleware/auth";
 import type { AuthContext } from "../middleware/auth";
@@ -855,6 +855,8 @@ export async function handleTenantUpdateAlert(
     await env.DB.prepare(`
       UPDATE alerts SET ${updates.join(", ")} WHERE id = ?
     `).bind(...updateBindings, alertId).run();
+    // The /me tenant picker's open-alert count for this org (best-effort).
+    if (hasStatus) await invalidateTenantOpenAlertsCount(env, Number(orgId));
 
     // Audit trail
     await audit(env, {
@@ -986,6 +988,7 @@ export async function handleTenantBulkUpdateAlerts(
     await env.DB.prepare(`
       UPDATE alerts SET ${updates.join(", ")} WHERE id IN (${oph})
     `).bind(...binds, ...ownedIds).run();
+    if (hasStatus) await invalidateTenantOpenAlertsCount(env, Number(orgId));
 
     await audit(env, {
       action: "tenant_alert_bulk_update",

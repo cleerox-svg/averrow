@@ -23,6 +23,7 @@ export function TenantSwitcher() {
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pendingName, setPendingName] = useState<string | null>(null);
 
   const orgs = user?.organizations ?? [];
   if (orgs.length < 2) return null;
@@ -33,24 +34,29 @@ export function TenantSwitcher() {
     ?? (user?.organization ? { ...user.organization, primary_brand: null, open_alerts: null } : undefined);
 
   const pick = (org: SharedAuthOrganizationSummary) => {
-    if (org.id === currentId) return;
+    if (org.id === currentId || pendingName) return;
     setError(null);
+    setPendingName(org.name);
+    // Success navigates away (full reload). On failure the sidebar (and the
+    // mobile drawer, which only closes on a route change) stays open with the error.
     switchOrg(org.id).catch((e: unknown) => {
       setError(e instanceof Error ? e.message : "Couldn't switch tenant. Try again.");
+      setPendingName(null);
     });
   };
 
   const trigger = (
     <button
       type="button"
-      aria-label={`Switch tenant. Current: ${current?.name ?? 'none selected'}`}
+      aria-label={pendingName ? `Switching to ${pendingName}` : `Switch tenant. Current: ${current?.name ?? 'none selected'}`}
+      aria-busy={pendingName ? true : undefined}
       className="ds-focusable flex min-h-11 w-full items-center gap-2.5 rounded-xl border border-[var(--border-base)] bg-bg-card p-2 text-left transition-colors hover:bg-[color-mix(in_srgb,var(--text-primary)_6%,transparent)] motion-reduce:transition-none"
     >
       {current ? <TenantAvatar org={current} size={32} /> : null}
       <span className="min-w-0 flex-1">
         <span className="block truncate text-[13px] font-semibold text-[var(--text-primary)]">{current?.name ?? 'Choose a tenant'}</span>
         <span className="block truncate text-[12px] text-[var(--text-tertiary)]">
-          {current?.role ? `${sentenceCase(current.role)} · ` : ''}switch tenant
+          {pendingName ? `Switching to ${pendingName}…` : `${current?.role ? `${sentenceCase(current.role)} · ` : ''}switch tenant`}
         </span>
       </span>
       <ChevronsUpDown size={14} aria-hidden="true" className="shrink-0 text-[var(--text-tertiary)]" />

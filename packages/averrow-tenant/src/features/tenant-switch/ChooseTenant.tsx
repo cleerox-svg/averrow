@@ -5,7 +5,7 @@
 // the session has no active org (org_selection_required), and from the
 // sidebar switcher's "All tenants…".
 
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { Card, Badge, Switch } from '@averrow/shared/ui';
 import { clearAppHint, HOME_NO_REDIRECT_URL } from '@averrow/shared/auth';
@@ -20,8 +20,7 @@ const sentenceCase = (v: string) => (v ? v.charAt(0).toUpperCase() + v.slice(1) 
 export function ChooseTenant() {
   const { user, loading, logout } = useAuth();
   const location = useLocation();
-  const toggleId = useId();
-  const errorId = useId();
+  const switchId = useId();
   const orgs = user?.organizations ?? [];
   const [remember, setRemember] = useState<boolean>(user?.tenant_open_last ?? true);
   const [pendingId, setPendingId] = useState<number | null>(null);
@@ -41,20 +40,76 @@ export function ChooseTenant() {
     if (!touched && typeof user?.tenant_open_last === 'boolean') setRemember(user.tenant_open_last);
   }, [touched, user?.tenant_open_last]);
 
+  const fromState = (location.state as { from?: unknown } | null)?.from;
+  const from = typeof fromState === 'string' ? safeTenantPath(fromState) : null;
+  const landOn = from === '/choose' ? null : from;
+
+  // The session lost its org (seat removed / added mid-session) while the user
+  // has exactly ONE tenant: there is nothing to choose, so select it. Without
+  // this the Shell (org_selection_required -> /choose) and this page (< 2 orgs
+  // -> /) would redirect to each other forever.
+  const lone = user?.org_selection_required && orgs.length === 1 ? orgs[0]! : null;
+  const autoStarted = useRef(false);
+  useEffect(() => {
+    if (!lone || autoStarted.current) return;
+    autoStarted.current = true;
+    setPendingId(lone.id);
+    switchOrg(lone.id, undefined, landOn).catch((e: unknown) => {
+      setError(e instanceof Error ? e.message : "Couldn't switch tenant. Try again.");
+      setPendingId(null);
+    });
+  }, [lone, landOn]);
+
   if (loading || !user) {
     return (
-      <div className="h-full flex items-center justify-center bg-bg-page">
-        <div className="text-[12px] text-[var(--text-tertiary)]">
+      <main className="h-full flex items-center justify-center bg-bg-page">
+        <div role="status" className="text-[12px] text-[var(--text-tertiary)]">
           {loading ? 'Loading…' : 'Redirecting to sign in…'}
         </div>
-      </div>
+      </main>
+    );
+  }
+
+  const signOutButton = (
+    <button
+      type="button"
+      onClick={() => { void logout(); }}
+      className="ds-focusable inline-flex min-h-11 items-center rounded px-2 font-medium text-[var(--primary-text)] hover:underline md:min-h-0"
+    >
+      Sign out
+    </button>
+  );
+
+  if (lone) {
+    return (
+      <main className="flex min-h-full flex-col items-center justify-center gap-3 bg-bg-page px-4 text-center">
+        {error ? (
+          <>
+            <p role="alert" className="max-w-[60ch] rounded-lg border border-[var(--sev-critical-border)] bg-[var(--sev-critical-bg)] px-3 py-2 text-[13px] text-[var(--sev-critical-text)]">{error}</p>
+            <div className="text-[13px]">{signOutButton}</div>
+          </>
+        ) : (
+          <p role="status" className="text-[13px] text-[var(--text-secondary)]">Opening {lone.name}…</p>
+        )}
+      </main>
+    );
+  }
+
+  if (orgs.length === 0 && user.org_selection_required) {
+    // Required to pick but nothing to pick from: the existing no-org state, with a way out.
+    return (
+      <main className="flex min-h-full flex-col items-center justify-center gap-3 bg-bg-page px-4 text-center">
+        <h1 className="text-[20px] font-semibold text-[var(--text-primary)]">No tenant available</h1>
+        <p className="max-w-[60ch] text-[14px] text-[var(--text-secondary)]">
+          Your account isn't a member of any tenant right now. Ask your administrator to add you.
+        </p>
+        <div className="text-[13px]">{signOutButton}</div>
+      </main>
     );
   }
   // Nothing to choose between: straight into the app (also covers staff).
   if (orgs.length < 2) return <Navigate to="/" replace />;
 
-  const fromState = (location.state as { from?: unknown } | null)?.from;
-  const from = typeof fromState === 'string' ? safeTenantPath(fromState) : null;
   const currentId = user.organization?.id ?? null;
 
   const choose = async (org: SharedAuthOrganizationSummary) => {
@@ -62,7 +117,7 @@ export function ChooseTenant() {
     setError(null);
     setPendingId(org.id);
     try {
-      await switchOrg(org.id, remember, from === '/choose' ? null : from);
+      await switchOrg(org.id, remember, landOn);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Couldn't switch tenant. Try again.");
       setPendingId(null);
@@ -70,7 +125,7 @@ export function ChooseTenant() {
   };
 
   return (
-    <div className="min-h-full bg-bg-page px-4 py-8 md:py-12" style={{ paddingInline: 'max(16px, env(safe-area-inset-left, 0px))' }}>
+    <main className="min-h-full bg-bg-page px-4 py-8 md:py-12" style={{ paddingInline: 'max(16px, env(safe-area-inset-left, 0px))' }}>
       <div className="mx-auto flex w-full max-w-4xl flex-col gap-6">
         <AverrowLogo />
 
@@ -82,7 +137,7 @@ export function ChooseTenant() {
         </header>
 
         {error && (
-          <p id={errorId} role="alert" className="rounded-lg border border-[var(--sev-critical-border)] bg-[var(--sev-critical-bg)] px-3 py-2 text-[13px] text-[var(--sev-critical-text)]">
+          <p role="alert" className="rounded-lg border border-[var(--sev-critical-border)] bg-[var(--sev-critical-bg)] px-3 py-2 text-[13px] text-[var(--sev-critical-text)]">
             {error}
           </p>
         )}
@@ -98,10 +153,10 @@ export function ChooseTenant() {
                   <button
                     type="button"
                     onClick={() => { void choose(org); }}
-                    disabled={pendingId !== null}
-                    aria-label={`Open ${org.name}`}
-                    aria-describedby={error ? errorId : undefined}
-                    className="ds-focusable flex h-full min-h-11 w-full flex-col gap-3 rounded-[inherit] p-4 text-left transition-colors hover:bg-[color-mix(in_srgb,var(--primary)_6%,transparent)] disabled:cursor-wait disabled:opacity-70 motion-reduce:transition-none"
+                    aria-disabled={pendingId !== null}
+                    aria-current={isCurrent ? 'true' : undefined}
+                    aria-busy={pending || undefined}
+                    className="ds-focusable flex h-full min-h-11 w-full flex-col gap-3 rounded-[inherit] p-4 text-left transition-colors hover:bg-[color-mix(in_srgb,var(--primary)_6%,transparent)] aria-disabled:cursor-wait aria-disabled:opacity-70 motion-reduce:transition-none"
                   >
                     <TenantAvatar org={org} size={44} />
                     <span className="min-w-0">
@@ -111,6 +166,7 @@ export function ChooseTenant() {
                       {(domain || org.primary_brand?.name) && (
                         <span className="block truncate font-mono text-[12px] text-[var(--text-tertiary)]">
                           {domain ?? org.primary_brand?.name}
+                          {typeof org.brand_count === 'number' ? ` · ${org.brand_count} ${org.brand_count === 1 ? 'brand' : 'brands'}` : ''}
                         </span>
                       )}
                     </span>
@@ -135,22 +191,16 @@ export function ChooseTenant() {
             <Switch
               checked={remember}
               onCheckedChange={(v) => { setTouched(true); setRemember(v); }}
-              aria-labelledby={toggleId}
+              id={switchId}
             />
-            <span id={toggleId}>Open my last tenant next time</span>
+            <label htmlFor={switchId} className="cursor-pointer">Open my last tenant next time</label>
           </div>
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <span className="min-w-0 truncate">Signed in as <span className="font-mono text-[var(--text-primary)]">{user.email}</span></span>
-            <button
-              type="button"
-              onClick={() => { void logout(); }}
-              className="ds-focusable inline-flex min-h-11 items-center rounded px-2 font-medium text-[var(--primary-text)] hover:underline md:min-h-0"
-            >
-              Sign out
-            </button>
+            {signOutButton}
           </div>
         </footer>
       </div>
-    </div>
+    </main>
   );
 }

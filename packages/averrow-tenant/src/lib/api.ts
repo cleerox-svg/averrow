@@ -27,6 +27,13 @@ export function setToken(token: string | null): void {
   accessToken = token;
 }
 
+// The session is gone (a 401 that survived the cookie refresh). AuthProvider
+// registers its sign-out handler here (lib/auth.tsx onAuthError), so non-React
+// code can end the session through the existing auth flow.
+let authLostHandler: (() => void) | null = null;
+export function registerAuthLost(cb: () => void): void { authLostHandler = cb; }
+export function signalAuthLost(): void { authLostHandler?.(); }
+
 export interface ApiSuccess<T> { success: true; data: T; total?: number }
 export interface ApiError { success: false; error: string }
 

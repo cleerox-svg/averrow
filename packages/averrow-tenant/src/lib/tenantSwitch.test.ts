@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { switchOrg, listenForOrgSwitch, TAB_ID, resetNavigatingForTests, safeTenantPath, pageNav, USER_CACHE_KEY, SESSION_CHANNEL, SESSION_STORAGE_KEY } from './tenantSwitch';
-import { getToken, setToken } from './api';
+import { getToken, setToken, registerAuthLost } from './api';
 import { queryClient } from './queryClient';
 
 function mockFetchJson(status: number, body: unknown) {
@@ -80,6 +80,68 @@ describe('switchOrg', () => {
   it('maps 403 to the staff message', async () => {
     mockFetchJson(403, { success: false, error: 'Forbidden' });
     await expect(switchOrg(6)).rejects.toThrow("Staff accounts can't switch tenants.");
+  });
+});
+
+describe('switchOrg auth + rate-limit failures', () => {
+  let assign: ReturnType<typeof vi.spyOn>;
+  const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
+  const OK = { success: true, data: { access_token: 'fresh', expires_in: 900, me: {} } };
+  beforeEach(() => {
+    resetNavigatingForTests();
+    vi.stubGlobal('BroadcastChannel', FakeChannel);
+    assign = vi.spyOn(pageNav, 'assign').mockImplementation(() => {});
+    setToken('almost-expired');
+  });
+  afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); registerAuthLost(() => {}); setToken(null); });
+
+  it('401 -> one cookie refresh -> retry succeeds with the new token', async () => {
+    const lost = vi.fn();
+    registerAuthLost(lost);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(json(401, { success: false, error: 'Access token about to expire; refresh first' }))
+      .mockResolvedValueOnce(json(200, { success: true, data: { token: 'refreshed' } }))
+      .mockResolvedValueOnce(json(200, OK));
+    await switchOrg(6);
+    const urls = fetchSpy.mock.calls.map((c) => c[0]);
+    expect(urls).toEqual(['/api/auth/switch-org', '/api/auth/refresh', '/api/auth/switch-org']);
+    const retryAuth = (fetchSpy.mock.calls[2]![1] as RequestInit).headers as Record<string, string>;
+    expect(retryAuth.Authorization).toBe('Bearer refreshed');
+    expect(getToken()).toBe('fresh');
+    expect(assign).toHaveBeenCalledWith('/tenant/');
+    expect(lost).not.toHaveBeenCalled();
+  });
+
+  it('401 again after the retry -> signs out through the auth flow, no navigation', async () => {
+    const lost = vi.fn();
+    registerAuthLost(lost);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(json(401, { success: false, error: 'Session invalidated' }))
+      .mockResolvedValueOnce(json(200, { success: true, data: { token: 'refreshed' } }))
+      .mockResolvedValueOnce(json(401, { success: false, error: 'Session invalidated' }));
+    await expect(switchOrg(6)).rejects.toThrow('Your session has ended. Sign in again.');
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    expect(lost).toHaveBeenCalledTimes(1);
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it('401 with a failed refresh also signs out', async () => {
+    const lost = vi.fn();
+    registerAuthLost(lost);
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(json(401, { success: false, error: 'Session expired. Please log in again.' }))
+      .mockResolvedValueOnce(json(401, { success: false, error: 'no' }));
+    await expect(switchOrg(6)).rejects.toThrow('Your session has ended');
+    expect(lost).toHaveBeenCalledTimes(1);
+  });
+
+  it('429 shows the rate-limit copy, without signing out', async () => {
+    const lost = vi.fn();
+    registerAuthLost(lost);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(429, { success: false, error: 'Too many requests' }));
+    await expect(switchOrg(6)).rejects.toThrow('Too many tenant switches — wait a minute and try again.');
+    expect(lost).not.toHaveBeenCalled();
+    expect(assign).not.toHaveBeenCalled();
   });
 });
 

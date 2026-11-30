@@ -134,7 +134,7 @@ describe.skipIf(!hasSqlite())("POST /api/auth/refresh returns the /me payload", 
     expect(body.data.me).toEqual(await meFor(rig, "c1", false, claims?.org_id ?? null));
     expect(body.data.me!.organizations).toEqual([{
       id: 7, name: "Acme", slug: "acme", plan: "professional", role: "admin",
-      primary_brand: null, open_alerts: null, brand_count: 0,
+      primary_brand: null, open_alerts: null, brand_count: null,
     }]);
     expect(body.data.me!.org_selection_required).toBe(false);
   });

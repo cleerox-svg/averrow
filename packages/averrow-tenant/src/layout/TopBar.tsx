@@ -10,7 +10,7 @@ import { TenantAccountMenu } from './TenantAccountMenu';
 
 export function TopBar({ navOpen = false, onOpenNav, hamburgerRef }: { navOpen?: boolean; onOpenNav?: () => void; hamburgerRef?: Ref<HTMLButtonElement> }) {
   const { user } = useAuth();
-  const orgName  = user?.organization?.name ?? 'Your Organization';
+  const orgName  = user?.organization?.name ?? 'Your tenant';
 
   return (
     <header className="relative z-30 h-14 shrink-0 flex items-center justify-between gap-2 px-4 md:px-6 border-b border-[var(--border-base)] bg-bg-page/80 backdrop-blur">
@@ -30,7 +30,7 @@ export function TopBar({ navOpen = false, onOpenNav, hamburgerRef }: { navOpen?:
         </button>
       )}
       <div className="min-w-0 flex-1">
-        <div className="text-[12px] font-medium text-[var(--text-tertiary)]">Organization</div>
+        <div className="text-[12px] font-medium text-[var(--text-tertiary)]">Tenant</div>
         <div className="text-sm font-semibold text-[var(--text-primary)] truncate">{orgName}</div>
       </div>
 

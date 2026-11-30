@@ -124,13 +124,14 @@ async function ctxFor(rig: Rig, access: string): Promise<AuthContext> {
   return ctx;
 }
 
-async function refreshWith(rig: Rig, refresh: string): Promise<{ token: string; claims: JWTPayload; me: Record<string, unknown> }> {
+async function refreshWith(rig: Rig, refresh: string): Promise<{ token: string; claims: JWTPayload; me: Record<string, unknown>; cookie: string }> {
   const res = await handleRefreshToken(new Request("https://averrow.com/api/auth/refresh", {
     method: "POST", headers: { Cookie: `radar_refresh=${refresh}` },
   }), rig.env);
   expect(res.status).toBe(200);
   const body = (await res.json()) as { data: { token: string; me: Record<string, unknown> } };
-  return { token: body.data.token, claims: (await verifyJWT(body.data.token, SECRET))!, me: body.data.me };
+  const cookie = /radar_refresh=([^;]+)/.exec(res.headers.get("Set-Cookie") ?? "")![1]!;
+  return { token: body.data.token, claims: (await verifyJWT(body.data.token, SECRET))!, me: body.data.me, cookie };
 }
 
 function switchReq(body: unknown, access?: string): Request {
@@ -224,23 +225,35 @@ describe.skipIf(!hasSqlite())("login + /me + refresh", () => {
   let rig: Rig;
   beforeEach(() => { rig = makeRig(); });
 
-  it("single-org user: resolves it, coherent claims, stamps the seat, no open-alert count reads", async () => {
+  it("single-org user: resolves it, coherent claims, stamps the seat, no picker reads", async () => {
     const l = await login(rig, "single", "client");
     expect(q<{ active_org_id: number }>(rig.raw, "SELECT active_org_id FROM sessions WHERE id = ?", l.sid)[0]!.active_org_id).toBe(1);
     expect(q<{ last_active_at: string | null }>(rig.raw,
       "SELECT last_active_at FROM org_members WHERE org_id = 1 AND user_id = 'single'")[0]!.last_active_at).not.toBeNull();
-    rig.log.length = 0;
     const me = await expectCoherent(rig, l.access, 1);
     // Suspended org 4 is not listed even though it is the most recent seat.
+    // Picker data is not computed for a single org.
     expect(me.organizations).toEqual([{
       id: 1, name: "Acme", slug: "acme", plan: "professional", role: "viewer",
-      primary_brand: { id: "b_acme", name: "Acme Corp", canonical_domain: "acme.com", logo_url: "https://logo/acme.png" },
-      open_alerts: null,
-      brand_count: 2,
+      primary_brand: null, open_alerts: null, brand_count: null,
     }]);
     expect(me.org_selection_required).toBe(false);
     expect(me.tenant_open_last).toBe(false);
-    expect(rig.log.some((e) => /FROM alerts/i.test(e.sql))).toBe(false);
+  });
+
+  it("/me statement count: single-org exactly 2 reads (user + memberships), staff 1", async () => {
+    const single = await login(rig, "single", "client");
+    const ctx = await ctxFor(rig, single.access);
+    rig.log.length = 0;
+    await handleMe(new Request("https://averrow.com/api/auth/me"), rig.env, ctx.userId, false, ctx.orgId);
+    expect(rig.log.map((e) => e.sql.replace(/\s+/g, " ").slice(0, 40))).toHaveLength(2);
+    expect(rig.log.some((e) => /FROM alerts|FROM org_brands/i.test(e.sql))).toBe(false);
+
+    const staff = await login(rig, "root", "super_admin");
+    const sctx = await ctxFor(rig, staff.access);
+    rig.log.length = 0;
+    await handleMe(new Request("https://averrow.com/api/auth/me"), rig.env, sctx.userId, false, sctx.orgId);
+    expect(rig.log).toHaveLength(1);
   });
 
   it("multi-org user without the preference: no org, selection required, picker data with open alerts", async () => {
@@ -261,7 +274,7 @@ describe.skipIf(!hasSqlite())("login + /me + refresh", () => {
     // Primary: is_primary row, else lowest org_brands.id.
     expect(orgs[0]!.primary_brand?.id).toBe("b_globex");
     expect(orgs[1]!.primary_brand?.id).toBe("b_acme");
-    expect(orgs.map((o) => (o as unknown as { brand_count: number }).brand_count)).toEqual([1, 2]);
+    expect(orgs.map((o) => (o as unknown as { brand_count: number | null }).brand_count)).toEqual([1, 2]);
     // Exactly the tenant dashboard definition.
     expect(orgs.find((o) => o.id === 1)!.open_alerts).toBe(await countTenantOpenAlerts(rig.env.DB, 1));
     expect(orgs.find((o) => o.id === 1)!.open_alerts).toBe(2);
@@ -293,7 +306,7 @@ describe.skipIf(!hasSqlite())("login + /me + refresh", () => {
     expect(me.org_selection_required).toBe(false);
   });
 
-  it("refresh sticks to the session org; after removal with ≥2 orgs left → selection required + cleared", async () => {
+  it("refresh sticks to the session org; after removal with ≥2 orgs left → selection required, marker kept", async () => {
     rig.raw.exec("INSERT INTO org_members (org_id, user_id, role, status) VALUES (3, 'single', 'viewer', 'active')");
     rig.raw.exec("UPDATE org_members SET status = 'active' WHERE org_id = 3 AND user_id = 'multi'");
     const l = await login(rig, "multi", "client", 1);
@@ -319,7 +332,23 @@ describe.skipIf(!hasSqlite())("login + /me + refresh", () => {
     expect(c2.org_scope).toEqual({ org_id: 0, brand_ids: [] });
     expect(r2.data.me.organization).toBeNull();
     expect(r2.data.me.org_selection_required).toBe(true);
-    expect(q<{ active_org_id: number | null }>(rig.raw, "SELECT active_org_id FROM sessions WHERE id = ?", l.sid)[0]!.active_org_id).toBeNull();
+    // The stale id stays as the pending-selection marker.
+    expect(q<{ active_org_id: number | null }>(rig.raw, "SELECT active_org_id FROM sessions WHERE id = ?", l.sid)[0]!.active_org_id).toBe(1);
+
+    // Two more consecutive refreshes with tenant_open_last on: still no silent jump.
+    const cookie2 = /radar_refresh=([^;]+)/.exec(r2res.headers.get("Set-Cookie") ?? "")![1]!;
+    const r3 = await refreshWith(rig, cookie2);
+    expect(r3.claims.org_id).toBeUndefined();
+    expect(r3.me.org_selection_required).toBe(true);
+    const r4 = await refreshWith(rig, r3.cookie);
+    expect(r4.claims.org_id).toBeUndefined();
+    expect(r4.me.org_selection_required).toBe(true);
+
+    // switch-org resolves it; the next refresh sticks to the choice.
+    const sw = await handleSwitchOrg(switchReq({ org_id: 3 }, r4.token), rig.env, await ctxFor(rig, r4.token));
+    expect(sw.status).toBe(200);
+    const r5 = await refreshWith(rig, r4.cookie);
+    expect(r5.claims.org_id).toBe("3");
   });
 
   it("refresh after removal with one org left → that org", async () => {
@@ -408,6 +437,82 @@ describe.skipIf(!hasSqlite())("POST /api/auth/switch-org", () => {
       .toBe("2026-11-01 00:00:00");
   });
 
+  it("the minted token never outlives the presenting one (also when switching to the current org)", async () => {
+    const l = await login(rig, "multi", "client", 1);
+    const presentingExp = l.claims.exp;
+    for (const org_id of [1, 2, 1]) {
+      const res = await switchOrg(rig, l, { org_id });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { data: { access_token: string; expires_in: number } };
+      const minted = (await verifyJWT(body.data.access_token, SECRET))!;
+      expect(minted.exp).toBeLessThanOrEqual(presentingExp);
+      expect(body.data.expires_in).toBeLessThanOrEqual(presentingExp - Math.floor(Date.now() / 1000) + 1);
+      // Chained switches from the minted token can't extend either.
+      const chained = await handleSwitchOrg(switchReq({ org_id }, body.data.access_token), rig.env,
+        await ctxFor(rig, body.data.access_token));
+      expect(chained.status).toBe(200);
+      const c = (await verifyJWT(((await chained.json()) as { data: { access_token: string } }).data.access_token, SECRET))!;
+      expect(c.exp).toBeLessThanOrEqual(presentingExp);
+    }
+  });
+
+  it("401 when the presenting token has < 60 s left (or no exp)", async () => {
+    const l = await login(rig, "multi", "client");
+    const base = await ctxFor(rig, l.access);
+    const nearlyDead = { ...base, tokenExp: Math.floor(Date.now() / 1000) + 30 };
+    expect((await handleSwitchOrg(switchReq({ org_id: 1 }), rig.env, nearlyDead)).status).toBe(401);
+    const noExp = { ...base, tokenExp: undefined };
+    expect((await handleSwitchOrg(switchReq({ org_id: 1 }), rig.env, noExp)).status).toBe(401);
+    expect(q<{ active_org_id: number | null }>(rig.raw, "SELECT active_org_id FROM sessions WHERE id = ?", l.sid)[0]!.active_org_id).toBeNull();
+  });
+
+  it("401 when the session's expires_at has passed; nothing written", async () => {
+    const l = await login(rig, "multi", "client");
+    rig.raw.prepare("UPDATE sessions SET expires_at = datetime('now', '-1 minute') WHERE id = ?").run(l.sid);
+    const res = await switchOrg(rig, l, { org_id: 1, remember: true });
+    expect(res.status).toBe(401);
+    expect(q<{ active_org_id: number | null }>(rig.raw, "SELECT active_org_id FROM sessions WHERE id = ?", l.sid)[0]!.active_org_id).toBeNull();
+    expect(q<{ tenant_open_last: number }>(rig.raw, "SELECT tenant_open_last FROM users WHERE id = 'multi'")[0]!.tenant_open_last).toBe(0);
+  });
+
+  it("401 + session revoked when past the absolute session lifetime (same as refresh)", async () => {
+    const l = await login(rig, "multi", "client");
+    rig.raw.prepare("UPDATE sessions SET issued_at = datetime('now', '-31 days') WHERE id = ?").run(l.sid);
+    const res = await switchOrg(rig, l, { org_id: 1 });
+    expect(res.status).toBe(401);
+    expect(q<{ revoked_at: string | null; active_org_id: number | null }>(rig.raw,
+      "SELECT revoked_at, active_org_id FROM sessions WHERE id = ?", l.sid)[0]).toEqual(
+      expect.objectContaining({ active_org_id: null }));
+    expect(q<{ revoked_at: string | null }>(rig.raw, "SELECT revoked_at FROM sessions WHERE id = ?", l.sid)[0]!.revoked_at).not.toBeNull();
+    expect(rig.audits.some((a) => a.action === "org_switch_absolute_limit")).toBe(true);
+    expect(rig.audits.some((a) => a.action === "org_switch")).toBe(false);
+  });
+
+  it("404 when the seat is removed between the membership read and the write; nothing written", async () => {
+    const l = await login(rig, "multi", "client");
+    const realBatch = rig.env.DB.batch.bind(rig.env.DB);
+    (rig.env.DB as unknown as { batch: typeof realBatch }).batch = async (stmts) => {
+      rig.raw.exec("UPDATE org_members SET status = 'removed' WHERE org_id = 1 AND user_id = 'multi'");
+      return realBatch(stmts);
+    };
+    const res = await switchOrg(rig, l, { org_id: 1, remember: true });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ success: false, error: "Not a member of this organization" });
+    expect(q<{ active_org_id: number | null }>(rig.raw, "SELECT active_org_id FROM sessions WHERE id = ?", l.sid)[0]!.active_org_id).toBeNull();
+    expect(q<{ tenant_open_last: number }>(rig.raw, "SELECT tenant_open_last FROM users WHERE id = 'multi'")[0]!.tenant_open_last).toBe(0);
+    expect(rig.audits.some((a) => a.action === "org_switch")).toBe(false);
+  });
+
+  it("404 when the org is deactivated between the read and the write", async () => {
+    const l = await login(rig, "multi", "client");
+    const realBatch = rig.env.DB.batch.bind(rig.env.DB);
+    (rig.env.DB as unknown as { batch: typeof realBatch }).batch = async (stmts) => {
+      rig.raw.exec("UPDATE organizations SET status = 'suspended' WHERE id = 2");
+      return realBatch(stmts);
+    };
+    expect((await switchOrg(rig, l, { org_id: 2 })).status).toBe(404);
+  });
+
   it("403 for staff and for an enrollment-scoped context", async () => {
     const l = await login(rig, "ana", "analyst");
     expect((await switchOrg(rig, l, { org_id: 1 })).status).toBe(403);
@@ -464,6 +569,28 @@ describe("open-alert count parity (tenant dashboard ↔ /me picker)", () => {
     const auth = read("handlers/auth.ts");
     expect(auth).toMatch(/countTenantOpenAlerts\(.*, m\.org_id\)/);
     expect(TENANT_OPEN_ALERTS_COUNT_SQL).toContain("a.status IN ('new', 'acknowledged', 'investigating')");
+  });
+});
+
+describe("loadOrgScopeForToken is only fed validated org ids", () => {
+  it("every src call site passes a resolver/seat-checked id", () => {
+    const allowed = new Set(["activeOrgId", "orgId"]);
+    const files = ["handlers/auth.ts", "middleware/auth.ts", "handlers/organizations.ts", "handlers/tenantData.ts"];
+    const sites: string[] = [];
+    for (const f of files) {
+      for (const m of read(f).matchAll(/loadOrgScopeForToken\(([^;]*?)\);/g)) {
+        if (m[1]!.includes("db: ")) continue; // the definition
+        const arg = m[1]!.split(",").pop()!.trim();
+        sites.push(`${f}:${arg}`);
+        expect(allowed.has(arg), `${f}: ${m[0]}`).toBe(true);
+      }
+    }
+    // refresh + issueSession (activeOrgId, from resolveActiveOrg / pickActiveOrg)
+    // and switch-org (orgId, only after the seat-gated session write).
+    expect(sites.sort()).toEqual(["handlers/auth.ts:activeOrgId", "handlers/auth.ts:activeOrgId", "handlers/auth.ts:orgId"]);
+    const auth = read("handlers/auth.ts");
+    const sw = auth.slice(auth.indexOf("export async function handleSwitchOrg"));
+    expect(sw.indexOf("loadOrgScopeForToken(")).toBeGreaterThan(sw.indexOf("await core.batch(statements)"));
   });
 });
 
