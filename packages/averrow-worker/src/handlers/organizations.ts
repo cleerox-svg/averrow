@@ -489,9 +489,13 @@ export async function handleUpdateOrg(
     } catch {
       // Don't fail the PATCH on a sync error — the plan itself
       // saved. Retry with POST /api/admin/orgs/:orgId/sync-plan-modules
-      // body { "billing_status": "active" } (plan_id is read from the org
-      // row). A no-body retry on a hand-provisioned org ('unbilled', no
-      // Stripe subscription) is a no-op that returns `skipped: 'unbilled'`.
+      // (plan_id is read from the org row):
+      //  - hand-provisioned org ('unbilled', no Stripe subscription): body
+      //    { "billing_status": "active" } — a no-body retry is a no-op that
+      //    returns `skipped: 'unbilled'`;
+      //  - Stripe-billed org: NO body, so the stored billing_status decides.
+      //    Never send "active" for it — that would activate modules for a
+      //    past_due / cancelled subscription against Stripe's state.
     }
   }
 

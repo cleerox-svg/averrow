@@ -101,8 +101,9 @@ const DEDUP_CHUNK = 90;
  * producer writes, so a backfilled alert is indistinguishable from a live
  * one. The dedup read (primeDedup) sees a live alert for the same source row
  * only when the live writer's `sourceId` IS the stored row id. That holds
- * for lookalikes (`row.id`) and for a row the live writer inserted fresh,
- * but the CT / social / app-store / dark-web writers pass a freshly minted
+ * for lookalikes (`row.id`), for CT (the monitor skips certificates it
+ * already has, so its sourceId is always the stored id) and for a row the
+ * live writer inserted fresh, but the social / app-store / dark-web writers pass a freshly minted
  * UUID as `sourceId`, and where their upsert kept an EXISTING row that UUID
  * is not the stored id — so live-alert dedup is partial, not guaranteed.
  * The SOURCES names stay the summary / KV row-key labels.
