@@ -2,18 +2,13 @@
 // Mirrors the lookalike-domains + social-monitor conventions:
 //   GET   /api/appstore/overview                — cross-brand dashboard
 //   GET   /api/appstore/monitor/:brandId        — list findings with filters
-//   POST  /api/appstore/scan/:brandId           — trigger immediate scan
+//   POST  /api/appstore/scan/:brandId           — queue for the next off-platform search run
 //   PATCH /api/appstore/:id                     — update classification / status
 //   PATCH /api/brands/:brandId/official-apps    — edit allowlist
 
 import { json } from "../lib/cors";
 import { audit } from "../lib/audit";
-import {
-  scanAppStoreForBrand,
-  runAppStoreAIAssessmentBatch,
-  updateAppStoreSchedule,
-  clearAppStoreSearchFailures,
-} from "../scanners/app-store-monitor";
+import { ensureAppStoreSchedule } from "../scanners/app-store-monitor";
 import { getDbContext, getReadSession, attachBookmark } from "../lib/db";
 import { getCacheVersion, bumpCacheVersion } from "../lib/cache-version";
 import { countMonitoredBrandRows } from "../lib/monitored-brands-count";
@@ -177,6 +172,15 @@ export async function handleListAppStoreListings(
 }
 
 // ─── POST /api/appstore/scan/:brandId ────────────────────────────
+//
+// The iTunes search no longer runs in the Worker (Apple rate-limits the
+// shared Cloudflare egress IPs); it runs on GitHub Actions every 6 hours
+// (`.github/workflows/app-store-search.yml`, or on demand via
+// workflow_dispatch). "Scan now" therefore QUEUES the brand: its schedule's
+// next_check is set to now so the next search run picks it up first
+// (due order is next_check ASC). 202 + `queued: true` — nothing was
+// searched in this request. A brand the search never covers (not on the
+// monitored_brands watchlist, or its app-store schedule disabled) is 409.
 
 export async function handleTriggerAppStoreScan(
   request: Request,
@@ -189,53 +193,35 @@ export async function handleTriggerAppStoreScan(
     const access = await assertBrandAccess(env, brandId, userId, "write");
     if ("error" in access) return access.error;
 
-    const brandRow = await env.DB.prepare(
-      "SELECT id, name, canonical_domain AS domain, aliases, brand_keywords, official_apps FROM brands WHERE id = ?",
-    ).bind(brandId).first<{
-      id: string;
-      name: string;
-      domain: string | null;
-      aliases: string | null;
-      brand_keywords: string | null;
-      official_apps: string | null;
-    }>();
-
-    if (!brandRow) {
-      return json({ success: false, error: "Brand not found" }, 404, origin);
+    const monitored = await env.DB.prepare(
+      "SELECT 1 AS ok FROM monitored_brands WHERE brand_id = ? LIMIT 1",
+    ).bind(brandId).first<{ ok: number }>();
+    if (!monitored) {
+      return json({
+        success: false,
+        error: "App-store search only covers brands on the monitoring watchlist; add the brand to monitoring first.",
+      }, 409, origin);
     }
 
-    const { results, search } = await scanAppStoreForBrand(env, brandRow, {
-      userId,
-      triggeredBy: "manual",
-    });
-
-    if (search.status !== "failed") {
-      // Advance the schedule so the cron doesn't immediately re-run this brand.
-      await clearAppStoreSearchFailures(env, brandId);
-      await updateAppStoreSchedule(env, brandId, new Date().toISOString(), { checked: true });
+    await ensureAppStoreSchedule(env, brandId);
+    const queued = await env.DB.prepare(`
+      UPDATE brand_monitor_schedule
+      SET next_check = datetime('now')
+      WHERE brand_id = ? AND monitor_type = 'appstore' AND platform = 'ios' AND enabled = 1
+    `).bind(brandId).run();
+    if ((queued.meta?.changes ?? 0) === 0) {
+      return json({
+        success: false,
+        error: "App-store monitoring is disabled for this brand.",
+      }, 409, origin);
     }
-    // On a failed search the brand was not scanned: leave its schedule (and
-    // the cron's failure backoff) exactly as it was.
-
-    // Drain AI queue for this brand only so the caller sees AI verdicts in the response window.
-    const ai = await runAppStoreAIAssessmentBatch(env, { brandId, limit: 10 });
-
-    // Manual scan introduced new listings — invalidate the domain cache.
-    await bumpCacheVersion(env, "appstore");
 
     await audit(env, {
       action: "app_store_scan_triggered",
       userId,
       resourceType: "brand",
       resourceId: brandId,
-      details: {
-        rows_returned: results.length,
-        alerts_created: results.filter((r) => r.alert_id !== null).length,
-        ai_processed: ai.processed,
-        ai_upgraded: ai.upgraded,
-        search_status: search.status,
-        search_http_status: search.http_status,
-      },
+      details: { queued: true, search: "off_platform" },
       request,
     });
 
@@ -243,19 +229,12 @@ export async function handleTriggerAppStoreScan(
       success: true,
       data: {
         brand_id: brandId,
-        brand_name: brandRow.name,
-        results_count: results.length,
-        alerts_created: results.filter((r) => r.alert_id !== null).length,
-        ai_processed: ai.processed,
-        ai_upgraded: ai.upgraded,
-        ai_skipped_disabled: ai.skipped_disabled,
-        // "ok" | "empty" | "failed" — failed = the brand was NOT scanned.
-        search_status: search.status,
-        search_error: search.error,
-        search_http_status: search.http_status,
-        results,
+        brand_name: access.brand.name,
+        queued: true,
+        search_runs: "off_platform",
+        message: "Queued: the App Store search runs every 6 hours off-platform; this brand is first in line for the next run. Results appear after that run completes.",
       },
-    }, 200, origin);
+    }, 202, origin);
   } catch {
     return json({ success: false, error: "An internal error occurred" }, 500, origin);
   }

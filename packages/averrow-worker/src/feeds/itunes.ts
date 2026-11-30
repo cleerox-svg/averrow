@@ -1,17 +1,19 @@
 /**
- * iTunes Search API client — public, no auth required.
- * Docs: https://performance-partners.apple.com/search-api
+ * iTunes Search API result shapes + normalisation.
  *
- * Two entry points:
- *   searchITunesApps(term)   — keyword search across the iOS App Store
- *   lookupITunesByBundle(id) — exact lookup by CFBundleIdentifier
+ * The Worker no longer calls the iTunes Search API itself: Apple rate-limits
+ * per source IP, and the Worker egresses from Cloudflare IPs shared with many
+ * tenants, so the budget was gone before our first call (prod 2026-11-30:
+ * 20/20 searches HTTP 429). The search runs on GitHub Actions runners
+ * (`scripts/app-store-search.mjs`, `.github/workflows/app-store-search.yml`)
+ * and posts Apple's raw `results` objects to
+ * `POST /api/internal/app-store/ingest`. This module turns those UNTRUSTED
+ * objects into `ITunesApp`s: `sanitizeITunesRawApp` type-checks and caps
+ * every field, `normalizeITunesApp` keeps software apps only.
  *
- * Both return a normalized `ITunesApp[]`. Failures are thrown — caller decides
- * whether to swallow or surface.
+ * Search parameters the runner uses (keep in sync with the script):
+ *   term=<brand name>&media=software&entity=software,iPadSoftware&country=US&limit=50
  */
-
-const ITUNES_SEARCH_URL = "https://itunes.apple.com/search";
-const ITUNES_LOOKUP_URL = "https://itunes.apple.com/lookup";
 
 export interface ITunesApp {
   app_id: string;           // trackId
@@ -34,7 +36,7 @@ export interface ITunesApp {
   country: string;
 }
 
-interface ITunesRawApp {
+export interface ITunesRawApp {
   trackId?: number;
   bundleId?: string;
   trackName?: string;
@@ -58,12 +60,92 @@ interface ITunesRawApp {
   kind?: string;
 }
 
-interface ITunesResponse {
-  resultCount: number;
-  results: ITunesRawApp[];
+/** Country every search runs against (the runner passes `country=US`). */
+export const ITUNES_SEARCH_COUNTRY = "US";
+
+/**
+ * Per-field caps for runner-supplied raw app objects. The runner trims to
+ * these before posting (`scripts/app-store-search.mjs` mirrors them); the
+ * Worker rejects anything longer instead of silently truncating, so a
+ * broken runner is visible.
+ */
+export const ITUNES_RAW_STRING_CAPS: Readonly<Record<string, number>> = {
+  bundleId: 300,
+  trackName: 500,
+  sellerName: 500,
+  sellerUrl: 2048,
+  trackViewUrl: 2048,
+  artworkUrl512: 2048,
+  artworkUrl100: 2048,
+  artworkUrl60: 2048,
+  currency: 16,
+  releaseDate: 64,
+  currentVersionReleaseDate: 64,
+  version: 128,
+  description: 1500,
+  wrapperType: 64,
+  kind: 64,
+};
+export const ITUNES_RAW_MAX_GENRES = 30;
+export const ITUNES_RAW_GENRE_MAX_CHARS = 100;
+
+const NUMBER_FIELDS = ["price", "averageUserRating", "userRatingCount"] as const;
+const ID_FIELDS = ["trackId", "artistId"] as const;
+
+export type SanitizeResult = { ok: true; app: ITunesRawApp } | { ok: false; error: string };
+
+/**
+ * Type-check and cap one untrusted raw iTunes object. Unknown keys are
+ * dropped; a known key with the wrong type or over its cap is an error;
+ * `null` counts as absent.
+ */
+export function sanitizeITunesRawApp(raw: unknown): SanitizeResult {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, error: "app is not an object" };
+  }
+  const o = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+
+  for (const [field, cap] of Object.entries(ITUNES_RAW_STRING_CAPS)) {
+    const v = o[field];
+    if (v === undefined || v === null) continue;
+    if (typeof v !== "string") return { ok: false, error: `${field} must be a string` };
+    if (v.length > cap) return { ok: false, error: `${field} exceeds ${cap} chars` };
+    out[field] = v;
+  }
+  for (const field of ID_FIELDS) {
+    const v = o[field];
+    if (v === undefined || v === null) continue;
+    if (typeof v !== "number" || !Number.isSafeInteger(v) || v <= 0) {
+      return { ok: false, error: `${field} must be a positive integer` };
+    }
+    out[field] = v;
+  }
+  for (const field of NUMBER_FIELDS) {
+    const v = o[field];
+    if (v === undefined || v === null) continue;
+    if (typeof v !== "number" || !Number.isFinite(v) || v < 0) {
+      return { ok: false, error: `${field} must be a non-negative number` };
+    }
+    out[field] = v;
+  }
+  const genres = o.genres;
+  if (genres !== undefined && genres !== null) {
+    if (!Array.isArray(genres) || genres.length > ITUNES_RAW_MAX_GENRES) {
+      return { ok: false, error: `genres must be an array of at most ${ITUNES_RAW_MAX_GENRES}` };
+    }
+    for (const g of genres) {
+      if (typeof g !== "string" || g.length > ITUNES_RAW_GENRE_MAX_CHARS) {
+        return { ok: false, error: `genres entries must be strings of at most ${ITUNES_RAW_GENRE_MAX_CHARS} chars` };
+      }
+    }
+    out.genres = genres;
+  }
+  return { ok: true, app: out as ITunesRawApp };
 }
 
-function normalize(raw: ITunesRawApp, country: string): ITunesApp | null {
+/** Raw → ITunesApp; null for non-software results or rows without id/name. */
+export function normalizeITunesApp(raw: ITunesRawApp, country: string = ITUNES_SEARCH_COUNTRY): ITunesApp | null {
   if (!raw.trackId || !raw.trackName) return null;
   // Only software (apps). iTunes returns music/movies/etc. when media isn't filtered.
   if (raw.wrapperType && raw.wrapperType !== "software") return null;
@@ -88,102 +170,4 @@ function normalize(raw: ITunesRawApp, country: string): ITunesApp | null {
     description: raw.description ?? null,
     country,
   };
-}
-
-/** Max chars of a non-OK response body kept in the error message. Apple's
- *  403 / 429 bodies name the cause (rate limit, blocked egress, …), and the
- *  message is the only place it survives: the agent records it in
- *  agent_runs / agent_outputs, which is what operators can read. */
-const ERROR_BODY_SNIPPET_CHARS = 200;
-
-/** Edge-cache successful answers for 5 min; never cache anything else. A
- *  flat `cacheTtl` would also cache a 403 / 429 / 5xx and replay it to every
- *  scan of that term for 5 minutes. Non-overlapping ranges on purpose. (A
- *  lookup miss is a 200 with resultCount 0, not a 404.) */
-const ITUNES_CF_CACHE: RequestInitCfProperties = {
-  cacheEverything: true,
-  cacheTtlByStatus: { "200-299": 300, "300-599": 0 },
-};
-
-/** Non-OK HTTP answer from the iTunes Search / Lookup API. */
-export class ITunesHttpError extends Error {
-  constructor(
-    readonly op: "search" | "lookup",
-    readonly status: number,
-    readonly statusText: string,
-    readonly bodySnippet: string,
-  ) {
-    super(
-      `iTunes ${op} failed: ${status} ${statusText}`.trimEnd() +
-        (bodySnippet ? ` — ${bodySnippet}` : ""),
-    );
-    this.name = "ITunesHttpError";
-  }
-}
-
-async function throwHttpError(op: "search" | "lookup", res: Response): Promise<never> {
-  let snippet = "";
-  try {
-    snippet = (await res.text()).replace(/\s+/g, " ").trim().slice(0, ERROR_BODY_SNIPPET_CHARS);
-  } catch {
-    // Body unreadable — status line alone still identifies the failure.
-  }
-  throw new ITunesHttpError(op, res.status, res.statusText, snippet);
-}
-
-export interface ITunesSearchOpts {
-  /** ISO country code — default "US" */
-  country?: string;
-  /** Max results from the API — iTunes caps at 200; we default 50 */
-  limit?: number;
-}
-
-/**
- * Keyword search. Returns up to `limit` apps matching the term.
- */
-export async function searchITunesApps(
-  term: string,
-  opts: ITunesSearchOpts = {},
-): Promise<ITunesApp[]> {
-  const country = opts.country ?? "US";
-  const limit = Math.max(1, Math.min(200, opts.limit ?? 50));
-
-  const url = new URL(ITUNES_SEARCH_URL);
-  url.searchParams.set("term", term);
-  url.searchParams.set("media", "software");
-  url.searchParams.set("entity", "software,iPadSoftware");
-  url.searchParams.set("country", country);
-  url.searchParams.set("limit", String(limit));
-
-  const res = await fetch(url.toString(), {
-    signal: AbortSignal.timeout(30_000), headers: { Accept: "application/json" },
-    // iTunes CDN is cacheable; Cloudflare will dedupe concurrent scans for hot terms.
-    cf: ITUNES_CF_CACHE,
-  });
-  if (!res.ok) await throwHttpError("search", res);
-  const data = await res.json() as ITunesResponse;
-  return (data.results ?? [])
-    .map((r) => normalize(r, country))
-    .filter((a): a is ITunesApp => a !== null);
-}
-
-/**
- * Exact bundle-ID lookup. Returns zero or one app.
- */
-export async function lookupITunesByBundle(
-  bundleId: string,
-  country: string = "US",
-): Promise<ITunesApp | null> {
-  const url = new URL(ITUNES_LOOKUP_URL);
-  url.searchParams.set("bundleId", bundleId);
-  url.searchParams.set("country", country);
-
-  const res = await fetch(url.toString(), {
-    signal: AbortSignal.timeout(30_000), headers: { Accept: "application/json" },
-    cf: ITUNES_CF_CACHE,
-  });
-  if (!res.ok) await throwHttpError("lookup", res);
-  const data = await res.json() as ITunesResponse;
-  const first = data.results?.[0];
-  return first ? normalize(first, country) : null;
 }

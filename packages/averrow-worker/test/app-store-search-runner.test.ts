@@ -1,0 +1,219 @@
+/**
+ * scripts/app-store-search.mjs — the GitHub Actions runner that does the
+ * iTunes search the Worker can't. Pins its pacing, 429 retry, wall-time
+ * budget, chunking, OIDC refresh, exit-code policy, and that what it sends
+ * passes the Worker's own validator (caps mirrored).
+ */
+import { describe, it, expect, vi } from "vitest";
+// @ts-expect-error — plain .mjs script without type declarations
+import * as runner from "../../../scripts/app-store-search.mjs";
+import { ITUNES_RAW_STRING_CAPS, ITUNES_RAW_MAX_GENRES, ITUNES_RAW_GENRE_MAX_CHARS } from "../src/feeds/itunes";
+import { parseAppStoreIngestBody, APPSTORE_INGEST_MAX_APPS_PER_BRAND } from "../src/handlers/appStoreSearchIngest";
+import { APPSTORE_DUE_MAX_LIMIT, APPSTORE_INGEST_MAX_BRANDS } from "../src/scanners/app-store-monitor";
+
+type R = Record<string, unknown>;
+const r = runner as unknown as {
+  buildSearchUrl(t: string): string;
+  projectApp(a: unknown): R | null;
+  searchBrand(t: string, o: R): Promise<R>;
+  runSearches(due: R[], o: R): Promise<{ searched: number; stopped_early: boolean }>;
+  chunkResults(rs: R[], o?: R): R[][];
+  makeTokenProvider(o: R): () => Promise<string>;
+  main(o: R): Promise<number>;
+  STRING_CAPS: Record<string, number>;
+  MAX_GENRES: number;
+  GENRE_MAX_CHARS: number;
+  MAX_APPS_PER_BRAND: number;
+  MAX_BRANDS_PER_POST: number;
+  RATE_LIMIT_WAIT_MS: number;
+  SEARCH_PACING_MS: number;
+};
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+
+/** Virtual clock: sleep advances it. */
+function clock(start = 1_000_000) {
+  let t = start;
+  return { now: () => t, sleep: vi.fn(async (ms: number) => { t += ms; }), advance: (ms: number) => { t += ms; } };
+}
+
+describe("runner ↔ Worker contract", () => {
+  it("caps mirror the Worker's", () => {
+    expect(r.STRING_CAPS).toEqual(ITUNES_RAW_STRING_CAPS);
+    expect(r.MAX_GENRES).toBe(ITUNES_RAW_MAX_GENRES);
+    expect(r.GENRE_MAX_CHARS).toBe(ITUNES_RAW_GENRE_MAX_CHARS);
+    expect(r.MAX_APPS_PER_BRAND).toBe(APPSTORE_INGEST_MAX_APPS_PER_BRAND);
+    expect(r.MAX_BRANDS_PER_POST).toBeLessThanOrEqual(APPSTORE_INGEST_MAX_BRANDS);
+    expect(APPSTORE_DUE_MAX_LIMIT).toBe(250);
+  });
+
+  it("search URL uses the Worker's former parameters", () => {
+    const u = new URL(r.buildSearchUrl("Acme & Co"));
+    expect(u.origin + u.pathname).toBe("https://itunes.apple.com/search");
+    expect(Object.fromEntries(u.searchParams)).toEqual({
+      term: "Acme & Co", media: "software", entity: "software,iPadSoftware", country: "US", limit: "50",
+    });
+  });
+
+  it("projected oversize / mistyped raw apps pass the Worker validator", () => {
+    const hostile = {
+      trackId: 5, trackName: "n".repeat(900), description: "d".repeat(5000), sellerUrl: "u".repeat(5000),
+      genres: Array.from({ length: 40 }, () => "g".repeat(300)).concat([7 as unknown as string]),
+      price: "free", userRatingCount: -1, artistId: 1.5, extra: { deep: true },
+    };
+    const projected = r.projectApp(hostile)!;
+    const parsed = parseAppStoreIngestBody({
+      run_id: "1.1", results: [{ brand_id: "b", term: "t", status: "ok", apps: [projected] }],
+    });
+    expect(parsed.ok).toBe(true);
+    expect(projected).not.toHaveProperty("price");
+    expect(projected).not.toHaveProperty("extra");
+    expect(r.projectApp(null)).toBeNull();
+  });
+});
+
+describe("searchBrand", () => {
+  it("429 waits 60s and retries once, then records failed with the status", async () => {
+    const c = clock();
+    const fetchImpl = vi.fn(async () => new Response("Rate limit exceeded", { status: 429, statusText: "Too Many Requests" }));
+    const res = await r.searchBrand("Acme", { fetchImpl, sleep: c.sleep });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(c.sleep).toHaveBeenCalledWith(r.RATE_LIMIT_WAIT_MS);
+    expect(res).toEqual({ status: "failed", http_status: 429, error: "iTunes search failed: 429 Too Many Requests — Rate limit exceeded" });
+  });
+
+  it("429 then ok → ok", async () => {
+    let n = 0;
+    const fetchImpl = vi.fn(async () => (++n === 1 ? new Response("", { status: 429 }) : json({ results: [{ trackId: 1, trackName: "A" }] })));
+    const res = await r.searchBrand("Acme", { fetchImpl, sleep: clock().sleep });
+    expect(res).toEqual({ status: "ok", apps: [{ trackId: 1, trackName: "A" }] });
+  });
+
+  it("other failures are not retried; network errors carry no http_status", async () => {
+    const f403 = vi.fn(async () => new Response("no", { status: 403, statusText: "Forbidden" }));
+    expect(await r.searchBrand("Acme", { fetchImpl: f403, sleep: clock().sleep })).toMatchObject({ status: "failed", http_status: 403 });
+    expect(f403).toHaveBeenCalledTimes(1);
+    const fnet = vi.fn(async () => { throw new TypeError("fetch failed"); });
+    expect(await r.searchBrand("Acme", { fetchImpl: fnet, sleep: clock().sleep })).toEqual({ status: "failed", error: "fetch failed" });
+  });
+
+  it("caps apps at 60 per brand", async () => {
+    const results = Array.from({ length: 80 }, (_, i) => ({ trackId: i + 1, trackName: `A${i}` }));
+    const res = await r.searchBrand("Acme", { fetchImpl: async () => json({ results }), sleep: clock().sleep });
+    expect((res.apps as unknown[]).length).toBe(60);
+  });
+});
+
+describe("runSearches", () => {
+  it("paces request starts ~3.2s apart and stops at the wall budget", async () => {
+    const c = clock();
+    const starts: number[] = [];
+    const fetchImpl = vi.fn(async () => { starts.push(c.now()); c.advance(200); return json({ results: [] }); });
+    const due = Array.from({ length: 10 }, (_, i) => ({ brand_id: `b${i}`, term: `T${i}` }));
+    const seen: R[] = [];
+    const out = await r.runSearches(due, {
+      fetchImpl, sleep: c.sleep, now: c.now, startedAt: c.now(), maxWallMs: 10_000,
+      onResult: async (x: R) => { seen.push(x); },
+    });
+    for (let i = 1; i < starts.length; i++) expect(starts[i]! - starts[i - 1]!).toBe(r.SEARCH_PACING_MS);
+    expect(out).toEqual({ searched: 4, stopped_early: true }); // starts at 0, 3.2, 6.4, 9.6 s
+    expect(seen[0]).toEqual({ brand_id: "b0", term: "T0", status: "ok", apps: [] });
+  });
+});
+
+describe("chunkResults", () => {
+  it("splits by brand count and by bytes", () => {
+    const rs = Array.from({ length: 60 }, (_, i) => ({ brand_id: `b${i}` }));
+    expect(r.chunkResults(rs).map((c) => c.length)).toEqual([25, 25, 10]);
+    const fat = Array.from({ length: 5 }, (_, i) => ({ brand_id: `b${i}`, pad: "x".repeat(400) }));
+    expect(r.chunkResults(fat, { maxBrands: 25, maxBytes: 1000 }).map((c) => c.length)).toEqual([2, 2, 1]);
+    expect(r.chunkResults([])).toEqual([]);
+  });
+});
+
+describe("token provider", () => {
+  it("requests the averrow audience and re-mints after 4 minutes", async () => {
+    const c = clock();
+    let n = 0;
+    const fetchImpl = vi.fn(async (url: string) => {
+      expect(new URL(url).searchParams.get("audience")).toBe("averrow-app-store-search");
+      return json({ value: `tok${++n}` });
+    });
+    const get = r.makeTokenProvider({
+      env: { ACTIONS_ID_TOKEN_REQUEST_URL: "https://gh.example/token?x=1", ACTIONS_ID_TOKEN_REQUEST_TOKEN: "rt" },
+      fetchImpl, now: c.now,
+    });
+    expect(await get()).toBe("tok1");
+    c.advance(3 * 60_000);
+    expect(await get()).toBe("tok1");
+    c.advance(60_000);
+    expect(await get()).toBe("tok2");
+  });
+
+  it("fails clearly without id-token permission", async () => {
+    await expect(r.makeTokenProvider({ env: {}, fetchImpl: vi.fn() })()).rejects.toThrow(/id-token: write/);
+  });
+});
+
+describe("main", () => {
+  const env = {
+    AVERROW_BASE_URL: "https://w.example/",
+    ACTIONS_ID_TOKEN_REQUEST_URL: "https://gh.example/token",
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN: "rt",
+    GITHUB_RUN_ID: "42",
+    GITHUB_RUN_ATTEMPT: "2",
+  };
+  function worker(opts: { due: R[]; ingestStatus?: number; itunesStatus?: number }) {
+    const posts: R[] = [];
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.startsWith("https://gh.example/")) return json({ value: "oidc" });
+      if (url.startsWith("https://itunes.apple.com/")) {
+        return opts.itunesStatus ? new Response("", { status: opts.itunesStatus }) : json({ results: [] });
+      }
+      expect((init?.headers as Record<string, string>).Authorization).toBe("Bearer oidc");
+      if (url === "https://w.example/api/internal/app-store/due?limit=200") return json({ success: true, data: { brands: opts.due } });
+      if (url === "https://w.example/api/internal/app-store/ingest") {
+        posts.push(JSON.parse(String(init?.body)) as R);
+        const s = opts.ingestStatus ?? 200;
+        return json(s === 200 ? { success: true, data: { agent_run_id: "r", status: "success" } } : { success: false, error: "nope" }, s);
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    return { fetchImpl, posts };
+  }
+  const due = (n: number) => Array.from({ length: n }, (_, i) => ({ brand_id: `b${i}`, term: `T${i}` }));
+  const quiet = () => {};
+
+  it("searches, posts chunks of 25 with the run id, exits 0", async () => {
+    const w = worker({ due: due(30) });
+    const c = clock();
+    expect(await r.main({ env, fetchImpl: w.fetchImpl, sleep: c.sleep, now: c.now, log: quiet })).toBe(0);
+    expect(w.posts.map((p) => (p.results as unknown[]).length)).toEqual([25, 5]);
+    expect(w.posts[0]!.run_id).toBe("42.2");
+  });
+
+  it("a bad Apple day (all 429) still exits 0", async () => {
+    const w = worker({ due: due(2), itunesStatus: 429 });
+    const c = clock();
+    expect(await r.main({ env, fetchImpl: w.fetchImpl, sleep: c.sleep, now: c.now, log: quiet })).toBe(0);
+    expect((w.posts[0]!.results as R[]).every((x) => x.status === "failed" && x.http_status === 429)).toBe(true);
+  });
+
+  it("nothing due → an empty heartbeat ingest", async () => {
+    const w = worker({ due: [] });
+    expect(await r.main({ env, fetchImpl: w.fetchImpl, sleep: clock().sleep, log: quiet })).toBe(0);
+    expect(w.posts).toEqual([{ run_id: "42.2", results: [] }]);
+  });
+
+  it("the Worker rejecting an ingest → exit 1", async () => {
+    const w = worker({ due: due(2), ingestStatus: 422 });
+    const c = clock();
+    expect(await r.main({ env, fetchImpl: w.fetchImpl, sleep: c.sleep, now: c.now, log: quiet })).toBe(1);
+  });
+
+  it("due refused → exit 1", async () => {
+    const fetchImpl = vi.fn(async (url: string) =>
+      url.startsWith("https://gh.example/") ? json({ value: "oidc" }) : json({ success: false, error: "Forbidden" }, 403));
+    expect(await r.main({ env, fetchImpl, sleep: clock().sleep, log: quiet })).toBe(1);
+  });
+});

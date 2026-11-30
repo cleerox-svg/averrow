@@ -266,7 +266,10 @@ Cron `9 * * * *` (PR-F)     → cartographer      (AI scoring + email scans + pr
 Cron `10 */6 * * *` (PR-Q)  → strategist
 Cron `11 */6 * * *` (PR-Q)  → sparrow            (takedown automation)
 Cron `47 */6 * * *`         → cube_healer        (2-day hot heal; 14-day cold heal at 00:47)
-Cron `13 */6 * * *` (PR-Q)  → app_store_monitor
+Cron `13 */6 * * *` (PR-Q)  → app_store_monitor  (health check only: degraded when no off-platform
+                              search ingest in 13h — KV appstore:last_ingest_success_at; the
+                              search itself runs on GitHub Actions :37 every 6h and arrives via
+                              POST /api/internal/app-store/ingest → app_store_monitor, trigger api)
 Cron `14 */6 * * *` (PR-Q)  → dark_web_monitor
 Cron `15 */6 * * *` (PR-Q)  → social_discovery + social_monitor (paired)
 Cron `*/5 * * * *`          → navigator          (DNS resolution, cube refresh, cache warming)

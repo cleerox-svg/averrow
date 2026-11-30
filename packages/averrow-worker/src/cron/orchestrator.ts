@@ -1765,6 +1765,8 @@ async function runSocialMonitor(env: Env): Promise<void> {
 async function runAppStoreMonitor(env: Env): Promise<void> {
   // Dispatch via executeAgent so every run lands in agent_runs / agent_outputs,
   // respects the circuit breaker, and surfaces in Flight Control + the Agents UI.
+  // With no input this is the HEALTH CHECK run (no iTunes calls — the search
+  // runs on GitHub Actions and arrives via POST /api/internal/app-store/ingest).
   const { executeAgent } = await import('../lib/agentRunner');
   const { appStoreMonitorAgent } = await import('../agents/appStoreMonitor');
   await executeAgent(env, appStoreMonitorAgent, {}, 'orchestrator', 'scheduled');

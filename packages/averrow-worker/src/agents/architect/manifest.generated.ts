@@ -71,13 +71,14 @@ export const REPO_MANIFEST: RepoInventory = {
       "path": "packages/averrow-worker/src/agents/appStoreMonitor.ts",
       "entrypoint": "appStoreMonitorAgent",
       "triggers": [
-        "cron"
+        "cron",
+        "queue"
       ],
       "reads": [],
       "writes": [],
       "ai_models_referenced": [],
-      "loc": 85,
-      "last_modified": "2026-11-30T05:16:35.849Z"
+      "loc": 141,
+      "last_modified": "2026-11-30T13:31:52.059Z"
     },
     {
       "name": "attributor",
@@ -1075,10 +1076,10 @@ export const REPO_MANIFEST: RepoInventory = {
     {
       "name": "itunes",
       "path": "packages/averrow-worker/src/feeds/itunes.ts",
-      "source_type": "http",
+      "source_type": "unknown",
       "schedule": null,
-      "loc": 190,
-      "last_modified": "2026-11-30T05:16:24.050Z"
+      "loc": 174,
+      "last_modified": "2026-11-30T13:30:03.451Z"
     },
     {
       "name": "malwarebazaar",
