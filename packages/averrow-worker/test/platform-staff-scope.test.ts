@@ -130,25 +130,36 @@ describe("getOrgScope — PR-F", () => {
     expect(await getOrgScope(ctxFor("client", EMBEDDED), forbiddenDb())).toEqual(EMBEDDED);
   });
 
-  it("client: legacy token falls back to the org_members lookup (unchanged)", async () => {
+  it("client: legacy token falls back to its OWN org claim, re-checked in org_members", async () => {
     const log: string[] = [];
-    const scope = await getOrgScope(ctxFor("client", undefined), memberDb(log));
+    const ctx = { ...ctxFor("client", undefined), orgId: "42", orgRole: "viewer" };
+    const scope = await getOrgScope(ctx, memberDb(log));
     expect(scope).toEqual({ org_id: 42, brand_ids: ["bx", "by"] });
-    expect(log.some((q) => q.includes("org_members"))).toBe(true);
+    expect(log.some((q) => q.includes("org_members") && q.includes("om.org_id = ?"))).toBe(true);
+  });
+
+  it("client: legacy token without an org claim → no brands, no reads", async () => {
+    expect(await getOrgScope(ctxFor("client", undefined), forbiddenDb())).toEqual({ org_id: 0, brand_ids: [] });
   });
 });
 
 describe("loadOrgScopeForToken — PR-F", () => {
   for (const role of STAFF_ROLES) {
     it(`${role}: embeds no scope, zero D1 reads`, async () => {
-      expect(await loadOrgScopeForToken(forbiddenDb(), `u_${role}`, role)).toBeUndefined();
+      expect(await loadOrgScopeForToken(forbiddenDb(), role, 42)).toBeUndefined();
     });
   }
 
-  it("client: still resolves its org's brands", async () => {
+  it("client: resolves the GIVEN org's brands (the resolver's decision)", async () => {
     const log: string[] = [];
-    expect(await loadOrgScopeForToken(memberDb(log), "u_client", "client"))
+    expect(await loadOrgScopeForToken(memberDb(log), "client", 42))
       .toEqual({ org_id: 42, brand_ids: ["bx", "by"] });
+    // No membership pick of its own — only the brand read.
+    expect(log.some((q) => q.includes("org_members"))).toBe(false);
+  });
+
+  it("client with no resolved org: org 0, no brands, no reads", async () => {
+    expect(await loadOrgScopeForToken(forbiddenDb(), "client", null)).toEqual({ org_id: 0, brand_ids: [] });
   });
 });
 

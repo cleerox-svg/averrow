@@ -12,6 +12,22 @@ export interface SharedAuthUserOrganization {
   role:  string;
 }
 
+/** One tenant the signed-in customer can switch to (/api/auth/me `organizations[]`). */
+export interface SharedAuthOrganizationSummary extends SharedAuthUserOrganization {
+  primary_brand: {
+    id:               string | number;
+    name:             string;
+    canonical_domain: string | null;
+    logo_url:         string | null;
+  } | null;
+  /** Open alerts in that tenant; null when not computed. */
+  open_alerts: number | null;
+  /** Number of brands the tenant monitors (org_brands rows). Like
+   *  `primary_brand` / `open_alerts`, computed only when the user has ≥ 2
+   *  tenants (null otherwise). Optional so older cache entries validate. */
+  brand_count?: number | null;
+}
+
 export interface SharedAuthUser {
   id:    string;
   email: string;
@@ -39,7 +55,14 @@ export interface SharedAuthUser {
   avatar_url?:      string;
   /** Account creation time (/api/auth/me returns it). Shown as "Member since". */
   created_at?:      string | null;
+  /** The session's active org, or null (staff, or no org picked yet). */
   organization?:    SharedAuthUserOrganization | null;
+  /** Every tenant the user belongs to ([] for staff). Tenant switching, option B. */
+  organizations?:   SharedAuthOrganizationSummary[];
+  /** True when the user has several tenants and none is chosen: route to /choose. */
+  org_selection_required?: boolean;
+  /** Account preference: open the last tenant at sign-in instead of the picker. */
+  tenant_open_last?: boolean;
 }
 
 // ─── HTTP client adapter ─────────────────────────────────────
@@ -142,6 +165,10 @@ export interface SharedAuthState {
   isSuperAdmin:     boolean;
   /** True when user has an organization membership. */
   hasOrg:           boolean;
+  /** Tenants the user can switch between (empty for staff / single-tenant until /me loads). */
+  organizations:    SharedAuthOrganizationSummary[];
+  /** Several tenants and none chosen yet: the host must show the picker. */
+  orgSelectionRequired: boolean;
   login:            () => void;
   logout:           () => Promise<void>;
   /** Sign out, then go straight to the OAuth login path (the worker

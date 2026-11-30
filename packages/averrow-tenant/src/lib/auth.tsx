@@ -12,7 +12,8 @@ import {
   useAuth,
 } from '@averrow/shared/auth';
 import type { AuthHttpClient, AuthProviderConfig, AuthApiResponse } from '@averrow/shared/auth';
-import { apiGet, apiPost, getToken, setToken } from './api';
+import { apiGet, apiPost, getToken, setToken, registerAuthLost } from './api';
+import { USER_CACHE_KEY } from './tenantSwitch';
 
 // Adapter: tenant's apiGet/apiPost throw on non-2xx, so wrap each
 // call to produce the AuthApiResponse envelope the shared
@@ -32,7 +33,7 @@ const httpClient: AuthHttpClient = {
   getToken:    () => getToken(),
   setTokens:   (a) => setToken(a),
   clearTokens: () => setToken(null),
-  onAuthError: (cb) => { authErrorCallback = cb; },
+  onAuthError: (cb) => { authErrorCallback = cb; registerAuthLost(cb); },
   get:         <T,>(path: string) => adapt<T>(apiGet<T>(path)),
   post:        <T,>(path: string, body?: unknown) => adapt<T>(apiPost<T>(path, body ?? {})),
 };
@@ -43,7 +44,7 @@ const httpClient: AuthHttpClient = {
 // radar_refresh cookie — which the backend sets on every
 // session-issuing flow, tenant logins included.
 const config: AuthProviderConfig = {
-  userCacheKey:   'averrow-tenant-user',
+  userCacheKey:   USER_CACHE_KEY,
   loginPath:      '/api/auth/login?return_to=/tenant/',
   appHint:        'tenant',
   returnToPrefix: '/tenant',

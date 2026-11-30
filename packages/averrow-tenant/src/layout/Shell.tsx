@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Outlet, useLocation } from 'react-router-dom';
+import { Navigate, Outlet, useLocation } from 'react-router-dom';
 import { useHistoryDismiss } from '@averrow/shared/nav';
 import { Sidebar } from './Sidebar';
 import { TopBar } from './TopBar';
@@ -14,7 +14,7 @@ export function Shell() {
   useTheme();
   const { user, loading } = useAuth();
   const [navOpen, setNavOpen] = useState(false);
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
   // System Back closes the open drawer (one same-URL entry while it is open).
   useHistoryDismiss(navOpen, () => setNavOpen(false));
   const hamburgerRef = useRef<HTMLButtonElement>(null);
@@ -84,6 +84,14 @@ export function Shell() {
         </div>
       </div>
     );
+  }
+
+  // Several tenants and none chosen: the picker comes first. Returning here
+  // (before Sidebar / TopBar / Outlet) means nothing org-scoped mounts, so no
+  // tenant query fires until an org is set. `from` lets the picker land the
+  // user back on the page they asked for.
+  if (user.org_selection_required) {
+    return <Navigate to="/choose" replace state={{ from: `${pathname}${search}` }} />;
   }
 
   return (

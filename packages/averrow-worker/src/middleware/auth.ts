@@ -11,6 +11,7 @@ import {
   memoDeleteAuthUser, type AuthUserCacheEntry,
 } from "../lib/auth-user-cache";
 import { runInBackground } from "../lib/request-context";
+import { ACTIVE_ORG_SQL } from "../lib/active-org";
 import type { Env, JWTPayload, UserRole } from "../types";
 
 export interface AuthContext {
@@ -41,6 +42,12 @@ export interface AuthContext {
    * hand-built contexts in tests and helpers stay valid.
    */
   sessionId?: string | null;
+  /**
+   * The presenting token's `exp` (unix seconds). Optional so hand-built
+   * contexts stay valid; POST /api/auth/switch-org caps the token it mints
+   * at this value so a switch never extends a session (absent → refused).
+   */
+  tokenExp?: number;
 }
 
 /**
@@ -184,6 +191,7 @@ async function requireAuthInternal(
     embeddedScope: payload.org_scope,
     enrollOnly,
     sessionId: typeof payload.sid === "string" && payload.sid ? payload.sid : null,
+    tokenExp: payload.exp,
   };
 }
 
@@ -532,12 +540,17 @@ export async function getOrgScope(
     return ctx.embeddedScope;
   }
 
-  // Legacy fallback: 2 D1 queries. Removed once all tokens have rotated
-  // through a refresh after Fix 4 ships (max 30m for access tokens,
-  // 7 days for refresh tokens).
+  // Legacy fallback (a token without an embedded scope): scope to the
+  // token's OWN org claim, re-checked as an active seat in an active org —
+  // never "some" membership (tenant switching: a multi-org user's token
+  // names exactly one org). No org claim → no brands.
+  const tokenOrgId = ctx.orgId ? Number(ctx.orgId) : NaN;
+  if (!Number.isInteger(tokenOrgId) || tokenOrgId <= 0) return { org_id: 0, brand_ids: [] };
   const membership = await db.prepare(
-    "SELECT org_id FROM org_members WHERE user_id = ? AND status = 'active' LIMIT 1"
-  ).bind(ctx.userId).first<{ org_id: number }>();
+    `SELECT om.org_id FROM org_members om
+       JOIN organizations o ON o.id = om.org_id
+      WHERE om.user_id = ? AND om.org_id = ? AND om.status = 'active' AND ${ACTIVE_ORG_SQL}`,
+  ).bind(ctx.userId, tokenOrgId).first<{ org_id: number }>();
 
   if (!membership) return { org_id: 0, brand_ids: [] };
 
@@ -553,33 +566,39 @@ export async function getOrgScope(
 
 /**
  * Compute the org scope for embedding in a freshly-issued JWT.
- * Called only at login and refresh — not on the request hot path.
+ * Called only at login, refresh and org switch — not on the request hot path.
+ *
+ * `orgId` is the org the token is minted for, as decided by
+ * `resolveActiveOrg` (lib/active-org.ts) — the SAME decision that sets the
+ * token's `org_id` / `org_role`, so the claims and the scope never disagree.
+ *
+ * SECURITY: `orgId` must ALREADY be validated as an active seat of the
+ * token's user in an active org (resolveActiveOrg / listActiveMemberships /
+ * the switch-org seat check). This function trusts it and only reads that
+ * org's brands — passing an unvalidated id (e.g. from a request body) would
+ * mint a token scoped to someone else's brands.
  *
  * Returns undefined for every staff role (`isPlatformStaff` — their scope
  * is global by role, so the JWT omits the field). For `client` users it
- * returns their first active org's brand_ids, or `{org_id:0, brand_ids:[]}`
- * when they have no active membership.
+ * returns `orgId`'s brand_ids, or `{org_id:0, brand_ids:[]}` when no org
+ * was resolved (no membership, or a selection is pending).
  */
 export async function loadOrgScopeForToken(
-  db: D1Database,
-  userId: string,
+  db: Pick<D1Database, "prepare">,
   role: UserRole,
+  orgId: number | null,
 ): Promise<{ org_id: number; brand_ids: string[] } | undefined> {
   // Staff embed no scope (getOrgScope returns null by role).
   if (isPlatformStaff(role)) return undefined;
 
-  const membership = await db.prepare(
-    "SELECT org_id FROM org_members WHERE user_id = ? AND status = 'active' LIMIT 1"
-  ).bind(userId).first<{ org_id: number }>();
-
-  if (!membership) return { org_id: 0, brand_ids: [] };
+  if (orgId === null) return { org_id: 0, brand_ids: [] };
 
   const brands = await db.prepare(
     "SELECT brand_id FROM org_brands WHERE org_id = ?"
-  ).bind(membership.org_id).all<{ brand_id: string }>();
+  ).bind(orgId).all<{ brand_id: string }>();
 
   return {
-    org_id: membership.org_id,
+    org_id: orgId,
     brand_ids: brands.results.map((b) => b.brand_id),
   };
 }

@@ -22,7 +22,7 @@ const SECRET = "test-secret-refresh-me";
 interface Rig { raw: SqliteDb; env: Env }
 
 function makeRig(): Rig {
-  const raw = openDerivedDb(["users", "sessions", "org_members", "organizations", "org_brands", "passkeys"]);
+  const raw = openDerivedDb(["users", "sessions", "org_members", "organizations", "org_brands", "passkeys", "brands", "alerts"]);
   const env = {
     DB: d1FromSqlite(raw),
     AUDIT_DB: { prepare: () => ({ bind: () => ({ run: async () => ({}) }) }) },
@@ -69,8 +69,8 @@ async function refresh(rig: Rig, token: string, body?: string): Promise<RefreshB
   return (await res.json()) as RefreshBody;
 }
 
-async function meFor(rig: Rig, userId: string, enrollOnly: boolean): Promise<Record<string, unknown>> {
-  const res = await handleMe(new Request("https://averrow.com/api/auth/me"), rig.env, userId, enrollOnly);
+async function meFor(rig: Rig, userId: string, enrollOnly: boolean, tokenOrgId: string | null = null): Promise<Record<string, unknown>> {
+  const res = await handleMe(new Request("https://averrow.com/api/auth/me"), rig.env, userId, enrollOnly, tokenOrgId);
   expect(res.status).toBe(200);
   return ((await res.json()) as { data: Record<string, unknown> }).data;
 }
@@ -131,7 +131,12 @@ describe.skipIf(!hasSqlite())("POST /api/auth/refresh returns the /me payload", 
     expect(claims?.org_id).toBe("7");
     expect(claims?.org_role).toBe("admin");
     expect(body.data.me!.organization).toEqual({ id: 7, name: "Acme", slug: "acme", plan: "professional", role: "admin" });
-    expect(body.data.me).toEqual(await meFor(rig, "c1", false));
+    expect(body.data.me).toEqual(await meFor(rig, "c1", false, claims?.org_id ?? null));
+    expect(body.data.me!.organizations).toEqual([{
+      id: 7, name: "Acme", slug: "acme", plan: "professional", role: "admin",
+      primary_brand: null, open_alerts: null, brand_count: null,
+    }]);
+    expect(body.data.me!.org_selection_required).toBe(false);
   });
 
   it("ignores any user id in the request body — payload is the cookie session's user", async () => {
@@ -229,6 +234,7 @@ describe.skipIf(!hasSqlite())("GET /api/auth/me is unchanged", () => {
       "id", "email", "name", "role", "status", "created_at", "last_login", "last_active",
       "display_name", "timezone", "theme_preference", "accent_preference", "base_preference",
       "passkey_count", "passkey_required", "organization",
+      "organizations", "org_selection_required", "tenant_open_last",
     ]);
     expect(data.name).toBe("Plain Name");
   });

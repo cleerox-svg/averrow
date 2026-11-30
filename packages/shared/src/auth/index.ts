@@ -9,7 +9,7 @@ export { AuthProvider, useAuth, isSafeReturnTo, isValidCachedUser } from './Auth
 export { APP_HINT_KEY, HOME_NO_REDIRECT_URL, setAppHint, clearAppHint, readAppHint } from './appHint';
 export type { AppHint } from './appHint';
 export type {
-  SharedAuthUser, SharedAuthState, SharedAuthUserOrganization,
+  SharedAuthUser, SharedAuthState, SharedAuthUserOrganization, SharedAuthOrganizationSummary,
   AuthHttpClient, AuthApiResponse, AuthProviderConfig,
   ValidatedUserDecision,
 } from './types';

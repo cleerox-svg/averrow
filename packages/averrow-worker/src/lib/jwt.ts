@@ -35,13 +35,21 @@ export const REFRESH_TOKEN_TTL = 60 * 60 * 24 * 7;
 /** 30-day absolute session limit */
 export const ABSOLUTE_SESSION_TTL = 60 * 60 * 24 * 30;
 
+/**
+ * Sign an access token. `exp` is `iat + expiresInSeconds`, unless
+ * `opts.absoluteExp` (unix seconds) is given: then it is used verbatim, so a
+ * token minted from another one (POST /api/auth/switch-org) expires exactly
+ * when that one does, however long the handler took.
+ */
 export async function signJWT(
   payload: Omit<JWTPayload, "iat" | "exp">,
   secret: string,
-  expiresInSeconds = ACCESS_TOKEN_TTL
+  expiresInSeconds = ACCESS_TOKEN_TTL,
+  opts: { absoluteExp?: number } = {},
 ): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
-  const fullPayload: JWTPayload = { ...payload, iat: now, exp: now + expiresInSeconds };
+  const exp = opts.absoluteExp ?? now + expiresInSeconds;
+  const fullPayload: JWTPayload = { ...payload, iat: now, exp };
 
   const header = b64url(encoder.encode(JSON.stringify({ alg: "HS256", typ: "JWT" })).buffer as ArrayBuffer);
   const body = b64url(encoder.encode(JSON.stringify(fullPayload)).buffer as ArrayBuffer);
