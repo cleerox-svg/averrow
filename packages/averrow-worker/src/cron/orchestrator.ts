@@ -531,6 +531,21 @@ async function runScheduled(event: ScheduledEvent, env: Env, ctx: ExecutionConte
     } catch (err) {
       logger.error('brand_scores_daily_batch_error', { error: err instanceof Error ? err.message : String(err) });
     }
+    // BIMI brand-logo refresh (lib/brand-logo-bimi.ts): from a KV cursor,
+    // up to 64 eligible brands whose 30-day checked marker has expired
+    // (marked brands are skipped and don't count), 90 s budget — each brand
+    // is re-checked about once a month. Network-bound; candidate pages read
+    // ~3.7K rows each via idx_brands_tier. No time gate (exact-cron branch).
+    try {
+      const { runBrandLogoDailyRefresh } = await import('../lib/brand-logo-bimi');
+      const r = await runBrandLogoDailyRefresh(env);
+      logger.info('brand_logo_daily_refresh', {
+        processed: r.processed, skipped_recent: r.skipped_recent, counts: r.counts,
+        next_cursor: r.next_cursor, budget_exhausted: r.budget_exhausted,
+      });
+    } catch (err) {
+      logger.error('brand_logo_daily_refresh_error', { error: err instanceof Error ? err.message : String(err) });
+    }
     return;
   }
 

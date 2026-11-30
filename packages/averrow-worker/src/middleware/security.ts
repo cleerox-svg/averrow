@@ -52,6 +52,18 @@ export function isSandboxPolicy(csp: string | null): boolean {
   return csp.trim().replace(/;\s*$/, "").trim().toLowerCase() === "sandbox";
 }
 
+/** CSP for served brand logos (handlers/brandLogo.ts): an SVG opened
+ *  directly gets no scripts, no external loads and a sandbox. Kept by
+ *  applySecurityHeaders on an EXACT match only, like `sandbox`. */
+export const BRAND_LOGO_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+
+/** True when a handler-set CSP is one applySecurityHeaders must keep: the
+ *  bare `sandbox` policy or exactly BRAND_LOGO_CSP. Both are stricter than
+ *  the site policy; anything else is overwritten. */
+export function isKeptHandlerPolicy(csp: string | null): boolean {
+  return isSandboxPolicy(csp) || csp === BRAND_LOGO_CSP;
+}
+
 /** `pathname` scopes the Turnstile CSP sources; omitted → not allowed. */
 export function applySecurityHeaders(response: Response, pathname?: string): Response {
   const headers = new Headers(response.headers);
@@ -74,8 +86,9 @@ export function applySecurityHeaders(response: Response, pathname?: string): Res
   // Content Security Policy. A handler that set exactly `sandbox`
   // (attacker-controlled evidence downloads — handlers/pageCaptures.ts)
   // keeps it: replacing it with the site policy would DROP the sandbox.
+  // Brand logos keep BRAND_LOGO_CSP (exact match) for the same reason.
   // Any other handler-set policy is overwritten with the site policy.
-  if (!isSandboxPolicy(headers.get("Content-Security-Policy"))) {
+  if (!isKeptHandlerPolicy(headers.get("Content-Security-Policy"))) {
     headers.set("Content-Security-Policy", buildContentSecurityPolicy(pathname));
   }
 
