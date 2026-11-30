@@ -5,7 +5,7 @@ import { requireAuth, requireAuthAllowEnroll, isAuthContext } from "../middlewar
 import { rateLimit } from "../middleware/rateLimit";
 import {
   handleOAuthLogin, handleOAuthInviteLogin, handleOAuthCallback,
-  handleRefreshToken, handleLogout, handleMe,
+  handleRefreshToken, handleLogout, handleMe, handleSwitchOrg,
   handleMagicLinkRequest, handleMagicLinkVerify, handleMagicLinkLanding,
 } from "../handlers/auth";
 import {
@@ -87,7 +87,16 @@ export function registerAuthRoutes(router: RouterType<IRequest>): void {
   router.get("/api/auth/me", async (request: Request, env: Env) => {
     const ctx = await requireAuthAllowEnroll(request, env);
     if (!isAuthContext(ctx)) return ctx;
-    return handleMe(request, env, ctx.userId, ctx.enrollOnly);
+    return handleMe(request, env, ctx.userId, ctx.enrollOnly, ctx.orgId);
+  });
+
+  // Tenant switching (option B): re-point this session at another org the
+  // customer holds an active seat in and mint a token for it. Customers
+  // only (staff 403); requireAuth already refuses enrollment-scoped tokens.
+  router.post("/api/auth/switch-org", async (request: Request, env: Env) => {
+    const ctx = await requireAuth(request, env);
+    if (!isAuthContext(ctx)) return ctx;
+    return handleSwitchOrg(request, env, ctx);
   });
 
   // ─── /api/profile (user-editable surface) ──────────────────────

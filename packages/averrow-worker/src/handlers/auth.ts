@@ -8,7 +8,10 @@ import { buildGoogleAuthURL, exchangeCodeForTokens, fetchGoogleUserInfo, getRedi
 import { audit } from "../lib/audit";
 import { logger } from "../lib/logger";
 import { forcedLogoutKey, isForcedOut, parseForcedLogout } from "../lib/forced-logout";
-import { loadOrgScopeForToken, isPlatformStaff } from "../middleware/auth";
+import { loadOrgScopeForToken, isPlatformStaff, type AuthContext } from "../middleware/auth";
+import { listActiveMemberships, pickActiveOrg, resolveActiveOrg, type ActiveMembership } from "../lib/active-org";
+import { cachedCount } from "../lib/cached-count";
+import { countTenantOpenAlerts, tenantOpenAlertsCountKey } from "../lib/tenant-open-alerts";
 import { PLACEHOLDER_EXEMPT_SQL, STAFF_ROLE_LIST_SQL, USER_HAS_CUSTOMER_MEMBERSHIP_SQL } from "../lib/lead-conversion-placeholder";
 import {
   generateMagicLinkToken, hashMagicLinkToken, checkRateLimit,
@@ -255,8 +258,8 @@ export async function handleRefreshToken(request: Request, env: Env): Promise<Re
 
   // Find active session
   let session = await env.DB.prepare(
-    `SELECT s.id, s.user_id, s.issued_at, s.expires_at, s.auth_method,
-            u.email, u.role, u.status
+    `SELECT s.id, s.user_id, s.issued_at, s.expires_at, s.auth_method, s.active_org_id,
+            u.email, u.role, u.status, u.tenant_open_last
      FROM sessions s
      JOIN users u ON u.id = s.user_id
      WHERE s.refresh_token_hash = ?
@@ -264,8 +267,8 @@ export async function handleRefreshToken(request: Request, env: Env): Promise<Re
        AND s.expires_at > datetime('now')`,
   ).bind(tokenHash).first<{
     id: string; user_id: string; issued_at: string; expires_at: string;
-    auth_method: string | null;
-    email: string; role: UserRole; status: string;
+    auth_method: string | null; active_org_id: number | null;
+    email: string; role: UserRole; status: string; tenant_open_last: number | null;
   }>();
 
   if (!session) {
@@ -279,14 +282,15 @@ export async function handleRefreshToken(request: Request, env: Env): Promise<Re
     //     replayed/stolen token. Revoke the whole family + force-logout.
     const prior = await env.DB.prepare(
       `SELECT s.id, s.user_id, s.issued_at, s.expires_at, s.revoked_at, s.rotated_at, s.auth_method,
-              u.email, u.role, u.status
+              s.active_org_id, u.email, u.role, u.status, u.tenant_open_last
          FROM sessions s
          JOIN users u ON u.id = s.user_id
         WHERE s.previous_token_hash = ?`,
     ).bind(tokenHash).first<{
       id: string; user_id: string; issued_at: string; expires_at: string;
       revoked_at: string | null; rotated_at: string | null; auth_method: string | null;
-      email: string; role: UserRole; status: string;
+      active_org_id: number | null;
+      email: string; role: UserRole; status: string; tenant_open_last: number | null;
     }>();
 
     if (prior) {
@@ -298,8 +302,9 @@ export async function handleRefreshToken(request: Request, env: Env): Promise<Re
         session = {
           id: prior.id, user_id: prior.user_id,
           issued_at: prior.issued_at, expires_at: prior.expires_at,
-          auth_method: prior.auth_method,
+          auth_method: prior.auth_method, active_org_id: prior.active_org_id,
           email: prior.email, role: prior.role, status: prior.status,
+          tenant_open_last: prior.tenant_open_last,
         };
       } else {
         // Replay of an already-rotated token → treat as theft.
@@ -349,23 +354,32 @@ export async function handleRefreshToken(request: Request, env: Env): Promise<Re
     return clearRefreshCookie(json({ success: false, error: "Session invalidated" }, 401, origin));
   }
 
+  // Active org (tenant switching, option B): stay in the org this session
+  // last resolved to (sessions.active_org_id). If that seat is gone (removed,
+  // org deactivated) and the user still has several orgs, the token carries
+  // no org and `me.org_selection_required` is true — never a silent jump to
+  // another tenant. One decision feeds org_id, org_role, org_scope and `me`.
+  const resolved = await resolveActiveOrg(store(env, "core"), session.user_id, session.role as UserRole, {
+    sessionOrgId: session.active_org_id,
+    openLast: session.tenant_open_last === 1,
+  });
+  const activeOrgId = resolved.org?.org_id ?? null;
+  const orgScope = await loadOrgScopeForToken(store(env, "core"), session.role as UserRole, activeOrgId);
+
   // Rotate refresh token — issue new, remember the just-rotated hash so a
   // later replay of it is caught by the reuse-detection branch above.
+  // active_org_id is rewritten to the resolved org (cleared when a selection
+  // is pending) only if it still holds the value read above, so a concurrent
+  // POST /api/auth/switch-org is never overwritten by a racing refresh.
   const newRefreshToken = generateRefreshToken();
   const newRefreshHash = await hashToken(newRefreshToken);
 
   await env.DB.prepare(
-    "UPDATE sessions SET refresh_token_hash = ?, previous_token_hash = ?, rotated_at = datetime('now'), expires_at = datetime('now', '+7 days') WHERE id = ?",
-  ).bind(newRefreshHash, tokenHash, session.id).run();
-
-  // Look up org membership for refresh. The same row feeds the JWT's
-  // org claims (org_id / org_role only) and the `me` payload's
-  // `organization` block, so the refresh needs no second membership read.
-  const membership = await loadActiveMembership(env, session.user_id);
-
-  // Resolve scope once and embed in the JWT so the request hot path
-  // never has to look it up again (saves 2 D1 queries per request).
-  const orgScope = await loadOrgScopeForToken(env.DB, session.user_id, session.role as UserRole);
+    `UPDATE sessions SET refresh_token_hash = ?, previous_token_hash = ?, rotated_at = datetime('now'),
+            expires_at = datetime('now', '+7 days'),
+            active_org_id = CASE WHEN active_org_id IS ? THEN ? ELSE active_org_id END
+      WHERE id = ?`,
+  ).bind(newRefreshHash, tokenHash, session.active_org_id ?? null, activeOrgId, session.id).run();
 
   // Issue new access token. H-3: re-evaluate the enrollment gate on every
   // rotation from the session's recorded auth_method, so a privileged
@@ -377,8 +391,8 @@ export async function handleRefreshToken(request: Request, env: Env): Promise<Re
       sub: session.user_id,
       email: session.email,
       role: session.role as UserRole,
-      org_id: membership?.org_id?.toString() ?? undefined,
-      org_role: membership?.org_role ?? undefined,
+      org_id: resolved.org ? String(resolved.org.org_id) : undefined,
+      org_role: resolved.org?.org_role ?? undefined,
       org_scope: orgScope,
       scope: tokenScope,
       sid: session.id,
@@ -395,7 +409,10 @@ export async function handleRefreshToken(request: Request, env: Env): Promise<Re
   // client falls back to GET /api/auth/me; the refresh itself never fails.
   let me: MePayload | null = null;
   try {
-    me = await buildMePayload(env, session.user_id, tokenScope === PASSKEY_ENROLL_SCOPE, membership);
+    me = await buildMePayload(env, session.user_id, tokenScope === PASSKEY_ENROLL_SCOPE, {
+      tokenOrgId: activeOrgId,
+      memberships: resolved.memberships,
+    });
   } catch {
     me = null;
   }
@@ -440,23 +457,18 @@ export async function handleLogout(request: Request, env: Env, userId: string): 
 
 // ─── /api/auth/me ───────────────────────────────────────────────
 
-/** Active org membership row, as /me and the refresh both need it. */
-interface ActiveMembership {
-  org_id: number; org_role: string; slug: string; name: string; plan: string;
-}
-
-async function loadActiveMembership(env: Env, userId: string): Promise<ActiveMembership | null> {
-  return env.DB.prepare(`
-    SELECT om.org_id, om.role AS org_role, o.slug, o.name, o.plan
-    FROM org_members om
-    JOIN organizations o ON o.id = om.org_id
-    WHERE om.user_id = ? AND om.status = 'active'
-    LIMIT 1
-  `).bind(userId).first<ActiveMembership>();
+/** One tenant in /api/auth/me `organizations[]` (the tenant picker). */
+export interface MeOrganizationSummary {
+  id: number; name: string; slug: string; plan: string; role: string;
+  primary_brand: { id: string; name: string; canonical_domain: string | null; logo_url: string | null } | null;
+  /** Open alerts (tenant-dashboard definition); null unless the user has ≥ 2 orgs. */
+  open_alerts: number | null;
+  /** Number of brands the org monitors (org_brands rows). */
+  brand_count: number;
 }
 
 /** The `data` object of GET /api/auth/me (also returned as `data.me` by
- *  POST /api/auth/refresh). */
+ *  POST /api/auth/refresh and POST /api/auth/switch-org). */
 export interface MePayload {
   id: string; email: string; name: string; role: string; status: string;
   created_at: string; last_login: string | null; last_active: string | null;
@@ -465,31 +477,116 @@ export interface MePayload {
   accent_preference: string | null; base_preference: string | null;
   passkey_count: number;
   passkey_required: boolean;
+  /** The token's org (its `org_id` claim), re-checked as an active seat in an
+   *  active org; null for staff, no org, or a pending selection. */
   organization: { id: number; name: string; slug: string; plan: string; role: string } | null;
+  /** Every active seat in an active org, most recently used first; [] for staff. */
+  organizations: MeOrganizationSummary[];
+  /** Non-staff with ≥ 1 org whose token carries no usable org: show the
+   *  picker / call POST /api/auth/switch-org. */
+  org_selection_required: boolean;
+  /** Account preference: sign-in opens the last used tenant (users.tenant_open_last). */
+  tenant_open_last: boolean;
+}
+
+/** Org context for buildMePayload. */
+export interface MeOrgContext {
+  /** The org the caller's access token was minted for (JWT `org_id`). */
+  tokenOrgId: number | null;
+  /** Pre-read memberships (refresh: from resolveActiveOrg); omitted → read here. */
+  memberships?: ActiveMembership[];
+}
+
+/** D1's bound-parameter cap is 100; stay one under it per statement. */
+const ME_ORG_IN_CHUNK = 99;
+
+/**
+ * Each org's primary brand (`org_brands.is_primary = 1`, else the org's
+ * lowest `org_brands.id`) and brand count, in ONE statement per ≤ 99 orgs
+ * (the count is a window over the same org_brands rows — no extra read).
+ */
+async function loadOrgBrandFacts(
+  db: Pick<D1Database, "prepare">,
+  orgIds: number[],
+): Promise<Map<number, { primary: MeOrganizationSummary["primary_brand"]; count: number }>> {
+  const out = new Map<number, { primary: MeOrganizationSummary["primary_brand"]; count: number }>();
+  for (let i = 0; i < orgIds.length; i += ME_ORG_IN_CHUNK) {
+    const chunk = orgIds.slice(i, i + ME_ORG_IN_CHUNK);
+    const { results } = await db.prepare(
+      `SELECT x.org_id, x.brand_count, b.id, b.name, b.canonical_domain, b.logo_url
+         FROM (SELECT ob.org_id, ob.brand_id,
+                      ROW_NUMBER() OVER (PARTITION BY ob.org_id
+                                         ORDER BY COALESCE(ob.is_primary, 0) = 1 DESC, ob.id) AS rn,
+                      COUNT(*) OVER (PARTITION BY ob.org_id) AS brand_count
+                 FROM org_brands ob
+                WHERE ob.org_id IN (${chunk.map(() => "?").join(", ")})) x
+         LEFT JOIN brands b ON b.id = x.brand_id
+        WHERE x.rn = 1`,
+    ).bind(...chunk).all<{
+      org_id: number; brand_count: number;
+      id: string | null; name: string | null; canonical_domain: string | null; logo_url: string | null;
+    }>();
+    for (const r of results ?? []) {
+      out.set(Number(r.org_id), {
+        primary: r.id !== null && r.name !== null
+          ? { id: String(r.id), name: r.name, canonical_domain: r.canonical_domain, logo_url: r.logo_url }
+          : null,
+        count: Number(r.brand_count) || 0,
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * The tenant-picker summaries. `open_alerts` is computed only for a user with
+ * ≥ 2 orgs (the picker is only shown then), each through `cachedCount`
+ * (`count.alerts.open.org:<id>`, 120 s) using the tenant dashboard's exact
+ * open-alert predicate (lib/tenant-open-alerts.ts). A failed count is null.
+ */
+async function buildOrgSummaries(env: Env, memberships: ActiveMembership[]): Promise<MeOrganizationSummary[]> {
+  if (memberships.length === 0) return [];
+  const facts = await loadOrgBrandFacts(store(env, "core"), memberships.map((m) => m.org_id));
+  const counts: Array<number | null> = memberships.length >= 2
+    ? await Promise.all(memberships.map((m) =>
+        cachedCount(env, tenantOpenAlertsCountKey(m.org_id), 120,
+          () => countTenantOpenAlerts(store(env, "core"), m.org_id)).catch(() => null)))
+    : memberships.map(() => null);
+  return memberships.map((m, i) => ({
+    id: m.org_id,
+    name: m.name,
+    slug: m.slug,
+    plan: m.plan,
+    role: m.org_role,
+    primary_brand: facts.get(m.org_id)?.primary ?? null,
+    open_alerts: counts[i] ?? null,
+    brand_count: facts.get(m.org_id)?.count ?? 0,
+  }));
 }
 
 /**
  * Build the /api/auth/me payload for `userId`. Returns null when the user
- * row does not exist. `membership` may be passed when the caller already
- * read the active org membership (refresh); `undefined` reads it here.
+ * row does not exist. `organization` is the token's org (`orgCtx.tokenOrgId`)
+ * only while it is still an active seat in an active org — never "some"
+ * membership — so it always agrees with the token's org claims.
  */
 export async function buildMePayload(
   env: Env,
   userId: string,
   enrollOnly: boolean,
-  membership?: ActiveMembership | null,
+  orgCtx: MeOrgContext = { tokenOrgId: null },
 ): Promise<MePayload | null> {
   // Pulls the new profile-personalization fields (display_name,
   // timezone, theme_preference) added in 0119, the appearance pair
   // (accent_preference, base_preference) added in 0317, plus a derived
   // passkey_count via subquery so the client-side
   // FirstSignInPasskeyPrompt can self-gate without a second round-trip.
-  const user = await env.DB.prepare(
+  const row = await store(env, "core").prepare(
     `SELECT
        u.id, u.email, u.name, u.role, u.status, u.created_at,
        u.last_login, u.last_active,
        u.display_name, u.timezone, u.theme_preference,
-       u.accent_preference, u.base_preference,
+       u.accent_preference, u.base_preference, u.tenant_open_last,
        (SELECT COUNT(*) FROM passkeys WHERE user_id = u.id) AS passkey_count
      FROM users u WHERE u.id = ?`,
   ).bind(userId).first<{
@@ -498,12 +595,20 @@ export async function buildMePayload(
     display_name: string | null; timezone: string | null;
     theme_preference: string | null;
     accent_preference: string | null; base_preference: string | null;
+    tenant_open_last: number | null;
     passkey_count: number;
   }>();
 
-  if (!user) return null;
+  if (!row) return null;
+  const { tenant_open_last: openLastRaw, ...user } = row;
 
-  const org = membership === undefined ? await loadActiveMembership(env, userId) : membership;
+  // Staff are global: no tenant list, no org (the lead-conversion placeholder
+  // seat is not a tenant), no extra reads.
+  const staff = isPlatformStaff(user.role);
+  const memberships = staff ? [] : (orgCtx.memberships ?? await listActiveMemberships(store(env, "core"), userId));
+  const org = staff || orgCtx.tokenOrgId === null
+    ? null
+    : memberships.find((m) => m.org_id === orgCtx.tokenOrgId) ?? null;
 
   return {
     ...user,
@@ -522,16 +627,140 @@ export async function buildMePayload(
       plan: org.plan,
       role: org.org_role,
     } : null,
+    organizations: await buildOrgSummaries(env, memberships),
+    org_selection_required: !staff && org === null && memberships.length > 0,
+    tenant_open_last: openLastRaw === 1,
   };
 }
 
-export async function handleMe(request: Request, env: Env, userId: string, enrollOnly = false): Promise<Response> {
+/** Parse a JWT `org_id` claim (a decimal string) into an org id, or null. */
+export function tokenOrgIdOf(orgId: string | null | undefined): number | null {
+  if (!orgId || !/^[1-9][0-9]{0,15}$/.test(orgId)) return null;
+  return Number(orgId);
+}
+
+export async function handleMe(
+  request: Request,
+  env: Env,
+  userId: string,
+  enrollOnly = false,
+  tokenOrgId: string | null = null,
+): Promise<Response> {
   const origin = request.headers.get("Origin");
-  const me = await buildMePayload(env, userId, enrollOnly);
+  const me = await buildMePayload(env, userId, enrollOnly, { tokenOrgId: tokenOrgIdOf(tokenOrgId) });
   if (!me) {
     return json({ success: false, error: "User not found" }, 404, origin);
   }
   return json({ success: true, data: me }, 200, origin);
+}
+
+// ─── POST /api/auth/switch-org ──────────────────────────────────
+
+/**
+ * Tenant switching, option B. Re-points the caller's refresh session at
+ * another org they hold an active seat in and mints a fresh access token
+ * for it. The refresh token is NOT rotated (the cookie stays valid); the
+ * session's `active_org_id` is what later refreshes stick to.
+ *
+ * Body `{ org_id: number, remember?: boolean }`. `remember` (when sent)
+ * writes users.tenant_open_last. Customers only: staff 403, enrollment-scoped
+ * 403, no `sid` 400, not an active seat in an active org 404 (one response
+ * for non-member / removed / deactivated / nonexistent), session revoked 401.
+ */
+export async function handleSwitchOrg(request: Request, env: Env, ctx: AuthContext): Promise<Response> {
+  const origin = request.headers.get("Origin");
+  if (ctx.enrollOnly) {
+    return json({ success: false, error: "passkey_enrollment_required" }, 403, origin);
+  }
+  if (isPlatformStaff(ctx.role)) {
+    return json({ success: false, error: "Staff accounts do not switch organizations" }, 403, origin);
+  }
+  if (!ctx.sessionId) {
+    return json({ success: false, error: "This token is not bound to a session" }, 400, origin);
+  }
+
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ success: false, error: "Invalid JSON body" }, 400, origin);
+  }
+  const b = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
+  const orgId = b.org_id;
+  if (typeof orgId !== "number" || !Number.isSafeInteger(orgId) || orgId <= 0) {
+    return json({ success: false, error: "org_id must be a positive integer" }, 400, origin);
+  }
+  if (b.remember !== undefined && typeof b.remember !== "boolean") {
+    return json({ success: false, error: "remember must be a boolean" }, 400, origin);
+  }
+  const remember = b.remember as boolean | undefined;
+
+  const memberships = await listActiveMemberships(store(env, "core"), ctx.userId);
+  const target = memberships.find((m) => m.org_id === orgId);
+  if (!target) {
+    return json({ success: false, error: "Not a member of this organization" }, 404, origin);
+  }
+
+  // One batch. The session write is the gate: the seat stamp and the
+  // preference write only apply while that session is live, so a revoked
+  // session changes nothing.
+  const liveSession = "EXISTS (SELECT 1 FROM sessions WHERE id = ? AND user_id = ? AND revoked_at IS NULL)";
+  const core = store(env, "core");
+  const statements = [
+    core.prepare(
+      "UPDATE sessions SET active_org_id = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL",
+    ).bind(orgId, ctx.sessionId, ctx.userId),
+    core.prepare(
+      `UPDATE org_members SET last_active_at = datetime('now')
+        WHERE org_id = ? AND user_id = ? AND status = 'active' AND ${liveSession}`,
+    ).bind(orgId, ctx.userId, ctx.sessionId, ctx.userId),
+  ];
+  if (remember !== undefined) {
+    statements.push(core.prepare(
+      `UPDATE users SET tenant_open_last = ? WHERE id = ? AND ${liveSession}`,
+    ).bind(remember ? 1 : 0, ctx.userId, ctx.sessionId, ctx.userId));
+  }
+  const results = await core.batch(statements);
+  if (!Number(results[0]?.meta?.changes ?? 0)) {
+    return json({ success: false, error: "Session invalidated" }, 401, origin);
+  }
+
+  const orgScope = await loadOrgScopeForToken(store(env, "core"), ctx.role, orgId);
+  const accessToken = await signJWT(
+    {
+      sub: ctx.userId,
+      email: ctx.email,
+      role: ctx.role,
+      org_id: String(orgId),
+      org_role: target.org_role,
+      org_scope: orgScope,
+      sid: ctx.sessionId,
+    },
+    env.JWT_SECRET,
+    ACCESS_TOKEN_TTL,
+  );
+
+  const me = await buildMePayload(env, ctx.userId, false, { tokenOrgId: orgId });
+  if (!me) {
+    return json({ success: false, error: "User not found" }, 404, origin);
+  }
+
+  await audit(env, {
+    action: "org_switch",
+    userId: ctx.userId,
+    resourceType: "organization",
+    resourceId: String(orgId),
+    details: { from_org_id: tokenOrgIdOf(ctx.orgId), to_org_id: orgId, remember: remember ?? null },
+    request,
+  });
+
+  const response = json({
+    success: true,
+    data: { access_token: accessToken, expires_in: ACCESS_TOKEN_TTL, me },
+  }, 200, origin);
+  // Bearer token + profile in the body: never cacheable.
+  response.headers.set("Cache-Control", "no-store");
+  return response;
 }
 
 // ─── Internal helpers ───────────────────────────────────────────
@@ -839,7 +1068,12 @@ export async function handleInviteAcceptance(
     await scheduleOrgAlertBackfill(env, workerCtx, invite.org_id, "invite_accept");
   }
 
-  return issueSession(request, env, userId, googleUser.email, invite.role as UserRole, siteOrigin);
+  // Land in the org the user was just invited to (they may hold seats in
+  // others): preferredOrgId wins over the last-used / picker rules.
+  return issueSession(
+    request, env, userId, googleUser.email, invite.role as UserRole, siteOrigin,
+    undefined, "google_oauth", "redirect", invite.org_id ?? null,
+  );
 }
 
 export type AuthMethod = "google_oauth" | "magic_link" | "passkey";
@@ -880,19 +1114,31 @@ export async function issueSession(
   returnToPath?: string,
   method: AuthMethod = "google_oauth",
   mode: IssueSessionMode = "redirect",
+  /** Land in this org when the user holds an active seat in it (invite
+   *  acceptance passes the invited org). */
+  preferredOrgId: number | null = null,
 ): Promise<Response> {
-  // Look up org membership (user might belong to one org)
-  const membership = await env.DB.prepare(`
-    SELECT om.org_id, om.role AS org_role, o.slug AS org_slug, o.name AS org_name
-    FROM org_members om
-    JOIN organizations o ON o.id = om.org_id
-    WHERE om.user_id = ? AND om.status = 'active'
-    LIMIT 1
-  `).bind(userId).first<{ org_id: number; org_role: string; org_slug: string; org_name: string }>();
+  // Active org (tenant switching, option B — lib/active-org.ts): the invited
+  // org on invite acceptance, else the only org, else (several) the last
+  // used one when the user opted in, else none + a pending selection. One
+  // decision feeds org_id, org_role and org_scope. users.tenant_open_last is
+  // read only when it can matter (several orgs).
+  let activeOrg: ActiveMembership | null = null;
+  if (!isPlatformStaff(role)) {
+    const memberships = await listActiveMemberships(store(env, "core"), userId);
+    let openLast = false;
+    if (memberships.length > 1) {
+      const pref = await store(env, "core").prepare("SELECT tenant_open_last FROM users WHERE id = ?")
+        .bind(userId).first<{ tenant_open_last: number | null }>();
+      openLast = pref?.tenant_open_last === 1;
+    }
+    activeOrg = pickActiveOrg(memberships, { preferredOrgId, openLast }).org;
+  }
+  const activeOrgId = activeOrg?.org_id ?? null;
 
   // Resolve scope once and embed in the JWT so the request hot path
   // never has to look it up again (saves 2 D1 queries per request).
-  const orgScope = await loadOrgScopeForToken(env.DB, userId, role);
+  const orgScope = await loadOrgScopeForToken(store(env, "core"), role, activeOrgId);
 
   // H-3: privileged non-passkey logins are restricted to passkey enrollment.
   const enrollScope = enrollScopeFor(role, method);
@@ -906,8 +1152,8 @@ export async function issueSession(
     sub: userId,
     email,
     role,
-    org_id: membership?.org_id?.toString() ?? undefined,
-    org_role: membership?.org_role ?? undefined,
+    org_id: activeOrg ? String(activeOrg.org_id) : undefined,
+    org_role: activeOrg?.org_role ?? undefined,
     org_scope: orgScope,
     scope: enrollScope,
     sid: sessionId,
@@ -922,13 +1168,22 @@ export async function issueSession(
   const ua = request.headers.get("User-Agent") ?? null;
 
   await env.DB.prepare(
-    `INSERT INTO sessions (id, user_id, refresh_token_hash, expires_at, ip_address, user_agent, auth_method)
-     VALUES (?, ?, ?, datetime('now', '+7 days'), ?, ?, ?)`,
-  ).bind(sessionId, userId, refreshHash, ip, ua, method).run();
+    `INSERT INTO sessions (id, user_id, refresh_token_hash, expires_at, ip_address, user_agent, auth_method, active_org_id)
+     VALUES (?, ?, ?, datetime('now', '+7 days'), ?, ?, ?, ?)`,
+  ).bind(sessionId, userId, refreshHash, ip, ua, method, activeOrgId).run();
 
-  // Update last_login
-  await env.DB.prepare("UPDATE users SET last_login = datetime('now'), last_active = datetime('now') WHERE id = ?")
-    .bind(userId).run();
+  // Update last_login, and stamp the resolved seat as the last used one.
+  const core = store(env, "core");
+  const loginWrites = [
+    core.prepare("UPDATE users SET last_login = datetime('now'), last_active = datetime('now') WHERE id = ?")
+      .bind(userId),
+  ];
+  if (activeOrgId !== null) {
+    loginWrites.push(core.prepare(
+      "UPDATE org_members SET last_active_at = datetime('now') WHERE org_id = ? AND user_id = ? AND status = 'active'",
+    ).bind(activeOrgId, userId));
+  }
+  await core.batch(loginWrites);
 
   await audit(env, { action: "login", userId, details: { method }, request });
 
@@ -1667,9 +1922,12 @@ export async function handleMintUiPreviewJwt(request: Request, env: Env): Promis
 
     // Resolve org context for the JWT so org-scoped queries work. With an
     // explicit org_id the token is for THAT org (the preview user may hold
-    // seats in others); without one, the first active seat as before.
+    // seats in others); without one, its most recently used active seat.
     const core = store(env, "core");
-    const membership = orgIdNum !== undefined
+    // Staff previews carry no org (staff are global — lib/active-org.ts rule 1).
+    const membership = isPlatformStaff(role)
+      ? null
+      : orgIdNum !== undefined
       ? await core.prepare(`
           SELECT om.org_id, om.role AS org_role
           FROM org_members om
@@ -1677,17 +1935,12 @@ export async function handleMintUiPreviewJwt(request: Request, env: Env): Promis
           WHERE om.user_id = ? AND om.org_id = ? AND om.status = 'active'
           LIMIT 1
         `).bind(preset.id, orgIdNum).first<{ org_id: number; org_role: string }>()
-      : await core.prepare(`
-          SELECT om.org_id, om.role AS org_role
-          FROM org_members om
-          JOIN organizations o ON o.id = om.org_id
-          WHERE om.user_id = ? AND om.status = 'active'
-          LIMIT 1
-        `).bind(preset.id).first<{ org_id: number; org_role: string }>();
+      : ((await listActiveMemberships(core, preset.id))[0] ?? null);
 
     // The embedded brand scope is built from the SAME membership row as the
-    // JWT's org_id, so the two can never disagree (loadOrgScopeForToken
-    // re-reads "the first active seat" on its own). Same shape as it:
+    // JWT's org_id, so the two can never disagree. Without an explicit
+    // org_id the seat is the most recently used active one
+    // (listActiveMemberships), never an unordered pick. Same shape as it:
     // staff → no scope (global); client without a seat → org 0, no brands.
     if (orgIdNum !== undefined && !membership) {
       return json({ success: false, error: "Preview seat for org_id is not active" }, 503, origin);
