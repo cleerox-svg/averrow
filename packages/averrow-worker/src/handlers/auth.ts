@@ -733,7 +733,8 @@ export async function handleSwitchOrg(request: Request, env: Env, ctx: AuthConte
 
   // The minted token never outlives the presenting one.
   const nowS = Math.floor(Date.now() / 1000);
-  const remainingS = typeof ctx.tokenExp === "number" ? ctx.tokenExp - nowS : 0;
+  const tokenExp = typeof ctx.tokenExp === "number" ? ctx.tokenExp : 0;
+  const remainingS = tokenExp - nowS;
   if (remainingS < SWITCH_ORG_MIN_REMAINING_S) {
     return json({ success: false, error: "Access token about to expire; refresh first" }, 401, origin);
   }
@@ -800,6 +801,9 @@ export async function handleSwitchOrg(request: Request, env: Env, ctx: AuthConte
     },
     env.JWT_SECRET,
     remainingS,
+    // Exactly the presenting token's exp — never later, whatever the
+    // handler's elapsed time (remainingS was measured before the batch).
+    { absoluteExp: tokenExp },
   );
 
   // The seat was just stamped as the most recently used: same order a fresh
@@ -821,7 +825,8 @@ export async function handleSwitchOrg(request: Request, env: Env, ctx: AuthConte
 
   const response = json({
     success: true,
-    data: { access_token: accessToken, expires_in: remainingS, me },
+    // Remaining lifetime as of the response (the token's exp is fixed).
+    data: { access_token: accessToken, expires_in: Math.max(0, tokenExp - Math.floor(Date.now() / 1000)), me },
   }, 200, origin);
   // Bearer token + profile in the body: never cacheable.
   response.headers.set("Cache-Control", "no-store");

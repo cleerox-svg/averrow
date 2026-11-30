@@ -40,18 +40,27 @@ export interface ApiError { success: false; error: string }
 /** Non-2xx response: keeps the HTTP status so callers can map 404/403 to copy. */
 export class ApiHttpError extends Error {
   readonly status: number;
-  constructor(message: string, status: number) {
+  /**
+   * A 401 whose cookie refresh FAILED transiently (network / timeout / 5xx), as
+   * opposed to being refused. The session may well be fine, so callers must not
+   * treat this 401 as a sign-out.
+   */
+  readonly refreshTransient: boolean;
+  constructor(message: string, status: number, refreshTransient = false) {
     super(message);
     this.name = 'ApiHttpError';
     this.status = status;
+    this.refreshTransient = refreshTransient;
   }
 }
 
 // Single-flight cookie-based refresh — concurrent 401s share one
 // attempt. Mirrors ops' ApiClient.tryRefresh.
-let refreshPromise: Promise<boolean> | null = null;
+type RefreshOutcome = 'ok' | 'refused' | 'failed';
+let refreshPromise: Promise<RefreshOutcome> | null = null;
 
-async function tryRefresh(): Promise<boolean> {
+/** 'refused' = the server said no (401/403); 'failed' = network / timeout / 5xx. */
+async function tryRefresh(): Promise<RefreshOutcome> {
   if (refreshPromise) return refreshPromise;
 
   refreshPromise = (async () => {
@@ -64,13 +73,14 @@ async function tryRefresh(): Promise<boolean> {
         credentials: 'same-origin',
         headers: { 'content-type': 'application/json' },
       });
-      if (!res.ok) return false;
+      if (res.status === 401 || res.status === 403) return 'refused';
+      if (!res.ok) return 'failed';
       const body = await res.json() as { success: boolean; data?: { token?: string } };
-      if (!body.success || !body.data?.token) return false;
+      if (!body.success || !body.data?.token) return 'refused';
       setToken(body.data.token);
-      return true;
+      return 'ok';
     } catch {
-      return false;
+      return 'failed';
     } finally {
       refreshPromise = null;
     }
@@ -97,14 +107,17 @@ async function apiFetch<T>(method: string, path: string, body?: unknown): Promis
   // 401 → one cookie-based refresh, then retry once with the new
   // access token. Keeps long-lived tabs alive past the access-token
   // TTL without any JS-readable refresh token.
-  if (res.status === 401 && await tryRefresh()) {
-    res = await doFetch();
+  let refreshTransient = false;
+  if (res.status === 401) {
+    const outcome = await tryRefresh();
+    if (outcome === 'ok') res = await doFetch();
+    else refreshTransient = outcome === 'failed';
   }
 
   if (!res.ok) {
     let parsed: ApiError | null = null;
     try { parsed = await res.json() as ApiError; } catch { /* non-json */ }
-    throw new ApiHttpError(parsed?.error ?? `${res.status} ${res.statusText}`, res.status);
+    throw new ApiHttpError(parsed?.error ?? `${res.status} ${res.statusText}`, res.status, refreshTransient && res.status === 401);
   }
   return res.json() as Promise<ApiSuccess<T>>;
 }

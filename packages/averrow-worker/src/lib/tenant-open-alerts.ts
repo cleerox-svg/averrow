@@ -2,9 +2,10 @@
 // dashboard (handlers/tenantData.ts) and the /api/auth/me `organizations[]`
 // tenant picker (handlers/auth.ts), so both count the same alerts. The picker
 // reads it through cachedCount (120 s, `tenantOpenAlertsCountKey`), so it can
-// lag the dashboard by up to that TTL; the tenant alert status PATCH / bulk
-// handlers drop the key (`invalidateTenantOpenAlertsCount`) so a customer's
-// own triage shows at once. Other alert writers (ingest, ops triage) rely on
+// lag the dashboard by up to that TTL. The tenant alert status PATCH / bulk
+// handlers clear the ACTING org's cached count (`invalidateTenantOpenAlertsCount`;
+// KV propagation may delay it slightly). Other orgs sharing a brand-wide
+// (org_id NULL) alert, and other alert writers (ingest, ops triage), rely on
 // the TTL.
 //
 // An alert is open for an org when its brand is one of the org's brands, its

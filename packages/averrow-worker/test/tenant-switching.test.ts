@@ -441,18 +441,20 @@ describe.skipIf(!hasSqlite())("POST /api/auth/switch-org", () => {
     const l = await login(rig, "multi", "client", 1);
     const presentingExp = l.claims.exp;
     for (const org_id of [1, 2, 1]) {
+      const before = Math.floor(Date.now() / 1000);
       const res = await switchOrg(rig, l, { org_id });
       expect(res.status).toBe(200);
       const body = (await res.json()) as { data: { access_token: string; expires_in: number } };
       const minted = (await verifyJWT(body.data.access_token, SECRET))!;
-      expect(minted.exp).toBeLessThanOrEqual(presentingExp);
-      expect(body.data.expires_in).toBeLessThanOrEqual(presentingExp - Math.floor(Date.now() / 1000) + 1);
+      // Exactly the presenting token's exp (absolute, not re-derived from the clock).
+      expect(minted.exp).toBe(presentingExp);
+      expect(body.data.expires_in).toBeLessThanOrEqual(presentingExp - before);
       // Chained switches from the minted token can't extend either.
       const chained = await handleSwitchOrg(switchReq({ org_id }, body.data.access_token), rig.env,
         await ctxFor(rig, body.data.access_token));
       expect(chained.status).toBe(200);
       const c = (await verifyJWT(((await chained.json()) as { data: { access_token: string } }).data.access_token, SECRET))!;
-      expect(c.exp).toBeLessThanOrEqual(presentingExp);
+      expect(c.exp).toBe(presentingExp);
     }
   });
 

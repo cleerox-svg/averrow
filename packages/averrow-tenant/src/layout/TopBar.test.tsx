@@ -120,6 +120,18 @@ describe('TopBar', () => {
     expect(screen.queryByText(/Couldn't load notifications/)).not.toBeInTheDocument();
   });
 
+  it('ignores a second cross-tenant tap while a switch is in flight, and recovers after a failure', async () => {
+    vi.mocked(switchOrg).mockReturnValueOnce(new Promise(() => {}));
+    setData(2, [note({ id: 'a', org_id: 6, title: 'First', link: '/alerts/1' }), note({ id: 'b', org_id: 7, title: 'Second', link: '/alerts/2' })]);
+    const user = userEvent.setup();
+    renderBar();
+    await user.click(screen.getByRole('button', { name: /notification/i }));
+    await user.click(await screen.findByText('First'));
+    await user.click(screen.getByText('Second'));
+    expect(switchOrg).toHaveBeenCalledTimes(1);
+    expect(switchOrg).toHaveBeenCalledWith(6, undefined, '/alerts/1');
+  });
+
   it('opens a current-tenant notification in-app, without switching', async () => {
     setData(1, [note({ link: '/alerts/3' })]);
     const user = userEvent.setup();

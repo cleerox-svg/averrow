@@ -59,6 +59,7 @@ export function switchOrgErrorMessage(e: unknown): string {
   if (e instanceof ApiHttpError) {
     if (e.status === 404) return "You're no longer a member of that tenant.";
     if (e.status === 403) return "Staff accounts can't switch tenants.";
+    if (e.status === 401 && e.refreshTransient) return "Couldn't switch tenants right now — check your connection and try again.";
     if (e.status === 401) return 'Your session has ended. Sign in again.';
     if (e.status === 429) return 'Too many tenant switches — wait a minute and try again.';
   }
@@ -134,7 +135,8 @@ export async function switchOrg(orgId: number, remember?: boolean, redirectTo?: 
     // apiPost already refreshed the access token once on a 401 and retried once
     // (e.g. "Access token about to expire; refresh first"). A 401 that is still
     // here means the session is dead: end it through the existing auth flow.
-    if (e instanceof ApiHttpError && e.status === 401) signalAuthLost();
+    // (A refresh that merely FAILED, with a network error or 5xx, keeps the user signed in.)
+    if (e instanceof ApiHttpError && e.status === 401 && !e.refreshTransient) signalAuthLost();
     throw new Error(switchOrgErrorMessage(e));
   }
   if (!data?.access_token) throw new Error("Couldn't switch tenant. Try again.");

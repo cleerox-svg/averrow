@@ -3,7 +3,7 @@
 // tenants each row carries its tenant name, and a row from another tenant
 // switches there first (switchOrg: full reload) and then opens its link.
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Bell, Settings, X } from 'lucide-react';
 import { NotificationBell as KitNotificationBell, type ShellRenderLink } from '@averrow/shared/ui';
@@ -50,6 +50,8 @@ export function TenantNotificationBell() {
   const { user } = useAuth();
   const [open, setOpen] = useState(false);
   const [switchError, setSwitchError] = useState<string | null>(null);
+  // One tenant switch at a time: a second tap while one is in flight is ignored.
+  const switching = useRef(false);
   const { count, hasCritical, list } = useTenantUnreadSummary(open);
   const markRead = useTenantMarkRead();
   const markAllRead = useTenantMarkAllRead();
@@ -70,6 +72,8 @@ export function TenantNotificationBell() {
     const path = safeTenantPath(n.link);
     const otherOrg = multiOrg && n.org_id != null && n.contextLabel !== null && n.org_id !== currentOrgId;
     if (otherOrg && n.org_id != null) {
+      if (switching.current) return;
+      switching.current = true;
       const orgId = n.org_id;
       setSwitchError(null);
       void (async () => {
@@ -85,6 +89,7 @@ export function TenantNotificationBell() {
           await switchOrg(orgId, undefined, path);
         } catch (e) {
           setSwitchError(e instanceof Error ? e.message : "Couldn't switch tenant. Try again.");
+          switching.current = false;
         }
       })();
       return;

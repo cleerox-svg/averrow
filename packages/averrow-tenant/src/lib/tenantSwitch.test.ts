@@ -125,7 +125,7 @@ describe('switchOrg auth + rate-limit failures', () => {
     expect(assign).not.toHaveBeenCalled();
   });
 
-  it('401 with a failed refresh also signs out', async () => {
+  it('401 with a REFUSED refresh (401) also signs out', async () => {
     const lost = vi.fn();
     registerAuthLost(lost);
     vi.spyOn(globalThis, 'fetch')
@@ -133,6 +133,27 @@ describe('switchOrg auth + rate-limit failures', () => {
       .mockResolvedValueOnce(json(401, { success: false, error: 'no' }));
     await expect(switchOrg(6)).rejects.toThrow('Your session has ended');
     expect(lost).toHaveBeenCalledTimes(1);
+  });
+
+  it('refresh 500 (transient) -> friendly error, stays signed in', async () => {
+    const lost = vi.fn();
+    registerAuthLost(lost);
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(json(401, { success: false, error: 'Access token about to expire; refresh first' }))
+      .mockResolvedValueOnce(json(500, { success: false, error: 'D1 DB is overloaded' }));
+    await expect(switchOrg(6)).rejects.toThrow("Couldn't switch tenants right now — check your connection and try again.");
+    expect(lost).not.toHaveBeenCalled();
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it('refresh network error (transient) -> stays signed in', async () => {
+    const lost = vi.fn();
+    registerAuthLost(lost);
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(json(401, { success: false, error: 'refresh first' }))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await expect(switchOrg(6)).rejects.toThrow("Couldn't switch tenants right now");
+    expect(lost).not.toHaveBeenCalled();
   });
 
   it('429 shows the rate-limit copy, without signing out', async () => {
