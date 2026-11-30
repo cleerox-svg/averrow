@@ -16,7 +16,8 @@ import { describe, it, expect } from "vitest";
 import { hasSqlite, openMigratedDb, d1FromSqlite, fakeKv, type SqliteDb } from "./sqlite-d1-harness";
 import { handleAdminBulkSyncPlanModules, handleAdminSyncPlanModules } from "../src/handlers/tenantModules";
 import { handleUpdateOrg } from "../src/handlers/organizations";
-import { syncOrgModulesToPlan } from "../src/lib/entitlements";
+import { syncOrgModulesToPlan, isHandProvisionedOrg } from "../src/lib/entitlements";
+import { SYNC_SKIPPED_UNBILLED_WARNING } from "../src/handlers/tenantModules";
 import type { AuthContext } from "../src/middleware/auth";
 import type { Env } from "../src/types";
 
@@ -34,10 +35,13 @@ function rig(): { raw: SqliteDb; env: Env } {
   return { raw, env };
 }
 
-function addOrg(raw: SqliteDb, id: number, billing: string, planId: string | null = "enterprise"): void {
+function addOrg(
+  raw: SqliteDb, id: number, billing: string, planId: string | null = "enterprise", stripeSub: string | null = null,
+): void {
   raw.prepare(
-    `INSERT INTO organizations (id, name, slug, plan, plan_id, billing_status) VALUES (?, ?, ?, 'enterprise', ?, ?)`,
-  ).run(id, `Org ${id}`, `org-${id}`, planId, billing);
+    `INSERT INTO organizations (id, name, slug, plan, plan_id, billing_status, stripe_subscription_id)
+     VALUES (?, ?, ?, 'enterprise', ?, ?, ?)`,
+  ).run(id, `Org ${id}`, `org-${id}`, planId, billing, stripeSub);
 }
 
 /** Hand-provisioned state: the plan's modules active, as an operator set them. */
@@ -68,8 +72,9 @@ describe.skipIf(!hasSqlite())("POST /api/admin/orgs/:orgId/sync-plan-modules —
     const before = statuses(raw, 1);
     const res = await handleAdminSyncPlanModules(post(), env, "1", SUPER_ADMIN);
     expect(res.status).toBe(200);
-    const body = await res.json() as { data: { skipped?: string; modules_active: string[]; billing_status: string } };
+    const body = await res.json() as { data: { skipped?: string; modules_active: string[]; billing_status: string }; warning?: string };
     expect(body.data.skipped).toBe("unbilled");
+    expect(body.warning).toBe(SYNC_SKIPPED_UNBILLED_WARNING);
     expect(body.data.modules_active).toEqual([]);
     expect(body.data.billing_status).toBe("unbilled");
     expect(statuses(raw, 1)).toEqual(before);
@@ -82,17 +87,61 @@ describe.skipIf(!hasSqlite())("POST /api/admin/orgs/:orgId/sync-plan-modules —
     activateAll(raw, 1);
     const before = statuses(raw, 1);
     const res = await handleAdminSyncPlanModules(post({ plan_id: "professional" }), env, "1", SUPER_ADMIN);
-    const body = await res.json() as { data: { skipped?: string } };
+    const body = await res.json() as { data: { skipped?: string }; warning?: string };
     expect(body.data.skipped).toBe("unbilled");
+    expect(body.warning).toMatch(/Modules were not changed/);
+    expect(body.warning).toContain('{"billing_status":"active"}');
     expect(statuses(raw, 1)).toEqual(before);
+  });
+
+  it("billing_status: null counts as no override (still skipped, not a suspend)", async () => {
+    const { raw, env } = rig();
+    addOrg(raw, 1, "unbilled");
+    activateAll(raw, 1);
+    const before = statuses(raw, 1);
+    const res = await handleAdminSyncPlanModules(post({ billing_status: null }), env, "1", SUPER_ADMIN);
+    expect(res.status).toBe(200);
+    const body = await res.json() as { data: { skipped?: string }; warning?: string };
+    expect(body.data.skipped).toBe("unbilled");
+    expect(body.warning).toBeDefined();
+    expect(statuses(raw, 1)).toEqual(before);
+  });
+
+  it.each([["bogus"], [""], [1], [true], [{}]])("billing_status %j (not an enum value) is a 400 and writes nothing", async (v) => {
+    const { raw, env } = rig();
+    addOrg(raw, 1, "unbilled");
+    activateAll(raw, 1);
+    const before = statuses(raw, 1);
+    const res = await handleAdminSyncPlanModules(post({ billing_status: v }), env, "1", SUPER_ADMIN);
+    expect(res.status).toBe(400);
+    expect(statuses(raw, 1)).toEqual(before);
+  });
+
+  it("a non-object JSON body is a 400", async () => {
+    const { raw, env } = rig();
+    addOrg(raw, 1, "unbilled");
+    const res = await handleAdminSyncPlanModules(post([1]), env, "1", SUPER_ADMIN);
+    expect(res.status).toBe(400);
+  });
+
+  it("an 'unbilled' org WITH a Stripe subscription id (checkout incomplete) syncs as before: suspended", async () => {
+    const { raw, env } = rig();
+    addOrg(raw, 1, "unbilled", "enterprise", "sub_123");
+    activateAll(raw, 1);
+    const res = await handleAdminSyncPlanModules(post(), env, "1", SUPER_ADMIN);
+    const body = await res.json() as { data: { skipped?: string }; warning?: string };
+    expect(body.data.skipped).toBeUndefined();
+    expect(body.warning).toBeUndefined();
+    expect(Object.values(statuses(raw, 1)).every((s) => s === "suspended")).toBe(true);
   });
 
   it("an explicit billing_status 'active' provisions an 'unbilled' org (stored billing_status unchanged)", async () => {
     const { raw, env } = rig();
     addOrg(raw, 1, "unbilled");
     const res = await handleAdminSyncPlanModules(post({ billing_status: "active" }), env, "1", SUPER_ADMIN);
-    const body = await res.json() as { data: { skipped?: string; modules_active: string[] } };
+    const body = await res.json() as { data: { skipped?: string; modules_active: string[] }; warning?: string };
     expect(body.data.skipped).toBeUndefined();
+    expect(body.warning).toBeUndefined();
     expect(body.data.modules_active.length).toBeGreaterThan(0);
     const st = statuses(raw, 1);
     expect(Object.keys(st).length).toBeGreaterThan(0);
@@ -127,16 +176,29 @@ describe.skipIf(!hasSqlite())("POST /api/admin/orgs/sync-all-plan-modules — un
     addOrg(raw, 2, "cancelled");
     addOrg(raw, 3, "active");
     addOrg(raw, 4, "unbilled", null); // no plan_id → not even scanned
+    addOrg(raw, 5, "unbilled", "enterprise", "sub_5"); // Stripe-incomplete → synced as before
+    activateAll(raw, 5);
     const before = statuses(raw, 1);
 
     const res = await handleAdminBulkSyncPlanModules(
       new Request("https://x/api/admin/orgs/sync-all-plan-modules", { method: "POST" }), env, SUPER_ADMIN,
     );
     const body = await res.json() as { data: { scanned: number; synced: number; skipped: number; failures: unknown[] } };
-    expect(body.data).toEqual({ scanned: 3, synced: 1, skipped: 2, failures: [] });
+    expect(body.data).toEqual({ scanned: 4, synced: 2, skipped: 2, failures: [] });
     expect(statuses(raw, 1)).toEqual(before);
+    expect(Object.values(statuses(raw, 5)).every((s) => s === "suspended")).toBe(true);
     expect(Object.values(statuses(raw, 3)).every((s) => s === "active")).toBe(true);
     expect(Object.keys(statuses(raw, 3)).length).toBeGreaterThan(0);
+  });
+});
+
+describe("isHandProvisionedOrg", () => {
+  it("is 'unbilled' with no Stripe subscription only", () => {
+    expect(isHandProvisionedOrg({ billing_status: "unbilled", stripe_subscription_id: null })).toBe(true);
+    expect(isHandProvisionedOrg({ billing_status: "unbilled", stripe_subscription_id: "" })).toBe(true);
+    expect(isHandProvisionedOrg({ billing_status: "unbilled", stripe_subscription_id: "sub_1" })).toBe(false);
+    expect(isHandProvisionedOrg({ billing_status: "active", stripe_subscription_id: null })).toBe(false);
+    expect(isHandProvisionedOrg({ billing_status: "past_due", stripe_subscription_id: null })).toBe(false);
   });
 });
 

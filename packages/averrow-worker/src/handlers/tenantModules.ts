@@ -26,6 +26,7 @@ import {
   activateModule,
   suspendModule,
   syncOrgModulesToPlan,
+  isHandProvisionedOrg,
 } from "../lib/entitlements";
 import {
   listMetricDefinitions,
@@ -198,16 +199,31 @@ export async function handleAdminModuleAction(
 // All fields fall back to the current row in `organizations` when
 // omitted, so the no-body call ("just sync to current state") is
 // the common usage. Exception: with no `billing_status` in the body,
-// an org whose billing_status is 'unbilled' (hand-provisioned, no
-// Stripe) is a no-op — nothing is written and the result carries
-// `skipped: 'unbilled'` (owner decision 2026-11-30). Pass
-// `billing_status` explicitly to move such an org's modules.
+// a hand-provisioned org (billing_status 'unbilled' AND no
+// stripe_subscription_id, `isHandProvisionedOrg`) is a no-op — nothing
+// is written, the result carries `skipped: 'unbilled'` and the response
+// a `warning` (owner decision 2026-11-30). Pass
+// { "billing_status": "active" } to provision such an org's modules.
+// `billing_status` must be one of BILLING_STATUSES; null counts as
+// absent (no override); any other value is a 400.
+
+const BILLING_STATUSES = ["trialing", "active", "past_due", "cancelled", "unbilled"] as const;
+type BillingStatus = typeof BILLING_STATUSES[number];
+
+function isBillingStatus(v: unknown): v is BillingStatus {
+  return typeof v === "string" && (BILLING_STATUSES as readonly string[]).includes(v);
+}
 
 export interface AdminSyncPlanModulesBody {
   plan_id?:        string;
-  billing_status?: "trialing" | "active" | "past_due" | "cancelled" | "unbilled";
+  billing_status?: BillingStatus | null;
   trial_ends_at?:  string | null;
 }
+
+export const SYNC_SKIPPED_UNBILLED_WARNING =
+  "Modules were not changed: this org is hand-provisioned (billing_status 'unbilled', no Stripe " +
+  "subscription) and the request had no billing_status. To provision its plan modules, retry with " +
+  "body {\"billing_status\":\"active\"} (the org's stored billing_status is not changed).";
 
 export async function handleAdminSyncPlanModules(
   request: Request,
@@ -226,22 +242,41 @@ export async function handleAdminSyncPlanModules(
   }
 
   // Body is optional — accept no body, empty body, or JSON.
-  let body: AdminSyncPlanModulesBody = {};
+  let parsed: unknown = {};
   try {
     const text = await request.text();
     if (text.trim().length > 0) {
-      body = JSON.parse(text) as AdminSyncPlanModulesBody;
+      parsed = JSON.parse(text);
     }
   } catch {
     return json({ success: false, error: "Invalid JSON body" }, 400, origin);
   }
 
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return json({ success: false, error: "Body must be a JSON object" }, 400, origin);
+  }
+  const body = parsed as AdminSyncPlanModulesBody;
+  // null / absent = no override. Anything else must be a real status: a
+  // non-enum value would otherwise reach syncOrgModulesToPlan as an
+  // "override", bypass the hand-provisioned skip and suspend every module.
+  const rawBilling: unknown = body.billing_status;
+  if (rawBilling !== undefined && rawBilling !== null && !isBillingStatus(rawBilling)) {
+    return json({
+      success: false,
+      error:   `Invalid billing_status. Must be one of: ${BILLING_STATUSES.join(", ")} (or omit it)`,
+    }, 400, origin);
+  }
+  const billingStatusOverride = isBillingStatus(rawBilling) ? rawBilling : undefined;
+
   try {
     const result = await syncOrgModulesToPlan(env, orgIdNum, {
       planId:                body.plan_id,
-      billingStatusOverride: body.billing_status,
+      billingStatusOverride,
       trialEndsAt:           body.trial_ends_at ?? null,
     });
+    if (result.skipped === "unbilled") {
+      return json({ success: true, data: result, warning: SYNC_SKIPPED_UNBILLED_WARNING }, 200, origin);
+    }
     return json({ success: true, data: result }, 200, origin);
   } catch (err) {
     return json({
@@ -257,9 +292,11 @@ export async function handleAdminSyncPlanModules(
 // syncOrgModulesToPlan. Used after the 0164 backfill migration to
 // align org_modules rows with the newly populated plan_ids. Safe to
 // re-run — idempotent. Skips orgs with billing_status='cancelled'
-// since their modules should already be suspended, and 'unbilled'
-// (hand-provisioned, no Stripe) orgs, whose modules a sync without a
-// billing override would suspend (owner decision 2026-11-30).
+// since their modules should already be suspended, and hand-provisioned
+// orgs ('unbilled' AND no stripe_subscription_id, `isHandProvisionedOrg`),
+// whose modules a sync without a billing override would suspend (owner
+// decision 2026-11-30). An 'unbilled' org WITH a subscription id (Stripe
+// checkout never completed) is synced as before.
 
 export interface BulkSyncResult {
   scanned:   number;
@@ -290,13 +327,13 @@ export async function handleAdminBulkSyncPlanModules(
   // the "no modules" state and a sync would suspend everything,
   // which is a no-op but burns D1 writes.
   const rows = await env.DB.prepare(
-    `SELECT id, billing_status FROM organizations
+    `SELECT id, billing_status, stripe_subscription_id FROM organizations
      WHERE plan_id IS NOT NULL`,
-  ).all<{ id: number; billing_status: string }>();
+  ).all<{ id: number; billing_status: string; stripe_subscription_id: string | null }>();
 
   for (const row of rows.results ?? []) {
     result.scanned += 1;
-    if (row.billing_status === "cancelled" || row.billing_status === "unbilled") {
+    if (row.billing_status === "cancelled" || isHandProvisionedOrg(row)) {
       result.skipped += 1;
       continue;
     }

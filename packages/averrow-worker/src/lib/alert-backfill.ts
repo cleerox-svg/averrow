@@ -26,13 +26,19 @@ import type { CreateAlertParams } from "./alerts";
 import { clearsLookalikeAlertFloor } from "./lookalike-alert-policy";
 import type { PageThreatLevel } from "./page-phishing-scorer";
 import { decideAppStoreImpersonationTriage, loadBrandAllowlists, type BrandAllowlist } from "./alert-triage";
+import { RANSOMLOOK_ATTRIBUTION, RANSOMLOOK_LICENSE, RANSOMLOOK_SOURCE_NAME } from "./dark-web-ransomware-ingest";
 
 export interface BackfillSummary {
   brand_id: string;
   since_days: number;
   scanned: number;        // total rows considered across all sources
   created: number;        // alerts inserted
+  /** Rows whose alert already exists (the dedup read saw it). */
   skipped_duplicate: number;
+  /** Rows considered and deliberately not filed by policy: a lookalike
+   *  below the alert floor, or an app-store listing of the brand's own
+   *  official app / developer. Not duplicates. */
+  skipped_policy: number;
   errors: number;
   by_source: Record<string, { scanned: number; created: number; skipped: number; errors: number }>;
   duration_ms: number;
@@ -93,9 +99,13 @@ const DEDUP_CHUNK = 90;
 /**
  * `alerts.source_type` each source files under. Equal to what the LIVE
  * producer writes, so a backfilled alert is indistinguishable from a live
- * one and the dedup read (primeDedup) also sees a live alert already filed
- * for the same source row. The SOURCES names stay the summary / KV row-key
- * labels.
+ * one. The dedup read (primeDedup) sees a live alert for the same source row
+ * only when the live writer's `sourceId` IS the stored row id. That holds
+ * for lookalikes (`row.id`) and for a row the live writer inserted fresh,
+ * but the CT / social / app-store / dark-web writers pass a freshly minted
+ * UUID as `sourceId`, and where their upsert kept an EXISTING row that UUID
+ * is not the stored id — so live-alert dedup is partial, not guaranteed.
+ * The SOURCES names stay the summary / KV row-key labels.
  */
 const ALERT_SOURCE_TYPE = {
   threat:            'threat',
@@ -116,6 +126,11 @@ const ALERT_SOURCE_TYPE = {
 export const BACKFILL_SOURCE_SQL = {
   // No live per-threat alert writer exists; the indicator is the first
   // non-null of the threat's IOC columns (there is no `indicator` column).
+  // HIGH/CRITICAL only (prod stores threats.severity lowercase): a large
+  // brand has thousands of medium/low feed hits in 90 days, and a claim-time
+  // burst of those would bury the tenant's new signals page.
+  // Every ORDER BY ends in `id DESC` so equal timestamps (bulk inserts share
+  // a second) cut deterministically at the LIMIT across re-runs.
   threat: `
       SELECT id, threat_type, severity, source_feed,
              COALESCE(malicious_domain, malicious_url, ioc_value, ip_address) AS indicator,
@@ -124,7 +139,8 @@ export const BACKFILL_SOURCE_SQL = {
        WHERE target_brand_id = ?
          AND created_at >= datetime('now', ?)
          AND status = 'active'
-       ORDER BY created_at DESC
+         AND severity IN ('high', 'critical')
+       ORDER BY created_at DESC, id DESC
        LIMIT 200`,
   lookalike_scanner: `
       SELECT id, domain, permutation_type, threat_level, created_at
@@ -132,18 +148,21 @@ export const BACKFILL_SOURCE_SQL = {
        WHERE brand_id = ?
          AND registered = 1
          AND created_at >= datetime('now', ?)
-       ORDER BY created_at DESC
+       ORDER BY created_at DESC, id DESC
        LIMIT 100`,
   // Live (ct-monitor.ts) alerts only certificates it judged suspicious.
   // Windowed on created_at (when we observed it — when the live alert would
-  // have fired); not_before is crt.sh ISO text ('…T…').
+  // have fired); not_before is crt.sh ISO text ('…T…'). A cert staff marked
+  // 'benign' (PATCH /api/ct/certificates/:id; statuses new / reviewed /
+  // benign / malicious, default 'new') is never filed.
   ct_certificate: `
       SELECT id, domain, subject_cn, san_domains, issuer, not_before, not_after, fingerprint, created_at
         FROM ct_certificates
        WHERE brand_id = ?
          AND suspicious = 1
+         AND (status IS NULL OR status <> 'benign')
          AND created_at >= datetime('now', ?)
-       ORDER BY created_at DESC
+       ORDER BY created_at DESC, id DESC
        LIMIT 100`,
   // Live (social-monitor.ts) alerts HIGH/CRITICAL results. Only
   // impersonation/suspicious rows with REAL profile evidence: ~53K rows are
@@ -159,9 +178,15 @@ export const BACKFILL_SOURCE_SQL = {
          AND status = 'active'
          AND NOT (followers_count IS NULL AND account_created IS NULL AND (bio IS NULL OR bio = ''))
          AND created_at >= datetime('now', ?)
-       ORDER BY created_at DESC
+       ORDER BY created_at DESC, id DESC
        LIMIT 100`,
-  // Live (app-store-monitor.ts) alerts HIGH/CRITICAL impersonation verdicts.
+  // Live (app-store-monitor.ts) alerts HIGH/CRITICAL 'impersonation'
+  // verdicts only ('suspicious' is stored, never alerted). Also only
+  // listings re-checked in the last 14 days (`last_checked` is stored as
+  // 'YYYY-MM-DD HH:MM:SS', comparable with datetime()): App Store search
+  // stopped refreshing in June 2026, and a months-old listing may be gone,
+  // so stale rows are never filed. Matches nothing in prod until the
+  // monitor runs again — intended.
   // Listings of the brand's own official_apps are skipped in code.
   app_store_listing: `
       SELECT id, store, app_id, bundle_id, app_name, developer_name, developer_id, app_url,
@@ -169,11 +194,12 @@ export const BACKFILL_SOURCE_SQL = {
              severity, first_seen
         FROM app_store_listings
        WHERE brand_id = ?
-         AND classification IN ('impersonation', 'suspicious')
+         AND classification = 'impersonation'
          AND UPPER(severity) IN ('HIGH', 'CRITICAL')
          AND status = 'active'
+         AND last_checked >= datetime('now', '-14 days')
          AND first_seen >= datetime('now', ?)
-       ORDER BY first_seen DESC
+       ORDER BY first_seen DESC, id DESC
        LIMIT 50`,
   // Live (dark-web-monitor.ts, dark-web-ransomware-ingest.ts) alerts only
   // HIGH/CRITICAL mentions classified 'confirmed'.
@@ -186,14 +212,14 @@ export const BACKFILL_SOURCE_SQL = {
          AND UPPER(severity) IN ('HIGH', 'CRITICAL')
          AND status = 'active'
          AND first_seen >= datetime('now', ?)
-       ORDER BY first_seen DESC
+       ORDER BY first_seen DESC, id DESC
        LIMIT 50`,
   spam_trap: `
       SELECT id, from_address, spoofed_domain, severity, captured_at
         FROM spam_trap_captures
        WHERE spoofed_brand_id = ?
          AND captured_at >= datetime('now', ?)
-       ORDER BY captured_at DESC
+       ORDER BY captured_at DESC, id DESC
        LIMIT 100`,
 } as const satisfies Record<SourceType, string>;
 
@@ -445,6 +471,7 @@ export async function backfillAlertsForBrand(
     scanned: 0,
     created: 0,
     skipped_duplicate: 0,
+    skipped_policy: 0,
     errors: 0,
     by_source: Object.fromEntries(SOURCES.map(s => [s, emptyBucket()])) as BackfillSummary['by_source'],
     duration_ms: 0,
@@ -553,10 +580,10 @@ export async function backfillAlertsForBrand(
       if (!clearsLookalikeAlertFloor(level)) {
         // Withheld, not dropped: the row keeps its verdict and stays
         // reachable by the page-analysis producer, which can raise the
-        // alert later if the page turns out to be phishing. Counted as
-        // `skipped` — the bucket already means "considered, no row
-        // written", which is what happened.
-        summary.skipped_duplicate++;
+        // alert later if the page turns out to be phishing. Counted in
+        // the source's `skipped` bucket ("considered, no row written") and
+        // in `skipped_policy`, not `skipped_duplicate`.
+        summary.skipped_policy++;
         summary.by_source.lookalike_scanner!.skipped++;
         continue;
       }
@@ -619,7 +646,13 @@ export async function backfillAlertsForBrand(
           official_domain: officialDomain,
           discovered_by: 'claim_backfill',
         },
-      }, summary, 'ct_certificate', ctl);
+      }, summary, 'ct_certificate', ctl, async (alertId) => {
+        // Same back-link the live writer stamps (ct-monitor.ts); never
+        // overwrites a link a live alert already set.
+        await store(env, 'core').prepare(
+          'UPDATE ct_certificates SET alert_id = ? WHERE id = ? AND alert_id IS NULL',
+        ).bind(alertId, r.id).run();
+      });
     }
   });
 
@@ -701,7 +734,7 @@ export async function backfillAlertsForBrand(
         impersonation_score: r.impersonation_score ?? undefined,
         app_url: r.app_url ?? undefined,
       }, allow, 0).action === 'dismiss') {
-        summary.skipped_duplicate++;
+        summary.skipped_policy++;
         summary.by_source.app_store_listing!.skipped++;
         continue;
       }
@@ -720,7 +753,11 @@ export async function backfillAlertsForBrand(
 
   // ─── dark_web_mentions → dark_web_mention ────────────────────────────
   // Mirrors scanners/dark-web-monitor.ts (pastes) and
-  // lib/dark-web-ransomware-ingest.ts (source 'ransomware_leak').
+  // lib/dark-web-ransomware-ingest.ts (source 'ransomware_leak'). Only rows
+  // that ingest wrote from RansomLook (source_author 'ransomlook') are worded
+  // and licensed as RansomLook, exactly as the live alert; rows from the
+  // retired sources (ransomwatch / ransomware_live) get neutral wording and
+  // no RansomLook attribution.
   await runSource(ctl, summary, 'dark_web_mention', async () => {
     const rows = await env.DB.prepare(BACKFILL_SOURCE_SQL.dark_web_mention).bind(brandId, sinceWindow).all<{
       id: string; source: string; source_url: string | null; source_channel: string | null;
@@ -735,6 +772,7 @@ export async function backfillAlertsForBrand(
     for (const r of rows.results) {
       const severity = normalizeSeverity(r.severity);
       const ransomware = r.source === 'ransomware_leak';
+      const ransomLook = ransomware && r.source_author === RANSOMLOOK_SOURCE_NAME;
       await insertOnce(env, userId, {
         brandId,
         alertType: 'dark_web_mention',
@@ -742,9 +780,11 @@ export async function backfillAlertsForBrand(
         title: ransomware
           ? `Ransomware leak: ${brandName} listed by ${r.source_channel ?? 'unknown group'}`
           : `${severity === 'critical' ? 'Critical' : 'High-risk'} dark-web mention on ${r.source}`,
-        summary: ransomware
+        summary: ransomLook
           ? `RansomLook reports ${brandName} on the ${r.source_channel ?? 'unknown'} leak site.`
-          : `A ${r.source} post appears to reference ${brandName}.`,
+          : ransomware
+            ? `${brandName} was listed on the ${r.source_channel ?? 'unknown'} leak site.`
+            : `A ${r.source} post appears to reference ${brandName}.`,
         sourceType: ALERT_SOURCE_TYPE.dark_web_mention,
         sourceId: r.id,
         details: ransomware
@@ -754,6 +794,7 @@ export async function backfillAlertsForBrand(
               group_name: r.source_channel,
               post_url: r.source_url,
               posted_at: r.posted_at,
+              ...(ransomLook ? { attribution: RANSOMLOOK_ATTRIBUTION, license: RANSOMLOOK_LICENSE } : {}),
               discovered_by: 'claim_backfill',
             }
           : {
@@ -868,6 +909,9 @@ async function insertOnce(
   summary: BackfillSummary,
   source: SourceType,
   ctl: RunCtl,
+  /** Runs after an alert was created (not for a tier-gate null). A throw is
+   *  logged, not counted: the alert itself was filed. */
+  onCreated?: (alertId: string) => Promise<void>,
 ): Promise<void> {
   // Idempotency: NX2 doesn't add a UNIQUE constraint on (brand_id,
   // source_type, source_id, alert_type) because the table has historical
@@ -901,6 +945,13 @@ async function insertOnce(
     if (id) {
       summary.created++;
       summary.by_source[source]!.created++;
+      if (onCreated) {
+        try {
+          await onCreated(id);
+        } catch (err) {
+          console.error(`[alert-backfill] post-create source=${source} error:`, err);
+        }
+      }
     }
   } catch (err) {
     noteError(summary, source, err);

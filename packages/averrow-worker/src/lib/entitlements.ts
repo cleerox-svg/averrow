@@ -201,10 +201,27 @@ export interface SyncOrgModulesResult {
   modules_active: ModuleKey[];
   /** Set when the sync wrote nothing. `'unbilled'`: the caller passed no
    *  `billingStatusOverride` and the org is hand-provisioned
-   *  (`billing_status = 'unbilled'`, no Stripe subscription), so its
+   *  (`billing_status = 'unbilled'` AND no `stripe_subscription_id`), so its
    *  modules were left exactly as they are (owner decision 2026-11-30).
    *  `modules_active` is then empty — it does NOT describe the org. */
   skipped?: "unbilled";
+}
+
+/**
+ * Hand-provisioned: a super-admin-created org with no Stripe billing at all
+ * (`billing_status = 'unbilled'` and no `stripe_subscription_id`). A sync with
+ * no billing override has no billing state to sync FROM for such an org — it
+ * would map 'unbilled' to suspended and switch off every module the operator
+ * provisioned — so the no-override syncs leave it alone. An 'unbilled' org
+ * that DOES carry a subscription id (a Stripe checkout that never completed)
+ * is not hand-provisioned and syncs exactly as before.
+ */
+export function isHandProvisionedOrg(row: {
+  billing_status: string | null;
+  stripe_subscription_id: string | null;
+}): boolean {
+  return row.billing_status === "unbilled"
+    && (row.stripe_subscription_id === null || row.stripe_subscription_id.trim() === "");
 }
 
 /**
@@ -240,19 +257,19 @@ export async function syncOrgModulesToPlan(
     billingStatus = options.billingStatusOverride;
   } else {
     const orgRow = await env.DB.prepare(
-      `SELECT plan_id, billing_status FROM organizations WHERE id = ?`,
-    ).bind(orgId).first<{ plan_id: string | null; billing_status: string }>();
+      `SELECT plan_id, billing_status, stripe_subscription_id FROM organizations WHERE id = ?`,
+    ).bind(orgId).first<{ plan_id: string | null; billing_status: string; stripe_subscription_id: string | null }>();
     if (!orgRow) {
       throw new Error(`Org ${orgId} not found`);
     }
     planId = options.planId !== undefined ? options.planId : orgRow.plan_id;
     billingStatus = options.billingStatusOverride ?? orgRow.billing_status;
-    // Hand-provisioned orgs ('unbilled': super-admin created, no Stripe)
-    // have no billing state to sync FROM — 'unbilled' is not live, so a
-    // sync against it would suspend every module the plan grants. Only an
-    // explicit override (org create / PATCH plan change pass 'active', the
-    // Stripe paths pass the subscription's status) may move their modules.
-    if (options.billingStatusOverride === undefined && orgRow.billing_status === "unbilled") {
+    // Hand-provisioned orgs ('unbilled' with no Stripe subscription) have no
+    // billing state to sync FROM — a sync against 'unbilled' would suspend
+    // every module the plan grants. Only an explicit override (org create /
+    // PATCH plan change pass 'active', the Stripe paths pass the
+    // subscription's status) may move their modules. See isHandProvisionedOrg.
+    if (options.billingStatusOverride === undefined && isHandProvisionedOrg(orgRow)) {
       return {
         org_id:         orgId,
         plan_id:        planId,

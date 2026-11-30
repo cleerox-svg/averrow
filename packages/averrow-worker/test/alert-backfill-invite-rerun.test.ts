@@ -264,7 +264,8 @@ describe.skipIf(!hasSqlite())("review round 2 — transient errors, bounded dedu
     expect(s1.by_source.spam_trap!.created).toBe(3);
     const dedup = log.filter((e) => /FROM alerts\s+WHERE source_type = \? AND source_id IN/.test(e.sql));
     expect(dedup).toHaveLength(1);
-    expect(dedup[0]!.binds).toEqual(["spam_trap", "1", "2", "3"]);
+    // Rows share captured_at, so the `id DESC` tie-breaker fixes the order.
+    expect(dedup[0]!.binds).toEqual(["spam_trap", "3", "2", "1"]);
     expect(log.some((e) => /FROM alerts WHERE brand_id = \? AND source_type = \?/.test(e.sql))).toBe(false);
   });
 
