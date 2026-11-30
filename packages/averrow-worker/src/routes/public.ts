@@ -35,6 +35,7 @@ import { rateLimitCustom } from "../middleware/rateLimit";
 import type { RateLimitConfig } from "../middleware/rateLimit";
 import { handlePublicEmailSecurity } from "../handlers/emailSecurity";
 import { EMAIL_LOGO_PATH, handleEmailLogo } from "../handlers/emailAssets";
+import { handleBrandLogo } from "../handlers/brandLogo";
 import { OPS_BASE, OPS_HOME, RETIRED_OPS_BASE } from "../lib/app-paths";
 
 // The /ops and /tenant app shells (and the /login redirect into them) are
@@ -172,6 +173,13 @@ export function registerPublicRoutes(router: RouterType<IRequest>): void {
   // the request reaches the Worker; the PNG itself ships at /ops/email/.
   router.get(EMAIL_LOGO_PATH, (request: Request, env: Env) => handleEmailLogo(request, env));
   router.head(EMAIL_LOGO_PATH, (request: Request, env: Env) => handleEmailLogo(request, env));
+
+  // Brand logos stored from the brand's BIMI record (lib/brand-logo-bimi.ts).
+  // Public: SVG only, locked-down headers (handlers/brandLogo.ts).
+  router.get("/api/brand-logo/:file", (request: IRequest, env: Env) =>
+    handleBrandLogo(request, env, request.params["file"]));
+  router.head("/api/brand-logo/:file", (request: IRequest, env: Env) =>
+    handleBrandLogo(request, env, request.params["file"]));
 
   router.get("/status", async (_request: Request, env: Env) => {
     const html = await renderStatusPage(env);

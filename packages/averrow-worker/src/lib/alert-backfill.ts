@@ -25,13 +25,20 @@ import { store } from "./db-registry";
 import type { CreateAlertParams } from "./alerts";
 import { clearsLookalikeAlertFloor } from "./lookalike-alert-policy";
 import type { PageThreatLevel } from "./page-phishing-scorer";
+import { decideAppStoreImpersonationTriage, loadBrandAllowlists, type BrandAllowlist } from "./alert-triage";
+import { RANSOMLOOK_ATTRIBUTION, RANSOMLOOK_LICENSE, RANSOMLOOK_SOURCE_NAME } from "./dark-web-ransomware-ingest";
 
 export interface BackfillSummary {
   brand_id: string;
   since_days: number;
   scanned: number;        // total rows considered across all sources
   created: number;        // alerts inserted
+  /** Rows whose alert already exists (the dedup read saw it). */
   skipped_duplicate: number;
+  /** Rows considered and deliberately not filed by policy: a lookalike
+   *  below the alert floor, or an app-store listing of the brand's own
+   *  official app / developer. Not duplicates. */
+  skipped_policy: number;
   errors: number;
   by_source: Record<string, { scanned: number; created: number; skipped: number; errors: number }>;
   duration_ms: number;
@@ -88,6 +95,134 @@ function noteError(summary: BackfillSummary, source: SourceType, err: unknown): 
 
 /** D1 caps a statement at 100 binds; one is the source_type. */
 const DEDUP_CHUNK = 90;
+
+/**
+ * `alerts.source_type` each source files under. Equal to what the LIVE
+ * producer writes, so a backfilled alert is indistinguishable from a live
+ * one. The dedup read (primeDedup) sees a live alert for the same source row
+ * only when the live writer's `sourceId` IS the stored row id. That holds
+ * for lookalikes (`row.id`), for CT (the monitor skips certificates it
+ * already has, so its sourceId is always the stored id) and for a row the
+ * live writer inserted fresh, but the social / app-store / dark-web writers pass a freshly minted
+ * UUID as `sourceId`, and where their upsert kept an EXISTING row that UUID
+ * is not the stored id — so live-alert dedup is partial, not guaranteed.
+ * The SOURCES names stay the summary / KV row-key labels.
+ */
+const ALERT_SOURCE_TYPE = {
+  threat:            'threat',
+  lookalike_scanner: 'lookalike_scanner',  // scanners/lookalike-domains.ts
+  ct_certificate:    'ct_certificate',     // scanners/ct-monitor.ts
+  social_profile:    'social_monitor',     // scanners/social-monitor.ts, handlers/socialMonitor.ts
+  app_store_listing: 'app_store_monitor',  // scanners/app-store-monitor.ts
+  dark_web_mention:  'dark_web_monitor',   // scanners/dark-web-monitor.ts, lib/dark-web-ransomware-ingest.ts
+  spam_trap:         'spam_trap',
+} as const satisfies Record<SourceType, string>;
+
+/**
+ * Every source SELECT, exported so test/alert-backfill-source-schema.test.ts
+ * can run each against the migration-built schema (a phantom column — five of
+ * these once read columns prod never had and failed silently — fails CI).
+ * Binds: (brand_id, '-N days').
+ */
+export const BACKFILL_SOURCE_SQL = {
+  // No live per-threat alert writer exists; the indicator is the first
+  // non-null of the threat's IOC columns (there is no `indicator` column).
+  // HIGH/CRITICAL only (prod stores threats.severity lowercase): a large
+  // brand has thousands of medium/low feed hits in 90 days, and a claim-time
+  // burst of those would bury the tenant's new signals page.
+  // Every ORDER BY ends in `id DESC` so equal timestamps (bulk inserts share
+  // a second) cut deterministically at the LIMIT across re-runs.
+  threat: `
+      SELECT id, threat_type, severity, source_feed,
+             COALESCE(malicious_domain, malicious_url, ioc_value, ip_address) AS indicator,
+             created_at
+        FROM threats
+       WHERE target_brand_id = ?
+         AND created_at >= datetime('now', ?)
+         AND status = 'active'
+         AND severity IN ('high', 'critical')
+       ORDER BY created_at DESC, id DESC
+       LIMIT 200`,
+  lookalike_scanner: `
+      SELECT id, domain, permutation_type, threat_level, created_at
+        FROM lookalike_domains
+       WHERE brand_id = ?
+         AND registered = 1
+         AND created_at >= datetime('now', ?)
+       ORDER BY created_at DESC, id DESC
+       LIMIT 100`,
+  // Live (ct-monitor.ts) alerts only certificates it judged suspicious.
+  // Windowed on created_at (when we observed it — when the live alert would
+  // have fired); not_before is crt.sh ISO text ('…T…'). A cert staff marked
+  // 'benign' (PATCH /api/ct/certificates/:id; statuses new / reviewed /
+  // benign / malicious, default 'new') is never filed.
+  ct_certificate: `
+      SELECT id, domain, subject_cn, san_domains, issuer, not_before, not_after, fingerprint, created_at
+        FROM ct_certificates
+       WHERE brand_id = ?
+         AND suspicious = 1
+         AND (status IS NULL OR status <> 'benign')
+         AND created_at >= datetime('now', ?)
+       ORDER BY created_at DESC, id DESC
+       LIMIT 100`,
+  // Live (social-monitor.ts) alerts HIGH/CRITICAL results. Only
+  // impersonation/suspicious rows with REAL profile evidence: ~53K rows are
+  // unverified handle permutations with no followers / bio / account_created
+  // (owner decision 2026-11-30 — do not backfill those).
+  social_profile: `
+      SELECT id, platform, handle, profile_url, classification, impersonation_score,
+             impersonation_signals, severity, created_at
+        FROM social_profiles
+       WHERE brand_id = ?
+         AND classification IN ('impersonation', 'suspicious')
+         AND UPPER(severity) IN ('HIGH', 'CRITICAL')
+         AND status = 'active'
+         AND NOT (followers_count IS NULL AND account_created IS NULL AND (bio IS NULL OR bio = ''))
+         AND created_at >= datetime('now', ?)
+       ORDER BY created_at DESC, id DESC
+       LIMIT 100`,
+  // Live (app-store-monitor.ts) alerts HIGH/CRITICAL 'impersonation'
+  // verdicts only ('suspicious' is stored, never alerted). Also only
+  // listings re-checked in the last 14 days (`last_checked` is stored as
+  // 'YYYY-MM-DD HH:MM:SS', comparable with datetime()): App Store search
+  // stopped refreshing in June 2026, and a months-old listing may be gone,
+  // so stale rows are never filed. Matches nothing in prod until the
+  // monitor runs again — intended.
+  // Listings of the brand's own official_apps are skipped in code.
+  app_store_listing: `
+      SELECT id, store, app_id, bundle_id, app_name, developer_name, developer_id, app_url,
+             classification, classification_reason, impersonation_score, impersonation_signals,
+             severity, first_seen
+        FROM app_store_listings
+       WHERE brand_id = ?
+         AND classification = 'impersonation'
+         AND UPPER(severity) IN ('HIGH', 'CRITICAL')
+         AND status = 'active'
+         AND last_checked >= datetime('now', '-14 days')
+         AND first_seen >= datetime('now', ?)
+       ORDER BY first_seen DESC, id DESC
+       LIMIT 50`,
+  // Live (dark-web-monitor.ts, dark-web-ransomware-ingest.ts) alerts only
+  // HIGH/CRITICAL mentions classified 'confirmed'.
+  dark_web_mention: `
+      SELECT id, source, source_url, source_channel, source_author, posted_at,
+             content_snippet, matched_terms, match_type, classification_reason, severity, first_seen
+        FROM dark_web_mentions
+       WHERE brand_id = ?
+         AND classification = 'confirmed'
+         AND UPPER(severity) IN ('HIGH', 'CRITICAL')
+         AND status = 'active'
+         AND first_seen >= datetime('now', ?)
+       ORDER BY first_seen DESC, id DESC
+       LIMIT 50`,
+  spam_trap: `
+      SELECT id, from_address, spoofed_domain, severity, captured_at
+        FROM spam_trap_captures
+       WHERE spoofed_brand_id = ?
+         AND captured_at >= datetime('now', ?)
+       ORDER BY captured_at DESC, id DESC
+       LIMIT 100`,
+} as const satisfies Record<SourceType, string>;
 
 const SOURCES = [
   'threat',                  // threats table
@@ -337,6 +472,7 @@ export async function backfillAlertsForBrand(
     scanned: 0,
     created: 0,
     skipped_duplicate: 0,
+    skipped_policy: 0,
     errors: 0,
     by_source: Object.fromEntries(SOURCES.map(s => [s, emptyBucket()])) as BackfillSummary['by_source'],
     duration_ms: 0,
@@ -369,32 +505,31 @@ export async function backfillAlertsForBrand(
   }
   const userId = owner.user_id;
 
+  // Brand name + official apps, read once (lazily, so a failure is charged
+  // to the source that needed it): live titles/summaries name the brand.
+  let brandP: Promise<BrandAllowlist> | null = null;
+  const brandInfo = (): Promise<BrandAllowlist> => (brandP ??= loadBrandAllowlists(env.DB, [brandId])
+    .then((m) => m.get(brandId) ?? { name: null, official_handles: null, official_apps: null }));
+
   // ─── threats → threat_feed_match / phishing_detected ─────────────────
   await runSource(ctl, summary, 'threat', async () => {
-    const rows = await env.DB.prepare(`
-      SELECT id, threat_type, severity, source_feed, indicator, created_at
-        FROM threats
-       WHERE target_brand_id = ?
-         AND created_at >= datetime('now', ?)
-         AND status = 'active'
-       ORDER BY created_at DESC
-       LIMIT 200
-    `).bind(brandId, sinceWindow).all<{
+    const rows = await env.DB.prepare(BACKFILL_SOURCE_SQL.threat).bind(brandId, sinceWindow).all<{
       id: string; threat_type: string; severity: string;
-      source_feed: string; indicator: string; created_at: string;
+      source_feed: string; indicator: string | null; created_at: string;
     }>();
     summary.by_source.threat!.scanned = rows.results.length;
     summary.scanned += rows.results.length;
     await primeDedup(env, ctl, brandId, 'threat', rows.results.map((r) => String(r.id)));
     for (const r of rows.results) {
+      const indicator = r.indicator ?? 'unknown indicator';
       const alertType = r.threat_type === 'phishing' ? 'phishing_detected' : 'threat_feed_match';
       await insertOnce(env, userId, {
         brandId,
         alertType,
         severity: normalizeSeverity(r.severity),
-        title: `${alertType === 'phishing_detected' ? 'Phishing' : 'Threat feed match'}: ${r.indicator}`,
-        summary: `${r.source_feed} reported ${r.threat_type} indicator ${r.indicator}`,
-        sourceType: 'threat',
+        title: `${alertType === 'phishing_detected' ? 'Phishing' : 'Threat feed match'}: ${indicator}`,
+        summary: `${r.source_feed} reported ${r.threat_type} indicator ${indicator}`,
+        sourceType: ALERT_SOURCE_TYPE.threat,
         sourceId: r.id,
         details: { feed: r.source_feed, threat_type: r.threat_type, indicator: r.indicator, observed_at: r.created_at },
       }, summary, 'threat', ctl);
@@ -434,15 +569,7 @@ export async function backfillAlertsForBrand(
   // their persisted verdict — the data is the deliverable, the alert is
   // the notification.
   await runSource(ctl, summary, 'lookalike_scanner', async () => {
-    const rows = await env.DB.prepare(`
-      SELECT id, domain, permutation_type, threat_level, created_at
-        FROM lookalike_domains
-       WHERE brand_id = ?
-         AND registered = 1
-         AND created_at >= datetime('now', ?)
-       ORDER BY created_at DESC
-       LIMIT 100
-    `).bind(brandId, sinceWindow).all<{
+    const rows = await env.DB.prepare(BACKFILL_SOURCE_SQL.lookalike_scanner).bind(brandId, sinceWindow).all<{
       id: string; domain: string; permutation_type: string | null;
       threat_level: string | null; created_at: string;
     }>();
@@ -454,10 +581,10 @@ export async function backfillAlertsForBrand(
       if (!clearsLookalikeAlertFloor(level)) {
         // Withheld, not dropped: the row keeps its verdict and stays
         // reachable by the page-analysis producer, which can raise the
-        // alert later if the page turns out to be phishing. Counted as
-        // `skipped` — the bucket already means "considered, no row
-        // written", which is what happened.
-        summary.skipped_duplicate++;
+        // alert later if the page turns out to be phishing. Counted in
+        // the source's `skipped` bucket ("considered, no row written") and
+        // in `skipped_policy`, not `skipped_duplicate`.
+        summary.skipped_policy++;
         summary.by_source.lookalike_scanner!.skipped++;
         continue;
       }
@@ -467,7 +594,7 @@ export async function backfillAlertsForBrand(
         severity: normalizeSeverity(level),
         title: `Lookalike domain registered: ${r.domain}`,
         summary: `Lookalike ${r.permutation_type ?? 'variant'} of your brand domain detected.`,
-        sourceType: 'lookalike_scanner',
+        sourceType: ALERT_SOURCE_TYPE.lookalike_scanner,
         sourceId: r.id,
         details: {
           lookalike_domain: r.domain,
@@ -483,125 +610,203 @@ export async function backfillAlertsForBrand(
   });
 
   // ─── ct_certificates → ct_certificate_issued ─────────────────────────
+  // Mirrors scanners/ct-monitor.ts (suspicious certs only, HIGH).
   await runSource(ctl, summary, 'ct_certificate', async () => {
-    const rows = await env.DB.prepare(`
-      SELECT id, common_name, issuer_name, not_before
-        FROM ct_certificates
-       WHERE brand_id = ?
-         AND not_before >= datetime('now', ?)
-       ORDER BY not_before DESC
-       LIMIT 100
-    `).bind(brandId, sinceWindow).all<{
-      id: string; common_name: string; issuer_name: string | null; not_before: string;
+    const rows = await env.DB.prepare(BACKFILL_SOURCE_SQL.ct_certificate).bind(brandId, sinceWindow).all<{
+      id: string; domain: string | null; subject_cn: string | null; san_domains: string | null;
+      issuer: string | null; not_before: string | null; not_after: string | null;
+      fingerprint: string | null; created_at: string;
     }>();
     summary.by_source.ct_certificate!.scanned = rows.results.length;
     summary.scanned += rows.results.length;
     await primeDedup(env, ctl, brandId, 'ct_certificate', rows.results.map((r) => String(r.id)));
+    // ct-monitor's official domain is the brand's canonical domain.
+    const officialDomain = rows.results.length > 0
+      ? (await env.DB.prepare(`SELECT canonical_domain FROM brands WHERE id = ?`)
+          .bind(brandId).first<{ canonical_domain: string | null }>())?.canonical_domain ?? null
+      : null;
     for (const r of rows.results) {
+      const commonName = r.subject_cn ?? r.domain ?? '';
       await insertOnce(env, userId, {
         brandId,
         alertType: 'ct_certificate_issued',
         severity: 'high',
-        title: `Certificate issued: ${r.common_name}`,
-        summary: `Certificate issued by ${r.issuer_name ?? 'unknown CA'} for ${r.common_name}.`,
-        sourceType: 'ct_certificate',
+        title: `Suspicious certificate issued for: ${commonName}`,
+        summary: `A certificate was issued for "${commonName}" by ${r.issuer ?? 'unknown CA'}. ` +
+          `This domain does not match your official domain (${officialDomain ?? 'unknown'}) and may indicate ` +
+          `phishing or brand impersonation.`,
+        sourceType: ALERT_SOURCE_TYPE.ct_certificate,
         sourceId: r.id,
-        details: { common_name: r.common_name, issuer: r.issuer_name, not_before: r.not_before },
-      }, summary, 'ct_certificate', ctl);
+        details: {
+          domain: commonName,
+          san_domains: parseJsonArray(r.san_domains),
+          issuer: r.issuer,
+          not_before: r.not_before,
+          not_after: r.not_after,
+          fingerprint: r.fingerprint,
+          official_domain: officialDomain,
+          discovered_by: 'claim_backfill',
+        },
+      }, summary, 'ct_certificate', ctl, async (alertId) => {
+        // Same back-link the live writer stamps (ct-monitor.ts); never
+        // overwrites a link a live alert already set.
+        await store(env, 'core').prepare(
+          'UPDATE ct_certificates SET alert_id = ? WHERE id = ? AND alert_id IS NULL',
+        ).bind(alertId, r.id).run();
+      });
     }
   });
 
   // ─── social_profiles (impersonation/suspicious) → social_impersonation ──
+  // Mirrors scanners/social-monitor.ts (HIGH/CRITICAL); createAlert's social
+  // triage reads details.platform / handle / score exactly as for live ones.
   await runSource(ctl, summary, 'social_profile', async () => {
-    const rows = await env.DB.prepare(`
-      SELECT id, platform, handle, classification, classification_confidence, classified_at
-        FROM social_profiles
-       WHERE brand_id = ?
-         AND classification IN ('suspicious', 'impersonation')
-         AND COALESCE(classified_at, '') >= datetime('now', ?)
-       ORDER BY classified_at DESC
-       LIMIT 100
-    `).bind(brandId, sinceWindow).all<{
-      id: string; platform: string; handle: string;
-      classification: string; classification_confidence: number | null; classified_at: string;
+    const rows = await env.DB.prepare(BACKFILL_SOURCE_SQL.social_profile).bind(brandId, sinceWindow).all<{
+      id: string; platform: string; handle: string; profile_url: string | null;
+      classification: string; impersonation_score: number | null;
+      impersonation_signals: string | null; severity: string; created_at: string;
     }>();
     summary.by_source.social_profile!.scanned = rows.results.length;
     summary.scanned += rows.results.length;
     await primeDedup(env, ctl, brandId, 'social_profile', rows.results.map((r) => String(r.id)));
+    const brandName = rows.results.length > 0 ? (await brandInfo()).name ?? brandId : brandId;
     for (const r of rows.results) {
+      const severity = normalizeSeverity(r.severity);
+      const score = r.impersonation_score ?? 0;
       await insertOnce(env, userId, {
         brandId,
         alertType: 'social_impersonation',
-        severity: r.classification === 'impersonation' ? 'high' : 'medium',
-        title: `Social impersonation: ${r.platform} @${r.handle}`,
-        summary: `AI classified @${r.handle} on ${r.platform} as ${r.classification}.`,
-        sourceType: 'social_profile',
+        severity,
+        title: `${severity === 'critical' ? 'Likely' : 'Possible'} impersonation on ${r.platform}: @${r.handle}`,
+        summary: `A ${r.platform} account "${r.handle}" was detected that may be impersonating ${brandName}. Impersonation score: ${(score * 100).toFixed(0)}%.`,
+        sourceType: ALERT_SOURCE_TYPE.social_profile,
         sourceId: r.id,
         details: {
-          platform: r.platform, handle: r.handle,
-          classification: r.classification, confidence: r.classification_confidence,
+          platform: r.platform,
+          handle: r.handle,
+          url: r.profile_url,
+          score: r.impersonation_score,
+          signals: parseJsonArray(r.impersonation_signals),
+          classification: r.classification,
+          discovered_by: 'claim_backfill',
         },
       }, summary, 'social_profile', ctl);
     }
   });
 
   // ─── app_store_listings → app_store_impersonation ────────────────────
+  // Mirrors scanners/app-store-monitor.ts (HIGH/CRITICAL verdicts).
   await runSource(ctl, summary, 'app_store_listing', async () => {
-    const rows = await env.DB.prepare(`
-      SELECT id, store, app_name, developer_name, first_seen
-        FROM app_store_listings
-       WHERE matched_brand_id = ?
-         AND first_seen >= datetime('now', ?)
-         AND impersonation_verdict IN ('suspicious', 'impersonation')
-       ORDER BY first_seen DESC
-       LIMIT 50
-    `).bind(brandId, sinceWindow).all<{
-      id: string; store: string; app_name: string;
-      developer_name: string | null; first_seen: string;
+    const rows = await env.DB.prepare(BACKFILL_SOURCE_SQL.app_store_listing).bind(brandId, sinceWindow).all<{
+      id: string; store: string; app_id: string | null; bundle_id: string | null; app_name: string;
+      developer_name: string | null; developer_id: string | null; app_url: string | null;
+      classification: string; classification_reason: string | null;
+      impersonation_score: number | null; impersonation_signals: string | null;
+      severity: string; first_seen: string;
     }>();
     summary.by_source.app_store_listing!.scanned = rows.results.length;
     summary.scanned += rows.results.length;
     await primeDedup(env, ctl, brandId, 'app_store_listing', rows.results.map((r) => String(r.id)));
+    const allow = rows.results.length > 0 ? await brandInfo() : null;
+    const brandName = allow?.name ?? brandId;
     for (const r of rows.results) {
+      const severity = normalizeSeverity(r.severity);
+      const details = {
+        store: r.store,
+        app_id: r.app_id,
+        bundle_id: r.bundle_id,
+        app_name: r.app_name,
+        developer_name: r.developer_name,
+        developer_id: r.developer_id,
+        app_url: r.app_url,
+        impersonation_score: r.impersonation_score,
+        signals: parseJsonArray(r.impersonation_signals),
+        reason: r.classification_reason,
+        discovered_by: 'claim_backfill',
+      };
+      // The brand's own official app (or its own developer): never filed.
+      // Threshold 0 turns off the low-score rule, so a 'dismiss' here can
+      // only be an official-app / brand-developer match. Low scores still go
+      // through createAlert's triage, exactly as live alerts do.
+      if (allow && decideAppStoreImpersonationTriage({
+        ...details,
+        app_id: r.app_id ?? undefined, bundle_id: r.bundle_id ?? undefined,
+        developer_name: r.developer_name ?? undefined, developer_id: r.developer_id ?? undefined,
+        impersonation_score: r.impersonation_score ?? undefined,
+        app_url: r.app_url ?? undefined,
+      }, allow, 0).action === 'dismiss') {
+        summary.skipped_policy++;
+        summary.by_source.app_store_listing!.skipped++;
+        continue;
+      }
       await insertOnce(env, userId, {
         brandId,
         alertType: 'app_store_impersonation',
-        severity: 'high',
-        title: `App store impersonation: ${r.app_name} (${r.store})`,
-        summary: `App "${r.app_name}" on ${r.store} by ${r.developer_name ?? 'unknown'} flagged as impersonation.`,
-        sourceType: 'app_store_listing',
+        severity,
+        title: `${severity === 'critical' ? 'Likely' : 'Possible'} impersonation app on ${storeLabel(r.store)}: "${r.app_name}"`,
+        summary: `App "${r.app_name}" by "${r.developer_name ?? 'unknown developer'}" on ${storeLabel(r.store)} appears to impersonate ${brandName}. Impersonation score: ${((r.impersonation_score ?? 0) * 100).toFixed(0)}%.`,
+        sourceType: ALERT_SOURCE_TYPE.app_store_listing,
         sourceId: r.id,
-        details: { store: r.store, app_name: r.app_name, developer: r.developer_name, first_seen: r.first_seen },
+        details,
       }, summary, 'app_store_listing', ctl);
     }
   });
 
   // ─── dark_web_mentions → dark_web_mention ────────────────────────────
+  // Mirrors scanners/dark-web-monitor.ts (pastes) and
+  // lib/dark-web-ransomware-ingest.ts (source 'ransomware_leak'). Only rows
+  // that ingest wrote from RansomLook (source_author 'ransomlook') are worded
+  // and licensed as RansomLook, exactly as the live alert; rows from the
+  // retired sources (ransomwatch / ransomware_live) get neutral wording and
+  // no RansomLook attribution.
   await runSource(ctl, summary, 'dark_web_mention', async () => {
-    const rows = await env.DB.prepare(`
-      SELECT id, source, severity, snippet, observed_at
-        FROM dark_web_mentions
-       WHERE brand_id = ?
-         AND observed_at >= datetime('now', ?)
-       ORDER BY observed_at DESC
-       LIMIT 50
-    `).bind(brandId, sinceWindow).all<{
-      id: string; source: string; severity: string;
-      snippet: string | null; observed_at: string;
+    const rows = await env.DB.prepare(BACKFILL_SOURCE_SQL.dark_web_mention).bind(brandId, sinceWindow).all<{
+      id: string; source: string; source_url: string | null; source_channel: string | null;
+      source_author: string | null; posted_at: string | null; content_snippet: string | null;
+      matched_terms: string | null; match_type: string | null; classification_reason: string | null;
+      severity: string; first_seen: string;
     }>();
     summary.by_source.dark_web_mention!.scanned = rows.results.length;
     summary.scanned += rows.results.length;
     await primeDedup(env, ctl, brandId, 'dark_web_mention', rows.results.map((r) => String(r.id)));
+    const brandName = rows.results.length > 0 ? (await brandInfo()).name ?? brandId : brandId;
     for (const r of rows.results) {
+      const severity = normalizeSeverity(r.severity);
+      const ransomware = r.source === 'ransomware_leak';
+      const ransomLook = ransomware && r.source_author === RANSOMLOOK_SOURCE_NAME;
       await insertOnce(env, userId, {
         brandId,
         alertType: 'dark_web_mention',
-        severity: normalizeSeverity(r.severity),
-        title: `Dark web mention on ${r.source}`,
-        summary: r.snippet ? r.snippet.slice(0, 200) : `Mention observed on ${r.source}.`,
-        sourceType: 'dark_web_mention',
+        severity,
+        title: ransomware
+          ? `Ransomware leak: ${brandName} listed by ${r.source_channel ?? 'unknown group'}`
+          : `${severity === 'critical' ? 'Critical' : 'High-risk'} dark-web mention on ${r.source}`,
+        summary: ransomLook
+          ? `RansomLook reports ${brandName} on the ${r.source_channel ?? 'unknown'} leak site.`
+          : ransomware
+            ? `${brandName} was listed on the ${r.source_channel ?? 'unknown'} leak site.`
+            : `A ${r.source} post appears to reference ${brandName}.`,
+        sourceType: ALERT_SOURCE_TYPE.dark_web_mention,
         sourceId: r.id,
-        details: { source: r.source, observed_at: r.observed_at },
+        details: ransomware
+          ? {
+              source: r.source,
+              source_name: r.source_author,
+              group_name: r.source_channel,
+              post_url: r.source_url,
+              posted_at: r.posted_at,
+              ...(ransomLook ? { attribution: RANSOMLOOK_ATTRIBUTION, license: RANSOMLOOK_LICENSE } : {}),
+              discovered_by: 'claim_backfill',
+            }
+          : {
+              source: r.source,
+              paste_url: r.source_url,
+              posted_at: r.posted_at,
+              match_type: r.match_type,
+              matched_terms: parseJsonArray(r.matched_terms),
+              reason: r.classification_reason,
+              discovered_by: 'claim_backfill',
+            },
       }, summary, 'dark_web_mention', ctl);
     }
   });
@@ -611,14 +816,7 @@ export async function backfillAlertsForBrand(
   // not an alert. Backfill DOES create alert rows here so the tenant
   // sees the impersonation history in the Signals tab.
   await runSource(ctl, summary, 'spam_trap', async () => {
-    const rows = await env.DB.prepare(`
-      SELECT id, from_address, spoofed_domain, severity, captured_at
-        FROM spam_trap_captures
-       WHERE spoofed_brand_id = ?
-         AND captured_at >= datetime('now', ?)
-       ORDER BY captured_at DESC
-       LIMIT 100
-    `).bind(brandId, sinceWindow).all<{
+    const rows = await env.DB.prepare(BACKFILL_SOURCE_SQL.spam_trap).bind(brandId, sinceWindow).all<{
       id: string; from_address: string | null; spoofed_domain: string | null;
       severity: string; captured_at: string;
     }>();
@@ -632,7 +830,7 @@ export async function backfillAlertsForBrand(
         severity: normalizeSeverity(r.severity),
         title: `Spam trap: ${r.spoofed_domain ?? 'brand'} spoofed`,
         summary: `Spoofed email from ${r.from_address ?? 'unknown'} captured in honeypot.`,
-        sourceType: 'spam_trap',
+        sourceType: ALERT_SOURCE_TYPE.spam_trap,
         sourceId: String(r.id),
         details: { from: r.from_address, spoofed_domain: r.spoofed_domain, captured_at: r.captured_at },
       }, summary, 'spam_trap', ctl);
@@ -698,7 +896,7 @@ async function primeDedup(
     const { results } = await env.DB.prepare(
       `SELECT source_id, brand_id, alert_type FROM alerts
         WHERE source_type = ? AND source_id IN (${chunk.map(() => '?').join(', ')})`,
-    ).bind(sourceType, ...chunk).all<{ source_id: string | null; brand_id: string | null; alert_type: string }>();
+    ).bind(ALERT_SOURCE_TYPE[sourceType], ...chunk).all<{ source_id: string | null; brand_id: string | null; alert_type: string }>();
     for (const r of results ?? []) {
       if (r.brand_id === brandId) seen.add(`${r.source_id ?? ''}|${r.alert_type}`);
     }
@@ -712,6 +910,9 @@ async function insertOnce(
   summary: BackfillSummary,
   source: SourceType,
   ctl: RunCtl,
+  /** Runs after an alert was created (not for a tier-gate null). A throw is
+   *  logged, not counted: the alert itself was filed. */
+  onCreated?: (alertId: string) => Promise<void>,
 ): Promise<void> {
   // Idempotency: NX2 doesn't add a UNIQUE constraint on (brand_id,
   // source_type, source_id, alert_type) because the table has historical
@@ -745,6 +946,13 @@ async function insertOnce(
     if (id) {
       summary.created++;
       summary.by_source[source]!.created++;
+      if (onCreated) {
+        try {
+          await onCreated(id);
+        } catch (err) {
+          console.error(`[alert-backfill] post-create source=${source} error:`, err);
+        }
+      }
     }
   } catch (err) {
     noteError(summary, source, err);
@@ -768,6 +976,23 @@ async function insertOnce(
 function normalizeThreatLevel(raw: string | null | undefined): PageThreatLevel {
   const v = (raw ?? '').toUpperCase();
   return v === 'CRITICAL' || v === 'HIGH' || v === 'MEDIUM' ? v : 'LOW';
+}
+
+/** A JSON-array TEXT column as an array (live alerts carry the parsed
+ *  array); anything else → []. */
+function parseJsonArray(raw: string | null): unknown[] {
+  if (!raw) return [];
+  try {
+    const v = JSON.parse(raw) as unknown;
+    return Array.isArray(v) ? v : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Store label as the live app-store producer words it. */
+function storeLabel(store: string): string {
+  return store === 'ios' ? 'iOS App Store' : store;
 }
 
 function normalizeSeverity(s: string | null | undefined): 'critical' | 'high' | 'medium' | 'low' {

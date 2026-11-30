@@ -1,8 +1,9 @@
 /**
  * PATCH /api/orgs/:orgId/brands/:brandId `{ is_primary: true }` — the only
  * way to move an org's primary brand after assignment (2026-11-30). Single
- * primary per org, one batch, 404 for an unassigned brand (no change), same
- * gate as assign/remove brand (requireOrgAdmin).
+ * primary per org, one batch, 404 for an unassigned brand (no change), gated
+ * on requireOrgAdmin (looser than assign/remove brand, which are super_admin
+ * only since 2026-11-30: setting the primary never claims a brand).
  */
 
 import { describe, it, expect } from "vitest";
@@ -70,7 +71,7 @@ describe.skipIf(!hasSqlite())("handleSetOrgBrandPrimary", () => {
     }
   });
 
-  it("gates like assign/remove brand: org viewer/analyst 403, other org 403, auditor 403, super_admin ok", async () => {
+  it("requireOrgAdmin gate: org viewer/analyst 403, other org 403, auditor 403, super_admin ok", async () => {
     const { env } = rig();
     for (const c of [
       ctx({ orgRole: "viewer" }),

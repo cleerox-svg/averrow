@@ -76,7 +76,7 @@ describe("scheduleOwnedLookalikeDrafts", () => {
 });
 
 describe.skipIf(!hasSqlite())("a later claimant of an already-owned brand drafts nothing into its own org", () => {
-  it("org 8's admin claims a brand org 7 already owns → no drafts for 8; the cron drafts into 7", async () => {
+  it("a super_admin assigns org 8 a brand org 7 already owns → no drafts for 8; the cron drafts into 7", async () => {
     // Run the REAL Sparrow brand-scoped drafter behind the hook for this test.
     const sparrow = await vi.importActual<typeof import("../src/agents/sparrow")>("../src/agents/sparrow");
     draftForBrand.mockImplementation((...args: unknown[]) =>
@@ -103,7 +103,8 @@ describe.skipIf(!hasSqlite())("a later claimant of an already-owned brand drafts
       method: "POST",
       body: JSON.stringify({ brand_id: "brand_acme", is_primary: true }),
     });
-    const auth = { userId: "usr_sq", role: "client", orgId: "8", orgRole: "admin" } as unknown as AuthContext;
+    // Only a super_admin may assign an org's brands (owner decision 2026-11-30).
+    const auth = { userId: "usr_sa", role: "super_admin" } as unknown as AuthContext;
 
     const res = await handleAssignOrgBrand(request, env, "8", auth, ctx);
     expect(res.status).toBe(201);

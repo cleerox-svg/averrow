@@ -782,7 +782,7 @@ export async function handleAddMonitoredBrand(request: Request, env: Env, userId
 
       const apiKey = env.ANTHROPIC_API_KEY;
       const [enrichRes, rdapRes, sectorRes] = await Promise.allSettled([
-        enrichBrand(domain, env.CACHE, env),
+        enrichBrand(domain, env.CACHE, env, currentBrandId),
         fetchRdap(domain),
         // Phase 3.7 of agent audit: sector classification is a sync
         // agent now. Wrapped in runSyncAgent for the agent_runs row +

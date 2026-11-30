@@ -49,8 +49,9 @@ const entryOf = (cache: ReturnType<typeof kv>, b: string) =>
   JSON.parse(cache.store.get(pendingKey(b))!) as { attempts: number; nonce: string; failed: Record<string, number> };
 
 function rig(threats = 0, owner: { role: string; status: string } | null = { role: "owner", status: "active" }) {
-  // spam_trap_captures is the source used here: its backfill query matches
-  // the schema (several other sources' queries do not — see the report).
+  // spam_trap_captures is the source used here (the other sources' tables
+  // are not materialised, so they record a schema error each run; every
+  // source's query is checked in alert-backfill-source-schema.test.ts).
   const raw = openDerivedDb(["org_brands", "org_members", "alerts", "brands", "spam_trap_captures"]);
   raw.exec("INSERT INTO brands (id, name, canonical_domain, tier) VALUES ('b1', 'Acme', 'acme.example', 'customer'), ('b2', 'Beta', 'beta.example', 'customer')");
   raw.exec("INSERT INTO org_brands (org_id, brand_id, is_primary) VALUES (7, 'b1', 1), (7, 'b2', 0), (8, 'other', 1)");
@@ -263,7 +264,8 @@ describe.skipIf(!hasSqlite())("review round 2 — transient errors, bounded dedu
     expect(s1.by_source.spam_trap!.created).toBe(3);
     const dedup = log.filter((e) => /FROM alerts\s+WHERE source_type = \? AND source_id IN/.test(e.sql));
     expect(dedup).toHaveLength(1);
-    expect(dedup[0]!.binds).toEqual(["spam_trap", "1", "2", "3"]);
+    // Rows share captured_at, so the `id DESC` tie-breaker fixes the order.
+    expect(dedup[0]!.binds).toEqual(["spam_trap", "3", "2", "1"]);
     expect(log.some((e) => /FROM alerts WHERE brand_id = \? AND source_type = \?/.test(e.sql))).toBe(false);
   });
 

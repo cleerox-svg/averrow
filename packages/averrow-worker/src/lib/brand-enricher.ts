@@ -1,7 +1,7 @@
 /**
  * Brand Enrichment — Sessions A + B
  * Session A: logo_url, website_url, hq_lat, hq_lng, hq_country
- *   via Clearbit Logo API + DNS resolution.
+ *   via the brand's BIMI logo (lib/brand-logo-bimi.ts) + DNS resolution.
  * Session B: sector (Haiku classification), registrar, registered_at,
  *   expires_at, registrant_country via IANA RDAP.
  */
@@ -10,6 +10,7 @@ import { resolveToIp, extractHostname } from "./domain-resolver";
 import type { Env } from "../types";
 import { callAnthropicText, type AnthropicEnv } from "./anthropic";
 import { HOT_PATH_HAIKU } from "./ai-models";
+import { resolveLogoForEnrichment } from "./brand-logo-bimi";
 
 // ── Canonical sector taxonomy ────────────────────────────────────
 // Consistent values across the platform. Anything Haiku returns that's
@@ -100,20 +101,26 @@ export interface BrandEnrichmentResult {
 }
 
 // ── Logo URL ─────────────────────────────────────────────────────
-// Clearbit Logo API returns PNG if found, 404 if not.
-// We verify it resolves before storing.
-async function resolveLogoUrl(domain: string): Promise<string | null> {
-  const url = `https://logo.clearbit.com/${domain}`;
+// The brand's own BIMI logo (default._bimi.<domain> TXT, l= SVG), via
+// lib/brand-logo-bimi.ts `resolveLogoForEnrichment`: only for an ELIGIBLE
+// brand (tier monitored/customer + trusted canonical domain, not shared
+// hosting — the hourly brand_logo_hq job enriches every brand, tracked and
+// analyst-created ones included) with no hand-set logo. Fetched through the
+// SSRF controls, validated, stored in KV, logo_url written; returns OUR
+// serving path (/api/brand-logo/<id>.svg?v=…) or null. No brand id → null.
+// (The previous source, Clearbit's logo API, has been shut down.)
+async function resolveLogoUrl(env: Env, brandId: string | undefined): Promise<string | null> {
+  if (!brandId) return null;
   try {
-    const res = await fetch(url, {
-      method: "HEAD",
-      signal: AbortSignal.timeout(3000),
-    });
-    return res.ok ? url : null;
+    // enrichBrand runs inline in the add-brand request: the network part is
+    // capped at LOGO_RESOLVE_BUDGET_MS; a late result is dropped unstored.
+    return await resolveLogoForEnrichment(env, brandId, LOGO_RESOLVE_BUDGET_MS);
   } catch {
     return null;
   }
 }
+
+export const LOGO_RESOLVE_BUDGET_MS = 8_000;
 
 // ── GeoIP for brand HQ ───────────────────────────────────────────
 interface HqGeo {
@@ -184,10 +191,12 @@ export async function enrichBrand(
   domain: string,
   cache: KVNamespace,
   env: Env,
+  /** Brand id the BIMI logo is stored under; omitted → logo_url null. */
+  brandId?: string,
 ): Promise<BrandEnrichmentResult> {
   // Run logo + geo in parallel
   const [logoResult, hqResult] = await Promise.allSettled([
-    resolveLogoUrl(domain),
+    resolveLogoUrl(env, brandId),
     resolveHqGeo(domain, cache, env),
   ]);
 
