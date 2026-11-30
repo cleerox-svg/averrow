@@ -190,8 +190,9 @@ export async function handleCreateOrg(
   // fails the create: a sync error is logged and reported as
   // `module_sync_failed: true`; retry with POST
   // /api/admin/orgs/:orgId/sync-plan-modules body { "billing_status": "active" }
-  // (a no-body call keeps the org's own billing_status — 'unbilled' for a
-  // new org — and would suspend the modules instead).
+  // (a no-body call on a hand-provisioned org — 'unbilled' with no Stripe
+  // subscription, i.e. every new org — is a no-op that returns
+  // `skipped: 'unbilled'` plus a `warning`, so it would not provision anything).
   let moduleSyncFailed = false;
   if (resolvedPlanId) {
     try {
@@ -487,7 +488,14 @@ export async function handleUpdateOrg(
       });
     } catch {
       // Don't fail the PATCH on a sync error — the plan itself
-      // saved, and the admin can hit /sync-plan-modules to retry.
+      // saved. Retry with POST /api/admin/orgs/:orgId/sync-plan-modules
+      // (plan_id is read from the org row):
+      //  - hand-provisioned org ('unbilled', no Stripe subscription): body
+      //    { "billing_status": "active" } — a no-body retry is a no-op that
+      //    returns `skipped: 'unbilled'`;
+      //  - Stripe-billed org: NO body, so the stored billing_status decides.
+      //    Never send "active" for it — that would activate modules for a
+      //    past_due / cancelled subscription against Stripe's state.
     }
   }
 
