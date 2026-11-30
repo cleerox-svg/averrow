@@ -70,6 +70,12 @@ export async function runAppStoreIngestAgent(env: Env, batch: AppStoreIngestBatc
   }
 }
 
+function aiSummary(ai: { ai_skipped_disabled: boolean; ai_processed: number; ai_upgraded: number }): string {
+  return ai.ai_skipped_disabled
+    ? "AI review skipped (task not enabled)"
+    : `${ai.ai_processed} AI-reviewed (${ai.ai_upgraded} promoted)`;
+}
+
 async function runIngest(ctx: AgentContext, batch: AppStoreIngestBatch): Promise<AgentResult> {
   const { env } = ctx;
   const {
@@ -89,8 +95,14 @@ async function runIngest(ctx: AgentContext, batch: AppStoreIngestBatch): Promise
   const rejected: AppStoreBrandOutcome[] = [];
   for (const r of batch.results) {
     const brand = byId.get(r.brand_id);
-    if (brand && brand.name === r.term) items.push({ brand, search: r.search });
-    else rejected.push({ brand_id: r.brand_id, outcome: "rejected", rows_upserted: 0, alerts_created: 0 });
+    if (brand && brand.name === r.term) {
+      items.push({ brand, search: r.search });
+    } else {
+      rejected.push({
+        brand_id: r.brand_id, outcome: "rejected", rows_upserted: 0, alerts_created: 0,
+        reason: brand ? "term does not match the brand name" : "unknown, not monitored, or not due",
+      });
+    }
   }
 
   const { stats, outcomes } = await ingestAppStoreSearchResults(env, items, {
@@ -106,28 +118,29 @@ async function runIngest(ctx: AgentContext, batch: AppStoreIngestBatch): Promise
     await recordAppStoreIngestSuccess(env, startedAt);
   }
 
-  // Every search failing means nothing was scanned — the run must not read
-  // as a healthy "0 listings" success. Degraded → agent_runs 'partial' with
-  // completed_at set; the error text lands in this run's agent_outputs row.
-  const allSearchesFailed =
-    stats.searches_attempted > 0 && stats.searches_failed === stats.searches_attempted;
+  // Nothing scanned — every search failed or every brand errored in
+  // processing — must not read as a healthy "0 listings" success. Degraded →
+  // agent_runs 'partial' with completed_at set; the error text lands in this
+  // run's agent_outputs row.
+  const noneScanned = stats.searches_attempted > 0 &&
+    stats.searches_failed + stats.brands_errored === stats.searches_attempted;
 
-  const aiPart = stats.ai_skipped_disabled
-    ? "AI review skipped (task not enabled)"
-    : `${stats.ai_processed} AI-reviewed (${stats.ai_upgraded} promoted)`;
+  const aiPart = aiSummary(stats);
   const searchPart = stats.searches_failed > 0
     ? `, ${stats.searches_failed}/${stats.searches_attempted} searches failed (first: ${stats.search_first_error ?? "unknown"})`
     : "";
+  const errorPart = stats.brands_errored > 0 ? `, ${stats.brands_errored} brands errored in processing` : "";
   const rejectedPart = rejected.length > 0 ? `, ${rejected.length} rejected on re-check` : "";
 
   const outputs: AgentOutputEntry[] = [];
   if (stats.searches_attempted > 0 || rejected.length > 0) {
     outputs.push({
       type: "diagnostic",
-      summary: `App-store ingest (runner ${batch.run_id}): ${stats.brands_processed}/${stats.searches_attempted} brands scanned, ${stats.rows_upserted} listings upserted, ${stats.alerts_created} alerts, ${aiPart}${searchPart}${rejectedPart}`,
-      severity: allSearchesFailed
+      summary: `App-store ingest (runner ${batch.run_id}): ${stats.brands_processed}/${stats.searches_attempted} brands scanned, ${stats.rows_upserted} listings upserted, ${stats.alerts_created} alerts, ${aiPart}${searchPart}${errorPart}${rejectedPart}`,
+      severity: noneScanned
         ? "high"
-        : stats.alerts_created > 0 || stats.searches_failed > 0 || rejected.length > 0 ? "medium" : "info",
+        : stats.alerts_created > 0 || stats.searches_failed > 0 || stats.brands_errored > 0 || rejected.length > 0
+          ? "medium" : "info",
       details: { ...stats, runner_run_id: batch.run_id, rejected: rejected.length },
     });
   }
@@ -144,8 +157,14 @@ async function runIngest(ctx: AgentContext, batch: AppStoreIngestBatch): Promise
       outcomes: [...outcomes, ...rejected],
     },
     agentOutputs: outputs,
-    ...(allSearchesFailed
-      ? { degraded: { reason: `all ${stats.searches_attempted} iTunes searches failed: ${stats.search_first_error ?? "unknown error"}` } }
+    ...(noneScanned
+      ? {
+          degraded: {
+            reason: stats.brands_errored === 0
+              ? `all ${stats.searches_attempted} iTunes searches failed: ${stats.search_first_error ?? "unknown error"}`
+              : `no brand scanned: ${stats.searches_failed} searches failed, ${stats.brands_errored} brands errored in processing`,
+          },
+        }
       : {}),
   };
 }
@@ -154,9 +173,7 @@ async function runHealthCheck(ctx: AgentContext): Promise<AgentResult> {
   const { runAppStoreHealthCheck } = await import("../scanners/app-store-monitor");
   const health = await runAppStoreHealthCheck(ctx.env, { runId: ctx.runId });
 
-  const aiPart = health.ai_skipped_disabled
-    ? "AI review skipped (task not enabled)"
-    : `${health.ai_processed} AI-reviewed (${health.ai_upgraded} promoted)`;
+  const aiPart = aiSummary(health);
   const ingestPart = health.stale
     ? health.stale_reason ?? "no recent ingest"
     : `last off-platform search ingest ${health.hours_since_last_ingest}h ago`;

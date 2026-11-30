@@ -10,7 +10,9 @@
  *   1. mints a GitHub Actions OIDC token (audience averrow-app-store-search),
  *   2. GET  /api/internal/app-store/due?limit=N   → [{ brand_id, term }],
  *   3. searches iTunes for each term, ~3.2 s apart (Apple allows ~20/min);
- *      a 429 waits 60 s and retries that brand once, then records it failed,
+ *      a 429 waits 60 s and retries that brand once, then records it failed;
+ *      3 such failures in a row = the runner is rate-limited: stop, and leave
+ *      those brands and the rest unreported (still due, no backoff),
  *   4. POST /api/internal/app-store/ingest in chunks of ≤25 brands.
  *
  * The Worker keeps all classification / upsert / alert / schedule logic.
@@ -19,7 +21,7 @@
  * is recorded per brand and does not fail the workflow.
  *
  * Env: AVERROW_BASE_URL (default https://averrow.com), APP_STORE_DUE_LIMIT
- * (default 200, max 250), ACTIONS_ID_TOKEN_REQUEST_URL / _TOKEN (set by
+ * (default 250, max 300), ACTIONS_ID_TOKEN_REQUEST_URL / _TOKEN (set by
  * Actions when the job has `permissions: id-token: write`), GITHUB_RUN_ID /
  * GITHUB_RUN_ATTEMPT.
  */
@@ -36,6 +38,10 @@ export const MAX_BRANDS_PER_POST = 25;
 /** Well under the Worker's 2 MB body cap. */
 export const MAX_POST_BYTES = 1_500_000;
 export const TOKEN_MAX_AGE_MS = 4 * 60_000;
+/** 250 × 4 runs/day = 1,000/day ≥ the ~820 watchlist brands; ~13.3 min of pacing. */
+export const DEFAULT_DUE_LIMIT = 250;
+/** The Worker's cap (APPSTORE_DUE_MAX_LIMIT). */
+export const MAX_DUE_LIMIT = 300;
 
 // Mirrors packages/averrow-worker/src/feeds/itunes.ts ITUNES_RAW_STRING_CAPS
 // and the ingest handler's caps — the Worker REJECTS anything longer, so we
@@ -131,20 +137,34 @@ export async function searchOnce(term, { fetchImpl = fetch } = {}) {
   }
 }
 
-/** searchOnce, plus one retry after RATE_LIMIT_WAIT_MS on a 429. */
-export async function searchBrand(term, { fetchImpl = fetch, sleep = sleepReal } = {}) {
+/**
+ * searchOnce, plus one retry after RATE_LIMIT_WAIT_MS on a 429. `onRequest`
+ * fires at each request start (incl. the retry) so pacing is measured from
+ * the LAST request, i.e. from the end of the 60 s wait.
+ */
+export async function searchBrand(term, { fetchImpl = fetch, sleep = sleepReal, onRequest = () => {} } = {}) {
+  onRequest();
   const first = await searchOnce(term, { fetchImpl });
   if (first.status === "failed" && first.http_status === 429) {
     await sleep(RATE_LIMIT_WAIT_MS);
+    onRequest();
     return searchOnce(term, { fetchImpl });
   }
   return first;
 }
 
+/** Consecutive post-retry 429s that mean the RUNNER is rate-limited. */
+export const RATE_LIMIT_STREAK_STOP = 3;
+
+const isRateLimited = (r) => r.status === "failed" && r.http_status === 429;
+
 /**
  * Search each due brand in order, ~SEARCH_PACING_MS between request starts,
  * stopping (leaving the rest unsearched, still due) once the wall budget is
- * spent. `onResult` is awaited after each brand (used to post in chunks).
+ * spent. After RATE_LIMIT_STREAK_STOP consecutive post-retry 429s the runner
+ * itself is rate-limited: stop, and do NOT report the streak's brands — they
+ * stay due with no backoff count (a single 429 between successes is still
+ * reported as that brand's failure). `onResult` is awaited per reported brand.
  */
 export async function runSearches(due, {
   fetchImpl = fetch,
@@ -157,6 +177,8 @@ export async function runSearches(due, {
 } = {}) {
   let searched = 0;
   let lastStart = null;
+  let streak = [];
+  let rateLimited = false;
   for (const { brand_id, term } of due) {
     if (lastStart !== null) {
       const wait = pacingMs - (now() - lastStart);
@@ -164,12 +186,29 @@ export async function runSearches(due, {
     }
     // Never START a search past the budget (checked after the pacing wait).
     if (now() - startedAt >= maxWallMs) break;
-    lastStart = now();
-    const r = await searchBrand(term, { fetchImpl, sleep });
+    const r = await searchBrand(term, { fetchImpl, sleep, onRequest: () => { lastStart = now(); } });
     searched++;
-    await onResult({ brand_id, term, ...r });
+    const result = { brand_id, term, ...r };
+    if (isRateLimited(result)) {
+      streak.push(result);
+      if (streak.length >= RATE_LIMIT_STREAK_STOP) {
+        rateLimited = true;
+        break;
+      }
+      continue;
+    }
+    for (const held of streak) await onResult(held);
+    streak = [];
+    await onResult(result);
   }
-  return { searched, stopped_early: searched < due.length };
+  // A short streak at the end (budget / list exhausted) is reported normally.
+  if (!rateLimited) for (const held of streak) await onResult(held);
+  return {
+    searched,
+    stopped_early: searched < due.length,
+    rate_limited: rateLimited,
+    unreported: rateLimited ? streak.length : 0,
+  };
 }
 
 /** Split results into POST bodies of ≤maxBrands brands and ≤maxBytes JSON. */
@@ -225,7 +264,7 @@ async function workerJson(res) {
 export async function main({ env = process.env, fetchImpl = fetch, sleep = sleepReal, now = Date.now, log = console.log } = {}) {
   const startedAt = now();
   const base = (env.AVERROW_BASE_URL || "https://averrow.com").replace(/\/+$/, "");
-  const limit = Math.max(1, Math.min(250, Number.parseInt(env.APP_STORE_DUE_LIMIT || "200", 10) || 200));
+  const limit = Math.max(1, Math.min(MAX_DUE_LIMIT, Number.parseInt(env.APP_STORE_DUE_LIMIT || String(DEFAULT_DUE_LIMIT), 10) || DEFAULT_DUE_LIMIT));
   const runId = `${env.GITHUB_RUN_ID || "local"}.${env.GITHUB_RUN_ATTEMPT || "1"}`;
   const getToken = makeTokenProvider({ env, fetchImpl, now });
   const rejections = [];
@@ -264,8 +303,10 @@ export async function main({ env = process.env, fetchImpl = fetch, sleep = sleep
         rejections.push(`ingest HTTP ${res.status}: ${body?.error ?? "no body"}`);
         continue;
       }
-      posted += chunk.length;
       const d = body.data ?? {};
+      const rej = Array.isArray(d.rejected) ? d.rejected : [];
+      posted += chunk.length - rej.length;
+      for (const x of rej) log(`skipped by the Worker: ${x.brand_id} (${x.reason})`);
       log(`ingested ${chunk.length} brands: run ${d.agent_run_id} ${d.status}, scanned ${d.brands_processed ?? "?"}, failed ${d.searches_failed ?? "?"}, listings ${d.rows_upserted ?? "?"}, alerts ${d.alerts_created ?? "?"}`);
     }
   };
@@ -287,7 +328,7 @@ export async function main({ env = process.env, fetchImpl = fetch, sleep = sleep
   } else {
     let buffer = [];
     let failed = 0;
-    const { searched, stopped_early } = await runSearches(due, {
+    const { searched, stopped_early, rate_limited, unreported } = await runSearches(due, {
       fetchImpl, sleep, now, startedAt,
       onResult: async (r) => {
         if (r.status === "failed") failed++;
@@ -300,7 +341,10 @@ export async function main({ env = process.env, fetchImpl = fetch, sleep = sleep
       },
     });
     if (buffer.length > 0) await post(buffer);
-    log(`searched ${searched}/${due.length} (${failed} failed${stopped_early ? ", stopped at the wall-time budget" : ""}); posted ${posted}`);
+    const stopNote = rate_limited
+      ? `, stopped: runner rate-limited (${unreported} rate-limited brands not reported)`
+      : stopped_early ? ", stopped at the wall-time budget" : "";
+    log(`searched ${searched}/${due.length} (${failed} failed reported${stopNote}); posted ${posted}`);
   }
 
   for (const r of rejections) log(`REJECTED ${r}`);

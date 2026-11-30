@@ -209,15 +209,18 @@ export async function handleAppStoreIngest(
         rejected.push({ brand_id: r.brand_id, reason: "term does not match the brand name" });
       }
     }
-    // All-or-nothing: the runner only posts brands `due` handed it, so any
-    // mismatch is a bug (or a forged batch) — refuse the whole request.
-    if (rejected.length > 0) {
-      return fail(422, "results include brands that may not be ingested", { rejected: rejected.slice(0, 50) });
+    // Mismatched brands (removed from the watchlist mid-run, no longer due,
+    // renamed) are skipped and listed; the rest is processed. Only a batch in
+    // which EVERY brand is rejected is refused as a whole (422).
+    if (results.length > 0 && rejected.length === results.length) {
+      return fail(422, "no brand in the batch may be ingested", { rejected });
     }
+    const rejectedIds = new Set(rejected.map((r) => r.brand_id));
+    const accepted = results.filter((r) => !rejectedIds.has(r.brand_id));
 
     // Ids + search results only: the agent re-loads every brand row from D1.
     const { runAppStoreIngestAgent } = await import("../agents/appStoreMonitor");
-    const run = await runAppStoreIngestAgent(env, { run_id, results });
+    const run = await runAppStoreIngestAgent(env, { run_id, results: accepted });
 
     if (run.status === "circuit_open") {
       return fail(503, `app_store_monitor is paused: ${run.reason ?? "circuit open"}`, { agent_run_id: run.runId });
@@ -234,7 +237,7 @@ export async function handleAppStoreIngest(
 
     return Response.json({
       success: true,
-      data: { agent_run_id: run.runId, status: run.status, ...output },
+      data: { agent_run_id: run.runId, status: run.status, ...output, rejected },
     });
   } catch (err) {
     logger.error("app_store_ingest_error", { error: err instanceof Error ? err.message : String(err) });

@@ -27,6 +27,13 @@ vi.mock("../src/lib/brand-scoring", () => ({
 vi.mock("../src/lib/alerts", () => ({
   createAlert: vi.fn(async () => "alert-1"),
 }));
+// executeAgent's bookkeeping is covered by the route test; here it only
+// needs to hand the module its context (input is what the ingest channel uses).
+vi.mock("../src/lib/agentRunner", () => ({
+  executeAgent: vi.fn(async (env: unknown, mod: { execute: (c: unknown) => Promise<unknown> }, input: Record<string, unknown>) => ({
+    runId: "run-1", status: "success", result: await mod.execute({ env, runId: "run-1", agentName: "app_store_monitor", input, triggeredBy: null }),
+  })),
+}));
 vi.mock("../src/lib/audit", () => ({ audit: vi.fn(async () => undefined) }));
 vi.mock("../src/lib/haiku", () => ({
   checkCostGuard: vi.fn(async () => null),
@@ -44,7 +51,7 @@ const {
   loadIngestableAppStoreBrands,
   APPSTORE_LAST_INGEST_KV_KEY,
 } = await import("../src/scanners/app-store-monitor");
-const { appStoreMonitorAgent } = await import("../src/agents/appStoreMonitor");
+const { appStoreMonitorAgent, runAppStoreIngestAgent } = await import("../src/agents/appStoreMonitor");
 const { handleTriggerAppStoreScan } = await import("../src/handlers/appStoreMonitor");
 
 const PROD_AI = { AI_MODE: "enabled", AI_CLAUDE_TASKS: "observer,narrator" };
@@ -79,6 +86,11 @@ describe.skipIf(!hasSqlite())("app-store ingest accounting (real SQLite)", () =>
     raw.prepare("SELECT id, name, canonical_domain AS domain, aliases, brand_keywords, official_apps FROM brands WHERE id = ?")
       .get(id) as BrandRow;
   const items = (search: PrefetchedAppStoreSearch, ids = ["b1", "b2"]) => ids.map((id) => ({ brand: brandRow(id), search }));
+  const NAMES: Record<string, string> = { b1: "Acme", b2: "Globex" };
+  const results = (search: PrefetchedAppStoreSearch, ids = ["b1", "b2"]) =>
+    ids.map((id) => ({ brand_id: id, term: NAMES[id]!, search }));
+  const ingestRun = async (batchResults: ReturnType<typeof results>) =>
+    (await runAppStoreIngestAgent(env, { run_id: "gh.1", results: batchResults })).result!;
   const hoursUntil = (sqliteTs: string) =>
     (Date.parse(`${sqliteTs.replace(" ", "T")}Z`) - Date.now()) / 3_600_000;
   const makeDue = () =>
@@ -221,9 +233,7 @@ describe.skipIf(!hasSqlite())("app-store ingest accounting (real SQLite)", () =>
   });
 
   it("agent ingest mode: all failing → degraded + high output; marker not stamped", async () => {
-    const result = await appStoreMonitorAgent.execute({
-      env, runId: "r1", input: { mode: "ingest", run_id: "gh.1", items: items(FAIL_403) },
-    } as unknown as AgentContext);
+    const result = await ingestRun(results(FAIL_403));
 
     expect(result.degraded?.reason).toBe("all 2 iTunes searches failed: iTunes search failed: 403 Forbidden — nope");
     const out = result.agentOutputs![0]!;
@@ -234,22 +244,74 @@ describe.skipIf(!hasSqlite())("app-store ingest accounting (real SQLite)", () =>
     expect(kv().has(APPSTORE_LAST_INGEST_KV_KEY)).toBe(false);
   });
 
+  it("agent ingest mode: every brand erroring in processing is degraded too, marker not stamped", async () => {
+    const realDb = env.DB;
+    env = {
+      ...env,
+      DB: {
+        ...realDb,
+        prepare: (sql: string) => {
+          if (/INSERT INTO app_store_listings/.test(sql)) throw new Error("D1_ERROR: boom");
+          return realDb.prepare(sql);
+        },
+        batch: realDb.batch.bind(realDb),
+      } as unknown as D1Database,
+    } as Env;
+    const result = await ingestRun([
+      { brand_id: "b1", term: "Acme", search: { status: "ok", apps: [app()] } },
+      { brand_id: "b2", term: "Globex", search: FAIL_429 },
+    ]);
+    expect(result.degraded?.reason).toBe("no brand scanned: 1 searches failed, 1 brands errored in processing");
+    expect(result.output).toMatchObject({ brands_errored: 1, searches_failed: 1 });
+    expect(kv().has(APPSTORE_LAST_INGEST_KV_KEY)).toBe(false);
+  });
+
   it("agent ingest mode: a partial failure is not degraded and stamps the marker", async () => {
-    const result = await appStoreMonitorAgent.execute({
-      env, runId: "r1",
-      input: { mode: "ingest", run_id: "gh.1", items: [{ brand: brandRow("b1"), search: FAIL_429 }, { brand: brandRow("b2"), search: EMPTY }] },
-    } as unknown as AgentContext);
+    const result = await ingestRun([
+      { brand_id: "b1", term: "Acme", search: FAIL_429 },
+      { brand_id: "b2", term: "Globex", search: EMPTY },
+    ]);
     expect(result.degraded).toBeUndefined();
     expect(result.agentOutputs![0]!.severity).toBe("medium");
     expect(kv().has(APPSTORE_LAST_INGEST_KV_KEY)).toBe(true);
   });
 
-  it("agent ingest mode: an empty heartbeat stamps the marker with no output row", async () => {
-    const result = await appStoreMonitorAgent.execute({
-      env, runId: "r1", input: { mode: "ingest", run_id: "gh.1", items: [] },
-    } as unknown as AgentContext);
-    expect(result.agentOutputs).toEqual([]);
+  it("agent ingest mode: re-checks brands from D1 — a no-longer-due or misnamed brand is rejected, not written", async () => {
+    raw.prepare("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00' WHERE brand_id = 'b2'").run();
+    const result = await ingestRun([
+      { brand_id: "b1", term: "Not Acme", search: { status: "ok", apps: [app()] } },
+      { brand_id: "b2", term: "Globex", search: { status: "ok", apps: [app()] } },
+    ]);
+    expect((result.output as { outcomes: unknown[] }).outcomes).toEqual([
+      { brand_id: "b1", outcome: "rejected", rows_upserted: 0, alerts_created: 0, reason: "term does not match the brand name" },
+      { brand_id: "b2", outcome: "rejected", rows_upserted: 0, alerts_created: 0, reason: "unknown, not monitored, or not due" },
+    ]);
+    expect(raw.prepare("SELECT COUNT(*) AS n FROM app_store_listings").get()).toEqual({ n: 0 });
+  });
+
+  it("an empty heartbeat stamps the marker only when nothing is due", async () => {
+    const due = await ingestRun([]);
+    expect(due.agentOutputs).toEqual([]);
+    expect(due.output).toMatchObject({ heartbeat_counted: false });
+    expect(kv().has(APPSTORE_LAST_INGEST_KV_KEY)).toBe(false);
+
+    raw.prepare("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00'").run();
+    const idle = await ingestRun([]);
+    expect(idle.output).toMatchObject({ heartbeat_counted: true });
     expect(kv().has(APPSTORE_LAST_INGEST_KV_KEY)).toBe(true);
+  });
+
+  it("caller-controlled input never reaches the ingest path (forged batch → health check, nothing written)", async () => {
+    const forgedBrand = { ...brandRow("b1"), official_apps: "[]" };
+    for (const input of [
+      { mode: "ingest", run_id: "x", items: [{ brand: forgedBrand, search: { status: "ok", apps: [app()] } }] },
+      { _app_store_ingest_token: {}, mode: "ingest", run_id: "x", results: results({ status: "ok", apps: [app()] }, ["b1"]) },
+    ]) {
+      const r = await appStoreMonitorAgent.execute({ env, runId: "r1", input } as unknown as AgentContext);
+      expect(r.output).toMatchObject({ mode: "health_check" });
+    }
+    expect(raw.prepare("SELECT COUNT(*) AS n FROM app_store_listings").get()).toEqual({ n: 0 });
+    expect(scheduleRow("b1").next_check).toBe("2026-01-01 00:00:00");
   });
 
   it("cron health check: no searches, degraded with no ingest marker / a stale one, healthy with a fresh one", async () => {
@@ -306,11 +368,12 @@ describe.skipIf(!hasSqlite())("app-store ingest accounting (real SQLite)", () =>
         expect(res.status).toBe(202);
         const body = await res.json() as { success: boolean; data: Record<string, unknown> };
         expect(body).toMatchObject({ success: true, data: { brand_id: "b1", queued: true, search_runs: "off_platform" } });
-        expect(hoursUntil(scheduleRow("b1").next_check)).toBeLessThan(0.1);
+        expect(scheduleRow("b1").next_check).toBeNull();
         expect(scheduleRow("b1").last_checked).toBeNull();
         expect(fetchSpy).not.toHaveBeenCalled();
-        const due = await selectDueAppStoreBrands(env, new Date(Date.now() + 1000).toISOString(), 200);
-        expect(due.map((b) => b.id)).toContain("b1");
+        // NULL sorts first, ahead of b2's long-overdue 2026-01-01.
+        const due = await selectDueAppStoreBrands(env, new Date().toISOString(), 200);
+        expect(due.map((b) => b.id)).toEqual(["b1", "b2"]);
       } finally {
         vi.unstubAllGlobals();
       }

@@ -43,12 +43,26 @@ export type GithubOidcExpectations = {
 /** Allowed clock skew for exp / nbf / iat, seconds. */
 export const OIDC_CLOCK_SKEW_S = 60;
 const MAX_TOKEN_CHARS = 8192;
+/** GitHub mints short-lived tokens; anything claiming a longer life is refused. */
+export const OIDC_MAX_LIFETIME_S = 15 * 60;
 const JWKS_KV_KEY = "oidc:github:jwks";
 const JWKS_KV_TTL_S = 3600;
 /** An unknown kid forces a refetch at most this often (unauthenticated callers can send any kid). */
 const JWKS_FORCED_REFETCH_MIN_AGE_MS = 60_000;
 const JWKS_FETCH_TIMEOUT_MS = 5_000;
 const JWKS_MAX_BYTES = 64 * 1024;
+/** After a failed JWKS fetch, deny without refetching for this long. */
+export const JWKS_FAILURE_COOLDOWN_MS = 30_000;
+const JWKS_FAIL_KV_KEY = "oidc:github:jwks_fail";
+/** KV's minimum TTL; the stored timestamp enforces the shorter cooldown. */
+const JWKS_FAIL_KV_TTL_S = 60;
+/** Per-isolate copy of the last failure (spares a KV read). */
+let lastJwksFailureMs = 0;
+
+/** Test hook: forget the per-isolate failure stamp. */
+export function resetJwksFailureCacheForTests(): void {
+  lastJwksFailureMs = 0;
+}
 
 export interface RsaJwk {
   kty: "RSA";
@@ -143,9 +157,42 @@ async function readCachedJwks(kv: KVNamespace | undefined): Promise<CachedJwks |
   }
 }
 
+async function recentJwksFailure(kv: KVNamespace | undefined, nowMs: number): Promise<boolean> {
+  if (nowMs - lastJwksFailureMs < JWKS_FAILURE_COOLDOWN_MS) return true;
+  if (!kv) return false;
+  try {
+    const at = Number((await kv.get(JWKS_FAIL_KV_KEY)) ?? "");
+    return Number.isFinite(at) && at > 0 && nowMs - at < JWKS_FAILURE_COOLDOWN_MS;
+  } catch {
+    return false;
+  }
+}
+
+async function noteJwksFailure(kv: KVNamespace | undefined, nowMs: number): Promise<void> {
+  lastJwksFailureMs = nowMs;
+  if (!kv) return;
+  try {
+    await kv.put(JWKS_FAIL_KV_KEY, String(nowMs), { expirationTtl: JWKS_FAIL_KV_TTL_S });
+  } catch {
+    // Best-effort.
+  }
+}
+
+/**
+ * Fetch + cache the JWKS. A failure is negative-cached for
+ * JWKS_FAILURE_COOLDOWN_MS so unauthenticated junk tokens can't drive one
+ * outbound fetch per request while GitHub is unreachable.
+ */
 async function fetchAndCacheJwks(deps: OidcVerifyDeps, nowMs: number): Promise<CachedJwks> {
-  const keys = parseJwks(await (deps.fetchJwks ?? defaultFetchJwks)());
-  if (keys.length === 0) throw new Error("jwks has no usable RSA keys");
+  if (await recentJwksFailure(deps.kv, nowMs)) throw new Error("jwks fetch recently failed");
+  let keys: RsaJwk[];
+  try {
+    keys = parseJwks(await (deps.fetchJwks ?? defaultFetchJwks)());
+    if (keys.length === 0) throw new Error("jwks has no usable RSA keys");
+  } catch (err) {
+    await noteJwksFailure(deps.kv, nowMs);
+    throw err;
+  }
   const cached: CachedJwks = { fetched_at: nowMs, keys };
   if (deps.kv) {
     try {
@@ -242,6 +289,7 @@ export async function verifyGithubOidcToken(token: string, deps: OidcVerifyDeps 
   if (typeof exp !== "number" || exp + OIDC_CLOCK_SKEW_S <= nowS) return deny(401, "expired");
   if (nbf !== undefined && (typeof nbf !== "number" || nbf - OIDC_CLOCK_SKEW_S > nowS)) return deny(401, "not yet valid");
   if (typeof iat !== "number" || iat - OIDC_CLOCK_SKEW_S > nowS) return deny(401, "issued in the future");
+  if (exp - iat > OIDC_MAX_LIFETIME_S) return deny(401, "lifetime too long");
 
   if (claims.repository !== expected.repository) return deny(403, "wrong repository");
   if (claims.repository_id !== expected.repositoryId) return deny(403, "wrong repository id");

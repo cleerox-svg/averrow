@@ -164,10 +164,10 @@ describe.skipIf(!hasSqlite())("app-store search endpoints (index.ts → real SQL
     });
 
     it("validates limit", async () => {
-      for (const q of ["0", "251", "abc", "-1"]) {
+      for (const q of ["0", "301", "abc", "-1"]) {
         expect((await call("GET", `/api/internal/app-store/due?limit=${q}`, await token())).status).toBe(400);
       }
-      expect((await call("GET", "/api/internal/app-store/due?limit=250", await token())).status).toBe(200);
+      expect((await call("GET", "/api/internal/app-store/due?limit=300", await token())).status).toBe(200);
     });
   });
 
@@ -225,14 +225,13 @@ describe.skipIf(!hasSqlite())("app-store search endpoints (index.ts → real SQL
       expect(hoursUntil(scheduleRow("b1").next_check)).toBeGreaterThan(23);
     }, 60_000);
 
-    it("refuses unknown, unmonitored, not-due brands and a term mismatch (422, nothing written)", async () => {
+    it("a batch where EVERY brand is unknown / unmonitored / not due / misnamed is refused (422, nothing written)", async () => {
       raw.prepare("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00' WHERE brand_id = 'b2'").run();
       for (const results of [
         [{ brand_id: "nope", term: "Nope", status: "ok", apps: [] }],
         [{ brand_id: "b3", term: "Initech", status: "ok", apps: [] }], // not monitored
         [{ brand_id: "b2", term: "Globex", status: "ok", apps: [] }], // not due
         [{ brand_id: "b1", term: "Acme Corp", status: "ok", apps: [] }], // term mismatch
-        [{ brand_id: "b1", term: "Acme", status: "ok", apps: [rawApp()] }, { brand_id: "nope", term: "x", status: "ok", apps: [] }],
       ]) {
         const res = await ingest(results);
         expect(res.status).toBe(422);
@@ -244,6 +243,25 @@ describe.skipIf(!hasSqlite())("app-store search endpoints (index.ts → real SQL
       expect(scheduleRow("b1").next_check).toBe("2026-01-01 00:00:00");
     });
 
+    it("mismatched brands are skipped and listed; the rest is processed (200)", async () => {
+      const res = await ingest([
+        { brand_id: "b1", term: "Acme", status: "ok", apps: [rawApp()] },
+        { brand_id: "nope", term: "x", status: "ok", apps: [] },
+        { brand_id: "b2", term: "Globex Inc", status: "ok", apps: [] },
+      ]);
+      expect(res.status).toBe(200);
+      const body = await res.json() as { data: Record<string, unknown> };
+      expect(body.data).toMatchObject({
+        brands_processed: 1,
+        rejected: [
+          { brand_id: "nope", reason: "unknown, not monitored, or not due" },
+          { brand_id: "b2", reason: "term does not match the brand name" },
+        ],
+      });
+      expect(raw.prepare("SELECT COUNT(*) AS n FROM app_store_listings").get()).toEqual({ n: 1 });
+      expect(scheduleRow("b2").next_check).toBe("2026-01-01 00:00:00");
+    }, 60_000);
+
     it("body caps: declared or actual > 2 MB → 413; bad JSON / bad shape → 400", async () => {
       const big = JSON.stringify({ run_id: "1", results: [], pad: "x".repeat(2 * 1024 * 1024) });
       expect((await call("POST", "/api/internal/app-store/ingest", await token(), big)).status).toBe(413);
@@ -252,10 +270,80 @@ describe.skipIf(!hasSqlite())("app-store search endpoints (index.ts → real SQL
       expect((await call("POST", "/api/internal/app-store/ingest", await token(), JSON.stringify({ run_id: "1" }))).status).toBe(400);
     });
 
-    it("an empty heartbeat succeeds and stamps the health marker", async () => {
-      const res = await ingest([]);
-      expect(res.status).toBe(200);
-      expect((env.CACHE as unknown as { store: Map<string, string> }).store.has(APPSTORE_LAST_INGEST_KV_KEY)).toBe(true);
+    it("an empty heartbeat stamps the health marker only when the server agrees nothing is due", async () => {
+      const store = (env.CACHE as unknown as { store: Map<string, string> }).store;
+      const due = await ingest([]);
+      expect(due.status).toBe(200);
+      expect(((await due.json()) as { data: Record<string, unknown> }).data).toMatchObject({ heartbeat_counted: false });
+      expect(store.has(APPSTORE_LAST_INGEST_KV_KEY)).toBe(false);
+
+      raw.prepare("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00'").run();
+      expect((await ingest([])).status).toBe(200);
+      expect(store.has(APPSTORE_LAST_INGEST_KV_KEY)).toBe(true);
     });
+  });
+
+  describe("admin agent trigger cannot ingest (H1)", () => {
+    it("POST /api/agents/app_store_monitor/trigger with a forged ingest body runs the health check only", async () => {
+      const { handleTriggerAgent } = await import("../src/handlers/agents");
+      raw.prepare("INSERT INTO users (id, email, name, role) VALUES ('u_admin', 'a@x.local', 'a', 'admin')").run();
+      const forgedBrand = { id: "b1", name: "Acme", domain: null, aliases: null, brand_keywords: null, official_apps: "[]" };
+      const app = { app_id: "666", bundle_id: "x", app_name: "Acme Wallet", developer_name: "Evil", developer_id: "1",
+        seller_url: null, app_url: "javascript:alert(1)", icon_url: null, price: 0, currency: null, rating: null,
+        rating_count: 0, release_date: null, store_updated_at: null, version: null, categories: [], description: null, country: "US" };
+      for (const input of [
+        { mode: "ingest", run_id: "x", items: [{ brand: forgedBrand, search: { status: "ok", apps: [app] } }] },
+        { mode: "ingest", run_id: "x", results: [{ brand_id: "b1", term: "Acme", search: { status: "ok", apps: [app] } }], _app_store_ingest_token: {} },
+      ]) {
+        const res = await handleTriggerAgent(
+          new Request("https://averrow.com/api/agents/app_store_monitor/trigger", {
+            method: "POST", body: JSON.stringify({ input }), headers: { "Content-Type": "application/json" },
+          }), env, "app_store_monitor", "u_admin");
+        expect(res.status).toBe(200);
+        const body = await res.json() as { data: { result: { output: Record<string, unknown> } } };
+        expect(body.data.result.output).toMatchObject({ mode: "health_check" });
+      }
+      expect(raw.prepare("SELECT COUNT(*) AS n FROM app_store_listings").get()).toEqual({ n: 0 });
+      expect(scheduleRow("b1").next_check).toBe("2026-01-01 00:00:00");
+    }, 60_000);
+  });
+});
+
+describe("raw app URL checks (M1)", () => {
+  const parse = (over: Record<string, unknown>) => {
+    const r = parseAppStoreIngestBody({ run_id: "1", results: [{ brand_id: "b", term: "t", status: "ok", apps: [rawApp(over)] }] });
+    if (!r.ok || r.value.results[0]!.search.status !== "ok") throw new Error("expected ok");
+    return r.value.results[0]!.search.apps[0]!;
+  };
+
+  it("keeps Apple store-page / artwork URLs and https seller URLs", () => {
+    const a = parse({
+      trackViewUrl: "https://apps.apple.com/us/app/x/id1",
+      artworkUrl512: "https://is1-ssl.mzstatic.com/image/thumb/a.jpg",
+      sellerUrl: "https://acme.example/",
+    });
+    expect(a).toMatchObject({ app_url: "https://apps.apple.com/us/app/x/id1", icon_url: "https://is1-ssl.mzstatic.com/image/thumb/a.jpg", seller_url: "https://acme.example/" });
+    expect(parse({ trackViewUrl: "https://itunes.apple.com/app/id1" }).app_url).toBe("https://itunes.apple.com/app/id1");
+  });
+
+  it("drops bad URLs to null but keeps the app", () => {
+    const cases: Array<[string, string, keyof ReturnType<typeof parse>]> = [
+      ["trackViewUrl", "javascript:alert(1)", "app_url"],
+      ["trackViewUrl", "http://apps.apple.com/app/id1", "app_url"],
+      ["trackViewUrl", "https://apps.apple.com.evil.example/app", "app_url"],
+      ["trackViewUrl", "https://user:pw@apps.apple.com/app", "app_url"],
+      ["trackViewUrl", "not a url", "app_url"],
+      ["sellerUrl", "http://acme.example/", "seller_url"],
+      ["sellerUrl", "data:text/html,x", "seller_url"],
+    ];
+    for (const [field, value, out] of cases) {
+      const a = parse({ [field]: value });
+      expect(a[out], `${field}=${value}`).toBeNull();
+      expect(a.app_id).toBe("111");
+    }
+    // Artwork: a bad 512 falls back to a good 100.
+    const art = parse({ artworkUrl512: "https://evil.example/x.jpg", artworkUrl100: "https://is2-ssl.mzstatic.com/b.jpg" });
+    expect(art.icon_url).toBe("https://is2-ssl.mzstatic.com/b.jpg");
+    expect(parse({ artworkUrl512: "https://mzstatic.com.evil.example/x.jpg" }).icon_url).toBeNull();
   });
 });

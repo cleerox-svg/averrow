@@ -758,9 +758,10 @@ export async function runAppStoreAIAssessmentBatch(
 // ─── Schedule + off-platform search ingest ──────────────────────
 
 const DEFAULT_CHECK_INTERVAL_HOURS = 24;
-/** Default / max brands the runner may ask for per `due` call. */
-export const APPSTORE_DUE_DEFAULT_LIMIT = 200;
-export const APPSTORE_DUE_MAX_LIMIT = 250;
+/** Default / max brands the runner may ask for per `due` call. Prod 2026-11-30:
+ *  820 watchlist brands on a 24h interval; 4 runs/day × 250 = 1,000/day. */
+export const APPSTORE_DUE_DEFAULT_LIMIT = 250;
+export const APPSTORE_DUE_MAX_LIMIT = 300;
 
 /**
  * Ensure a brand_monitor_schedule row exists for (brand, 'appstore', 'ios').
@@ -889,6 +890,8 @@ export type AppStoreMonitorBatchStats = {
   ai_skipped_disabled: boolean;
   searches_attempted: number;
   searches_failed: number;
+  /** Search succeeded but processing the brand threw (schedule still advanced). */
+  brands_errored: number;
   /** Search answered OK with zero apps. */
   searches_empty: number;
   search_first_error: string | null;
@@ -919,18 +922,31 @@ export interface AppStoreBrandOutcome {
   /** search_failed only: consecutive failures so far and the backoff applied (null = normal interval). */
   consecutive_failures?: number;
   retry_hours?: number | null;
+  /** rejected only: why. */
+  reason?: string;
 }
 
 /**
- * Due predicate on `bms` (brand_monitor_schedule). next_check is stored as
- * SQLite `YYYY-MM-DD HH:MM:SS`; the bound `now` is an ISO string, so both
- * sides go through datetime() — a raw string compare would treat every
- * next_check later the same day as due (' ' sorts before 'T').
+ * Due predicate on `bms` (brand_monitor_schedule). Compares the RAW column so
+ * idx_brand_monitor_schedule_next_check (monitor_type, next_check) range-
+ * seeks. That is only correct because every appstore writer stores next_check
+ * in SQLite datetime() format (`YYYY-MM-DD HH:MM:SS`) or NULL — the seed
+ * (datetime('now')), updateAppStoreSchedule (datetime(?, '+N hours')) and the
+ * manual "scan now" queue (NULL); prod 2026-11-30: all 820 rows in that
+ * format. Bind the cut-off through `toSqliteUtc`, never an ISO string (' '
+ * sorts before 'T', so an ISO bound would make all of today due).
  */
 const APPSTORE_DUE_SQL = `bms.monitor_type = 'appstore'
       AND bms.platform = 'ios'
       AND bms.enabled = 1
-      AND (bms.next_check IS NULL OR datetime(bms.next_check) <= datetime(?))`;
+      AND (bms.next_check IS NULL OR bms.next_check <= ?)`;
+
+/** ISO timestamp → SQLite datetime() format (`YYYY-MM-DD HH:MM:SS`, UTC). */
+export function toSqliteUtc(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) throw new Error(`invalid timestamp: ${iso}`);
+  return new Date(ms).toISOString().slice(0, 19).replace("T", " ");
+}
 
 /** Seed schedule rows for monitored brands that lack one (≤200 per call). */
 async function seedMissingAppStoreSchedules(env: Env): Promise<void> {
@@ -966,7 +982,7 @@ export async function selectDueAppStoreBrands(env: Env, nowIso: string, limit: n
       AND EXISTS (SELECT 1 FROM monitored_brands mb WHERE mb.brand_id = b.id)
     ORDER BY bms.next_check ASC
     LIMIT ?
-  `).bind(nowIso, capped).all<BrandRow>();
+  `).bind(toSqliteUtc(nowIso), capped).all<BrandRow>();
   return rows.results;
 }
 
@@ -981,7 +997,7 @@ export async function anyAppStoreBrandDue(env: Env, nowIso: string): Promise<boo
     WHERE ${APPSTORE_DUE_SQL}
       AND EXISTS (SELECT 1 FROM monitored_brands mb WHERE mb.brand_id = bms.brand_id)
     LIMIT 1
-  `).bind(nowIso).first<{ due: number }>();
+  `).bind(toSqliteUtc(nowIso)).first<{ due: number }>();
   return row !== null;
 }
 
@@ -1012,7 +1028,7 @@ export async function loadIngestableAppStoreBrands(
         SELECT 1 FROM brand_monitor_schedule bms
         WHERE bms.brand_id = b.id AND ${APPSTORE_DUE_SQL}
       )
-  `).bind(...brandIds, nowIso).all<BrandRow>();
+  `).bind(...brandIds, toSqliteUtc(nowIso)).all<BrandRow>();
   return rows.results;
 }
 
@@ -1030,7 +1046,7 @@ export async function ingestAppStoreSearchResults(
   const stats: AppStoreMonitorBatchStats = {
     brands_processed: 0, rows_upserted: 0, alerts_created: 0,
     ai_processed: 0, ai_upgraded: 0, ai_skipped_disabled: false,
-    searches_attempted: 0, searches_failed: 0, searches_empty: 0,
+    searches_attempted: 0, searches_failed: 0, brands_errored: 0, searches_empty: 0,
     search_first_error: null, search_failure_status_counts: {},
   };
   const outcomes: AppStoreBrandOutcome[] = [];
@@ -1050,6 +1066,7 @@ export async function ingestAppStoreSearchResults(
       });
       // Still advance the schedule so one broken brand doesn't block the queue.
       await updateAppStoreSchedule(env, brand.id, now, { checked: true }).catch(() => {});
+      stats.brands_errored++;
       outcomes.push({ brand_id: brand.id, outcome: "error", rows_upserted: 0, alerts_created: 0 });
       continue;
     }

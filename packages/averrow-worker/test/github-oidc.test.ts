@@ -2,8 +2,8 @@
  * GitHub Actions OIDC verifier (lib/github-oidc.ts): the only credential the
  * off-platform app-store search endpoints accept. Fail closed on everything.
  */
-import { describe, it, expect, beforeAll, vi } from "vitest";
-import { verifyGithubOidcToken, bearerToken, parseJwks } from "../src/lib/github-oidc";
+import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
+import { verifyGithubOidcToken, bearerToken, parseJwks, resetJwksFailureCacheForTests } from "../src/lib/github-oidc";
 import { fakeKv } from "./sqlite-d1-harness";
 import { b64url, makeSigner, validClaims, type TestSigner } from "./helpers/github-oidc-signer";
 
@@ -14,6 +14,8 @@ beforeAll(async () => {
   signer = await makeSigner("kid-good");
   other = await makeSigner("kid-good"); // same kid, different key
 });
+
+beforeEach(() => resetJwksFailureCacheForTests());
 
 const deps = () => ({ fetchJwks: vi.fn(async () => signer.jwks), kv: fakeKv() });
 
@@ -50,6 +52,7 @@ describe("verifyGithubOidcToken", () => {
     ["missing exp", { exp: undefined }, 401],
     ["not yet valid", { nbf: Math.floor(Date.now() / 1000) + 600 }, 401],
     ["issued in the future", { iat: Math.floor(Date.now() / 1000) + 600 }, 401],
+    ["lifetime over 15 min", { iat: Math.floor(Date.now() / 1000) - 10, exp: Math.floor(Date.now() / 1000) + 900 }, 401],
   ];
   for (const [name, patch, status] of claimCases) {
     it(`rejects ${name} (${status})`, async () => {
@@ -106,6 +109,24 @@ describe("verifyGithubOidcToken", () => {
 
     const down = { kv: fakeKv(), fetchJwks: vi.fn(async () => { throw new Error("boom"); }) };
     expect(await verifyGithubOidcToken(await signer.sign(validClaims()), down)).toMatchObject({ ok: false, status: 503 });
+  });
+
+  it("negative-caches a failed JWKS fetch for 30s (no outbound fetch per junk request)", async () => {
+    const kv = fakeKv();
+    const fetchJwks = vi.fn(async () => { throw new Error("boom"); });
+    const now = Date.now();
+    const t = await signer.sign(validClaims());
+    expect(await verifyGithubOidcToken(t, { kv, fetchJwks, nowMs: now })).toMatchObject({ status: 503 });
+    expect(await verifyGithubOidcToken(t, { kv, fetchJwks, nowMs: now + 10_000 })).toMatchObject({ status: 503 });
+    expect(fetchJwks).toHaveBeenCalledTimes(1);
+    // A fresh isolate (memory stamp gone) still honours the KV stamp.
+    resetJwksFailureCacheForTests();
+    expect(await verifyGithubOidcToken(t, { kv, fetchJwks, nowMs: now + 20_000 })).toMatchObject({ status: 503 });
+    expect(fetchJwks).toHaveBeenCalledTimes(1);
+    // After the cooldown it tries again — and recovers.
+    fetchJwks.mockImplementation(async () => signer.jwks as never);
+    expect((await verifyGithubOidcToken(t, { kv, fetchJwks, nowMs: now + 31_000 })).ok).toBe(true);
+    expect(fetchJwks).toHaveBeenCalledTimes(2);
   });
 
   it("caches the JWKS in KV; refetches a rotated key once the cache is >60s old", async () => {

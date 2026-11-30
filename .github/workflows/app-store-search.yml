@@ -47,5 +47,5 @@ jobs:
       - name: Search the App Store and ingest results
         env:
           AVERROW_BASE_URL: https://averrow.com
-          APP_STORE_DUE_LIMIT: "200"
+          APP_STORE_DUE_LIMIT: "250"
         run: node scripts/app-store-search.mjs

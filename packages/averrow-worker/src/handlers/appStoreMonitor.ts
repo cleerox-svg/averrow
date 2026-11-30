@@ -39,7 +39,7 @@ async function assertBrandAccess(
   brandId: string,
   userId: string,
   access: "read" | "write",
-): Promise<{ brand: { id: string; name: string; domain: string | null } } | { error: Response }> {
+): Promise<{ brand: { id: string; name: string; domain: string | null }; monitored: boolean } | { error: Response }> {
   const origin: string | null = null; // caller supplies origin via the response wrapper
   const brand = await env.DB.prepare(
     "SELECT id, name, canonical_domain AS domain FROM brands WHERE id = ?",
@@ -72,7 +72,7 @@ async function assertBrandAccess(
     };
   }
 
-  return { brand };
+  return { brand, monitored: ownership !== null };
 }
 
 // ─── GET /api/appstore/monitor/:brandId ──────────────────────────
@@ -177,8 +177,8 @@ export async function handleListAppStoreListings(
 // shared Cloudflare egress IPs); it runs on GitHub Actions every 6 hours
 // (`.github/workflows/app-store-search.yml`, or on demand via
 // workflow_dispatch). "Scan now" therefore QUEUES the brand: its schedule's
-// next_check is set to now so the next search run picks it up first
-// (due order is next_check ASC). 202 + `queued: true` — nothing was
+// next_check is set to NULL, which the due query treats as due and sorts
+// first (next_check ASC). 202 + `queued: true` — nothing was
 // searched in this request. A brand the search never covers (not on the
 // monitored_brands watchlist, or its app-store schedule disabled) is 409.
 
@@ -193,10 +193,7 @@ export async function handleTriggerAppStoreScan(
     const access = await assertBrandAccess(env, brandId, userId, "write");
     if ("error" in access) return access.error;
 
-    const monitored = await env.DB.prepare(
-      "SELECT 1 AS ok FROM monitored_brands WHERE brand_id = ? LIMIT 1",
-    ).bind(brandId).first<{ ok: number }>();
-    if (!monitored) {
+    if (!access.monitored) {
       return json({
         success: false,
         error: "App-store search only covers brands on the monitoring watchlist; add the brand to monitoring first.",
@@ -204,9 +201,12 @@ export async function handleTriggerAppStoreScan(
     }
 
     await ensureAppStoreSchedule(env, brandId);
+    // NULL, not now: NULLs sort first in the due order (next_check ASC) and
+    // the due predicate accepts IS NULL — and NULL keeps the column's
+    // datetime()-or-NULL format the index-friendly due compare relies on.
     const queued = await env.DB.prepare(`
       UPDATE brand_monitor_schedule
-      SET next_check = datetime('now')
+      SET next_check = NULL
       WHERE brand_id = ? AND monitor_type = 'appstore' AND platform = 'ios' AND enabled = 1
     `).bind(brandId).run();
     if ((queued.meta?.changes ?? 0) === 0) {
@@ -232,7 +232,7 @@ export async function handleTriggerAppStoreScan(
         brand_name: access.brand.name,
         queued: true,
         search_runs: "off_platform",
-        message: "Queued: the App Store search runs every 6 hours off-platform; this brand is first in line for the next run. Results appear after that run completes.",
+        message: "Queued for the next run: the App Store search runs every 6 hours off-platform. Results appear after that run completes.",
       },
     }, 202, origin);
   } catch {

@@ -90,6 +90,43 @@ export const ITUNES_RAW_MAX_GENRES = 30;
 export const ITUNES_RAW_GENRE_MAX_CHARS = 100;
 
 const NUMBER_FIELDS = ["price", "averageUserRating", "userRatingCount"] as const;
+
+/** Store-page hosts a trackViewUrl may point at. */
+const STORE_PAGE_HOSTS = new Set(["apps.apple.com", "itunes.apple.com"]);
+/** Apple's artwork CDN: mzstatic.com and its subdomains (is1-ssl.mzstatic.com, …). */
+const ARTWORK_HOST_SUFFIX = ".mzstatic.com";
+
+type UrlRule = (u: URL) => boolean;
+const isStorePage: UrlRule = (u) => STORE_PAGE_HOSTS.has(u.hostname);
+const isArtwork: UrlRule = (u) => u.hostname === "mzstatic.com" || u.hostname.endsWith(ARTWORK_HOST_SUFFIX);
+const anyHost: UrlRule = () => true;
+
+/**
+ * URL fields and the hosts each may point at. These values are rendered as
+ * links / images in staff and tenant UIs, so a value that is not an https
+ * URL on the expected host is DROPPED (null) — the app itself is kept.
+ */
+export const ITUNES_URL_RULES: Readonly<Record<string, UrlRule>> = {
+  trackViewUrl: isStorePage,
+  artworkUrl512: isArtwork,
+  artworkUrl100: isArtwork,
+  artworkUrl60: isArtwork,
+  sellerUrl: anyHost,
+};
+
+/** https, no credentials, and the field's host rule; else null. */
+export function safeITunesUrl(field: string, value: string): string | null {
+  const rule = ITUNES_URL_RULES[field];
+  if (!rule) return value;
+  let u: URL;
+  try {
+    u = new URL(value);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:" || u.username !== "" || u.password !== "") return null;
+  return rule(u) ? value : null;
+}
 const ID_FIELDS = ["trackId", "artistId"] as const;
 
 export type SanitizeResult = { ok: true; app: ITunesRawApp } | { ok: false; error: string };
@@ -97,7 +134,8 @@ export type SanitizeResult = { ok: true; app: ITunesRawApp } | { ok: false; erro
 /**
  * Type-check and cap one untrusted raw iTunes object. Unknown keys are
  * dropped; a known key with the wrong type or over its cap is an error;
- * `null` counts as absent.
+ * `null` counts as absent; a URL field failing its scheme / host rule
+ * (`ITUNES_URL_RULES`) is dropped, keeping the app.
  */
 export function sanitizeITunesRawApp(raw: unknown): SanitizeResult {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
@@ -111,7 +149,8 @@ export function sanitizeITunesRawApp(raw: unknown): SanitizeResult {
     if (v === undefined || v === null) continue;
     if (typeof v !== "string") return { ok: false, error: `${field} must be a string` };
     if (v.length > cap) return { ok: false, error: `${field} exceeds ${cap} chars` };
-    out[field] = v;
+    const safe = safeITunesUrl(field, v);
+    if (safe !== null) out[field] = safe;
   }
   for (const field of ID_FIELDS) {
     const v = o[field];
