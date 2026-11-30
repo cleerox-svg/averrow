@@ -610,6 +610,46 @@ async function handleFetch(request: Request, env: Env, ctx: ExecutionContext): P
         return Response.json({ success: true, data: result });
       }
 
+      // POST /api/internal/brand-logos/backfill?limit=N[&cursor=<brandId>][&force=1][&dry_run=0]
+      // One bounded page (limit 1..50, default 20; ~25 s budget) over tier
+      // monitored/customer brands in id order: BIMI lookup → SSRF-guarded SVG
+      // fetch → validation → KV store + brands.logo_url (only when NULL or
+      // already ours). Brands checked in the last 30 days are skipped unless
+      // force=1. DRY RUN unless dry_run=0 (lookups run, nothing is written).
+      // Loop on data.next_cursor until data.done. lib/brand-logo-bimi.ts.
+      if (url.pathname === '/api/internal/brand-logos/backfill' && request.method === 'POST') {
+        const internalSecret = (env as unknown as Record<string, unknown>).AVERROW_INTERNAL_SECRET as string | undefined;
+        const authHeader = request.headers.get('Authorization');
+        if (!timingSafeBearerEq(authHeader, internalSecret)) {
+          return new Response('Unauthorized', { status: 401 });
+        }
+        const { parseBrandLogoBackfillParams, runBrandLogoBatch } = await import('./lib/brand-logo-bimi');
+        const parsed = parseBrandLogoBackfillParams(url.searchParams);
+        if (!parsed.ok) {
+          return Response.json({ success: false, error: parsed.error }, { status: 400 });
+        }
+        const result = await runBrandLogoBatch(env, parsed.params);
+        if (!result.dry_run) {
+          const { audit } = await import('./lib/audit');
+          await audit(env, {
+            action: 'brand_logo_backfill',
+            userId: null,
+            resourceType: 'brands',
+            details: {
+              actor: 'internal',
+              cursor: result.cursor,
+              next_cursor: result.next_cursor,
+              limit: parsed.params.limit,
+              force: parsed.params.force,
+              processed: result.processed,
+              counts: result.counts,
+            },
+            request,
+          });
+        }
+        return Response.json({ success: true, data: result });
+      }
+
       // POST /api/internal/dns-queue/prioritize-idp?days=14&limit=500
       // Enqueue / promote IdP-family threats (technique IN
       // IDP_FAMILY_TECHNIQUES) from the last `days` (1..30, default 14)
