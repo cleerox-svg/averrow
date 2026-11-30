@@ -440,7 +440,7 @@ export async function handleAbuseMailboxEmail(
   const triageEligible = !throttle.throttled && !isFollowUp;
   const wouldAck = triageEligible && backscatter.send && Boolean(backscatter.recipient);
   const orgActive = wouldAck
-    ? await (await import("../lib/org-events")).isOrgActive(env.DB, aliasRow.org_id)
+    ? await (await import("../lib/org-events")).isOrgActive(env, aliasRow.org_id)
     : false;
   if (wouldAck && !orgActive) {
     console.warn(`[abuse-mailbox] ack suppressed: org ${aliasRow.org_id} is not active`);

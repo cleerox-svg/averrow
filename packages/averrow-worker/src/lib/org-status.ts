@@ -22,6 +22,7 @@
 
 import { AUTH_ERROR_COPY } from "@averrow/shared";
 import { ACTIVE_ORG_SQL } from "./active-org";
+import { store } from "./db-registry";
 import type { Env } from "../types";
 
 export const ORG_STATUSES = ["active", "suspended"] as const;
@@ -71,7 +72,7 @@ export async function isOrgActive(env: Env, orgId: string | number): Promise<boo
   }
   if (cached) return cached.status === "active";
 
-  const row = await env.DB.prepare("SELECT status FROM organizations WHERE id = ?")
+  const row = await store(env, "core").prepare("SELECT status FROM organizations WHERE id = ?")
     .bind(orgId).first<{ status: string | null }>();
   if (!row) return false;
   const status = row.status ?? "";

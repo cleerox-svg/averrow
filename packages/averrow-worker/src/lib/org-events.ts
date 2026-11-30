@@ -18,6 +18,7 @@
 
 import type { Env } from "../types";
 import { ACTIVE_ORG_SQL } from "./active-org-sql";
+import { store } from "./db-registry";
 import { logger } from "./logger";
 import { deliverWebhook, type WebhookEventType } from "./webhooks";
 import { deliverToIntegrations } from "./integration-delivery";
@@ -27,9 +28,9 @@ import { deliverToIntegrations } from "./integration-delivery";
  * a failed read is "not active" — the delivery it gates is best-effort and
  * would read the same table itself.
  */
-export async function isOrgActive(db: Pick<D1Database, "prepare">, orgId: number): Promise<boolean> {
+export async function isOrgActive(env: Env, orgId: number): Promise<boolean> {
   try {
-    const row = await db.prepare(
+    const row = await store(env, "core").prepare(
       `SELECT 1 AS ok FROM organizations o WHERE o.id = ? AND ${ACTIVE_ORG_SQL}`,
     ).bind(orgId).first<{ ok: number }>();
     return row !== null;
@@ -48,7 +49,7 @@ export async function emitOrgEvent(
   eventType: WebhookEventType,
   data: Record<string, unknown>,
 ): Promise<void> {
-  if (!(await isOrgActive(env.DB, orgId))) {
+  if (!(await isOrgActive(env, orgId))) {
     logger.info("org_event_skipped_inactive_org", { org_id: orgId, event_type: eventType });
     return;
   }

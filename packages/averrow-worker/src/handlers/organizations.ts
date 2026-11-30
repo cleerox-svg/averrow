@@ -480,7 +480,7 @@ export async function handleUpdateOrg(
   if (sets.length === 0) return json({ success: false, error: "No valid fields to update" }, 400, origin);
 
   // Previous status, for the suspend / reactivate side effects below.
-  const before = await env.DB.prepare("SELECT status FROM organizations WHERE id = ?")
+  const before = await store(env, "core").prepare("SELECT status FROM organizations WHERE id = ?")
     .bind(orgId).first<{ status: string | null }>();
   if (!before) return json({ success: false, error: "Organization not found" }, 404, origin);
 
@@ -578,7 +578,7 @@ async function applyOrgStatusChange(
   if (newStatus === "suspended") {
     let members: SuspendedOrgMember[] = [];
     try {
-      members = (await listOrgMembersForSuspension(env.DB, orgId)).filter((m) => !isPlatformStaff(m.role));
+      members = (await listOrgMembersForSuspension(store(env, "core"), orgId)).filter((m) => !isPlatformStaff(m.role));
     } catch (err) {
       failures.push({ user_id: "*", error: err instanceof Error ? err.message : String(err) });
     }
@@ -588,7 +588,7 @@ async function applyOrgStatusChange(
         if (Number(m.other_active_orgs) === 0) {
           await writeForcedLogout(env, m.user_id, { ts: nowSec });
         } else {
-          const res = await env.DB.prepare(
+          const res = await store(env, "core").prepare(
             `UPDATE sessions SET revoked_at = datetime('now')
               WHERE user_id = ? AND revoked_at IS NULL AND (active_org_id = ? OR active_org_id IS NULL)
               RETURNING id`,
@@ -1277,7 +1277,7 @@ export async function handleResendOrgInvite(
     return json({ success: false, error: "Invitation not found or already used" }, 404, origin);
   }
   // Org suspension: re-sending would mail a link that can't be used.
-  if (!(await isInviteOrgActive(env.DB, Number(orgId)))) {
+  if (!(await isInviteOrgActive(store(env, "core"), Number(orgId)))) {
     return json({ success: false, error: "Organization is suspended" }, 409, origin);
   }
   // Re-sending rotates the token and extends the expiry — for an owner

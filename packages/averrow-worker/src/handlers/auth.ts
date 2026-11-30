@@ -85,7 +85,7 @@ export async function handleOAuthInviteLogin(request: Request, env: Env): Promis
   }
   // Org suspension: the invite stays pending but can't be used until the org
   // is reactivated (acceptance re-checks — handleInviteAcceptance).
-  if (!(await isInviteOrgActive(env.DB, invite.org_id))) {
+  if (!(await isInviteOrgActive(store(env, "core"), invite.org_id))) {
     return json({ success: false, error: "Organization is suspended", code: "org_suspended" }, 409, request.headers.get("Origin"));
   }
 
@@ -882,7 +882,7 @@ export async function handleInviteAcceptance(
   // landing after this read seats the member in a suspended org; issueSession
   // then never resolves that org, and refuses the sign-in outright when it is
   // the user's only seat.)
-  if (!(await isInviteOrgActive(env.DB, invite.org_id))) {
+  if (!(await isInviteOrgActive(store(env, "core"), invite.org_id))) {
     await audit(env, {
       action: "invite_accept_refused_org_suspended",
       resourceType: "invitation",
