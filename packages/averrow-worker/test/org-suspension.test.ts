@@ -144,11 +144,16 @@ async function patchOrg(rig: Rig, orgId: string, body: unknown): Promise<Respons
   }), rig.env, orgId, rootCtx);
 }
 
+/** The invite error page HTML-escapes its message. */
+function escapeHtmlText(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
 function orgStatus(rig: Rig, id: number): string {
   return q<{ status: string }>(rig.raw, "SELECT status FROM organizations WHERE id = ?", id)[0]!.status;
 }
 
-const d = hasSqlite ? describe : describe.skip;
+const d = hasSqlite() ? describe : describe.skip;
 
 d("PATCH /api/admin/organizations/:orgId — status", () => {
   let rig: Rig;
@@ -164,33 +169,51 @@ d("PATCH /api/admin/organizations/:orgId — status", () => {
     expect(rig.audits.filter((a) => a.action.startsWith("org_"))).toEqual([]);
   });
 
-  it("suspend: audit with previous status, KV key dropped, brands untouched", async () => {
+  it("suspend: audit with previous status + signed-out ids, KV holds the NEW status, brands untouched", async () => {
     await rig.kv.put(orgStatusCacheKey(1), JSON.stringify({ status: "active", checked_at: Date.now() }));
-    const res = await patchOrg(rig, "1", { status: "suspended" });
+    // A non-canonical id ("01") normalises to the same row and cache key.
+    const res = await patchOrg(rig, "01", { status: "suspended" });
     expect(res.status).toBe(200);
     const body = (await res.json()) as { data: { status: string }; revocation_pending?: boolean };
     expect(body.data.status).toBe("suspended");
     expect(body.revocation_pending).toBeUndefined();
-    expect(rig.kv.store.has(orgStatusCacheKey(1))).toBe(false);
+    expect(parseOrgStatusCache(await rig.kv.get(orgStatusCacheKey(1)))).toEqual({ status: "suspended" });
+    expect(rig.kv.store.has("org_status:01")).toBe(false);
     const row = rig.audits.find((a) => a.action === "org_suspended")!;
     expect(row.userId).toBe("root");
     expect(row.resourceId).toBe("1");
-    expect(row.details).toMatchObject({ previous_status: "active", new_status: "suspended", members_signed_out: 2 });
+    expect(row.details).toMatchObject({
+      previous_status: "active", new_status: "suspended", members_signed_out: 2,
+      signed_out_user_ids_truncated: false,
+    });
+    expect([...(row.details!.signed_out_user_ids as string[])].sort()).toEqual(["multi", "solo"]);
     // The platform keeps monitoring: org_brands / members are not touched.
     expect(q(rig.raw, "SELECT brand_id FROM org_brands WHERE org_id = 1")).toEqual([{ brand_id: "b_acme" }]);
     expect(q(rig.raw, "SELECT COUNT(*) AS n FROM org_members WHERE org_id = 1 AND status = 'active'")).toEqual([{ n: 3 }]);
   });
 
-  it("reactivate audits org_reactivated; a no-op status write audits nothing", async () => {
+  it("re-sending 'suspended' re-runs revocation (retry audit); 'active' on an active org audits nothing; reactivate", async () => {
     await patchOrg(rig, "1", { status: "suspended" });
     rig.audits.length = 0;
-    await patchOrg(rig, "1", { status: "suspended" });
-    expect(rig.audits.filter((a) => a.action.startsWith("org_"))).toEqual([]);
-    await rig.kv.put(orgStatusCacheKey(1), JSON.stringify({ status: "suspended", checked_at: Date.now() }));
+    // A session minted after the first suspend (e.g. a missed revocation).
+    rig.raw.exec("UPDATE organizations SET status = 'active' WHERE id = 1");
+    const late = await login(rig, "multi", "client", 1);
+    rig.raw.exec("UPDATE organizations SET status = 'suspended' WHERE id = 1");
+    rig.audits.length = 0;
+    const retry = await patchOrg(rig, "1", { status: "suspended" });
+    expect(retry.status).toBe(200);
+    expect(rig.audits.map((a) => a.action)).toEqual(["org_suspension_revocation_retry"]);
+    expect(rig.audits[0]!.details).toMatchObject({ previous_status: "suspended", new_status: "suspended" });
+    expect(q(rig.raw, "SELECT revoked_at IS NOT NULL AS r FROM sessions WHERE id = ?", late.sid)).toEqual([{ r: 1 }]);
+
+    await patchOrg(rig, "2", { status: "active" });
+    expect(rig.audits.filter((a) => a.action.startsWith("org_") && a.resourceId === "2")).toEqual([]);
+
+    rig.audits.length = 0;
     const res = await patchOrg(rig, "1", { status: "active" });
     expect(res.status).toBe(200);
     expect(orgStatus(rig, 1)).toBe("active");
-    expect(rig.kv.store.has(orgStatusCacheKey(1))).toBe(false);
+    expect(parseOrgStatusCache(await rig.kv.get(orgStatusCacheKey(1)))).toEqual({ status: "active" });
     expect(rig.audits.find((a) => a.action === "org_reactivated")!.details)
       .toMatchObject({ previous_status: "suspended", new_status: "active" });
   });
@@ -405,11 +428,18 @@ d("invitations to a suspended org", () => {
 
     const landing = await handleInviteLanding(new Request(`https://averrow.com/invite?token=${token}`), rig.env);
     expect(landing.status).toBe(409);
-    expect(await landing.text()).toMatch(/suspended/);
+    expect(await landing.text()).toContain(escapeHtmlText(AUTH_ERROR_COPY.org_suspended));
 
     const start = await handleOAuthInviteLogin(new Request(`https://averrow.com/api/auth/invite?token=${token}`), rig.env);
     expect(start.status).toBe(409);
     expect(q(rig.raw, "SELECT status FROM invitations WHERE id = 'inv'")).toEqual([{ status: "pending" }]);
+
+    const refusals = rig.audits.filter((a) => a.action === "invite_refused_org_suspended");
+    expect(refusals.map((a) => (a.details as { via: string }).via)).toEqual(["validate", "landing", "oauth_invite_start"]);
+    for (const r of refusals) {
+      expect(r.resourceId).toBe("inv");
+      expect(r.outcome).toBe("denied");
+    }
   });
 
   it("create and resend → 409 Organization is suspended (even for super_admin)", async () => {
@@ -428,5 +458,64 @@ d("invitations to a suspended org", () => {
     expect(resend.status).toBe(409);
     expect(q<{ token_hash: string }>(rig.raw, "SELECT token_hash FROM invitations WHERE id = 'inv'")[0]!.token_hash)
       .toBe(tokenHashBefore);
+
+    const refusals = rig.audits.filter((a) => a.action === "invite_refused_org_suspended");
+    expect(refusals.map((a) => [(a.details as { via: string }).via, a.userId, a.outcome]))
+      .toEqual([["create", "root", "denied"], ["resend", "root", "denied"]]);
+  });
+
+  it("a suspension landing between the pre-check and the seat INSERT writes no seat, no placeholder removal, no backfill", async () => {
+    // Owner invite: acceptance would normally deactivate the lead-conversion
+    // placeholder (root) and queue the org's alert backfill.
+    rig.raw.exec("UPDATE organizations SET status = 'active' WHERE id = 1");
+    rig.raw.exec("UPDATE invitations SET org_role = 'owner' WHERE id = 'inv'");
+    rig.raw.exec("DELETE FROM org_members WHERE org_id = 1 AND user_id IN ('solo', 'multi')");
+    const realDb = rig.env.DB;
+    (rig.env as unknown as { DB: unknown }).DB = {
+      prepare(sql: string) {
+        if (sql.includes("INSERT OR IGNORE INTO org_members")) {
+          rig.raw.exec("UPDATE organizations SET status = 'suspended' WHERE id = 1");
+        }
+        return realDb.prepare(sql);
+      },
+      batch: realDb.batch.bind(realDb),
+    };
+    const res = await handleInviteAcceptance(new Request("https://averrow.com/api/auth/callback"), rig.env,
+      { sub: "g-new", email: "new@x.co", name: "New" }, token, "https://averrow.com");
+    expect(res.headers.get("Location")).toMatch(/\?error=org_suspended$/);
+    expect(q(rig.raw, "SELECT COUNT(*) AS n FROM org_members WHERE org_id = 1 AND user_id <> 'root'")).toEqual([{ n: 0 }]);
+    expect(q(rig.raw, "SELECT status FROM org_members WHERE org_id = 1 AND user_id = 'root'")).toEqual([{ status: "active" }]);
+    expect(q(rig.raw, "SELECT status FROM invitations WHERE id = 'inv'")).toEqual([{ status: "pending" }]);
+    expect([...rig.kv.store.keys()].filter((k) => k.startsWith("alert_backfill:"))).toEqual([]);
+    expect(rig.audits.find((a) => a.action === "invite_accept_refused_org_suspended")!.details)
+      .toMatchObject({ concurrent: true });
+  });
+});
+
+d("refresh with only suspended seats (independent of forced_logout)", () => {
+  let rig: Rig;
+  beforeEach(() => { rig = makeRig(); });
+
+  it("revokes the session and returns 403 org_suspended; a multi-org member refreshes into the other org", async () => {
+    const solo = await login(rig, "solo");
+    const multi = await login(rig, "multi", "client", 1);
+    // Suspended out-of-band: no PATCH, so no forced_logout stamp / sid list.
+    rig.raw.exec("UPDATE organizations SET status = 'suspended' WHERE id = 1");
+    expect(await rig.kv.get("forced_logout:solo")).toBeNull();
+
+    const res = await handleRefreshToken(new Request("https://averrow.com/api/auth/refresh", {
+      method: "POST", headers: { Cookie: `radar_refresh=${solo.refresh}` },
+    }), rig.env);
+    expect(res.status).toBe(403);
+    expect(await res.json()).toMatchObject({ success: false, code: "org_suspended", error: AUTH_ERROR_COPY.org_suspended });
+    expect(res.headers.get("Set-Cookie")).toMatch(/radar_refresh=;/);
+    expect(q(rig.raw, "SELECT revoked_at IS NOT NULL AS r FROM sessions WHERE id = ?", solo.sid)).toEqual([{ r: 1 }]);
+    expect(rig.audits.find((a) => a.action === "refresh_refused_org_suspended")!.outcome).toBe("denied");
+    // Revoked for good: reactivating does not resurrect the session.
+    rig.raw.exec("UPDATE organizations SET status = 'active' WHERE id = 1");
+    expect(await refreshStatus(rig, solo.refresh)).toBe(401);
+
+    rig.raw.exec("UPDATE organizations SET status = 'suspended' WHERE id = 1");
+    expect(await refreshStatus(rig, multi.refresh)).toBe(200);
   });
 });

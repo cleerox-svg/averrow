@@ -25,7 +25,8 @@
 
 import type { AgentModule, AgentResult, AgentContext, AgentOutputEntry } from "../lib/agentRunner";
 import { createNotification } from "../lib/notifications";
-import { ACTIVE_ORG_SQL } from "../lib/active-org-sql";
+import { ACTIVE_ORG_SQL, orgIdNullOrActiveSql } from "../lib/active-org-sql";
+import { isPlatformStaff } from "../middleware/auth";
 
 // Defense-in-depth cap. With per-user work bounded to ~50ms (one D1
 // query + one INSERT via createNotification), 50 users in a single
@@ -34,6 +35,7 @@ const MAX_USERS_PER_TICK = 50;
 
 interface UserDigestPref {
   user_id: string;
+  role: string;
   digest_severity_floor: 'high' | 'medium' | 'low' | 'info';
   email_severity_floor: string;
 }
@@ -89,9 +91,10 @@ export const notificationNarratorAgent: AgentModule = {
     // ACTIVE org (`ACTIVE_ORG_SQL`): the envelope is pushed, and a customer
     // whose org is suspended must receive nothing — not even a summary of
     // the notifications that landed in the 24h before the suspension.
-    // Staff are unaffected.
+    // Staff are unaffected. The per-notification check below is what
+    // excludes a suspended org's rows for a client who ALSO has an active org.
     const users = await env.DB.prepare(
-      `SELECT u.id AS user_id, p.digest_severity_floor, p.email_severity_floor
+      `SELECT u.id AS user_id, u.role, p.digest_severity_floor, p.email_severity_floor
          FROM users u
          JOIN notification_preferences_v2 p ON p.user_id = u.id
         WHERE u.status = 'active'
@@ -112,14 +115,17 @@ export const notificationNarratorAgent: AgentModule = {
     for (const user of users.results) {
       // Pull eligible notifications from the last 24h, at or above
       // the user's digest floor, excluding the digest envelope itself.
+      // Org suspension, per notification: a client's digest never summarises
+      // a row tagged with a suspended org (org_id NULL rows stay eligible).
+      const orgFilter = isPlatformStaff(user.role) ? "" : ` AND ${orgIdNullOrActiveSql("n.org_id")}`;
       const rows = await env.DB.prepare(
-        `SELECT id, type, severity, title, message
-           FROM notifications
-          WHERE user_id = ?
-            AND created_at >= datetime('now', '-24 hours')
-            AND type != 'notification_digest'
-            AND state != 'done'
-          ORDER BY created_at DESC LIMIT 100`
+        `SELECT n.id, n.type, n.severity, n.title, n.message
+           FROM notifications n
+          WHERE n.user_id = ?
+            AND n.created_at >= datetime('now', '-24 hours')
+            AND n.type != 'notification_digest'
+            AND n.state != 'done'${orgFilter}
+          ORDER BY n.created_at DESC LIMIT 100`
       ).bind(user.user_id).all<{
         id: string; type: string; severity: string; title: string; message: string;
       }>();

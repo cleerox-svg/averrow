@@ -18,8 +18,8 @@
  *      whose only org is suspended; staff unaffected;
  *   f. Sparrow Phase G / H — no submission or follow-up under a suspended
  *      customer's authorization (incl. a suspension between read and claim);
- *   g. owningOrgIdSql — a suspended claimant is skipped: drafts go to the
- *      next active claimant, else org_id NULL (SOC) / no Phase B2 draft;
+ *   g. owningOrgIdSql — suspension does NOT move ownership: a suspended
+ *      claimant keeps its drafts (Phase G / H gate the submission);
  *   h. abuse mailbox — no org-branded ack or determination while suspended;
  *      ingest and the triage Workflow dispatch continue.
  */
@@ -383,7 +383,7 @@ describe.skipIf(!hasSqlite())("f. Sparrow Phase G auto-submit + Phase H follow-u
 });
 
 // ─── g. owningOrgIdSql ───────────────────────────────────────────────
-describe.skipIf(!hasSqlite())("g. Sparrow ownership skips suspended claimants", () => {
+describe.skipIf(!hasSqlite())("g. Sparrow ownership is unchanged by suspension", () => {
   function setup(): { raw: SqliteDb; env: Env; insert: Insert } {
     const raw = openDerivedDb([
       "lookalike_domains", "brands", "organizations", "org_brands", "takedown_requests", "takedown_evidence",
@@ -397,30 +397,25 @@ describe.skipIf(!hasSqlite())("g. Sparrow ownership skips suspended claimants", 
     return { raw, env: { DB: d1FromSqlite(raw) } as unknown as Env, insert };
   }
 
-  it("the earliest claimant owns the brand only while active; the next active claimant takes over", async () => {
+  it("a suspended earliest claimant keeps ownership: drafts still carry its org_id", async () => {
     const { raw, env, insert } = setup();
     seedOrg(insert, SUSPENDED, "suspended");
     seedOrg(insert, ACTIVE, "active");
     insert("org_brands", { org_id: SUSPENDED, brand_id: "b1", created_at: "2026-01-01 00:00:00" });
     insert("org_brands", { org_id: ACTIVE, brand_id: "b1", created_at: "2026-02-01 00:00:00" });
 
-    expect(await resolveOwningOrgId(env, "b1")).toBe(ACTIVE);
+    expect(await resolveOwningOrgId(env, "b1")).toBe(SUSPENDED);
     await createTakedownsFromLookalikes(env);
     const drafts = raw.prepare("SELECT org_id FROM takedown_requests").all() as Array<{ org_id: number }>;
-    expect(drafts).toEqual([{ org_id: ACTIVE }]);
-
-    setOrgStatus(raw, SUSPENDED, "active");
-    expect(await resolveOwningOrgId(env, "b1")).toBe(SUSPENDED);
+    expect(drafts).toEqual([{ org_id: SUSPENDED }]);
   });
 
-  it("only a suspended claimant → no owner (SOC, org_id NULL) and Phase B2 drafts nothing", async () => {
-    const { raw, env, insert } = setup();
+  it("only a suspended claimant → it still owns the brand (submission is gated in Phase G/H)", async () => {
+    const { env, insert } = setup();
     seedOrg(insert, SUSPENDED, "suspended");
     insert("org_brands", { org_id: SUSPENDED, brand_id: "b1" });
 
-    expect(await resolveOwningOrgId(env, "b1")).toBeNull();
-    expect(await createTakedownsFromLookalikes(env)).toMatchObject({ created: 0 });
-    expect(raw.prepare("SELECT COUNT(*) AS n FROM takedown_requests").all()[0]).toEqual({ n: 0 });
+    expect(await resolveOwningOrgId(env, "b1")).toBe(SUSPENDED);
   });
 });
 

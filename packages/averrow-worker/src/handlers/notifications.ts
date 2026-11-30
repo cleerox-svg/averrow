@@ -12,6 +12,8 @@
  */
 
 import { json } from "../lib/cors";
+import { orgIdNullOrActiveSql } from "../lib/active-org-sql";
+import { isPlatformStaff } from "../middleware/auth";
 import { newTally, addToTally, recordD1Reads } from "../lib/analytics";
 import type { Env, UserRole } from "../types";
 import { userMayWatchBrand, SUBSCRIBER_MAY_WATCH_BRAND_SQL } from "../lib/brand-subscription-access";
@@ -55,7 +57,11 @@ const PREF_DEFAULTS: Record<PrefColumn, boolean> = (() => {
 // Response also includes `next_cursor` (the oldest row's created_at
 // in the current page), or null if fewer rows than `limit` were
 // returned (= last page).
-export async function handleListNotificationsV2(request: Request, env: Env, userId: string): Promise<Response> {
+// Org suspension: a customer (`client`, the default when no role is passed)
+// never sees a notification tagged with a suspended org (`n.org_id` not an
+// active org); untagged rows (org_id NULL) stay visible. Staff keep seeing
+// them — suspension disables tenant access, not ops visibility.
+export async function handleListNotificationsV2(request: Request, env: Env, userId: string, role: UserRole = "client"): Promise<Response> {
   const origin = request.headers.get("Origin");
   try {
     const url = new URL(request.url);
@@ -97,6 +103,8 @@ export async function handleListNotificationsV2(request: Request, env: Env, user
                LEFT JOIN brands b ON b.id = n.brand_id
                WHERE n.user_id = ?`;
     const params: unknown[] = [userId];
+    const hideInactiveOrgs = !isPlatformStaff(role);
+    if (hideInactiveOrgs) sql += ` AND ${orgIdNullOrActiveSql("n.org_id")}`;
 
     // N4: explicit state filter for the triage inbox tabs
     // (Inbox / Snoozed / Done / All). Falls back to legacy
@@ -171,10 +179,11 @@ export async function handleListNotificationsV2(request: Request, env: Env, user
     // the ops bell badge doesn't blink on tenant-only events when the ops
     // view filters them out. Unfiltered query keeps the legacy contract
     // when no audience filter is supplied.
-    let countSql = `SELECT COUNT(*) as c FROM notifications WHERE user_id = ? AND state = 'unread'`;
+    let countSql = `SELECT COUNT(*) as c FROM notifications n WHERE n.user_id = ? AND n.state = 'unread'`;
     const countParams: unknown[] = [userId];
+    if (hideInactiveOrgs) countSql += ` AND ${orgIdNullOrActiveSql("n.org_id")}`;
     if (audienceFilter && audienceFilter.length > 0) {
-      countSql += ` AND audience IN (${audienceFilter.map(() => '?').join(',')})`;
+      countSql += ` AND n.audience IN (${audienceFilter.map(() => '?').join(',')})`;
       countParams.push(...audienceFilter);
     }
     const countRow = await env.DB.prepare(countSql).bind(...countParams).first<{ c: number }>();
@@ -230,7 +239,7 @@ export async function handleMarkAllNotificationsReadV2(request: Request, env: En
 // N1: accepts the same `audience=comma,separated` filter as the list
 // endpoint so the bell badge reflects only operator-relevant unread when
 // the ops UI scopes itself. Unspecified = unfiltered (legacy contract).
-export async function handleUnreadCount(request: Request, env: Env, userId: string): Promise<Response> {
+export async function handleUnreadCount(request: Request, env: Env, userId: string, role: UserRole = "client"): Promise<Response> {
   const origin = request.headers.get("Origin");
   try {
     const url = new URL(request.url);
@@ -240,10 +249,12 @@ export async function handleUnreadCount(request: Request, env: Env, userId: stri
       ? audienceParam.split(',').map(s => s.trim()).filter(s => VALID_AUDIENCES.has(s))
       : null;
 
-    let sql = `SELECT COUNT(*) as count FROM notifications WHERE user_id = ? AND state = 'unread'`;
+    // Same suspended-org rule as the list (handleListNotificationsV2).
+    let sql = `SELECT COUNT(*) as count FROM notifications n WHERE n.user_id = ? AND n.state = 'unread'`;
     const params: unknown[] = [userId];
+    if (!isPlatformStaff(role)) sql += ` AND ${orgIdNullOrActiveSql("n.org_id")}`;
     if (audienceFilter && audienceFilter.length > 0) {
-      sql += ` AND audience IN (${audienceFilter.map(() => '?').join(',')})`;
+      sql += ` AND n.audience IN (${audienceFilter.map(() => '?').join(',')})`;
       params.push(...audienceFilter);
     }
     const row = await env.DB.prepare(sql).bind(...params).first<{ count: number }>();

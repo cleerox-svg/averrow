@@ -1123,6 +1123,9 @@ async function resolveSubmitProvider(
   return provider && name ? { provider, providerName: name } : null;
 }
 
+// Org suspension deliberately does NOT gate this route: suspension stops
+// customer-facing AUTOMATION (Sparrow Phase G / H, webhooks, notifications),
+// while a staff hand-submit is an explicit, audited SOC decision.
 export async function handleAdminSubmitTakedown(
   request: Request, env: Env, takedownId: string, ctx: AuthContext,
 ): Promise<Response> {

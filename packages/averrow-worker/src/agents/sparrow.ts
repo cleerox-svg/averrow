@@ -1278,19 +1278,16 @@ export async function resolveOwningOrgId(env: Env, brandId: string | null): Prom
 // change the owner while the original claim stands. (Verifying ownership
 // on tenant assignment is a separate, pending owner decision.)
 //
-// Only ACTIVE orgs claim (`ACTIVE_ORG_SQL`): while an org is suspended its
-// claims are skipped, so a new draft goes to the next active claimant, or to
-// org_id NULL (SOC) when there is none — Phase B2 then drafts nothing for that
-// brand until an active owner exists. Existing drafts keep their org_id.
+// Org suspension does NOT change ownership: a suspended org keeps its claim
+// and new drafts still carry its org_id (owner decision 2026-11-30 —
+// suspension gates customer-facing automation, not draft ownership). The
+// gates are at submission: Phase G / H skip a non-active org's rows.
 //
 // `brandIdExpr` is a fixed column reference or the `?` placeholder — never
-// caller data. Seeks idx_ob_brand (brand_id) and sorts that brand's few rows;
-// the organizations check is a primary-key lookup per row (tiny table).
+// caller data. Seeks idx_ob_brand (brand_id) and sorts that brand's few rows.
 function owningOrgIdSql(brandIdExpr: "?" | "ld.brand_id"): string {
   return `(SELECT org_id FROM org_brands
      WHERE brand_id = ${brandIdExpr}
-       AND EXISTS (SELECT 1 FROM organizations o
-                    WHERE o.id = org_brands.org_id AND ${ACTIVE_ORG_SQL})
      ORDER BY created_at ASC, id ASC
      LIMIT 1)`;
 }

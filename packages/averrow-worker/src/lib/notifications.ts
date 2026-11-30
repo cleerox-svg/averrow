@@ -22,6 +22,7 @@
  * that fires after the in-app insert succeeds.
  */
 
+import { isOrgActiveForDelivery } from "./org-status";
 import type { Env } from '../types';
 import {
   NOTIFICATION_EVENT_DEDUP,
@@ -366,6 +367,19 @@ export async function createNotification(env: Env, opts: CreateNotificationOpts)
   // SERVICE_ACCOUNT_ID_PREFIX). Explicit opts.userId is left untouched.
   if (!opts.userId) {
     userIds = userIds.filter((id) => !isServiceAccountUserId(id));
+  }
+
+  // Org suspension: a notification tagged with a suspended org (opts.orgId)
+  // reaches staff only — no customer row, so no customer push either (the
+  // list / unread-count / digest readers hide such rows from clients too).
+  // Fails closed: an unreadable org status is treated as suspended.
+  if (opts.orgId !== undefined && opts.orgId !== null && userIds.length > 0
+      && !(await isOrgActiveForDelivery(env, opts.orgId))) {
+    const staff = await db.prepare(
+      "SELECT id FROM users WHERE status = 'active' AND role != 'client'",
+    ).all<{ id: string }>();
+    const staffIds = new Set(staff.results.map((u) => u.id));
+    userIds = userIds.filter((id) => staffIds.has(id));
   }
 
   // The last silent no-op in the chain. Every gate above returns 0 for a
