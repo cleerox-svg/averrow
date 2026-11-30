@@ -611,12 +611,14 @@ async function handleFetch(request: Request, env: Env, ctx: ExecutionContext): P
       }
 
       // POST /api/internal/brand-logos/backfill?limit=N[&cursor=<brandId>][&force=1][&dry_run=0]
-      // One bounded page (limit 1..50, default 20; ~25 s budget) over tier
-      // monitored/customer brands in id order: BIMI lookup → SSRF-guarded SVG
-      // fetch → validation → KV store + brands.logo_url (only when NULL or
-      // already ours). Brands checked in the last 30 days are skipped unless
-      // force=1. DRY RUN unless dry_run=0 (lookups run, nothing is written).
-      // Loop on data.next_cursor until data.done. lib/brand-logo-bimi.ts.
+      // Walks ELIGIBLE brands (tier monitored/customer + trusted canonical
+      // domain, not shared hosting) in id order after `cursor`, processing up
+      // to `limit` (1..50, default 20) not checked in the last 30 days (skips
+      // don't count; force=1 ignores the marker); ~25 s budget. Per brand:
+      // BIMI lookup → SSRF-guarded SVG fetch → validation → KV store +
+      // brands.logo_url (only when NULL or already ours). DRY RUN unless
+      // dry_run=0 (lookups run, nothing is written). Loop on
+      // data.next_cursor until data.done. lib/brand-logo-bimi.ts.
       if (url.pathname === '/api/internal/brand-logos/backfill' && request.method === 'POST') {
         const internalSecret = (env as unknown as Record<string, unknown>).AVERROW_INTERNAL_SECRET as string | undefined;
         const authHeader = request.headers.get('Authorization');

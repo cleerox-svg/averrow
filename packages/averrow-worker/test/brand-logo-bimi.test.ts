@@ -3,9 +3,11 @@ import {
   joinTxtData, parseBimiRecord, bimiLogoUrl, validateBimiSvg, resolveBimiLogo,
   refreshBrandLogo, runBrandLogoBatch, parseBrandLogoBackfillParams, brandLogoPath,
   brandLogoSvgKey, brandLogoCheckedKey, isOwnBrandLogoUrl, BIMI_SVG_MAX_BYTES,
-  runBrandLogoDailyRefresh, BRAND_LOGO_REFRESH_CURSOR_KEY,
+  runBrandLogoDailyRefresh, BRAND_LOGO_REFRESH_CURSOR_KEY, resolveLogoForEnrichment,
+  BRAND_LOGO_ELIGIBLE_SQL, BRAND_LOGO_DAILY_PAGE,
 } from "../src/lib/brand-logo-bimi";
-import { handleBrandLogo, BRAND_LOGO_CACHE_CONTROL } from "../src/handlers/brandLogo";
+import { handleBrandLogo, BRAND_LOGO_CACHE_CONTROL, BRAND_LOGO_SHORT_CACHE_CONTROL } from "../src/handlers/brandLogo";
+import { hasSqlite, openDerivedDb, openMigratedDb, d1FromSqlite, type SqliteDb } from "./sqlite-d1-harness";
 import { BRAND_LOGO_CSP, applySecurityHeaders, isKeptHandlerPolicy } from "../src/middleware/security";
 import { enrichBrand } from "../src/lib/brand-enricher";
 import type { FetchDeps } from "../src/lib/page-fetch";
@@ -134,39 +136,6 @@ describe("BIMI TXT parsing", () => {
   });
 });
 
-// ── SVG validation ─────────────────────────────────────────────────
-describe("validateBimiSvg", () => {
-  it("accepts a minimal SVG Tiny PS logo (incl. xmlns:xlink and #fragment refs)", () => {
-    expect(ok(MIN_SVG)).toEqual({ ok: true });
-  });
-
-  it.each([
-    ["script", MIN_SVG.replace("<title>", "<script>alert(1)</script><title>")],
-    ["onload", MIN_SVG.replace('viewBox="0 0 96 96"', 'viewBox="0 0 96 96" onload="alert(1)"')],
-    ["foreignObject", MIN_SVG.replace("<title>", "<foreignObject><div/></foreignObject><title>")],
-    ["external xlink:href", MIN_SVG.replace('xlink:href="#g"', 'xlink:href="https://evil.example/x.svg#a"')],
-    ["external href", MIN_SVG.replace('<use xlink:href="#g"/>', '<use href="//evil.example/x"/>')],
-    ["image", MIN_SVG.replace("<title>", '<image href="#x"/><title>')],
-    ["iframe", MIN_SVG.replace("<title>", "<iframe/><title>")],
-    ["a", MIN_SVG.replace("<title>", '<a href="#x">x</a><title>')],
-    ["animate set", MIN_SVG.replace("<title>", '<set attributeName="href" to="javascript:alert(1)"/><title>')],
-    ["javascript url", MIN_SVG.replace("<title>Acme", "<title>javascript:alert(1)")],
-    ["data url", MIN_SVG.replace(".a{fill:url(#g)}", ".a{background:url(data:image/png;base64,AA)}")],
-    ["external css url", MIN_SVG.replace(".a{fill:url(#g)}", ".a{fill:url(https://evil.example/x)}")],
-    ["css import", MIN_SVG.replace(".a{fill:url(#g)}", "@import 'https://evil.example/x.css';")],
-    ["doctype/entity", MIN_SVG.replace("<svg", '<!DOCTYPE svg [<!ENTITY x "y">]><svg')],
-    ["prefixed script", MIN_SVG.replace("<title>", '<svg:script xmlns:svg="http://www.w3.org/2000/svg">alert(1)</svg:script><title>')],
-    ["not svg root", "<html><body>hi</body></html>"],
-    ["unterminated", MIN_SVG.replace("</svg>", "")],
-  ])("rejects %s", (_name, svg) => {
-    expect(ok(svg).ok).toBe(false);
-  });
-
-  it("rejects oversize", () => {
-    expect(validateBimiSvg(MIN_SVG, BIMI_SVG_MAX_BYTES + 1)).toEqual({ ok: false, reason: "oversize" });
-  });
-});
-
 // ── resolution ─────────────────────────────────────────────────────
 describe("resolveBimiLogo", () => {
   const L = "https://cdn.acme.example/bimi.svg";
@@ -231,7 +200,7 @@ describe("resolveBimiLogo", () => {
       .toEqual({ kind: "none", reason: "oversize" });
     const bad = MIN_SVG.replace("<title>", "<script>1</script><title>");
     expect(await resolveBimiLogo("acme.example", deps({ txt: { "acme.example": rec }, files: { [L]: svgResponse(bad) } })))
-      .toEqual({ kind: "none", reason: "invalid_svg:forbidden_element:script" });
+      .toEqual({ kind: "none", reason: "invalid_svg:element_not_allowed:script" });
   });
 
   it("5xx and network errors on the SVG are transient; 404 is none", async () => {
@@ -241,14 +210,59 @@ describe("resolveBimiLogo", () => {
   });
 });
 
-// ── refresh / backfill ─────────────────────────────────────────────
-describe("refreshBrandLogo + runBrandLogoBatch", () => {
-  const L = "https://cdn.acme.example/bimi.svg";
-  const net = () => deps({
-    txt: { "acme.example": { status: 0, txt: [`v=BIMI1; l=${L}`] }, "plain.example": { status: 3, txt: [] } },
-    files: { [L]: svgResponse(MIN_SVG) },
+// ── SVG validation ─────────────────────────────────────────────────
+describe("validateBimiSvg", () => {
+  it("accepts a minimal SVG Tiny PS logo (incl. xmlns:xlink and #fragment refs)", () => {
+    expect(ok(MIN_SVG)).toEqual({ ok: true });
   });
 
+  it.each([
+    ["script", MIN_SVG.replace("<title>", "<script>alert(1)</script><title>")],
+    ["onload", MIN_SVG.replace('viewBox="0 0 96 96"', 'viewBox="0 0 96 96" onload="alert(1)"')],
+    ["foreignObject", MIN_SVG.replace("<title>", "<foreignObject><div/></foreignObject><title>")],
+    ["external xlink:href", MIN_SVG.replace('xlink:href="#g"', 'xlink:href="https://evil.example/x.svg#a"')],
+    ["external href", MIN_SVG.replace('<use xlink:href="#g"/>', '<use href="//evil.example/x"/>')],
+    ["image", MIN_SVG.replace("<title>", '<image href="#x"/><title>')],
+    ["iframe", MIN_SVG.replace("<title>", "<iframe/><title>")],
+    ["a", MIN_SVG.replace("<title>", '<a href="#x">x</a><title>')],
+    ["animate set", MIN_SVG.replace("<title>", '<set attributeName="fill" to="red"/><title>')],
+    ["filter (not on the allow-list)", MIN_SVG.replace("<title>", "<filter id=\"f\"/><title>")],
+    ["pattern (not on the allow-list)", MIN_SVG.replace("<title>", "<pattern id=\"p\"/><title>")],
+    ["javascript url", MIN_SVG.replace("<title>Acme", "<title>javascript:alert(1)")],
+    ["data url", MIN_SVG.replace(".a{fill:url(#g)}", ".a{background:url(data:image/png;base64,AA)}")],
+    ["external css url", MIN_SVG.replace(".a{fill:url(#g)}", ".a{fill:url(https://evil.example/x)}")],
+    ["css import", MIN_SVG.replace(".a{fill:url(#g)}", "@import 'https://evil.example/x.css';")],
+    ["css image-set", MIN_SVG.replace(".a{fill:url(#g)}", ".a{background:image-set('#a' 1x)}")],
+    ["xml character reference", MIN_SVG.replace(".a{fill:url(#g)}", ".a{fill:u&#114;l(https://evil.example/x)}")],
+    ["character reference in an attribute", MIN_SVG.replace('fill="url(#g)"', 'fill="&#117;rl(#g)"')],
+    ["css backslash escape", MIN_SVG.replace(".a{fill:url(#g)}", ".a{fill:\\75 rl(https://evil.example/x)}")],
+    ["xml-stylesheet processing instruction", MIN_SVG.replace("<svg", '<?xml-stylesheet href="https://evil.example/x.css"?><svg')],
+    ["any other processing instruction", MIN_SVG.replace("<title>", "<?php echo 1 ?><title>")],
+    ["CDATA", MIN_SVG.replace(".a{fill:url(#g)}", "<![CDATA[.a{fill:red}]]>")],
+    ["doctype/entity", MIN_SVG.replace("<svg", '<!DOCTYPE svg [<!ENTITY x "y">]><svg')],
+    ["root without the svg namespace", MIN_SVG.replace(' xmlns="http://www.w3.org/2000/svg"', "")],
+    ["root in the XHTML namespace", MIN_SVG.replace('xmlns="http://www.w3.org/2000/svg"', 'xmlns="http://www.w3.org/1999/xhtml"')],
+    ["child redeclaring a foreign default namespace", MIN_SVG.replace("<title>", '<g xmlns="http://www.w3.org/1999/XSL/Transform"/><title>')],
+    ["prefixed script", MIN_SVG.replace("<title>", '<svg:script xmlns:svg="http://www.w3.org/2000/svg">alert(1)</svg:script><title>')],
+    ["xhtml root", '<html xmlns="http://www.w3.org/1999/xhtml"><body>hi</body></html>'],
+    ["unterminated", MIN_SVG.replace("</svg>", "")],
+  ])("rejects %s", (_name, svg) => {
+    expect(ok(svg).ok).toBe(false);
+  });
+
+  it("rejects oversize", () => {
+    expect(validateBimiSvg(MIN_SVG, BIMI_SVG_MAX_BYTES + 1)).toEqual({ ok: false, reason: "oversize" });
+  });
+});
+
+// ── apply / batch (fake D1) ────────────────────────────────────────
+const LOGO_URL = "https://cdn.acme.example/bimi.svg";
+const net = () => deps({
+  txt: { "acme.example": { status: 0, txt: [`v=BIMI1; l=${LOGO_URL}`] }, "plain.example": { status: 3, txt: [] } },
+  files: { [LOGO_URL]: svgResponse(MIN_SVG) },
+});
+
+describe("refreshBrandLogo + runBrandLogoBatch", () => {
   it("dry run resolves but writes nothing", async () => {
     const kv = new FakeKV();
     const { db, writes } = fakeDb([]);
@@ -272,6 +286,15 @@ describe("refreshBrandLogo + runBrandLogoBatch", () => {
     expect(writes[0]!.binds).toEqual([r.logo_url, "brand_acme", "/api/brand-logo/%"]);
   });
 
+  it("new content under an existing ?v=OLD path rewrites KV and logo_url", async () => {
+    const kv = new FakeKV();
+    const { db, writes } = fakeDb([]);
+    const r = await refreshBrandLogo(makeEnv(kv, db), { id: "brand_acme", canonical_domain: "acme.example", logo_url: "/api/brand-logo/brand_acme.svg?v=00000000" }, { dryRun: false, deps: net() });
+    expect(r.action).toBe("set");
+    expect(writes[0]!.binds[0]).toBe(r.logo_url);
+    expect(r.logo_url).not.toContain("v=00000000");
+  });
+
   it("never touches a hand-set logo_url", async () => {
     const kv = new FakeKV();
     const { db, writes } = fakeDb([]);
@@ -291,13 +314,28 @@ describe("refreshBrandLogo + runBrandLogoBatch", () => {
     expect(kv.deletes).toEqual([brandLogoSvgKey("brand_plain")]);
   });
 
-  it("unchanged content does not rewrite", async () => {
+  it("unchanged content with the KV object present does not rewrite", async () => {
     const kv = new FakeKV();
     const { db } = fakeDb([]);
-    const first = await refreshBrandLogo(makeEnv(kv, db), { id: "brand_acme", canonical_domain: "acme.example", logo_url: null }, { dryRun: true, deps: net() });
+    const first = await refreshBrandLogo(makeEnv(kv, db), { id: "brand_acme", canonical_domain: "acme.example", logo_url: null }, { dryRun: false, deps: net() });
+    kv.puts = [];
     const { db: db2, writes } = fakeDb([]);
     const r = await refreshBrandLogo(makeEnv(kv, db2), { id: "brand_acme", canonical_domain: "acme.example", logo_url: first.logo_url! }, { dryRun: false, deps: net() });
     expect(r.action).toBe("unchanged");
+    expect(writes).toEqual([]);
+    expect(kv.puts).not.toContain(brandLogoSvgKey("brand_acme"));
+  });
+
+  it("unchanged path but the KV object missing → repaired (rewritten)", async () => {
+    const kv = new FakeKV();
+    const { db } = fakeDb([]);
+    const dry = await refreshBrandLogo(makeEnv(kv, db), { id: "brand_acme", canonical_domain: "acme.example", logo_url: null }, { dryRun: true, deps: net() });
+    const row = { id: "brand_acme", canonical_domain: "acme.example", logo_url: dry.logo_url! };
+    expect((await refreshBrandLogo(makeEnv(kv, db), row, { dryRun: true, deps: net() })).action).toBe("would_repair");
+    const { db: db2, writes } = fakeDb([]);
+    const r = await refreshBrandLogo(makeEnv(kv, db2), row, { dryRun: false, deps: net() });
+    expect(r.action).toBe("repaired");
+    expect(kv.store.get(brandLogoSvgKey("brand_acme"))?.value).toBe(MIN_SVG);
     expect(writes).toEqual([]);
   });
 
@@ -309,6 +347,12 @@ describe("refreshBrandLogo + runBrandLogoBatch", () => {
     expect(r.action).toBe("transient");
     expect(writes).toEqual([]);
     expect(kv.deletes).toEqual([]);
+  });
+
+  it("a shared-hosting canonical domain is never looked up", async () => {
+    const d = deps({});
+    expect(await resolveBimiLogo("brand-login.github.io", d)).toEqual({ kind: "none", reason: "shared_hosting_domain" });
+    expect(d.fetched).toEqual([]);
   });
 
   it("batch: pages by cursor, skips recently checked unless force, dry run writes nothing", async () => {
@@ -323,32 +367,54 @@ describe("refreshBrandLogo + runBrandLogoBatch", () => {
     const { db, writes, reads } = fakeDb(rows);
     const env = makeEnv(kv, db);
 
+    // limit counts PROCESSED brands: b1 processed, b2 skipped (free), b3 processed.
     const dry = await runBrandLogoBatch(env, { limit: 2, cursor: "", dryRun: true, force: false, budgetMs: 10_000 }, net());
-    expect(dry.scanned).toBe(2);
+    expect(dry.scanned).toBe(3);
     expect(dry.skipped_recent).toBe(1);
-    expect(dry.counts).toEqual({ would_set: 1 });
-    expect(dry.next_cursor).toBe("b2");
-    expect(dry.done).toBe(false);
+    expect(dry.processed).toBe(2);
+    expect(dry.counts).toEqual({ would_set: 1, none: 1 });
     expect(kv.puts).toEqual([]);
     expect(writes).toEqual([]);
-    expect(reads[0]!.sql).toMatch(/b\.tier IN \('monitored', 'customer'\)/);
+    expect(reads[0]!.sql).toContain("INDEXED BY idx_brands_tier");
+    expect(reads[0]!.sql).toContain(BRAND_LOGO_ELIGIBLE_SQL);
 
-    const applied = await runBrandLogoBatch(env, { limit: 2, cursor: "b2", dryRun: false, force: false, budgetMs: 10_000 }, net());
-    expect(applied.counts).toEqual({ none: 1 });
-    expect(applied.done).toBe(true);
-    expect(applied.next_cursor).toBeNull();
+    const one = await runBrandLogoBatch(env, { limit: 1, cursor: "", dryRun: false, force: false, budgetMs: 10_000 }, net());
+    expect(one.processed).toBe(1);
+    expect(one.next_cursor).toBe("b2"); // b2 is a free skip examined in the same chunk
+    expect(one.done).toBe(false);
+
+    const rest = await runBrandLogoBatch(env, { limit: 5, cursor: "b2", dryRun: false, force: false, budgetMs: 10_000 }, net());
+    expect(rest.counts).toEqual({ none: 1 });
+    expect(rest.skipped_recent).toBe(0);
+    expect(rest.done).toBe(true);
+    expect(rest.next_cursor).toBeNull();
 
     const forced = await runBrandLogoBatch(env, { limit: 5, cursor: "", dryRun: false, force: true, budgetMs: 10_000 }, net());
     expect(forced.skipped_recent).toBe(0);
-    expect(forced.counts).toEqual({ set: 1, none: 2 });
+    expect(forced.processed).toBe(3);
   });
 
-  it("daily refresh advances and wraps its KV cursor", async () => {
+  it("daily cadence: checked brands don't consume the 64-brand quota", async () => {
+    // 200 brands, the first 150 checked recently: one daily run must still
+    // reach and process the 50 unchecked ones (before the fix the 64-row page
+    // was spent on skips and a pass took longer than the 30-day marker).
+    const rows = Array.from({ length: 200 }, (_, i) => ({ id: `b${String(i).padStart(3, "0")}`, canonical_domain: "plain.example", logo_url: null }));
     const kv = new FakeKV();
-    const { db } = fakeDb([{ id: "b1", canonical_domain: "plain.example", logo_url: null }]);
+    for (const r of rows.slice(0, 150)) await kv.put(brandLogoCheckedKey(r.id), "none:no_record");
+    const { db } = fakeDb(rows);
     const r = await runBrandLogoDailyRefresh(makeEnv(kv, db), net());
+    expect(r.skipped_recent).toBe(150);
+    expect(r.processed).toBe(50);
     expect(r.done).toBe(true);
     expect(kv.store.get(BRAND_LOGO_REFRESH_CURSOR_KEY)?.value).toBe("");
+
+    // With more unchecked brands than the quota, it stops at 64 and resumes.
+    const rows2 = Array.from({ length: 100 }, (_, i) => ({ id: `c${String(i).padStart(3, "0")}`, canonical_domain: "plain.example", logo_url: null }));
+    const kv2 = new FakeKV();
+    const { db: db2 } = fakeDb(rows2);
+    const r2 = await runBrandLogoDailyRefresh(makeEnv(kv2, db2), net());
+    expect(r2.processed).toBe(BRAND_LOGO_DAILY_PAGE);
+    expect(kv2.store.get(BRAND_LOGO_REFRESH_CURSOR_KEY)?.value).toBe(`c${String(BRAND_LOGO_DAILY_PAGE - 1).padStart(3, "0")}`);
   });
 
   it("parses backfill params (dry run by default, bounded limit)", () => {
@@ -361,24 +427,112 @@ describe("refreshBrandLogo + runBrandLogoBatch", () => {
   });
 });
 
+// ── eligibility (real SQLite) ──────────────────────────────────────
+describe.skipIf(!hasSqlite())("eligibility: only trusted tier brands (real SQLite)", () => {
+  function seeded(): { raw: SqliteDb; env: Env; kv: FakeKV } {
+    const raw = openDerivedDb(["brands"]);
+    raw.exec("CREATE INDEX idx_brands_tier ON brands(tier)");
+    const ins = raw.prepare("INSERT INTO brands (id, name, canonical_domain, tier, source, tranco_rank, logo_url) VALUES (?, ?, ?, ?, ?, ?, ?)");
+    ins.run("a_trusted", "A", "acme.example", "monitored", "tranco", 500, null);
+    ins.run("b_tracked", "B", "acme.example", "tracked", "tranco", 500, null);
+    ins.run("c_ai", "C", "acme.example", "monitored", "ai_attributed", 500, null);
+    ins.run("d_public", "D", "acme.example", "customer", "public_assess", null, null);
+    ins.run("e_rank", "E", "acme.example", "monitored", "tranco", 90000, null);
+    ins.run("f_customer", "F", "acme.example", "customer", "tranco", null, null);
+    ins.run("g_shared", "G", "acme.github.io", "monitored", "manual", null, null);
+    const kv = new FakeKV();
+    return { raw, env: { CACHE: kv, DB: d1FromSqlite(raw) } as unknown as Env, kv };
+  }
+
+  it("the backfill only processes trusted monitored/customer brands", async () => {
+    const { raw, env } = seeded();
+    const r = await runBrandLogoBatch(env, { limit: 50, cursor: "", dryRun: false, force: false, budgetMs: 10_000 }, net());
+    expect(r.results.map((x) => x.brand_id).sort()).toEqual(["a_trusted", "f_customer"]);
+    const set = raw.prepare("SELECT id FROM brands WHERE logo_url IS NOT NULL ORDER BY id").all() as Array<{ id: string }>;
+    expect(set.map((x) => x.id)).toEqual(["a_trusted", "f_customer"]);
+    // g_shared is a tier/trusted row but a shared-hosting domain: skipped, no lookup.
+    expect(r.scanned).toBe(3);
+  });
+
+  it("the enrich path ignores untrusted / tracked brands without a lookup", async () => {
+    const { env } = seeded();
+    for (const id of ["b_tracked", "c_ai", "d_public", "e_rank", "g_shared"]) {
+      const d = deps({ txt: { "acme.example": { status: 0, txt: [`v=BIMI1; l=${LOGO_URL}`] } }, files: { [LOGO_URL]: svgResponse(MIN_SVG) } });
+      expect(await resolveLogoForEnrichment(env, id, 5_000, d)).toBeNull();
+      expect(d.fetched).toEqual([]);
+    }
+    expect(await resolveLogoForEnrichment(env, "a_trusted", 5_000, net())).toMatch(/^\/api\/brand-logo\/a_trusted\.svg\?v=/);
+  });
+
+  it("enrich path: a timed-out lookup stores nothing and marks transient", async () => {
+    const { raw, env, kv } = seeded();
+    const hang: FetchDeps = { resolve: async () => ["93.184.216.34"], fetchImpl: () => new Promise<Response>(() => {}) };
+    expect(await resolveLogoForEnrichment(env, "a_trusted", 20, hang)).toBeNull();
+    expect(kv.store.has(brandLogoSvgKey("a_trusted"))).toBe(false);
+    expect(kv.store.get(brandLogoCheckedKey("a_trusted"))?.value).toBe("transient:timeout");
+    const row = raw.prepare("SELECT logo_url FROM brands WHERE id = 'a_trusted'").all() as Array<{ logo_url: string | null }>;
+    expect(row[0]!.logo_url).toBeNull();
+  });
+
+  it("enrich path: a hand-set logo is left alone without any KV write", async () => {
+    const { raw, env, kv } = seeded();
+    raw.prepare("UPDATE brands SET logo_url = 'https://cdn.x/l.png' WHERE id = 'a_trusted'").run();
+    const d = net();
+    expect(await resolveLogoForEnrichment(env, "a_trusted", 5_000, d)).toBeNull();
+    expect(d.fetched).toEqual([]);
+    expect(kv.puts).toEqual([]);
+  });
+});
+
+describe.skipIf(!hasSqlite())("candidate page plan (all migrations)", () => {
+  it("drives from idx_brands_tier, not the brands primary key", () => {
+    const raw = openMigratedDb();
+    const plan = raw.prepare(
+      `EXPLAIN QUERY PLAN SELECT b.id, b.canonical_domain, b.logo_url FROM brands b INDEXED BY idx_brands_tier
+        WHERE ${BRAND_LOGO_ELIGIBLE_SQL} AND b.id > ? AND b.canonical_domain IS NOT NULL AND b.canonical_domain <> ''
+        ORDER BY b.id LIMIT ?`,
+    ).all("", 500) as Array<{ detail: string }>;
+    expect(plan.map((p) => p.detail).join(" | ")).toContain("idx_brands_tier");
+  });
+});
+
 // ── serve route ────────────────────────────────────────────────────
 describe("GET /api/brand-logo/:file", () => {
-  it("serves the stored SVG with locked-down headers", async () => {
+  const HASH = "ab".repeat(32);
+  async function seededKv(svg = MIN_SVG): Promise<FakeKV> {
     const kv = new FakeKV();
-    await kv.put(brandLogoSvgKey("brand_acme"), MIN_SVG, { metadata: { hash: "ab".repeat(32), source_url: "https://x", fetched_at: "t" } });
-    const res = await handleBrandLogo(new Request("https://averrow.com/api/brand-logo/brand_acme.svg?v=abababab"), makeEnv(kv, {}), "brand_acme.svg");
+    await kv.put(brandLogoSvgKey("brand_acme"), svg, { metadata: { hash: HASH, source_url: "https://x", fetched_at: "t" } });
+    return kv;
+  }
+  const get = (kv: FakeKV, qs: string) =>
+    handleBrandLogo(new Request(`https://averrow.com/api/brand-logo/brand_acme.svg${qs}`), makeEnv(kv, {}), "brand_acme.svg");
+
+  it("serves the stored SVG with locked-down headers and the immutable cache on a matching ?v", async () => {
+    const kv = await seededKv();
+    const res = await get(kv, "?v=abababab");
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toBe("image/svg+xml");
     expect(res.headers.get("content-security-policy")).toBe(BRAND_LOGO_CSP);
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");
     expect(res.headers.get("cache-control")).toBe(BRAND_LOGO_CACHE_CONTROL);
     expect(await res.text()).toBe(MIN_SVG);
-    // Only the SVG: no source URL or brand metadata leaks into headers.
     expect([...res.headers.values()].join(" ")).not.toContain("https://x");
 
-    const again = await handleBrandLogo(new Request("https://averrow.com/api/brand-logo/brand_acme.svg"), makeEnv(kv, {}), "brand_acme.svg");
-    const wrapped = applySecurityHeaders(again, "/api/brand-logo/brand_acme.svg");
+    const wrapped = applySecurityHeaders(await get(kv, "?v=abababab"), "/api/brand-logo/brand_acme.svg");
     expect(wrapped.headers.get("content-security-policy")).toBe(BRAND_LOGO_CSP);
+  });
+
+  it("a missing or mismatched ?v gets a short cache, never immutable", async () => {
+    const kv = await seededKv();
+    expect((await get(kv, "?v=12345678")).headers.get("cache-control")).toBe(BRAND_LOGO_SHORT_CACHE_CONTROL);
+    expect((await get(kv, "")).headers.get("cache-control")).toBe(BRAND_LOGO_SHORT_CACHE_CONTROL);
+  });
+
+  it("re-validates on serve: a stored SVG that no longer passes is a 404", async () => {
+    const kv = await seededKv(MIN_SVG.replace("<title>", "<script>1</script><title>"));
+    const res = await get(kv, "?v=abababab");
+    expect(res.status).toBe(404);
+    expect(res.headers.get("cache-control")).toBe(BRAND_LOGO_SHORT_CACHE_CONTROL);
   });
 
   it("404 when absent or malformed", async () => {
@@ -397,8 +551,7 @@ describe("GET /api/brand-logo/:file", () => {
 });
 
 // ── enrichBrand path ───────────────────────────────────────────────
-describe("enrichBrand logo path", () => {
-  const L = "https://cdn.acme.example/bimi.svg";
+describe.skipIf(!hasSqlite())("enrichBrand logo path", () => {
   function stubFetch() {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -406,29 +559,44 @@ describe("enrichBrand logo path", () => {
       if (u.hostname === "cloudflare-dns.com") {
         const name = u.searchParams.get("name")!;
         const type = u.searchParams.get("type");
-        if (type === "TXT" && name === "default._bimi.acme.example") return dohJson(0, [`v=BIMI1; l=${L}`]);
+        if (type === "TXT" && name === "default._bimi.acme.example") return dohJson(0, [`v=BIMI1; l=${LOGO_URL}`]);
         if (type === "A") return new Response(JSON.stringify({ Status: 0, Answer: [{ type: 1, data: "93.184.216.34" }] }));
         return new Response(JSON.stringify({ Status: 3 }));
       }
-      if (url === L) return svgResponse(MIN_SVG)();
+      if (url === LOGO_URL) return svgResponse(MIN_SVG)();
       return new Response("nope", { status: 404 });
     });
   }
-
-  it("stores the BIMI logo under the brand id and returns our path", async () => {
-    stubFetch();
+  function envWith(tier: string): { env: Env; kv: FakeKV; raw: SqliteDb } {
+    const raw = openDerivedDb(["brands"]);
+    raw.prepare("INSERT INTO brands (id, name, canonical_domain, tier, source, tranco_rank) VALUES ('brand_acme', 'Acme', 'acme.example', ?, 'tranco', 100)").run(tier);
     const kv = new FakeKV();
-    const env = makeEnv(kv, {});
+    return { env: { CACHE: kv, DB: d1FromSqlite(raw) } as unknown as Env, kv, raw };
+  }
+
+  it("stores the BIMI logo for an eligible brand and returns our path", async () => {
+    stubFetch();
+    const { env, kv, raw } = envWith("monitored");
     const r = await enrichBrand("acme.example", kv as unknown as KVNamespace, env, "brand_acme");
     expect(isOwnBrandLogoUrl(r.logo_url)).toBe(true);
     expect(kv.store.get(brandLogoSvgKey("brand_acme"))?.value).toBe(MIN_SVG);
+    const row = raw.prepare("SELECT logo_url FROM brands WHERE id = 'brand_acme'").all() as Array<{ logo_url: string }>;
+    expect(row[0]!.logo_url).toBe(r.logo_url);
     expect(r.website_url).toBe("https://acme.example");
   });
 
-  it("returns logo_url null without a brand id (nowhere to store it)", async () => {
+  it("a tracked brand (hourly brand_logo_hq job) gets no logo and no lookup", async () => {
     stubFetch();
-    const kv = new FakeKV();
-    const r = await enrichBrand("acme.example", kv as unknown as KVNamespace, makeEnv(kv, {}));
+    const { env, kv } = envWith("tracked");
+    const r = await enrichBrand("acme.example", kv as unknown as KVNamespace, env, "brand_acme");
+    expect(r.logo_url).toBeNull();
+    expect(kv.store.has(brandLogoSvgKey("brand_acme"))).toBe(false);
+  });
+
+  it("returns logo_url null without a brand id", async () => {
+    stubFetch();
+    const { env, kv } = envWith("monitored");
+    const r = await enrichBrand("acme.example", kv as unknown as KVNamespace, env);
     expect(r.logo_url).toBeNull();
     expect(kv.store.has(brandLogoSvgKey("brand_acme"))).toBe(false);
   });

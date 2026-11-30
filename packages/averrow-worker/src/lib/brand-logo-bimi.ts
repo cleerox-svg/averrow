@@ -7,6 +7,13 @@
  * `v=BIMI1; l=<https svg>; a=<VMC>`) has a logo it explicitly publishes for
  * public display, so we use that one:
  *
+ *   0. scope     — only TRUSTED brands (`BRAND_LOGO_ELIGIBLE_SQL`): tier
+ *                  monitored/customer AND the trusted-canonical rule of
+ *                  lib/safeDomains.ts (never ai_attributed / public_assess /
+ *                  self_service, whose canonical_domain can be the phishing
+ *                  domain), and never a shared-hosting domain
+ *                  (`isUnderSharedHosting`). Applied by the backfill page,
+ *                  the daily refresh and the enrichBrand path alike;
  *   1. resolve   — DoH TXT lookup of `default._bimi.<canonical_domain>`,
  *                  exactly one `v=BIMI1` record, an https `l=` URL;
  *   2. fetch     — through the page-fetch SSRF controls
@@ -14,11 +21,14 @@
  *                  DoH-resolved IP checked; manual redirects, each hop
  *                  re-validated and https-only), 5 s per hop, 64 KB cap,
  *                  `image/svg+xml` only;
- *   3. validate  — `validateBimiSvg` rejects scripts, event handlers,
- *                  foreignObject / iframe / embed / object / image / a /
- *                  animation elements, DOCTYPE / ENTITY, any href that is not
- *                  a same-document `#fragment`, javascript: / data: URLs and
- *                  CSS `@import` / external `url(...)`;
+ *   3. validate  — `validateBimiSvg`: an `<svg>` root in the SVG namespace,
+ *                  an ALLOW-LIST of SVG Tiny PS element names, no other
+ *                  default namespace, no DOCTYPE / CDATA / processing
+ *                  instruction beyond the XML declaration, no character
+ *                  references or backslash escapes, no event handlers, hrefs
+ *                  only `#fragment`, no javascript: / data: URLs, CSS
+ *                  `@import`, `image-set(` or external `url(...)`. The serve
+ *                  route re-runs it, so tightening it retires stored logos;
  *   4. store     — the SVG text in KV (`env.CACHE`, `brand_logo:svg:<id>`,
  *                  no TTL), served by OUR route (handlers/brandLogo.ts,
  *                  `GET /api/brand-logo/<id>.svg?v=<hash8>`), so the site CSP
@@ -32,12 +42,17 @@
  * the KV metadata and the `?v=` version of the URL.
  *
  * Re-check cadence: each processed brand gets `brand_logo:checked:<id>`
- * (30 days; 1 day after a transient failure), so the backfill endpoint and
- * the daily refresh skip brands checked recently.
+ * (30 days; 1 day after a transient failure). Marked brands are skipped and
+ * do NOT count toward a run's quota, so the daily refresh (64 processed per
+ * day ≥ ~1.7K eligible brands / 30 days) re-checks each brand about once a
+ * month, shortly after its marker expires; a transient failure is retried on
+ * the first daily run whose cursor reaches the brand after its 1-day marker
+ * expires (usually within a few days).
  */
 
 import { assertResolvedHostSafe, defaultResolve, type FetchDeps } from "./page-fetch";
 import { MONITORED_BRAND_PREDICATE_SQL } from "./monitored-brands";
+import { TRUSTED_BRAND_CANONICAL_SQL, isUnderSharedHosting } from "./safeDomains";
 import { store } from "./db-registry";
 import type { Env } from "../types";
 
@@ -48,7 +63,7 @@ export const BIMI_FETCH_TIMEOUT_MS = 5_000;
 export const BIMI_MAX_REDIRECTS = 2;
 export const BRAND_LOGO_CHECK_TTL_S = 30 * 86_400;
 export const BRAND_LOGO_TRANSIENT_TTL_S = 86_400;
-/** Backfill endpoint page-size bounds. */
+/** Backfill endpoint: brands PROCESSED per call (checked-recently skips don't count). */
 export const BRAND_LOGO_BACKFILL_MAX_LIMIT = 50;
 export const BRAND_LOGO_BACKFILL_DEFAULT_LIMIT = 20;
 /** Brands processed concurrently (each is ≤ ~5 subrequests). */
@@ -56,12 +71,27 @@ export const BRAND_LOGO_CONCURRENCY = 4;
 /** Wall-clock budget of one backfill call / one daily refresh run. */
 export const BRAND_LOGO_BACKFILL_BUDGET_MS = 25_000;
 export const BRAND_LOGO_DAILY_BUDGET_MS = 90_000;
-/** Brands examined per daily refresh — ~1,867 tier brands / 64 ≈ one pass a month. */
+/** Brands PROCESSED per daily refresh (skips don't count; see the cadence note above). */
 export const BRAND_LOGO_DAILY_PAGE = 64;
+/** Rows per candidate SELECT, and the cap on rows examined (KV marker reads) per run. */
+export const BRAND_LOGO_SCAN_PAGE = 500;
+export const BRAND_LOGO_MAX_EXAMINED = 2_500;
 
 export const brandLogoSvgKey = (brandId: string): string => `brand_logo:svg:${brandId}`;
 export const brandLogoCheckedKey = (brandId: string): string => `brand_logo:checked:${brandId}`;
 export const BRAND_LOGO_REFRESH_CURSOR_KEY = "brand_logo:refresh_cursor";
+
+/**
+ * SQL (alias `b`): brands whose BIMI logo we may fetch — tier
+ * monitored/customer AND a trusted canonical domain. Shared-hosting domains
+ * are excluded in code (`isLogoEligibleDomain`).
+ */
+export const BRAND_LOGO_ELIGIBLE_SQL =
+  `${MONITORED_BRAND_PREDICATE_SQL} AND (${TRUSTED_BRAND_CANONICAL_SQL}) = 1`;
+
+export function isLogoEligibleDomain(domain: string): boolean {
+  return !isUnderSharedHosting(domain.trim().toLowerCase().replace(/\.$/, ""));
+}
 
 /** Our own serving path for a brand's stored logo, versioned by content hash. */
 export function brandLogoPath(brandId: string, hash: string): string {
@@ -142,26 +172,64 @@ export function bimiLogoUrl(record: BimiRecord): URL | null {
 
 export type SvgValidation = { ok: true } | { ok: false; reason: string };
 
-const FORBIDDEN_ELEMENTS =
-  /<\s*(script|foreignobject|iframe|embed|object|image|a|animate|animatemotion|animatetransform|animatecolor|set|handler|listener|feimage)\b/i;
+export const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+
+/**
+ * Element names a stored logo may use (compared lower-cased): the SVG Tiny
+ * PS drawing set plus `style` / `clipPath` / `use` / `metadata`, which
+ * real BIMI exports (Illustrator) emit and which cannot script, navigate or
+ * load anything once hrefs are `#`-only and CSS has no external `url()`.
+ * Anything else — script, foreignObject, image, a, animation, iframe,
+ * filters, fonts, patterns, prefixed elements — is refused.
+ */
+export const ALLOWED_SVG_ELEMENTS: ReadonlySet<string> = new Set([
+  "svg", "g", "defs", "title", "desc", "metadata", "style",
+  "path", "rect", "circle", "ellipse", "line", "polyline", "polygon",
+  "lineargradient", "radialgradient", "stop", "solidcolor",
+  "text", "tspan", "textarea", "tbreak",
+  "clippath", "use",
+]);
 
 /**
  * Validate a BIMI SVG (SVG Tiny PS) for storage and same-origin serving.
  * Rejection-only (no rewriting): anything that could script, navigate or
  * load an external resource is refused and the brand simply gets no logo.
+ * Runs at store time AND on every serve (handlers/brandLogo.ts).
  */
 export function validateBimiSvg(svg: string, byteLength: number): SvgValidation {
   if (byteLength > BIMI_SVG_MAX_BYTES) return { ok: false, reason: "oversize" };
-  // Drop the XML declaration and comments before looking for the root.
-  const body = svg.replace(/^﻿/, "").replace(/<\?xml[\s\S]*?\?>/i, "").replace(/<!--[\s\S]*?-->/g, "").trim();
-  if (!/^<svg[\s>]/i.test(body)) return { ok: false, reason: "root_not_svg" };
-  if (!/<\/svg\s*>\s*$/i.test(body)) return { ok: false, reason: "unterminated_svg" };
-  if (/<!\s*(doctype|entity)/i.test(svg)) return { ok: false, reason: "doctype_or_entity" };
-  // A namespace-prefixed element (`<svg:script>`, `<x:foreignObject>`) would
-  // slip past the element names below; BIMI SVGs never need one.
-  if (/<\s*[a-z_][\w.-]*:/i.test(svg)) return { ok: false, reason: "prefixed_element" };
-  const el = FORBIDDEN_ELEMENTS.exec(svg);
-  if (el) return { ok: false, reason: `forbidden_element:${el[1]!.toLowerCase()}` };
+  let rest = svg.replace(/^﻿/, "").replace(/^\s+/, "");
+  // Only ONE processing instruction is allowed: a leading XML declaration.
+  rest = rest.replace(/^<\?xml\s[^?]*\?>/, "");
+  if (rest.includes("<?")) return { ok: false, reason: "processing_instruction" };
+  // Comments are inert; drop them for the structural checks. Any other
+  // markup declaration (DOCTYPE, ENTITY, CDATA, an unterminated comment)
+  // is refused.
+  const body = rest.replace(/<!--[\s\S]*?-->/g, "").trim();
+  if (body.includes("<!")) return { ok: false, reason: "markup_declaration" };
+
+  // Root: an <svg> start tag declaring the SVG namespace as default.
+  const rootTag = /^<svg(\s[^>]*)?>/.exec(body);
+  if (!rootTag) return { ok: false, reason: "root_not_svg" };
+  if (!/\sxmlns\s*=\s*(["'])http:\/\/www\.w3\.org\/2000\/svg\1/.test(rootTag[1] ?? "")) {
+    return { ok: false, reason: "root_not_svg_namespace" };
+  }
+  if (!/<\/svg\s*>$/.test(body)) return { ok: false, reason: "unterminated_svg" };
+  // No other default namespace anywhere (an XHTML / XSLT root or child).
+  for (const m of body.matchAll(/\sxmlns\s*=\s*(["'])([\s\S]*?)\1/g)) {
+    if (m[2] !== SVG_NAMESPACE) return { ok: false, reason: "foreign_default_namespace" };
+  }
+  if (/\sxmlns\s*=\s*[^"'\s]/.test(body)) return { ok: false, reason: "unquoted_xmlns" };
+
+  // Element allow-list (start tags; a prefixed name never matches).
+  for (const m of body.matchAll(/<\s*([^\s/>!?]+)/g)) {
+    const name = m[1]!.toLowerCase();
+    if (!ALLOWED_SVG_ELEMENTS.has(name)) return { ok: false, reason: `element_not_allowed:${name}` };
+  }
+
+  // Escapes that could hide any of the substring checks below.
+  if (svg.includes("&#")) return { ok: false, reason: "character_reference" };
+  if (svg.includes("\\")) return { ok: false, reason: "backslash_escape" };
   if (/[\s"'/]on[a-z]+\s*=/i.test(svg)) return { ok: false, reason: "event_handler_attribute" };
   for (const m of svg.matchAll(/[\s"'](?:[a-z]+:)?href\s*=\s*(["'])([\s\S]*?)\1/gi)) {
     if (!m[2]!.trim().startsWith("#")) return { ok: false, reason: "external_href" };
@@ -170,6 +238,7 @@ export function validateBimiSvg(svg: string, byteLength: number): SvgValidation 
   if (/javascript\s*:/i.test(svg)) return { ok: false, reason: "javascript_url" };
   if (/\bdata\s*:/i.test(svg)) return { ok: false, reason: "data_url" };
   if (/@import/i.test(svg)) return { ok: false, reason: "css_import" };
+  if (/image-set\s*\(/i.test(svg)) return { ok: false, reason: "css_image_set" };
   for (const m of svg.matchAll(/url\(\s*(["']?)\s*([^)"'\s]*)/gi)) {
     if (!m[2]!.startsWith("#")) return { ok: false, reason: "external_css_url" };
   }
@@ -182,7 +251,7 @@ export type BimiLogoOutcome =
   | { kind: "logo"; svg: string; hash: string; sourceUrl: string }
   /** No usable logo: clear a logo we stored earlier. */
   | { kind: "none"; reason: string }
-  /** Could not tell (network / DNS / 5xx): keep whatever is stored, retry tomorrow. */
+  /** Could not tell (network / DNS / 5xx / timeout): keep whatever is stored. */
   | { kind: "transient"; reason: string };
 
 const DOMAIN_RE = /^(?=.{3,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
@@ -312,10 +381,11 @@ const realDeps: FetchDeps = {
   fetchImpl: (url, init) => globalThis.fetch(url, init),
 };
 
-/** DNS → fetch → validate for one domain. Never throws. */
+/** DNS → fetch → validate for one domain. Never throws; never writes. */
 export async function resolveBimiLogo(domain: string, deps: FetchDeps = realDeps): Promise<BimiLogoOutcome> {
   const d = domain.trim().toLowerCase().replace(/\.$/, "");
   if (!DOMAIN_RE.test(d)) return { kind: "none", reason: "bad_domain" };
+  if (!isLogoEligibleDomain(d)) return { kind: "none", reason: "shared_hosting_domain" };
   try {
     const txt = await lookupBimiTxt(d, deps);
     if (!txt.ok) return { kind: "transient", reason: txt.reason };
@@ -353,24 +423,7 @@ async function markChecked(cache: KVNamespace, brandId: string, outcome: BimiLog
   } catch { /* best effort: the brand is just re-checked sooner */ }
 }
 
-/**
- * enrichBrand's logo path (lib/brand-enricher.ts). Stores a validated BIMI
- * logo and returns our path, or null. The caller writes it with
- * `COALESCE(logo_url, ?)`, so a hand-set logo is never replaced.
- */
-export async function resolveAndStoreBrandLogo(
-  cache: KVNamespace,
-  brandId: string,
-  domain: string,
-  deps: FetchDeps = realDeps,
-): Promise<string | null> {
-  const outcome = await resolveBimiLogo(domain, deps);
-  await markChecked(cache, brandId, outcome);
-  if (outcome.kind !== "logo") return null;
-  return storeBrandLogoSvg(cache, brandId, outcome);
-}
-
-// ── Per-brand refresh (backfill + daily) ───────────────────────────
+// ── Apply one outcome to one brand ─────────────────────────────────
 
 export interface BrandLogoRow {
   id: string;
@@ -380,12 +433,14 @@ export interface BrandLogoRow {
 
 export type BrandLogoAction =
   | "set"            // logo stored, logo_url written
-  | "unchanged"      // same content already published
+  | "unchanged"      // same content already published (KV object present)
+  | "repaired"       // same content, KV object was missing → rewritten
   | "cleared"        // our earlier logo removed (no usable BIMI logo any more)
   | "none"           // no usable BIMI logo, nothing to clear
   | "kept_manual"    // a hand-set logo_url exists; not touched
   | "transient"      // could not tell; nothing changed
   | "would_set"      // dry run
+  | "would_repair"   // dry run
   | "would_clear";   // dry run
 
 export interface BrandLogoResult {
@@ -396,42 +451,67 @@ export interface BrandLogoResult {
   logo_url?: string;
 }
 
-export async function refreshBrandLogo(
+/**
+ * Apply a resolved outcome to one brand. Writes nothing on a dry run. The
+ * caller resolves first (network) and applies only a result it still wants
+ * — the enrich path drops a resolve that lost its time race, so a late
+ * result never stores an SVG or a marker.
+ */
+export async function applyBrandLogoOutcome(
   env: Env,
   brand: BrandLogoRow,
-  opts: { dryRun: boolean; deps?: FetchDeps },
+  outcome: BimiLogoOutcome,
+  opts: { dryRun: boolean },
 ): Promise<BrandLogoResult> {
-  const outcome = await resolveBimiLogo(brand.canonical_domain, opts.deps ?? realDeps);
   const base = { brand_id: brand.id, domain: brand.canonical_domain };
   const manual = brand.logo_url !== null && !isOwnBrandLogoUrl(brand.logo_url);
+  const likeOwn = `${BRAND_LOGO_PATH_PREFIX}%`;
 
   let result: BrandLogoResult;
   if (outcome.kind === "transient") {
     result = { ...base, action: "transient", reason: outcome.reason };
   } else if (outcome.kind === "logo") {
     const path = brandLogoPath(brand.id, outcome.hash);
-    if (manual) result = { ...base, action: "kept_manual", logo_url: path };
-    else if (brand.logo_url === path) result = { ...base, action: "unchanged", logo_url: path };
-    else if (opts.dryRun) result = { ...base, action: "would_set", logo_url: path };
-    else {
+    if (manual) {
+      result = { ...base, action: "kept_manual", logo_url: path };
+    } else if (brand.logo_url === path) {
+      // Same content already published: make sure the object really is in
+      // KV (and is this content) before calling it unchanged.
+      let storedHash: string | null = null;
+      let present = false;
+      try {
+        const got = await env.CACHE.getWithMetadata<BrandLogoMeta>(brandLogoSvgKey(brand.id));
+        present = got.value !== null;
+        storedHash = got.metadata?.hash ?? null;
+      } catch { /* treat as missing */ }
+      if (present && storedHash === outcome.hash) {
+        result = { ...base, action: "unchanged", logo_url: path };
+      } else if (opts.dryRun) {
+        result = { ...base, action: "would_repair", logo_url: path };
+      } else {
+        await storeBrandLogoSvg(env.CACHE, brand.id, outcome);
+        result = { ...base, action: "repaired", logo_url: path };
+      }
+    } else if (opts.dryRun) {
+      result = { ...base, action: "would_set", logo_url: path };
+    } else {
       // KV first, then D1, so logo_url never points at a missing object.
+      // Also covers new content under an existing ?v=OLD path.
       await storeBrandLogoSvg(env.CACHE, brand.id, outcome);
       await store(env, "core")
-        .prepare(
-          `UPDATE brands SET logo_url = ?
-            WHERE id = ? AND (logo_url IS NULL OR logo_url LIKE ?)`,
-        )
-        .bind(path, brand.id, `${BRAND_LOGO_PATH_PREFIX}%`)
+        .prepare(`UPDATE brands SET logo_url = ? WHERE id = ? AND (logo_url IS NULL OR logo_url LIKE ?)`)
+        .bind(path, brand.id, likeOwn)
         .run();
       result = { ...base, action: "set", logo_url: path };
     }
   } else if (isOwnBrandLogoUrl(brand.logo_url)) {
-    if (opts.dryRun) result = { ...base, action: "would_clear", reason: outcome.reason };
-    else {
+    if (opts.dryRun) {
+      result = { ...base, action: "would_clear", reason: outcome.reason };
+    } else {
       // D1 first, then KV, for the same reason.
       await store(env, "core")
         .prepare(`UPDATE brands SET logo_url = NULL WHERE id = ? AND logo_url LIKE ?`)
-        .bind(brand.id, `${BRAND_LOGO_PATH_PREFIX}%`)
+        .bind(brand.id, likeOwn)
         .run();
       await env.CACHE.delete(brandLogoSvgKey(brand.id));
       result = { ...base, action: "cleared", reason: outcome.reason };
@@ -444,15 +524,73 @@ export async function refreshBrandLogo(
   return result;
 }
 
+/** Resolve + apply for one brand (backfill / daily refresh). */
+export async function refreshBrandLogo(
+  env: Env,
+  brand: BrandLogoRow,
+  opts: { dryRun: boolean; deps?: FetchDeps },
+): Promise<BrandLogoResult> {
+  const outcome = await resolveBimiLogo(brand.canonical_domain, opts.deps ?? realDeps);
+  return applyBrandLogoOutcome(env, brand, outcome, { dryRun: opts.dryRun });
+}
+
+// ── enrichBrand path ───────────────────────────────────────────────
+
+/**
+ * enrichBrand's logo path (lib/brand-enricher.ts). Loads the brand and
+ * proceeds only when it is eligible (`BRAND_LOGO_ELIGIBLE_SQL`, not shared
+ * hosting) and has no hand-set logo. The network resolve races `budgetMs`;
+ * on timeout nothing is stored and the brand is marked transient (retried
+ * by a later daily run). Otherwise the outcome is applied exactly as the
+ * backfill does (KV + guarded logo_url write, marker). Returns our current
+ * path for the brand, or null.
+ */
+export async function resolveLogoForEnrichment(
+  env: Env,
+  brandId: string,
+  budgetMs: number,
+  deps: FetchDeps = realDeps,
+): Promise<string | null> {
+  const brand = await store(env, "core")
+    .prepare(
+      `SELECT b.id, b.canonical_domain, b.logo_url FROM brands b
+        WHERE b.id = ? AND ${BRAND_LOGO_ELIGIBLE_SQL}
+          AND b.canonical_domain IS NOT NULL AND b.canonical_domain <> ''`,
+    )
+    .bind(brandId)
+    .first<BrandLogoRow>();
+  if (!brand || !isLogoEligibleDomain(brand.canonical_domain)) return null;
+  if (brand.logo_url !== null && !isOwnBrandLogoUrl(brand.logo_url)) return null;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut: BimiLogoOutcome = { kind: "transient", reason: "timeout" };
+  let outcome: BimiLogoOutcome;
+  try {
+    outcome = await Promise.race([
+      resolveBimiLogo(brand.canonical_domain, deps),
+      new Promise<BimiLogoOutcome>((resolve) => { timer = setTimeout(() => resolve(timedOut), budgetMs); }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+  const r = await applyBrandLogoOutcome(env, brand, outcome, { dryRun: false });
+  if (r.action === "set" || r.action === "unchanged" || r.action === "repaired") return r.logo_url ?? null;
+  if (r.action === "transient") return isOwnBrandLogoUrl(brand.logo_url) ? brand.logo_url : null;
+  return null;
+}
+
 // ── Batch runner (backfill endpoint + daily refresh) ───────────────
 
 export interface BrandLogoBatchParams {
+  /** Max brands PROCESSED (looked up). Recently-checked skips don't count. */
   limit: number;
   cursor: string;
   dryRun: boolean;
-  /** Ignore the 30-day checked marker. */
+  /** Ignore the checked marker. */
   force: boolean;
   budgetMs: number;
+  /** Cap on rows examined (marker reads) in this run. */
+  maxExamined?: number;
 }
 
 export interface BrandLogoBatchResult {
@@ -494,11 +632,30 @@ export function parseBrandLogoBackfillParams(
   };
 }
 
+/** One candidate page. `INDEXED BY idx_brands_tier`: without the hint the
+ *  planner walks the brands PRIMARY KEY (`id > ?`, ~114K rows); with it,
+ *  ~1.9K tier rows + a temp sort (~3.7K rows read, checked on prod
+ *  2026-11-30). */
+async function readCandidatePage(env: Env, after: string, size: number): Promise<BrandLogoRow[]> {
+  const page = await store(env, "core")
+    .prepare(
+      `SELECT b.id, b.canonical_domain, b.logo_url FROM brands b INDEXED BY idx_brands_tier
+        WHERE ${BRAND_LOGO_ELIGIBLE_SQL}
+          AND b.id > ?
+          AND b.canonical_domain IS NOT NULL AND b.canonical_domain <> ''
+        ORDER BY b.id LIMIT ?`,
+    )
+    .bind(after, size)
+    .all<BrandLogoRow>();
+  return page.results ?? [];
+}
+
 /**
- * One bounded page over tier monitored/customer brands in id order, starting
- * after `cursor`. Brands checked within 30 days are skipped unless `force`.
- * Stops early when the budget is spent; `next_cursor` is then the last brand
- * actually examined, so a re-run resumes without a gap.
+ * Walk eligible brands in id order after `cursor`, processing up to `limit`
+ * brands that are not recently checked (skips are free and don't count).
+ * Stops at the limit, the budget, the examined cap or the end of the list;
+ * `next_cursor` is the last brand actually examined, so a re-run resumes
+ * without a gap. Shared-hosting domains are skipped without a lookup.
  */
 export async function runBrandLogoBatch(
   env: Env,
@@ -506,22 +663,7 @@ export async function runBrandLogoBatch(
   deps?: FetchDeps,
 ): Promise<BrandLogoBatchResult> {
   const startedAt = Date.now();
-  // Tier brands only (`MONITORED_BRAND_PREDICATE_SQL`, ~1.9K rows via
-  // idx_brands_tier). Not a replica read: the write below must see a
-  // current logo_url for its own / manual decision, and this runs at most a
-  // few times a day.
-  const page = await store(env, "core")
-    .prepare(
-      `SELECT b.id, b.canonical_domain, b.logo_url FROM brands b
-        WHERE ${MONITORED_BRAND_PREDICATE_SQL}
-          AND b.id > ?
-          AND b.canonical_domain IS NOT NULL AND b.canonical_domain <> ''
-        ORDER BY b.id LIMIT ?`,
-    )
-    .bind(params.cursor, params.limit)
-    .all<BrandLogoRow>();
-  const rows = page.results ?? [];
-
+  const maxExamined = params.maxExamined ?? BRAND_LOGO_MAX_EXAMINED;
   const out: BrandLogoBatchResult = {
     dry_run: params.dryRun,
     cursor: params.cursor,
@@ -535,49 +677,61 @@ export async function runBrandLogoBatch(
     budget_exhausted: false,
   };
 
+  let after = params.cursor;
   let lastExamined: string | null = null;
-  for (let i = 0; i < rows.length; i += BRAND_LOGO_CONCURRENCY) {
-    if (Date.now() - startedAt > params.budgetMs) {
-      out.budget_exhausted = true;
-      break;
-    }
-    const chunk = rows.slice(i, i + BRAND_LOGO_CONCURRENCY);
-    const settled = await Promise.all(
-      chunk.map(async (b): Promise<BrandLogoResult | "skip"> => {
-        if (!params.force) {
-          let marker: string | null = null;
-          try { marker = await env.CACHE.get(brandLogoCheckedKey(b.id)); } catch { /* treat as unchecked */ }
-          if (marker !== null) return "skip";
-        }
+  let reachedEnd = false;
+
+  outer: for (;;) {
+    const rows = await readCandidatePage(env, after, BRAND_LOGO_SCAN_PAGE);
+    let i = 0;
+    while (i < rows.length) {
+      if (out.processed >= params.limit || out.scanned >= maxExamined) break outer;
+      if (Date.now() - startedAt > params.budgetMs) { out.budget_exhausted = true; break outer; }
+      const chunk = rows.slice(i, i + BRAND_LOGO_CONCURRENCY);
+      const skip = await Promise.all(chunk.map(async (b) => {
+        if (!isLogoEligibleDomain(b.canonical_domain)) return true;
+        if (params.force) return false;
+        try { return (await env.CACHE.get(brandLogoCheckedKey(b.id))) !== null; } catch { return false; }
+      }));
+      const remaining = params.limit - out.processed;
+      const take: BrandLogoRow[] = [];
+      let used = 0;
+      for (let j = 0; j < chunk.length; j++) {
+        if (!skip[j] && take.length === remaining) break;
+        used = j + 1;
+        if (skip[j]) out.skipped_recent++;
+        else take.push(chunk[j]!);
+      }
+      const results = await Promise.all(take.map(async (b): Promise<BrandLogoResult> => {
         try {
           return await refreshBrandLogo(env, b, { dryRun: params.dryRun, deps });
         } catch (err) {
           return { brand_id: b.id, domain: b.canonical_domain, action: "transient", reason: `error:${err instanceof Error ? err.message.slice(0, 120) : "unknown"}` };
         }
-      }),
-    );
-    for (const r of settled) {
-      out.scanned++;
-      if (r === "skip") { out.skipped_recent++; continue; }
-      out.processed++;
-      out.counts[r.action] = (out.counts[r.action] ?? 0) + 1;
-      out.results.push(r);
+      }));
+      for (const r of results) {
+        out.processed++;
+        out.counts[r.action] = (out.counts[r.action] ?? 0) + 1;
+        out.results.push(r);
+      }
+      out.scanned += used;
+      lastExamined = chunk[used - 1]!.id;
+      i += used;
     }
-    lastExamined = chunk[chunk.length - 1]!.id;
+    if (rows.length < BRAND_LOGO_SCAN_PAGE) { reachedEnd = true; break; }
+    after = rows[rows.length - 1]!.id;
   }
 
-  const finishedPage = !out.budget_exhausted && rows.length < params.limit;
-  out.done = finishedPage;
-  out.next_cursor = finishedPage ? null : (lastExamined ?? (params.cursor || null));
+  out.done = reachedEnd;
+  out.next_cursor = reachedEnd ? null : (lastExamined ?? (params.cursor || null));
   return out;
 }
 
 /**
  * Daily refresh step (rides the `16 0 * * *` brand-maintenance cron, after
- * the brand-score batch; no new trigger). One page of BRAND_LOGO_DAILY_PAGE
- * brands from a KV cursor that wraps at the end of the list — about one
- * full pass a month, and brands checked in the last 30 days (by the backfill
- * endpoint or enrichBrand) are skipped without a lookup.
+ * the brand-score batch; no new trigger). Processes up to
+ * BRAND_LOGO_DAILY_PAGE brands whose marker has expired, from a KV cursor
+ * that wraps at the end of the list — see the cadence note at the top.
  */
 export async function runBrandLogoDailyRefresh(env: Env, deps?: FetchDeps): Promise<BrandLogoBatchResult> {
   let cursor = "";

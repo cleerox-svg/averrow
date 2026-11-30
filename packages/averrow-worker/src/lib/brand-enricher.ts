@@ -10,7 +10,7 @@ import { resolveToIp, extractHostname } from "./domain-resolver";
 import type { Env } from "../types";
 import { callAnthropicText, type AnthropicEnv } from "./anthropic";
 import { HOT_PATH_HAIKU } from "./ai-models";
-import { resolveAndStoreBrandLogo } from "./brand-logo-bimi";
+import { resolveLogoForEnrichment } from "./brand-logo-bimi";
 
 // ── Canonical sector taxonomy ────────────────────────────────────
 // Consistent values across the platform. Anything Haiku returns that's
@@ -101,30 +101,22 @@ export interface BrandEnrichmentResult {
 }
 
 // ── Logo URL ─────────────────────────────────────────────────────
-// The brand's own BIMI logo (default._bimi.<domain> TXT, l= SVG), fetched
-// through the SSRF controls, validated and stored in KV; returns OUR serving
-// path (/api/brand-logo/<id>.svg?v=…) or null. Needs the brand id to key the
-// stored SVG — without one there is nothing to serve, so null. (The previous
-// source, Clearbit's logo API, has been shut down and always returned null.)
-async function resolveLogoUrl(
-  domain: string,
-  cache: KVNamespace,
-  brandId: string | undefined,
-): Promise<string | null> {
+// The brand's own BIMI logo (default._bimi.<domain> TXT, l= SVG), via
+// lib/brand-logo-bimi.ts `resolveLogoForEnrichment`: only for an ELIGIBLE
+// brand (tier monitored/customer + trusted canonical domain, not shared
+// hosting — the hourly brand_logo_hq job enriches every brand, tracked and
+// analyst-created ones included) with no hand-set logo. Fetched through the
+// SSRF controls, validated, stored in KV, logo_url written; returns OUR
+// serving path (/api/brand-logo/<id>.svg?v=…) or null. No brand id → null.
+// (The previous source, Clearbit's logo API, has been shut down.)
+async function resolveLogoUrl(env: Env, brandId: string | undefined): Promise<string | null> {
   if (!brandId) return null;
-  // enrichBrand runs inline in the add-brand request: cap the whole BIMI
-  // path (TXT lookup + host checks + up to 3 fetch hops) so the request
-  // never waits past LOGO_RESOLVE_BUDGET_MS. A late result is dropped.
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await Promise.race([
-      resolveAndStoreBrandLogo(cache, brandId, domain),
-      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), LOGO_RESOLVE_BUDGET_MS); }),
-    ]);
+    // enrichBrand runs inline in the add-brand request: the network part is
+    // capped at LOGO_RESOLVE_BUDGET_MS; a late result is dropped unstored.
+    return await resolveLogoForEnrichment(env, brandId, LOGO_RESOLVE_BUDGET_MS);
   } catch {
     return null;
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
@@ -204,7 +196,7 @@ export async function enrichBrand(
 ): Promise<BrandEnrichmentResult> {
   // Run logo + geo in parallel
   const [logoResult, hqResult] = await Promise.allSettled([
-    resolveLogoUrl(domain, cache, brandId),
+    resolveLogoUrl(env, brandId),
     resolveHqGeo(domain, cache, env),
   ]);
 

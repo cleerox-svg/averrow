@@ -4,19 +4,25 @@
  * brand for public display, and the response carries nothing but the SVG
  * (no brand name, domain, source URL or fetch time).
  *
- * `:file` is `<brandId>.svg`; the `?v=<hash8>` query only versions the URL
- * for the immutable cache and is not checked. The SVG passed validation at
- * store time; the response is still locked down in case it is opened
+ * `:file` is `<brandId>.svg`. The year-long `immutable` cache is sent ONLY
+ * when `?v=` equals the first 8 hex of the stored content hash: KV is
+ * eventually consistent, so a colo can still hold the previous SVG for a new
+ * `?v=` — that response gets a short cache instead of pinning stale bytes
+ * under the new version. The SVG is re-validated on every serve
+ * (`validateBimiSvg`; 404 if it fails), so tightening the validator retires
+ * already-stored logos. The response is locked down in case it is opened
  * directly instead of through <img>: `BRAND_LOGO_CSP` (no scripts, no
  * external loads, sandboxed — kept by applySecurityHeaders, see
  * middleware/security.ts), nosniff, and an exact SVG content type.
  */
 
 import type { Env } from "../types";
-import { brandLogoSvgKey, type BrandLogoMeta } from "../lib/brand-logo-bimi";
+import { brandLogoSvgKey, validateBimiSvg, type BrandLogoMeta } from "../lib/brand-logo-bimi";
 import { BRAND_LOGO_CSP } from "../middleware/security";
 
 export const BRAND_LOGO_CACHE_CONTROL = "public, max-age=31536000, immutable";
+/** Unversioned / version-mismatch responses and 404s. */
+export const BRAND_LOGO_SHORT_CACHE_CONTROL = "public, max-age=300";
 const FILE_RE = /^([A-Za-z0-9_.:-]{1,128})\.svg$/;
 
 function notFound(): Response {
@@ -24,7 +30,7 @@ function notFound(): Response {
     status: 404,
     headers: {
       "Content-Type": "text/plain; charset=utf-8",
-      "Cache-Control": "public, max-age=300",
+      "Cache-Control": BRAND_LOGO_SHORT_CACHE_CONTROL,
       "X-Content-Type-Options": "nosniff",
     },
   });
@@ -51,13 +57,16 @@ export async function handleBrandLogo(request: Request, env: Env, file: string |
     return new Response("Unavailable", { status: 503, headers: { "Cache-Control": "no-store", "Content-Type": "text/plain; charset=utf-8" } });
   }
   if (svg === null) return notFound();
+  if (!validateBimiSvg(svg, new TextEncoder().encode(svg).length).ok) return notFound();
 
+  const v = new URL(request.url).searchParams.get("v");
+  const versionMatches = !!meta?.hash && v !== null && v === meta.hash.slice(0, 8);
   const etag = meta?.hash ? `"${meta.hash.slice(0, 32)}"` : null;
   const headers = new Headers({
     "Content-Type": "image/svg+xml",
     "Content-Security-Policy": BRAND_LOGO_CSP,
     "X-Content-Type-Options": "nosniff",
-    "Cache-Control": BRAND_LOGO_CACHE_CONTROL,
+    "Cache-Control": versionMatches ? BRAND_LOGO_CACHE_CONTROL : BRAND_LOGO_SHORT_CACHE_CONTROL,
     "Cross-Origin-Resource-Policy": "same-site",
   });
   if (etag) headers.set("ETag", etag);
