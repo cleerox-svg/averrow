@@ -746,13 +746,23 @@ export async function handleInviteAcceptance(
     // already ran with an owner and this acceptance must not re-queue every
     // brand. Only an alert-owner role needs the read.
     const inviteOrgRole = invite.org_role || "viewer";
-    const orgHadAlertOwner = ALERT_OWNER_ORG_ROLES.has(inviteOrgRole)
-      ? (await store(env, "core").prepare(
+    // A failed read must never fail sign-in: default to "no owner yet" —
+    // re-queueing the org's brands is idempotent.
+    let orgHadAlertOwner = true;
+    if (ALERT_OWNER_ORG_ROLES.has(inviteOrgRole)) {
+      try {
+        orgHadAlertOwner = (await store(env, "core").prepare(
           `SELECT 1 AS x FROM org_members
             WHERE org_id = ? AND status = 'active' AND role IN ('owner', 'admin', 'analyst')
             LIMIT 1`,
-        ).bind(invite.org_id).first<{ x: number }>()) !== null
-      : true;
+        ).bind(invite.org_id).first<{ x: number }>()) !== null;
+      } catch (err) {
+        orgHadAlertOwner = false;
+        logger.warn("invite_accept_alert_owner_read_failed", {
+          org_id: invite.org_id, error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     const inserted = await env.DB.prepare(`
       INSERT OR IGNORE INTO org_members (org_id, user_id, role, status, invited_by, invited_at, accepted_at, provisioned_by)
       SELECT ?, ?, ?, 'active', (SELECT invited_by FROM invitations WHERE id = ?), datetime('now'), datetime('now'), 'invite'
