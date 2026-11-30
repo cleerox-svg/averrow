@@ -41,12 +41,31 @@ export const appStoreMonitorAgent: AgentModule = {
 
     const stats = await runAppStoreMonitorBatch(env);
 
+    // Every search failing means nothing was scanned — the run must not
+    // read as a healthy "0 listings" success (prod sat like that for months
+    // while the iTunes call failed from the Worker). Degraded → agent_runs
+    // finalizes status 'partial' with completed_at set (executeAgent does
+    // not write the reason to agent_runs.error_message). The error text
+    // itself lands in this run's agent_outputs row: the summary and
+    // details.search_first_error / search_failure_status_counts.
+    const allSearchesFailed =
+      stats.searches_attempted > 0 && stats.searches_failed === stats.searches_attempted;
+
+    const aiPart = stats.ai_skipped_disabled
+      ? "AI review skipped (task not enabled)"
+      : `${stats.ai_processed} AI-reviewed (${stats.ai_upgraded} promoted)`;
+    const searchPart = stats.searches_failed > 0
+      ? `, ${stats.searches_failed}/${stats.searches_attempted} searches failed (first: ${stats.search_first_error ?? "unknown"})`
+      : "";
+
     const outputs: AgentOutputEntry[] = [];
-    if (stats.brands_processed > 0) {
+    if (stats.searches_attempted > 0) {
       outputs.push({
         type: "diagnostic",
-        summary: `App-store scan: ${stats.brands_processed} brands, ${stats.rows_upserted} listings upserted, ${stats.alerts_created} alerts, ${stats.ai_processed} AI-reviewed (${stats.ai_upgraded} promoted)`,
-        severity: stats.alerts_created > 0 ? "medium" : "info",
+        summary: `App-store scan: ${stats.brands_processed}/${stats.searches_attempted} brands scanned, ${stats.rows_upserted} listings upserted, ${stats.alerts_created} alerts, ${aiPart}${searchPart}`,
+        severity: allSearchesFailed
+          ? "high"
+          : stats.alerts_created > 0 || stats.searches_failed > 0 ? "medium" : "info",
         details: stats,
       });
     }
@@ -57,6 +76,9 @@ export const appStoreMonitorAgent: AgentModule = {
       itemsUpdated: 0,
       output: stats,
       agentOutputs: outputs,
+      ...(allSearchesFailed
+        ? { degraded: { reason: `all ${stats.searches_attempted} iTunes searches failed: ${stats.search_first_error ?? "unknown error"}` } }
+        : {}),
     };
   },
 };

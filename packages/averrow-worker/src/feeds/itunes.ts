@@ -90,6 +90,47 @@ function normalize(raw: ITunesRawApp, country: string): ITunesApp | null {
   };
 }
 
+/** Max chars of a non-OK response body kept in the error message. Apple's
+ *  403 / 429 bodies name the cause (rate limit, blocked egress, …), and the
+ *  message is the only place it survives: the agent records it in
+ *  agent_runs / agent_outputs, which is what operators can read. */
+const ERROR_BODY_SNIPPET_CHARS = 200;
+
+/** Edge-cache successful answers for 5 min; never cache anything else. A
+ *  flat `cacheTtl` would also cache a 403 / 429 / 5xx and replay it to every
+ *  scan of that term for 5 minutes. Non-overlapping ranges on purpose. (A
+ *  lookup miss is a 200 with resultCount 0, not a 404.) */
+const ITUNES_CF_CACHE: RequestInitCfProperties = {
+  cacheEverything: true,
+  cacheTtlByStatus: { "200-299": 300, "300-599": 0 },
+};
+
+/** Non-OK HTTP answer from the iTunes Search / Lookup API. */
+export class ITunesHttpError extends Error {
+  constructor(
+    readonly op: "search" | "lookup",
+    readonly status: number,
+    readonly statusText: string,
+    readonly bodySnippet: string,
+  ) {
+    super(
+      `iTunes ${op} failed: ${status} ${statusText}`.trimEnd() +
+        (bodySnippet ? ` — ${bodySnippet}` : ""),
+    );
+    this.name = "ITunesHttpError";
+  }
+}
+
+async function throwHttpError(op: "search" | "lookup", res: Response): Promise<never> {
+  let snippet = "";
+  try {
+    snippet = (await res.text()).replace(/\s+/g, " ").trim().slice(0, ERROR_BODY_SNIPPET_CHARS);
+  } catch {
+    // Body unreadable — status line alone still identifies the failure.
+  }
+  throw new ITunesHttpError(op, res.status, res.statusText, snippet);
+}
+
 export interface ITunesSearchOpts {
   /** ISO country code — default "US" */
   country?: string;
@@ -117,11 +158,9 @@ export async function searchITunesApps(
   const res = await fetch(url.toString(), {
     signal: AbortSignal.timeout(30_000), headers: { Accept: "application/json" },
     // iTunes CDN is cacheable; Cloudflare will dedupe concurrent scans for hot terms.
-    cf: { cacheTtl: 300, cacheEverything: true },
+    cf: ITUNES_CF_CACHE,
   });
-  if (!res.ok) {
-    throw new Error(`iTunes search failed: ${res.status} ${res.statusText}`);
-  }
+  if (!res.ok) await throwHttpError("search", res);
   const data = await res.json() as ITunesResponse;
   return (data.results ?? [])
     .map((r) => normalize(r, country))
@@ -141,11 +180,9 @@ export async function lookupITunesByBundle(
 
   const res = await fetch(url.toString(), {
     signal: AbortSignal.timeout(30_000), headers: { Accept: "application/json" },
-    cf: { cacheTtl: 300, cacheEverything: true },
+    cf: ITUNES_CF_CACHE,
   });
-  if (!res.ok) {
-    throw new Error(`iTunes lookup failed: ${res.status} ${res.statusText}`);
-  }
+  if (!res.ok) await throwHttpError("lookup", res);
   const data = await res.json() as ITunesResponse;
   const first = data.results?.[0];
   return first ? normalize(first, country) : null;
