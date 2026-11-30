@@ -76,8 +76,8 @@ export const REPO_MANIFEST: RepoInventory = {
       "reads": [],
       "writes": [],
       "ai_models_referenced": [],
-      "loc": 63,
-      "last_modified": "2026-11-24T06:04:11.730Z"
+      "loc": 83,
+      "last_modified": "2026-11-30T05:06:36.447Z"
     },
     {
       "name": "attributor",
@@ -210,8 +210,8 @@ export const REPO_MANIFEST: RepoInventory = {
         "threats"
       ],
       "ai_models_referenced": [],
-      "loc": 1893,
-      "last_modified": "2026-11-29T14:50:56.580Z"
+      "loc": 1911,
+      "last_modified": "2026-11-30T04:33:48.883Z"
     },
     {
       "name": "ct-monitor",
@@ -250,7 +250,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 690,
-      "last_modified": "2026-11-29T14:50:56.580Z"
+      "last_modified": "2026-11-30T04:33:48.883Z"
     },
     {
       "name": "curator",
@@ -356,7 +356,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 3878,
-      "last_modified": "2026-11-29T14:50:56.582Z"
+      "last_modified": "2026-11-30T04:33:48.883Z"
     },
     {
       "name": "geo-campaign-assessment",
@@ -778,7 +778,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 1789,
-      "last_modified": "2026-11-29T14:35:01.058Z"
+      "last_modified": "2026-11-30T04:33:48.887Z"
     },
     {
       "name": "strategist",
@@ -1046,7 +1046,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "unknown",
       "schedule": null,
       "loc": 314,
-      "last_modified": "2026-11-29T14:35:01.062Z"
+      "last_modified": "2026-11-30T04:33:48.887Z"
     },
     {
       "name": "greynoise",
@@ -1077,8 +1077,8 @@ export const REPO_MANIFEST: RepoInventory = {
       "path": "packages/averrow-worker/src/feeds/itunes.ts",
       "source_type": "http",
       "schedule": null,
-      "loc": 153,
-      "last_modified": "2026-11-24T06:04:11.741Z"
+      "loc": 181,
+      "last_modified": "2026-11-30T05:05:35.854Z"
     },
     {
       "name": "malwarebazaar",
