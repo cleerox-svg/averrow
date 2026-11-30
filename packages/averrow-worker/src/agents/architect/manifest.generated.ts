@@ -500,8 +500,8 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "writes": [],
       "ai_models_referenced": [],
-      "loc": 203,
-      "last_modified": "2026-11-30T17:55:11.700Z"
+      "loc": 209,
+      "last_modified": "2026-11-30T18:22:21.886Z"
     },
     {
       "name": "observer",
@@ -780,8 +780,8 @@ export const REPO_MANIFEST: RepoInventory = {
         "url_scan_results"
       ],
       "ai_models_referenced": [],
-      "loc": 1811,
-      "last_modified": "2026-11-30T17:55:22.592Z"
+      "loc": 1808,
+      "last_modified": "2026-11-30T18:23:37.531Z"
     },
     {
       "name": "strategist",

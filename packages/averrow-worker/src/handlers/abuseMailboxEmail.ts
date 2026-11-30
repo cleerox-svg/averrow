@@ -32,6 +32,7 @@
 //
 // Phase B-followup, post-launch.
 
+import { isOrgActiveForDelivery } from "../lib/org-status";
 import type { Env } from "../types";
 import { decideAbuseMailboxThrottle, extractSenderDomain } from "../lib/abuse-mailbox-throttle";
 import {
@@ -440,7 +441,7 @@ export async function handleAbuseMailboxEmail(
   const triageEligible = !throttle.throttled && !isFollowUp;
   const wouldAck = triageEligible && backscatter.send && Boolean(backscatter.recipient);
   const orgActive = wouldAck
-    ? await (await import("../lib/org-status")).isOrgActiveForDelivery(env, aliasRow.org_id)
+    ? await isOrgActiveForDelivery(env, aliasRow.org_id)
     : false;
   if (wouldAck && !orgActive) {
     console.warn(`[abuse-mailbox] ack suppressed: org ${aliasRow.org_id} is not active`);

@@ -53,13 +53,16 @@ describe.skipIf(!hasSqlite())("createAlert → alert.created (real SQLite)", () 
   const flush = async () => { await Promise.all(pending); };
 
   beforeEach(() => {
-    raw = openDerivedDb(["brands", "alerts", "org_brands"]);
+    raw = openDerivedDb(["brands", "alerts", "org_brands", "organizations"]);
     env = { DB: d1FromSqlite(raw), CACHE: fakeKv() } as unknown as Env;
     pending = [];
     emitOrgEvent.mockClear();
 
     raw.prepare("INSERT INTO brands (id, name, canonical_domain, tier) VALUES ('b1', 'Acme', 'acme.example', 'customer')").run();
     raw.prepare("INSERT INTO brands (id, name, canonical_domain, tier) VALUES ('b2', 'Tracked', 'tracked.example', 'tracked')").run();
+    for (const id of [1, 2, 3]) {
+      raw.prepare("INSERT INTO organizations (id, name, slug, status) VALUES (?, ?, ?, 'active')").run(id, `Org ${id}`, `org-${id}`);
+    }
     // b1 is co-monitored by orgs 1 and 2; org 3 has nothing to do with it.
     raw.prepare("INSERT INTO org_brands (org_id, brand_id) VALUES (1, 'b1')").run();
     raw.prepare("INSERT INTO org_brands (org_id, brand_id) VALUES (2, 'b1')").run();
@@ -102,6 +105,32 @@ describe.skipIf(!hasSqlite())("createAlert → alert.created (real SQLite)", () 
     expect(created).toHaveLength(2);
     expect(new Set(created.map((c) => c[1])).size).toBe(2);
     expect(created[0]![3]).toMatchObject({ platform: "twitter", handle: "acme_help", impersonation_score: 0.9, alert_type: "social_impersonation" });
+  });
+
+  it("a suspended org's brand still gets its alert (monitoring continues) but the suspended org gets no alert.created", async () => {
+    raw.prepare("UPDATE organizations SET status = 'suspended' WHERE id = 2").run();
+    const id = await createAlert(env.DB, {
+      brandId: "b1", userId: "system", alertType: "lookalike_domain_active",
+      severity: "HIGH", title: "Lookalike live: acme-pay.example", summary: "s",
+      sourceType: "lookalike", sourceId: "ld2",
+    }, emitCtx());
+    await flush();
+
+    expect(id).toBeTruthy();
+    expect(raw.prepare("SELECT brand_id, status FROM alerts WHERE id = ?").all(id)).toEqual([{ brand_id: "b1", status: "new" }]);
+    expect(emitOrgEvent.mock.calls.map((c) => c[1])).toEqual([1]);
+
+    // Only a suspended claimant → the alert is still created, nothing is emitted.
+    raw.prepare("UPDATE organizations SET status = 'suspended' WHERE id = 1").run();
+    emitOrgEvent.mockClear();
+    const id2 = await createAlert(env.DB, {
+      brandId: "b1", userId: "system", alertType: "lookalike_domain_active",
+      severity: "HIGH", title: "Lookalike live: acme-help.example", summary: "s",
+      sourceType: "lookalike", sourceId: "ld3",
+    }, emitCtx());
+    await flush();
+    expect(id2).toBeTruthy();
+    expect(emitOrgEvent).not.toHaveBeenCalled();
   });
 
   it("an org-private (executive) alert goes ONLY to its owning org", async () => {
@@ -191,6 +220,7 @@ describe.skipIf(!hasSqlite())("createAlert → alert.created (real SQLite)", () 
 
   it("caps brand-wide fan-out at 50 orgs, lowest org ids first", async () => {
     for (let org = 10; org < 70; org++) {
+      raw.prepare("INSERT INTO organizations (id, name, slug, status) VALUES (?, ?, ?, 'active')").run(org, `Org ${org}`, `org-${org}`);
       raw.prepare("INSERT INTO org_brands (org_id, brand_id) VALUES (?, 'b1')").run(org);
     }
     await createAlert(env.DB, {
@@ -203,5 +233,23 @@ describe.skipIf(!hasSqlite())("createAlert → alert.created (real SQLite)", () 
     expect(Math.min(...orgs)).toBe(1);
     expect(orgs).toContain(2);
     expect(orgs).not.toContain(69);
+  });
+
+  it("suspended claimants are filtered BEFORE the cap — they never take an active org's slot", async () => {
+    for (let org = 10; org < 70; org++) {
+      // The 20 lowest-id extra claimants are suspended.
+      const status = org < 30 ? "suspended" : "active";
+      raw.prepare("INSERT INTO organizations (id, name, slug, status) VALUES (?, ?, ?, ?)").run(org, `Org ${org}`, `org-${org}`, status);
+      raw.prepare("INSERT INTO org_brands (org_id, brand_id) VALUES (?, 'b1')").run(org);
+    }
+    await createAlert(env.DB, {
+      brandId: "b1", userId: "system", alertType: "lookalike_domain_active",
+      severity: "high", title: "t", summary: "s",
+    }, emitCtx());
+    await flush();
+    const orgs = emitOrgEvent.mock.calls.map((c) => c[1] as number);
+    expect(orgs).toHaveLength(42); // orgs 1, 2 + 30..69
+    expect(orgs.filter((o) => o >= 10 && o < 30)).toEqual([]);
+    expect(orgs).toContain(69);
   });
 });

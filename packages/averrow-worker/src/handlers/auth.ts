@@ -11,7 +11,8 @@ import { forcedLogoutKey, isForcedOut, parseForcedLogout } from "../lib/forced-l
 import { loadOrgScopeForToken, isPlatformStaff, type AuthContext } from "../middleware/auth";
 import { ACTIVE_ORG_SQL, listActiveMemberships, pickActiveOrg, resolveActiveOrg, type ActiveMembership } from "../lib/active-org";
 import { cachedCount } from "../lib/cached-count";
-import { hasOnlyInactiveOrgSeats, isInviteOrgActive, ORG_SUSPENDED_ERROR } from "../lib/org-status";
+import { hasOnlyInactiveOrgSeats, isInviteOrgActive } from "../lib/org-status";
+import { orgSuspendedError } from "../lib/org-suspended-copy";
 import { countTenantOpenAlerts, tenantOpenAlertsCountKey, TENANT_OPEN_ALERTS_TTL_S } from "../lib/tenant-open-alerts";
 import { PLACEHOLDER_EXEMPT_SQL, STAFF_ROLE_LIST_SQL, USER_HAS_CUSTOMER_MEMBERSHIP_SQL } from "../lib/lead-conversion-placeholder";
 import {
@@ -390,7 +391,7 @@ export async function handleRefreshToken(request: Request, env: Env): Promise<Re
       action: "refresh_refused_org_suspended", userId: session.user_id,
       resourceType: "session", resourceId: session.id, outcome: "denied", request,
     });
-    return clearRefreshCookie(json({ success: false, error: ORG_SUSPENDED_ERROR, code: "org_suspended" }, 403, origin));
+    return clearRefreshCookie(json({ success: false, error: orgSuspendedError(), code: "org_suspended" }, 403, origin));
   }
   const activeOrgId = resolved.org?.org_id ?? null;
   const orgScope = await loadOrgScopeForToken(store(env, "core"), session.role as UserRole, activeOrgId);
@@ -1272,7 +1273,7 @@ export async function issueSession(
     if (memberships.length === 0 && await hasOnlyInactiveOrgSeats(store(env, "core"), userId)) {
       await audit(env, { action: "login_refused_org_suspended", userId, details: { method }, outcome: "denied", request });
       if (mode === "json") {
-        return json({ success: false, error: ORG_SUSPENDED_ERROR, code: "org_suspended" }, 403, request.headers.get("Origin"));
+        return json({ success: false, error: orgSuspendedError(), code: "org_suspended" }, 403, request.headers.get("Origin"));
       }
       return redirectToLoginWithError(siteOrigin, "org_suspended");
     }

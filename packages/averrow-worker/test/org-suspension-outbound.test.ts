@@ -59,9 +59,10 @@ vi.mock("../src/lib/takedown-submitters", () => ({
   quotaBlockedProviderNames: vi.fn(async () => [] as string[]),
 }));
 
-import type { Env } from "../src/types";
+import type { Env, UserRole } from "../src/types";
 import { emitOrgEvent } from "../src/lib/org-events";
 import { createNotification } from "../src/lib/notifications";
+import { handleListNotificationsV2, handleUnreadCount } from "../src/handlers/notifications";
 import { userMayWatchBrand } from "../src/lib/brand-subscription-access";
 import { runWeeklyTenantDigest } from "../src/lib/tenant-digest";
 import { notificationNarratorAgent } from "../src/agents/notification_narrator";
@@ -252,6 +253,75 @@ describe.skipIf(!hasSqlite())("e. notification_narrator daily digest envelope", 
     setOrgStatus(raw, SUSPENDED, "active");
     await run();
     expect(recipientsOf(raw, "notification_digest")).toEqual(["usr_active", "usr_staff", "usr_susp"]);
+  });
+});
+
+describe.skipIf(!hasSqlite())("c2. createNotification tagged with a suspended org (opts.orgId)", () => {
+  it("reaches staff only — no customer row, no customer push", async () => {
+    const { raw, env, insert } = notifySetup();
+    insert("org_brands", { org_id: ACTIVE, brand_id: BRAND });
+    for (const uid of ["usr_active", "usr_staff"]) {
+      insert("notification_subscriptions", { user_id: uid, brand_id: BRAND, level: "watching" });
+    }
+    const send = (orgId: number) => createNotification(env, {
+      type: "brand_threat", severity: "high", title: `tagged ${orgId}`, message: "m",
+      audience: "tenant", brandId: BRAND, orgId: String(orgId), groupKey: `brand_threat:tagged_${orgId}`,
+    });
+    await send(SUSPENDED);
+    expect(recipientsOf(raw)).toEqual(["usr_staff"]);
+    raw.exec("DELETE FROM notifications");
+    await send(ACTIVE);
+    expect(recipientsOf(raw)).toEqual(["usr_active", "usr_staff"]);
+  });
+});
+
+describe.skipIf(!hasSqlite())("e2. narrator digest — per-notification org check", () => {
+  it("a client in an active AND a suspended org gets no digest of the suspended org's rows; untagged rows count", async () => {
+    const { raw, env, insert } = notifySetup();
+    insert("notification_preferences_v2", { user_id: "usr_both", digest_mode: "daily", digest_severity_floor: "low" });
+    insert("notifications", {
+      id: "n_susp", user_id: "usr_both", org_id: String(SUSPENDED), type: "brand_threat", severity: "high", title: "t", message: "m",
+    });
+    const run = () => notificationNarratorAgent.execute({
+      env, runId: "r1", agentName: "notification_narrator", input: {}, triggeredBy: null,
+    });
+    await run();
+    expect(recipientsOf(raw, "notification_digest")).toEqual([]);
+
+    insert("notifications", {
+      id: "n_untagged", user_id: "usr_both", type: "brand_threat", severity: "high", title: "t2", message: "m",
+    });
+    await run();
+    expect(recipientsOf(raw, "notification_digest")).toEqual(["usr_both"]);
+  });
+});
+
+describe.skipIf(!hasSqlite())("i. notification list + unread count", () => {
+  it("hides a suspended org's rows from a client (org_id NULL stays); staff still see them", async () => {
+    const { raw, env, insert } = notifySetup();
+    for (const [id, uid, org] of [
+      ["c_susp", "usr_both", String(SUSPENDED)], ["c_act", "usr_both", String(ACTIVE)], ["c_null", "usr_both", null],
+      ["s_susp", "usr_staff", String(SUSPENDED)],
+    ] as const) {
+      insert("notifications", { id, user_id: uid, org_id: org, type: "brand_threat", severity: "high", title: id, message: "m" });
+    }
+    const list = async (uid: string, role: UserRole) => {
+      const res = await handleListNotificationsV2(new Request("https://averrow.com/api/notifications?state=all"), env, uid, role);
+      const body = (await res.json()) as { data: Array<{ id: string }>; unread_count: number };
+      return { ids: body.data.map((r) => r.id).sort(), unread: body.unread_count };
+    };
+    const count = async (uid: string, role: UserRole) => {
+      const res = await handleUnreadCount(new Request("https://averrow.com/api/notifications/unread-count"), env, uid, role);
+      return ((await res.json()) as { count: number }).count;
+    };
+    expect(await list("usr_both", "client")).toEqual({ ids: ["c_act", "c_null"], unread: 2 });
+    expect(await count("usr_both", "client")).toBe(2);
+    expect(await list("usr_staff", "analyst")).toEqual({ ids: ["s_susp"], unread: 1 });
+    expect(await count("usr_staff", "analyst")).toBe(1);
+
+    setOrgStatus(raw, SUSPENDED, "active");
+    expect((await list("usr_both", "client")).ids).toEqual(["c_act", "c_null", "c_susp"]);
+    expect(await count("usr_both", "client")).toBe(3);
   });
 });
 
@@ -469,8 +539,8 @@ describe("h. abuse-mailbox ack-on-receipt", () => {
         all: async () => ({ results: [] }),
         first: async () => (sql.includes("FROM org_abuse_aliases")
           ? { org_id: 42, alias: "verify-acme@averrow.com" }
-          : sql.includes("FROM organizations o WHERE o.id = ?")
-            ? (orgActive ? { ok: 1 } : null)
+          : sql.includes("SELECT status FROM organizations WHERE id = ?")
+            ? { status: orgActive ? "active" : "suspended" }
             : null),
       };
     }

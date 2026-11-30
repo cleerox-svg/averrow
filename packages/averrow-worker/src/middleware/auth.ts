@@ -5,7 +5,8 @@ import { json } from "../lib/cors";
 import { logger } from "../lib/logger";
 import { roleHasPermission, type StaffPermission } from "../lib/role-permissions";
 import { forcedLogoutKey, isForcedOut, parseForcedLogout } from "../lib/forced-logout";
-import { isOrgActive, ORG_SUSPENDED_ERROR } from "../lib/org-status";
+import { isOrgActive } from "../lib/org-status";
+import { orgSuspendedError } from "../lib/org-suspended-copy";
 import {
   readAuthUserCache, writeAuthUserCache, lastActiveIsStale, sqliteNow,
   memoGetAuthUser, memoSetAuthUser,
@@ -679,7 +680,7 @@ export async function requireOrgMember(
     return json({ success: false, error: "Service temporarily unavailable" }, 503, request.headers.get("Origin"));
   }
   if (!active) {
-    return json({ success: false, error: ORG_SUSPENDED_ERROR, code: "org_suspended" }, 403, request.headers.get("Origin"));
+    return json({ success: false, error: orgSuspendedError(), code: "org_suspended" }, 403, request.headers.get("Origin"));
   }
 
   return ctx;

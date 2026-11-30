@@ -7,14 +7,17 @@
 // (org_brands, brands.tier, org_modules and alert creation are untouched).
 //
 // Where suspension is enforced:
-//   - token minting (login / refresh / switch-org / /me) — ACTIVE_ORG_SQL in
-//     lib/active-org.ts never resolves a non-active org;
-//   - issueSession refuses a client whose only seats are in non-active orgs
-//     (`hasOnlyInactiveOrgSeats`);
+//   - token minting (login / refresh / switch-org / /me) — ACTIVE_ORG_SQL
+//     (lib/active-org-sql.ts) never resolves a non-active org;
+//   - issueSession and refresh refuse a client whose only seats are in
+//     non-active orgs (`hasOnlyInactiveOrgSeats`; refresh also revokes);
 //   - requireOrgMember refuses a live token for a non-active route org
 //     (`isOrgActive`, KV-cached ≤ ORG_STATUS_CACHE_TTL);
+//   - customer-facing delivery checks `isOrgActiveForDelivery` (fails closed)
+//     or the SQL predicates in lib/active-org-sql.ts;
 //   - invitations to a non-active org cannot be created, resent or accepted;
 //   - the suspend PATCH revokes the members' live sessions.
+// This is the ONLY isOrgActive implementation — don't add another.
 //
 // The KV cache (`org_status:<id>`, integer id → {"status": "...",
 // "checked_at": ms}) is overwritten with the new status by the PATCH right
@@ -22,7 +25,6 @@
 // status change made outside the app (a manual UPDATE) takes effect within
 // ORG_STATUS_CACHE_TTL.
 
-import { AUTH_ERROR_COPY } from "@averrow/shared";
 import { ACTIVE_ORG_SQL } from "./active-org-sql";
 import { logger } from "./logger";
 import { store } from "./db-registry";
@@ -184,7 +186,3 @@ export async function isInviteOrgActive(db: Pick<D1Database, "prepare">, orgId: 
     .bind(orgId).first<{ status: string | null }>();
   return row?.status === "active";
 }
-
-/** API error text for a request against a suspended org — the same copy the
- *  login page shows for `?error=org_suspended`. */
-export const ORG_SUSPENDED_ERROR: string = AUTH_ERROR_COPY.org_suspended;

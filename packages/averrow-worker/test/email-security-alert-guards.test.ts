@@ -51,11 +51,13 @@ describe.skipIf(!hasSqlite())("email-security alert guards (real SQLite)", () =>
     (raw.prepare("SELECT COUNT(*) AS n FROM alerts WHERE alert_type = ?").all(type) as Array<{ n: number }>)[0]!.n;
 
   beforeEach(() => {
-    raw = openDerivedDb(["brands", "alerts", "org_brands"]);
+    raw = openDerivedDb(["brands", "alerts", "org_brands", "organizations"]);
     for (const col of ["bimi_record", "bimi_svg_url", "bimi_vmc_url", "bimi_vmc_valid", "bimi_vmc_expiry", "bimi_grade", "bimi_last_checked"]) {
       raw.exec(`ALTER TABLE brands ADD COLUMN ${col} TEXT`);
     }
     raw.prepare("INSERT INTO brands (id, name, canonical_domain, tier) VALUES ('b1', 'Acme', 'acme.example', 'customer')").run();
+    // alert.created goes only to ACTIVE claimant orgs (lib/alerts.ts).
+    raw.prepare("INSERT INTO organizations (id, name, slug, status) VALUES (1, 'Org 1', 'org-1', 'active')").run();
     raw.prepare("INSERT INTO org_brands (org_id, brand_id) VALUES (1, 'b1')").run();
     resetBrandState();
     env = { DB: d1FromSqlite(raw), CACHE: fakeKv() } as unknown as Env;
