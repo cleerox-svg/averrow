@@ -49,8 +49,9 @@ const entryOf = (cache: ReturnType<typeof kv>, b: string) =>
   JSON.parse(cache.store.get(pendingKey(b))!) as { attempts: number; nonce: string; failed: Record<string, number> };
 
 function rig(threats = 0, owner: { role: string; status: string } | null = { role: "owner", status: "active" }) {
-  // spam_trap_captures is the source used here: its backfill query matches
-  // the schema (several other sources' queries do not — see the report).
+  // spam_trap_captures is the source used here (the other sources' tables
+  // are not materialised, so they record a schema error each run; every
+  // source's query is checked in alert-backfill-source-schema.test.ts).
   const raw = openDerivedDb(["org_brands", "org_members", "alerts", "brands", "spam_trap_captures"]);
   raw.exec("INSERT INTO brands (id, name, canonical_domain, tier) VALUES ('b1', 'Acme', 'acme.example', 'customer'), ('b2', 'Beta', 'beta.example', 'customer')");
   raw.exec("INSERT INTO org_brands (org_id, brand_id, is_primary) VALUES (7, 'b1', 1), (7, 'b2', 0), (8, 'other', 1)");
