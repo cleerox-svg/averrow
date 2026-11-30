@@ -16,12 +16,15 @@
 //   - invitations to a non-active org cannot be created, resent or accepted;
 //   - the suspend PATCH revokes the members' live sessions.
 //
-// The KV cache (`org_status:<id>` → {"status": "...", "checked_at": ms}) is
-// dropped by the PATCH on every actual status change. A status change made
-// outside the app (a manual UPDATE) takes effect within ORG_STATUS_CACHE_TTL.
+// The KV cache (`org_status:<id>`, integer id → {"status": "...",
+// "checked_at": ms}) is overwritten with the new status by the PATCH right
+// after its UPDATE (see writeOrgStatusCache for the residual ≤60 s race). A
+// status change made outside the app (a manual UPDATE) takes effect within
+// ORG_STATUS_CACHE_TTL.
 
 import { AUTH_ERROR_COPY } from "@averrow/shared";
-import { ACTIVE_ORG_SQL } from "./active-org";
+import { ACTIVE_ORG_SQL } from "./active-org-sql";
+import { logger } from "./logger";
 import { store } from "./db-registry";
 import type { Env } from "../types";
 
@@ -35,7 +38,20 @@ export function isOrgStatus(value: unknown): value is OrgStatus {
 /** KV minimum expirationTtl, and the trust window for a cached entry (s). */
 export const ORG_STATUS_CACHE_TTL = 60;
 
-export function orgStatusCacheKey(orgId: string | number): string {
+/**
+ * An org id as a positive integer, or null. Route params / JSON bodies hand
+ * ids over as strings ("1", "01", " 1"); every cache key and status read
+ * goes through this so "01" and "1" can never be two different cache entries.
+ */
+export function normalizeOrgId(raw: string | number | null | undefined): number | null {
+  if (raw === null || raw === undefined) return null;
+  const text = typeof raw === "number" ? String(raw) : raw.trim();
+  if (!/^\d+$/.test(text)) return null;
+  const n = Number(text);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+export function orgStatusCacheKey(orgId: number): string {
   return `org_status:${orgId}`;
 }
 
@@ -57,12 +73,37 @@ export function parseOrgStatusCache(raw: string | null, nowMs: number = Date.now
 }
 
 /**
- * True when the org exists and is active. Reads KV first; on a miss (or a KV
- * read error) reads D1 and refills KV (best-effort). A missing org row is
- * "not active" (and is not cached). If the D1 read also fails the error is
- * thrown — the caller must fail CLOSED (requireOrgMember answers 503).
+ * Store a status read from (or just written to) D1. Best-effort.
+ *
+ * The suspend PATCH writes the NEW status here right after its UPDATE, so a
+ * concurrent reader that refilled the key from a pre-UPDATE read is
+ * overwritten at once. Residual race (documented, accepted): a reader whose
+ * D1 read ran before the UPDATE but whose KV put lands AFTER the PATCH's put
+ * re-installs the old status for up to ORG_STATUS_CACHE_TTL (60 s), plus KV's
+ * own cross-colo propagation. Suspension's session revocation covers that
+ * window for the org's members; delivery paths may emit for ≤60 s.
  */
-export async function isOrgActive(env: Env, orgId: string | number): Promise<boolean> {
+export async function writeOrgStatusCache(env: Env, orgId: number, status: string): Promise<void> {
+  try {
+    await env.CACHE.put(orgStatusCacheKey(orgId), JSON.stringify({ status, checked_at: Date.now() }), {
+      expirationTtl: ORG_STATUS_CACHE_TTL,
+    });
+  } catch {
+    // best-effort
+  }
+}
+
+/**
+ * True when the org exists and is active — THE org-status check (tenant
+ * route guard and every customer-facing delivery path). Reads KV first; on a
+ * miss (or a KV read error) reads D1 and refills KV (best-effort). A missing
+ * org row or an invalid id is "not active" (not cached). If the D1 read also
+ * fails the error is thrown — the caller decides: requireOrgMember answers
+ * 503; delivery paths use `isOrgActiveForDelivery` (fails closed).
+ */
+export async function isOrgActive(env: Env, rawOrgId: string | number): Promise<boolean> {
+  const orgId = normalizeOrgId(rawOrgId);
+  if (orgId === null) return false;
   const key = orgStatusCacheKey(orgId);
   let cached: { status: string } | null = null;
   try {
@@ -76,17 +117,25 @@ export async function isOrgActive(env: Env, orgId: string | number): Promise<boo
     .bind(orgId).first<{ status: string | null }>();
   if (!row) return false;
   const status = row.status ?? "";
-  try {
-    await env.CACHE.put(key, JSON.stringify({ status, checked_at: Date.now() }), { expirationTtl: ORG_STATUS_CACHE_TTL });
-  } catch {
-    // best-effort refill
-  }
+  await writeOrgStatusCache(env, orgId, status);
   return status === "active";
 }
 
-/** Drop the cached status (the PATCH calls this on every actual change). */
-export async function invalidateOrgStatusCache(env: Env, orgId: string | number): Promise<void> {
-  await env.CACHE.delete(orgStatusCacheKey(orgId));
+/**
+ * Fail-closed wrapper for customer-facing delivery (webhooks / SIEM, abuse
+ * mailbox replies, notifications): any read failure is "not active" — the
+ * delivery is best-effort and must never go to an org we can't prove active.
+ */
+export async function isOrgActiveForDelivery(env: Env, orgId: string | number): Promise<boolean> {
+  try {
+    return await isOrgActive(env, orgId);
+  } catch (err) {
+    logger.warn("org_status_read_failed", {
+      org_id: String(orgId),
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return false;
+  }
 }
 
 /**

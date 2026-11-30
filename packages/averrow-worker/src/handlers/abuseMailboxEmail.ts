@@ -433,14 +433,14 @@ export async function handleAbuseMailboxEmail(
   // Backscatter: skip when the header-From can't be trusted (above).
   //
   // Suspended org: the ack is an org-branded reply, so it is not sent while
-  // the alias's org is not active (`isOrgActive` → ACTIVE_ORG_SQL). The row
+  // the alias's org is not active (`isOrgActiveForDelivery`, lib/org-status.ts). The row
   // above is already stored and the triage Workflow below still runs —
   // ingest and classification continue; only the customer-facing reply
   // stops. One primary-key read, only when an ack would otherwise go out.
   const triageEligible = !throttle.throttled && !isFollowUp;
   const wouldAck = triageEligible && backscatter.send && Boolean(backscatter.recipient);
   const orgActive = wouldAck
-    ? await (await import("../lib/org-events")).isOrgActive(env, aliasRow.org_id)
+    ? await (await import("../lib/org-status")).isOrgActiveForDelivery(env, aliasRow.org_id)
     : false;
   if (wouldAck && !orgActive) {
     console.warn(`[abuse-mailbox] ack suppressed: org ${aliasRow.org_id} is not active`);

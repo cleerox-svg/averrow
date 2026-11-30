@@ -19,7 +19,7 @@ import { LEAD_CONVERSION_PROVISIONED_BY, deactivateOrgPlaceholdersStmt } from ".
 import { isPlatformStaff } from "../middleware/auth";
 import { writeForcedLogout } from "../lib/forced-logout";
 import {
-  ORG_STATUSES, isOrgStatus, invalidateOrgStatusCache, isInviteOrgActive, listOrgMembersForSuspension,
+  ORG_STATUSES, isOrgStatus, normalizeOrgId, writeOrgStatusCache, isInviteOrgActive, listOrgMembersForSuspension,
   type OrgStatus, type SuspendedOrgMember,
 } from "../lib/org-status";
 import { AVERROW_SOC_LABEL, maskTenantUserRefsForRows } from "./tenantUserMasking";
@@ -418,10 +418,13 @@ export async function handleGetOrg(
 export async function handleUpdateOrg(
   request: Request,
   env: Env,
-  orgId: string,
+  orgIdParam: string,
   ctx: AuthContext,
 ): Promise<Response> {
   const origin = request.headers.get("Origin");
+  // One integer id for every bind and the org_status:<id> cache key.
+  const orgId = normalizeOrgId(orgIdParam);
+  if (orgId === null) return json({ success: false, error: "Organization not found" }, 404, origin);
   const body = await request.json().catch(() => null) as {
     plan?: string;
     max_brands?: number;
@@ -490,10 +493,18 @@ export async function handleUpdateOrg(
   await env.DB.prepare(`UPDATE organizations SET ${sets.join(", ")} WHERE id = ?`)
     .bind(...vals).run();
 
-  const statusChanged = body.status !== undefined && body.status !== before.status;
+  // Status side effects. The KV status is overwritten with what was just
+  // written (not only deleted) so a reader refilling from a pre-UPDATE read is
+  // corrected at once — residual window documented at writeOrgStatusCache.
+  // Re-sending 'suspended' for an already-suspended org re-runs the session
+  // revocation (idempotent retry after a `revocation_pending` response).
   let revocationPending = false;
-  if (statusChanged && body.status !== undefined) {
-    revocationPending = await applyOrgStatusChange(request, env, orgId, ctx, before.status, body.status);
+  if (body.status !== undefined && isOrgStatus(body.status)) {
+    await writeOrgStatusCache(env, orgId, body.status);
+    const statusChanged = body.status !== before.status;
+    if (statusChanged || body.status === "suspended") {
+      revocationPending = await applyOrgStatusChange(request, env, orgId, ctx, before.status, body.status, statusChanged);
+    }
   }
 
   // Auto-sync module entitlements when the plan changed. This is a
@@ -538,9 +549,12 @@ export async function handleUpdateOrg(
 }
 
 /**
- * Side effects of an actual organizations.status change (PATCH above, after
- * the row is written): drop the KV status cache, audit `org_suspended` /
- * `org_reactivated`, and on suspension sign the org's customers out.
+ * Side effects of a status write (PATCH above, after the row and the KV
+ * status are written): audit `org_suspended` / `org_reactivated` on an actual
+ * change — or `org_suspension_revocation_retry` when 'suspended' is re-sent
+ * for an already-suspended org — and on suspension sign the org's customers
+ * out. The audit lists the signed-out user ids (first SIGNED_OUT_AUDIT_CAP)
+ * plus the full count.
  *
  * Revocation, per active NON-staff member (staff — incl. the lead-conversion
  * placeholder — are global and unaffected):
@@ -556,22 +570,20 @@ export async function handleUpdateOrg(
  * refuses the org): it is audited and reported as `revocation_pending`.
  * Returns true when revocation is pending.
  */
+/** Cap on user ids listed in the org_suspended audit row (count is always full). */
+const SIGNED_OUT_AUDIT_CAP = 200;
+
 async function applyOrgStatusChange(
   request: Request,
   env: Env,
-  orgId: string,
+  orgId: number,
   ctx: AuthContext,
   previousStatus: string | null,
   newStatus: OrgStatus,
+  statusChanged: boolean,
 ): Promise<boolean> {
-  try {
-    await invalidateOrgStatusCache(env, orgId);
-  } catch {
-    // Cache entries expire within ORG_STATUS_CACHE_TTL; the session
-    // revocation below covers a suspension in the meantime.
-  }
-
   let membersSignedOut = 0;
+  const signedOutUserIds: string[] = [];
   let sessionsRevoked = 0;
   const failures: Array<{ user_id: string; error: string }> = [];
 
@@ -592,28 +604,39 @@ async function applyOrgStatusChange(
             `UPDATE sessions SET revoked_at = datetime('now')
               WHERE user_id = ? AND revoked_at IS NULL AND (active_org_id = ? OR active_org_id IS NULL)
               RETURNING id`,
-          ).bind(m.user_id, Number(orgId)).all<{ id: string }>();
+          ).bind(m.user_id, orgId).all<{ id: string }>();
           const sids = (res.results ?? []).map((r) => String(r.id));
           sessionsRevoked += sids.length;
           if (sids.length > 0) await writeForcedLogout(env, m.user_id, { revokeSids: sids });
         }
         membersSignedOut++;
+        if (signedOutUserIds.length < SIGNED_OUT_AUDIT_CAP) signedOutUserIds.push(m.user_id);
       } catch (err) {
         failures.push({ user_id: m.user_id, error: err instanceof Error ? err.message : String(err) });
       }
     }
   }
 
+  const action = !statusChanged
+    ? "org_suspension_revocation_retry"
+    : newStatus === "suspended" ? "org_suspended" : "org_reactivated";
   await audit(env, {
-    action: newStatus === "suspended" ? "org_suspended" : "org_reactivated",
+    action,
     userId: ctx.userId,
     resourceType: "organization",
-    resourceId: orgId,
+    resourceId: String(orgId),
     details: {
       org_id: orgId,
       previous_status: previousStatus,
       new_status: newStatus,
-      ...(newStatus === "suspended" ? { members_signed_out: membersSignedOut, sessions_revoked: sessionsRevoked } : {}),
+      ...(newStatus === "suspended"
+        ? {
+          members_signed_out: membersSignedOut,
+          signed_out_user_ids: signedOutUserIds,
+          signed_out_user_ids_truncated: membersSignedOut > signedOutUserIds.length,
+          sessions_revoked: sessionsRevoked,
+        }
+        : {}),
     },
     request,
   });
@@ -623,7 +646,7 @@ async function applyOrgStatusChange(
       action: "org_suspension_revocation_failed",
       userId: ctx.userId,
       resourceType: "organization",
-      resourceId: orgId,
+      resourceId: String(orgId),
       details: { org_id: orgId, failures },
       outcome: "failure",
       request,
@@ -734,6 +757,15 @@ export async function handleOrgInvite(
   // Org suspension: no new invitations (it reaches here only for super_admin —
   // requireOrgMember refuses members of a suspended org).
   if (org && org.status !== "active") {
+    await audit(env, {
+      action: "invite_refused_org_suspended",
+      userId: ctx.userId,
+      resourceType: "organization",
+      resourceId: String(orgId),
+      details: { via: "create", org_id: orgId, email: body.email, org_role: orgRole },
+      outcome: "denied",
+      request,
+    });
     return json({ success: false, error: "Organization is suspended" }, 409, origin);
   }
   if (org) {
@@ -1278,6 +1310,15 @@ export async function handleResendOrgInvite(
   }
   // Org suspension: re-sending would mail a link that can't be used.
   if (!(await isInviteOrgActive(store(env, "core"), Number(orgId)))) {
+    await audit(env, {
+      action: "invite_refused_org_suspended",
+      userId: ctx.userId,
+      resourceType: "invitation",
+      resourceId: invite.id,
+      details: { via: "resend", org_id: orgId },
+      outcome: "denied",
+      request,
+    });
     return json({ success: false, error: "Organization is suspended" }, 409, origin);
   }
   // Re-sending rotates the token and extends the expiry — for an owner

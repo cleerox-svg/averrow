@@ -8,6 +8,8 @@
  */
 
 import { hashToken } from "../lib/hash";
+import { audit } from "../lib/audit";
+import { AUTH_ERROR_COPY } from "@averrow/shared";
 import { renderInviteAcceptPage, renderInviteErrorPage } from "../templates/invite-accept";
 import type { Env } from "../types";
 
@@ -65,7 +67,15 @@ export async function handleInviteLanding(request: Request, env: Env): Promise<R
   // Org suspension: the invite stays pending but can't be used until the org
   // is reactivated (a missing org row is treated the same way).
   if (invite.org_id !== null && invite.org_status !== "active") {
-    return htmlResponse(renderInviteErrorPage("This organization's access is currently suspended, so this invitation can't be used right now. Contact your Averrow representative."), 409);
+    await audit(env, {
+      action: "invite_refused_org_suspended",
+      resourceType: "invitation",
+      resourceId: invite.id,
+      details: { via: "landing", org_id: invite.org_id },
+      outcome: "denied",
+      request,
+    });
+    return htmlResponse(renderInviteErrorPage(AUTH_ERROR_COPY.org_suspended), 409);
   }
 
   // Build the OAuth invite URL

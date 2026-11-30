@@ -155,6 +155,14 @@ export async function handleValidateInvite(request: Request, env: Env, rawToken:
   }
   // Org suspension: unusable while the org is suspended; it stays pending.
   if (!(await isInviteOrgActive(store(env, "core"), invite.org_id))) {
+    await audit(env, {
+      action: "invite_refused_org_suspended",
+      resourceType: "invitation",
+      resourceId: invite.id,
+      details: { via: "validate", org_id: invite.org_id },
+      outcome: "denied",
+      request,
+    });
     return json({ success: false, error: "Organization is suspended", code: "org_suspended" }, 409, origin);
   }
 
