@@ -169,6 +169,27 @@ export function useAdminAssignBrand(orgId: string) {
   });
 }
 
+/** Make one of the org's brands primary (backend clears every other brand's flag). */
+export function useAdminSetPrimaryBrand(orgId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (brandId: string) => {
+      const res = await api.patch<{ org_id: number | string; brand_id: string; is_primary: boolean }>(
+        `/api/orgs/${orgId}/brands/${encodeURIComponent(brandId)}`,
+        { is_primary: true },
+      );
+      // api.patch resolves 4xx with the { success: false, error } envelope;
+      // throw so a 403/404 lands in onError instead of reading as success.
+      if (!res.success) throw new Error(res.error || 'Could not change the primary brand');
+      return res;
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['admin-org-detail', orgId] });
+      qc.invalidateQueries({ queryKey: ['admin-orgs'] });
+    },
+  });
+}
+
 export function useAdminRemoveBrand(orgId: string) {
   const qc = useQueryClient();
   return useMutation({

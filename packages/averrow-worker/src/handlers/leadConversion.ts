@@ -301,15 +301,10 @@ export async function handleConvertLeadToTenant(
       ).bind(orgId, brandId).run();
       // NX2: when an org claims a brand, retro-populate the last 90 days of
       // alerts from the source tables so the tenant's Signals tab shows
-      // history immediately. Fire-and-forget via waitUntil so the response
-      // returns instantly; idempotent if it runs again on retry.
-      if (workerCtx) {
-        const { backfillAlertsForBrand } = await import("../lib/alert-backfill");
-        workerCtx.waitUntil(
-          backfillAlertsForBrand(env, brandId).catch(err =>
-            console.error('[leadConversion] alert backfill failed:', err)),
-        );
-      }
+      // history. Queued for Navigator, which drains it in bounded batches
+      // (lib/alert-backfill.ts); idempotent if it runs again on retry.
+      const { scheduleBrandAlertBackfill } = await import("../lib/alert-backfill");
+      await scheduleBrandAlertBackfill(env, workerCtx, brandId, "lead_conversion");
       // Owned now → start lookalike takedown drafting immediately
       // (best-effort, deferred, never throws). Drafts only: Phase G
       // submits nothing until the customer signs an authorization.

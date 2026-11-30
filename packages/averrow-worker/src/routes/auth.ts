@@ -38,10 +38,10 @@ export function registerAuthRoutes(router: RouterType<IRequest>): void {
     return handleOAuthInviteLogin(request, env);
   });
 
-  router.get("/api/auth/callback", async (request: Request, env: Env) => {
+  router.get("/api/auth/callback", async (request: Request, env: Env, workerCtx: ExecutionContext) => {
     const limited = await rateLimit(request, env, "auth");
     if (limited) return limited;
-    return handleOAuthCallback(request, env);
+    return handleOAuthCallback(request, env, workerCtx);
   });
 
   router.post("/api/auth/refresh", async (request: Request, env: Env) => {

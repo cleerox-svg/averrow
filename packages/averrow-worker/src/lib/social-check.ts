@@ -27,6 +27,14 @@ interface PlatformConfig {
   existsStatus: number[];
   /** HTTP status that means "profile does NOT exist" (usually 404) */
   notFoundStatus: number[];
+  /**
+   * false = an unauthenticated HEAD cannot tell an existing profile from a
+   * missing one on this platform, so the probe always answers
+   * `available: null` (couldn't check). TikTok answers 200 for ANY handle
+   * from Cloudflare egress (2026-11-30 prod evidence: exactly 10 of 10
+   * permutations "taken" for every one of 3,528 brands).
+   */
+  verifiableByHead?: boolean;
 }
 
 const PLATFORMS: PlatformConfig[] = [
@@ -53,6 +61,7 @@ const PLATFORMS: PlatformConfig[] = [
     urlTemplate: (h) => `https://www.tiktok.com/@${h}`,
     existsStatus: [200],
     notFoundStatus: [404],
+    verifiableByHead: false,
   },
   {
     name: 'github',
@@ -91,11 +100,42 @@ export function toHandle(brandName: string): string {
 
 // ─── Check a single platform ────────────────────────────────────
 
+/** host without a leading `www.` + path without trailing slashes, lowercased. */
+function profileKey(raw: string): string | null {
+  try {
+    const u = new URL(raw);
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    const path = u.pathname.toLowerCase().replace(/\/+$/, '');
+    return `${host}${path}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when the response is for the profile URL we asked for. A redirect to
+ * a login / accounts / authwall / consent page or the site root (Instagram
+ * sends logged-out and nonexistent profiles to /accounts/login with a 200)
+ * says nothing about the handle, so the caller must answer "couldn't check".
+ * Query strings and fragments are ignored; host (minus `www.`) and path must
+ * match. A runtime that reports no final URL (`res.url === ''`) is treated
+ * as un-redirected unless it says `redirected`.
+ */
+function landedOnRequestedProfile(requested: string, res: Response): boolean {
+  if (!res.url) return !res.redirected;
+  const want = profileKey(requested);
+  const got = profileKey(res.url);
+  return want !== null && got !== null && want === got;
+}
+
 async function checkPlatform(
   platform: PlatformConfig,
   handle: string,
 ): Promise<SocialCheckResult> {
   const url = platform.urlTemplate(handle);
+  if (platform.verifiableByHead === false) {
+    return { platform: platform.name, handle, available: null, url };
+  }
   try {
     const res = await fetch(url, {
       method: 'HEAD',
@@ -106,11 +146,17 @@ async function checkPlatform(
       signal: AbortSignal.timeout(2000),
     });
 
-    if (platform.existsStatus.includes(res.status)) {
-      return { platform: platform.name, handle, available: false, url };
+    // A status only describes the handle when the response is for the profile
+    // path we requested; a redirect elsewhere (login wall, consent page, site
+    // root) is "couldn't check", whatever its status.
+    if (!landedOnRequestedProfile(url, res)) {
+      return { platform: platform.name, handle, available: null, url };
     }
     if (platform.notFoundStatus.includes(res.status)) {
       return { platform: platform.name, handle, available: true, url };
+    }
+    if (platform.existsStatus.includes(res.status)) {
+      return { platform: platform.name, handle, available: false, url };
     }
 
     // Ambiguous status — could be rate-limited, blocked, etc.
