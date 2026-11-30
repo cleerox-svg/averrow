@@ -43,9 +43,11 @@ export const appStoreMonitorAgent: AgentModule = {
 
     // Every search failing means nothing was scanned — the run must not
     // read as a healthy "0 listings" success (prod sat like that for months
-    // while the iTunes call failed from the Worker). Degraded → the run
-    // finalizes 'partial' with completed_at set, and the error text lands
-    // where operators can read it (agent_runs / agent_outputs).
+    // while the iTunes call failed from the Worker). Degraded → agent_runs
+    // finalizes status 'partial' with completed_at set (executeAgent does
+    // not write the reason to agent_runs.error_message). The error text
+    // itself lands in this run's agent_outputs row: the summary and
+    // details.search_first_error / search_failure_status_counts.
     const allSearchesFailed =
       stats.searches_attempted > 0 && stats.searches_failed === stats.searches_attempted;
 

@@ -735,7 +735,7 @@ HIGH/CRITICAL impersonation findings create `alerts` rows of type
 |--------|------|------|-------------|
 | GET | `/api/appstore/overview` | Staff | Cross-brand app-store dashboard: one row per monitored brand with severity-bucketed counts and schedule info. Every staff role (`isPlatformStaff`, PR-F) sees every monitored brand. |
 | GET | `/api/appstore/monitor/:brandId` | Staff | List app-store listings + schedule for a brand. Filters: `store`, `classification`, `severity`, `status`, `limit`, `offset`. |
-| POST | `/api/appstore/scan/:brandId` | Staff | Trigger an immediate iOS scan + AI drain for this brand. |
+| POST | `/api/appstore/scan/:brandId` | Staff | Trigger an immediate iOS scan + AI drain for this brand. Response `data` also carries `search_status` (`ok` \| `empty` \| `failed`), `search_error`, `search_http_status` and `ai_skipped_disabled`; on `failed` the brand was not scanned and its schedule is left unchanged (still 200). |
 | PATCH | `/api/appstore/:id` | Staff | Update a listing's `classification` or `status` (manual override, wins over AI/system). |
 | PATCH | `/api/brands/:brandId/official-apps` | Staff | Replace the brand's `official_apps` allowlist. Matching existing rows auto-flip to `classification='official'`. |
 

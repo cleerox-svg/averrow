@@ -96,6 +96,15 @@ function normalize(raw: ITunesRawApp, country: string): ITunesApp | null {
  *  agent_runs / agent_outputs, which is what operators can read. */
 const ERROR_BODY_SNIPPET_CHARS = 200;
 
+/** Edge-cache successful answers for 5 min; never cache anything else. A
+ *  flat `cacheTtl` would also cache a 403 / 429 / 5xx and replay it to every
+ *  scan of that term for 5 minutes. Non-overlapping ranges on purpose. (A
+ *  lookup miss is a 200 with resultCount 0, not a 404.) */
+const ITUNES_CF_CACHE: RequestInitCfProperties = {
+  cacheEverything: true,
+  cacheTtlByStatus: { "200-299": 300, "300-599": 0 },
+};
+
 /** Non-OK HTTP answer from the iTunes Search / Lookup API. */
 export class ITunesHttpError extends Error {
   constructor(
@@ -149,7 +158,7 @@ export async function searchITunesApps(
   const res = await fetch(url.toString(), {
     signal: AbortSignal.timeout(30_000), headers: { Accept: "application/json" },
     // iTunes CDN is cacheable; Cloudflare will dedupe concurrent scans for hot terms.
-    cf: { cacheTtl: 300, cacheEverything: true },
+    cf: ITUNES_CF_CACHE,
   });
   if (!res.ok) await throwHttpError("search", res);
   const data = await res.json() as ITunesResponse;
@@ -171,7 +180,7 @@ export async function lookupITunesByBundle(
 
   const res = await fetch(url.toString(), {
     signal: AbortSignal.timeout(30_000), headers: { Accept: "application/json" },
-    cf: { cacheTtl: 300, cacheEverything: true },
+    cf: ITUNES_CF_CACHE,
   });
   if (!res.ok) await throwHttpError("lookup", res);
   const data = await res.json() as ITunesResponse;

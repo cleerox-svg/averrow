@@ -9,8 +9,10 @@
 import { json } from "../lib/cors";
 import { audit } from "../lib/audit";
 import {
-  runAppStoreMonitorForBrand,
+  scanAppStoreForBrand,
   runAppStoreAIAssessmentBatch,
+  updateAppStoreSchedule,
+  clearAppStoreSearchFailures,
 } from "../scanners/app-store-monitor";
 import { getDbContext, getReadSession, attachBookmark } from "../lib/db";
 import { getCacheVersion, bumpCacheVersion } from "../lib/cache-version";
@@ -202,19 +204,18 @@ export async function handleTriggerAppStoreScan(
       return json({ success: false, error: "Brand not found" }, 404, origin);
     }
 
-    const results = await runAppStoreMonitorForBrand(env, brandRow, {
+    const { results, search } = await scanAppStoreForBrand(env, brandRow, {
       userId,
       triggeredBy: "manual",
     });
 
-    // Advance the schedule so the cron doesn't immediately re-run this brand.
-    const now = new Date().toISOString();
-    await env.DB.prepare(`
-      UPDATE brand_monitor_schedule
-      SET last_checked = ?,
-          next_check = datetime(?, '+' || check_interval_hours || ' hours')
-      WHERE brand_id = ? AND monitor_type = 'appstore' AND platform = 'ios' AND enabled = 1
-    `).bind(now, now, brandId).run();
+    if (search.status !== "failed") {
+      // Advance the schedule so the cron doesn't immediately re-run this brand.
+      await clearAppStoreSearchFailures(env, brandId);
+      await updateAppStoreSchedule(env, brandId, new Date().toISOString(), { checked: true });
+    }
+    // On a failed search the brand was not scanned: leave its schedule (and
+    // the cron's failure backoff) exactly as it was.
 
     // Drain AI queue for this brand only so the caller sees AI verdicts in the response window.
     const ai = await runAppStoreAIAssessmentBatch(env, { brandId, limit: 10 });
@@ -232,6 +233,8 @@ export async function handleTriggerAppStoreScan(
         alerts_created: results.filter((r) => r.alert_id !== null).length,
         ai_processed: ai.processed,
         ai_upgraded: ai.upgraded,
+        search_status: search.status,
+        search_http_status: search.http_status,
       },
       request,
     });
@@ -245,6 +248,11 @@ export async function handleTriggerAppStoreScan(
         alerts_created: results.filter((r) => r.alert_id !== null).length,
         ai_processed: ai.processed,
         ai_upgraded: ai.upgraded,
+        ai_skipped_disabled: ai.skipped_disabled,
+        // "ok" | "empty" | "failed" — failed = the brand was NOT scanned.
+        search_status: search.status,
+        search_error: search.error,
+        search_http_status: search.http_status,
         results,
       },
     }, 200, origin);
