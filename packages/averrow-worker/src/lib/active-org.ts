@@ -15,8 +15,10 @@
 import { isPlatformStaff } from "../middleware/auth";
 import type { UserRole } from "../types";
 
-/** The single org-deactivation filter (alias `o` = organizations). */
-export const ACTIVE_ORG_SQL = "o.status = 'active'";
+/** The single org-deactivation filter (alias `o` = organizations); defined in
+ *  the dependency-free leaf lib/active-org-sql.ts. */
+import { ACTIVE_ORG_SQL } from "./active-org-sql";
+export { ACTIVE_ORG_SQL };
 
 /** One active seat of a user, as login / refresh / /me / switch-org need it. */
 export interface ActiveMembership {

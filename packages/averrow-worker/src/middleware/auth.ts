@@ -5,6 +5,7 @@ import { json } from "../lib/cors";
 import { logger } from "../lib/logger";
 import { roleHasPermission, type StaffPermission } from "../lib/role-permissions";
 import { forcedLogoutKey, isForcedOut, parseForcedLogout } from "../lib/forced-logout";
+import { isOrgActive, ORG_SUSPENDED_ERROR } from "../lib/org-status";
 import {
   readAuthUserCache, writeAuthUserCache, lastActiveIsStale, sqliteNow,
   memoGetAuthUser, memoSetAuthUser,
@@ -665,6 +666,20 @@ export async function requireOrgMember(
   // A user with no org (orgId === null) never matches and is rejected.
   if (ctx.orgId !== orgId) {
     return json({ success: false, error: "Not a member of this organization" }, 403, request.headers.get("Origin"));
+  }
+
+  // Org suspension (lib/org-status.ts): a token minted before the org was
+  // suspended still carries its org_id; refuse it once the org is not active.
+  // KV-cached (≤60 s) with a D1 fallback; if D1 fails too, fail CLOSED (503)
+  // rather than serve tenant data for an org we can't prove is active.
+  let active: boolean;
+  try {
+    active = await isOrgActive(env, orgId);
+  } catch {
+    return json({ success: false, error: "Service temporarily unavailable" }, 503, request.headers.get("Origin"));
+  }
+  if (!active) {
+    return json({ success: false, error: ORG_SUSPENDED_ERROR, code: "org_suspended" }, 403, request.headers.get("Origin"));
   }
 
   return ctx;

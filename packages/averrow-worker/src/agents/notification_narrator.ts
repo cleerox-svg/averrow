@@ -25,6 +25,7 @@
 
 import type { AgentModule, AgentResult, AgentContext, AgentOutputEntry } from "../lib/agentRunner";
 import { createNotification } from "../lib/notifications";
+import { ACTIVE_ORG_SQL } from "../lib/active-org-sql";
 
 // Defense-in-depth cap. With per-user work bounded to ~50ms (one D1
 // query + one INSERT via createNotification), 50 users in a single
@@ -64,6 +65,8 @@ export const notificationNarratorAgent: AgentModule = {
   reads: [
     { kind: "d1_table", name: "notification_preferences_v2" },
     { kind: "d1_table", name: "notifications" },
+    { kind: "d1_table", name: "org_members" },
+    { kind: "d1_table", name: "organizations" },
     { kind: "d1_table", name: "users" },
   ],
   // Note: writes to `notifications` go through the createNotification
@@ -81,12 +84,25 @@ export const notificationNarratorAgent: AgentModule = {
 
     // Find every user with daily digest mode opted in. Cap the
     // per-tick fan-out so we never approach the Workers CPU ceiling.
+    //
+    // A `client` gets a digest only while they hold an active seat in an
+    // ACTIVE org (`ACTIVE_ORG_SQL`): the envelope is pushed, and a customer
+    // whose org is suspended must receive nothing — not even a summary of
+    // the notifications that landed in the 24h before the suspension.
+    // Staff are unaffected.
     const users = await env.DB.prepare(
       `SELECT u.id AS user_id, p.digest_severity_floor, p.email_severity_floor
          FROM users u
          JOIN notification_preferences_v2 p ON p.user_id = u.id
         WHERE u.status = 'active'
           AND p.digest_mode = 'daily'
+          AND (u.role != 'client'
+               OR EXISTS (SELECT 1
+                            FROM org_members om
+                            JOIN organizations o ON o.id = om.org_id
+                           WHERE om.user_id = u.id
+                             AND om.status = 'active'
+                             AND ${ACTIVE_ORG_SQL}))
         ORDER BY u.id LIMIT ?`
     ).bind(MAX_USERS_PER_TICK).all<UserDigestPref>();
 

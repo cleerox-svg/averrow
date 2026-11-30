@@ -39,6 +39,7 @@ import {
   type QuietHoursPrefs,
 } from './push';
 import { SUBSCRIBER_MAY_WATCH_BRAND_SQL } from './brand-subscription-access';
+import { ACTIVE_ORG_SQL } from './active-org-sql';
 
 // Re-exported for callers that already imported these names.
 export type NotificationType = NotificationEventKey;
@@ -80,7 +81,8 @@ interface CreateNotificationOpts {
    * subscribers are additionally required to be ACTIVE org_members of this
    * org — for events whose payload belongs to one org (e.g. an abuse-mailbox
    * capture) even though it is keyed by a brand other orgs also monitor.
-   * The opted-in super_admin firehose half of the tenant audience is
+   * The org itself must be active (`ACTIVE_ORG_SQL`): a suspended org's
+   * restricted event reaches no subscriber. The opted-in super_admin firehose half of the tenant audience is
    * unaffected. Ignored for every other audience.
    */
   restrictToOrgMembers?: string | number | null;
@@ -294,7 +296,8 @@ export async function createNotification(env: Env, opts: CreateNotificationOpts)
     // random unclaimed brands they have no power to fix.
     const includeSuperAdmins = !TENANT_ONLY_TYPES.has(opts.type);
     // restrictToOrgMembers: subscribers must also be active members of
-    // that org (see the option's doc). A bound parameter, never inlined.
+    // that org, and the org must be active — a suspended org's event goes
+    // to no member (see the option's doc). A bound parameter, never inlined.
     const orgFilter = opts.restrictToOrgMembers !== undefined && opts.restrictToOrgMembers !== null;
     // Org-ownership filter (always on): a `client` subscriber receives a
     // brand's tenant content only while an org they actively belong to
@@ -310,9 +313,11 @@ export async function createNotification(env: Env, opts: CreateNotificationOpts)
             AND ${SUBSCRIBER_MAY_WATCH_BRAND_SQL}` + (orgFilter
       ? `
             AND EXISTS (SELECT 1 FROM org_members om
+                          JOIN organizations o ON o.id = om.org_id
                          WHERE om.user_id = u.id
                            AND om.org_id = ?
-                           AND om.status = 'active')`
+                           AND om.status = 'active'
+                           AND ${ACTIVE_ORG_SQL})`
       : '');
     const sql = includeSuperAdmins
       ? `${subscriberSql}

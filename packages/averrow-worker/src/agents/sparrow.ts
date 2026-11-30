@@ -32,6 +32,7 @@ export const sparrowAgent: AgentModule = {
     { kind: "d1_table", name: "dark_web_mentions" },
     { kind: "d1_table", name: "lookalike_domains" },
     { kind: "d1_table", name: "org_brands" },
+    { kind: "d1_table", name: "organizations" },
     { kind: "d1_table", name: "social_mentions" },
     { kind: "d1_table", name: "social_profiles" },
     { kind: "d1_table", name: "takedown_authorizations" },
@@ -1227,6 +1228,7 @@ export async function createTakedownsFromDarkWebMentions(env: Env): Promise<Draf
 
 // Need Env type for helper functions
 import type { Env } from "../types";
+import { ACTIVE_ORG_SQL } from "../lib/active-org-sql";
 
 // Per-source result of a takedown-draft creator. A candidate whose writes
 // fail is counted here and skipped — never thrown out of the agent, so one
@@ -1276,11 +1278,19 @@ export async function resolveOwningOrgId(env: Env, brandId: string | null): Prom
 // change the owner while the original claim stands. (Verifying ownership
 // on tenant assignment is a separate, pending owner decision.)
 //
+// Only ACTIVE orgs claim (`ACTIVE_ORG_SQL`): while an org is suspended its
+// claims are skipped, so a new draft goes to the next active claimant, or to
+// org_id NULL (SOC) when there is none — Phase B2 then drafts nothing for that
+// brand until an active owner exists. Existing drafts keep their org_id.
+//
 // `brandIdExpr` is a fixed column reference or the `?` placeholder — never
-// caller data. Seeks idx_ob_brand (brand_id) and sorts that brand's few rows.
+// caller data. Seeks idx_ob_brand (brand_id) and sorts that brand's few rows;
+// the organizations check is a primary-key lookup per row (tiny table).
 function owningOrgIdSql(brandIdExpr: "?" | "ld.brand_id"): string {
   return `(SELECT org_id FROM org_brands
      WHERE brand_id = ${brandIdExpr}
+       AND EXISTS (SELECT 1 FROM organizations o
+                    WHERE o.id = org_brands.org_id AND ${ACTIVE_ORG_SQL})
      ORDER BY created_at ASC, id ASC
      LIMIT 1)`;
 }
@@ -1362,6 +1372,11 @@ export async function runPhaseGAutoSubmit(
      FROM takedown_requests tr
      WHERE tr.status IN ('draft', 'requested')
        AND tr.org_id IS NOT NULL
+       -- Owner decision 2026-11-30: no submission under a suspended
+       -- customer's authorization. A suspended org's rows wait (and take no
+       -- batch slot); the claim below repeats the check atomically.
+       AND EXISTS (SELECT 1 FROM organizations o
+                    WHERE o.id = tr.org_id AND ${ACTIVE_ORG_SQL})
        AND tr.module_key IS NOT NULL
        AND tr.provider_name IS NOT NULL
        AND tr.provider_name NOT IN (SELECT value FROM json_each(?))
@@ -1521,7 +1536,8 @@ export async function runPhaseGAutoSubmit(
       // claim to exactly that status so a customer withdrawal (or any other
       // status change) between the read and now means changes=0 → no send.
       // Also pinned to the org still holding the brand (the brand re-check
-      // above, repeated so a claim removal in between can't slip through).
+      // above, repeated so a claim removal in between can't slip through) and
+      // to the org still being active (a suspension in between → no send).
       const takedownRecord = {
         id:                     row.id,
         org_id:                 orgId,
@@ -1549,7 +1565,10 @@ export async function runPhaseGAutoSubmit(
          WHERE id = ? AND status = ?
            AND EXISTS (SELECT 1 FROM org_brands ob
                         WHERE ob.org_id = takedown_requests.org_id
-                          AND ob.brand_id = takedown_requests.brand_id)`,
+                          AND ob.brand_id = takedown_requests.brand_id)
+           AND EXISTS (SELECT 1 FROM organizations o
+                        WHERE o.id = takedown_requests.org_id
+                          AND ${ACTIVE_ORG_SQL})`,
       ).bind(row.id, row.status).run();
       if (!claim.meta || claim.meta.changes !== 1) { skipped++; continue; }
       claimedId = row.id;
@@ -1682,6 +1701,9 @@ export async function runPhaseHAutoFollowup(env: Env): Promise<{ followups: numb
          ORDER BY ts.attempted_at DESC LIMIT 1) AS prior_ticket_id
      FROM takedown_requests tr
      JOIN takedown_authorizations ta ON ta.org_id = tr.org_id AND ta.status = 'active'
+     -- No follow-up under a suspended customer's authorization (owner
+     -- decision 2026-11-30): the authorizing org must be active.
+     JOIN organizations o ON o.id = tr.org_id AND ${ACTIVE_ORG_SQL}
      WHERE tr.status       = 'submitted'
        AND tr.submitted_at IS NOT NULL
        AND tr.org_id       IS NOT NULL

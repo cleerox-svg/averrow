@@ -5,6 +5,7 @@ import { json } from "../lib/cors";
 import { generateInviteToken, hashToken } from "../lib/hash";
 import { sendInviteEmail } from "../lib/invite-email";
 import { audit } from "../lib/audit";
+import { isInviteOrgActive } from "../lib/org-status";
 import type { Env, UserRole } from "../types";
 
 // NOTE: 'auditor' is intentionally absent (AUTH_AUDIT_2026-06). It's a real
@@ -142,14 +143,18 @@ export async function handleValidateInvite(request: Request, env: Env, rawToken:
   const tokenHash = await hashToken(rawToken);
 
   const invite = await env.DB.prepare(
-    "SELECT id, email, role, status, expires_at FROM invitations WHERE token_hash = ?",
-  ).bind(tokenHash).first<{ id: string; email: string; role: string; status: string; expires_at: string }>();
+    "SELECT id, email, role, status, expires_at, org_id FROM invitations WHERE token_hash = ?",
+  ).bind(tokenHash).first<{ id: string; email: string; role: string; status: string; expires_at: string; org_id: number | null }>();
 
   if (!invite) return json({ success: false, error: "Invalid invite token" }, 404, origin);
   if (invite.status !== "pending") return json({ success: false, error: `Invite already ${invite.status}` }, 410, origin);
   if (new Date(invite.expires_at) < new Date()) {
     await env.DB.prepare("UPDATE invitations SET status = 'expired' WHERE id = ?").bind(invite.id).run();
     return json({ success: false, error: "Invite has expired" }, 410, origin);
+  }
+  // Org suspension: unusable while the org is suspended; it stays pending.
+  if (!(await isInviteOrgActive(env.DB, invite.org_id))) {
+    return json({ success: false, error: "Organization is suspended", code: "org_suspended" }, 409, origin);
   }
 
   return json({

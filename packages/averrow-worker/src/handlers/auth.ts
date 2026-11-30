@@ -11,6 +11,7 @@ import { forcedLogoutKey, isForcedOut, parseForcedLogout } from "../lib/forced-l
 import { loadOrgScopeForToken, isPlatformStaff, type AuthContext } from "../middleware/auth";
 import { ACTIVE_ORG_SQL, listActiveMemberships, pickActiveOrg, resolveActiveOrg, type ActiveMembership } from "../lib/active-org";
 import { cachedCount } from "../lib/cached-count";
+import { hasOnlyInactiveOrgSeats, isInviteOrgActive, ORG_SUSPENDED_ERROR } from "../lib/org-status";
 import { countTenantOpenAlerts, tenantOpenAlertsCountKey, TENANT_OPEN_ALERTS_TTL_S } from "../lib/tenant-open-alerts";
 import { PLACEHOLDER_EXEMPT_SQL, STAFF_ROLE_LIST_SQL, USER_HAS_CUSTOMER_MEMBERSHIP_SQL } from "../lib/lead-conversion-placeholder";
 import {
@@ -72,8 +73,8 @@ export async function handleOAuthInviteLogin(request: Request, env: Env): Promis
   // Validate the invite exists and is pending
   const tokenHash = await hashToken(inviteToken);
   const invite = await env.DB.prepare(
-    "SELECT id, email, status, expires_at FROM invitations WHERE token_hash = ?",
-  ).bind(tokenHash).first<{ id: string; email: string; status: string; expires_at: string }>();
+    "SELECT id, email, status, expires_at, org_id FROM invitations WHERE token_hash = ?",
+  ).bind(tokenHash).first<{ id: string; email: string; status: string; expires_at: string; org_id: number | null }>();
 
   if (!invite || invite.status !== "pending") {
     return json({ success: false, error: "Invalid or consumed invite" }, 400, request.headers.get("Origin"));
@@ -81,6 +82,11 @@ export async function handleOAuthInviteLogin(request: Request, env: Env): Promis
   if (new Date(invite.expires_at) < new Date()) {
     await env.DB.prepare("UPDATE invitations SET status = 'expired' WHERE id = ?").bind(invite.id).run();
     return json({ success: false, error: "Invite has expired" }, 410, request.headers.get("Origin"));
+  }
+  // Org suspension: the invite stays pending but can't be used until the org
+  // is reactivated (acceptance re-checks — handleInviteAcceptance).
+  if (!(await isInviteOrgActive(env.DB, invite.org_id))) {
+    return json({ success: false, error: "Organization is suspended", code: "org_suspended" }, 409, request.headers.get("Origin"));
   }
 
   // Encode invite token hash into state so callback can find it
@@ -871,6 +877,23 @@ export async function handleInviteAcceptance(
     return redirectToLoginWithError(siteOrigin, "invite_email_mismatch");
   }
 
+  // Org suspension: refuse BEFORE any user row or seat is created. The invite
+  // stays pending and works again once the org is reactivated. (A suspension
+  // landing after this read seats the member in a suspended org; issueSession
+  // then never resolves that org, and refuses the sign-in outright when it is
+  // the user's only seat.)
+  if (!(await isInviteOrgActive(env.DB, invite.org_id))) {
+    await audit(env, {
+      action: "invite_accept_refused_org_suspended",
+      resourceType: "invitation",
+      resourceId: invite.id,
+      details: { email: googleUser.email, org_id: invite.org_id },
+      outcome: "denied",
+      request,
+    });
+    return redirectToLoginWithError(siteOrigin, "org_suspended");
+  }
+
   // Check if user already exists. Match email case-insensitively (users.email
   // is not unique and historical rows were stored as typed, e.g. `Bob@x.com`)
   // and read EVERY matching row: the staff guards below must see a staff row
@@ -1203,6 +1226,17 @@ export async function issueSession(
       openLast = pref?.tenant_open_last === 1;
     }
     activeOrg = pickActiveOrg(memberships, { preferredOrgId, openLast }).org;
+    // Org suspension (lib/org-status.ts): a customer whose only seats are in
+    // suspended orgs gets no session at all. Covers every sign-in path that
+    // mints here (Google OAuth, magic link, passkey, invite acceptance). A
+    // client with no seat anywhere is unchanged (signs in, sees no org).
+    if (memberships.length === 0 && await hasOnlyInactiveOrgSeats(store(env, "core"), userId)) {
+      await audit(env, { action: "login_refused_org_suspended", userId, details: { method }, outcome: "denied", request });
+      if (mode === "json") {
+        return json({ success: false, error: ORG_SUSPENDED_ERROR, code: "org_suspended" }, 403, request.headers.get("Origin"));
+      }
+      return redirectToLoginWithError(siteOrigin, "org_suspended");
+    }
   }
   const activeOrgId = activeOrg?.org_id ?? null;
 
