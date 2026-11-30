@@ -400,8 +400,10 @@ export async function handleUpdateOfficialApps(
       });
     }
 
+    // `brands` has no `updated_at` column (prod + migrations) — naming it
+    // made every call throw "no such column" and return 500 (2026-11-30).
     await env.DB.prepare(
-      "UPDATE brands SET official_apps = ?, updated_at = datetime('now') WHERE id = ?",
+      "UPDATE brands SET official_apps = ? WHERE id = ?",
     ).bind(JSON.stringify(cleaned), brandId).run();
 
     // Re-classify any existing rows whose bundle_id or app_id now match the allowlist —
