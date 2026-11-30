@@ -190,8 +190,8 @@ export async function handleCreateOrg(
   // fails the create: a sync error is logged and reported as
   // `module_sync_failed: true`; retry with POST
   // /api/admin/orgs/:orgId/sync-plan-modules body { "billing_status": "active" }
-  // (a no-body call keeps the org's own billing_status — 'unbilled' for a
-  // new org — and would suspend the modules instead).
+  // (a no-body call on an 'unbilled' org — every new org — is a no-op that
+  // returns `skipped: 'unbilled'`, so it would not provision anything).
   let moduleSyncFailed = false;
   if (resolvedPlanId) {
     try {

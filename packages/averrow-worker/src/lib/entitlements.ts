@@ -199,6 +199,12 @@ export interface SyncOrgModulesResult {
   plan_id:        string | null;
   billing_status: string;
   modules_active: ModuleKey[];
+  /** Set when the sync wrote nothing. `'unbilled'`: the caller passed no
+   *  `billingStatusOverride` and the org is hand-provisioned
+   *  (`billing_status = 'unbilled'`, no Stripe subscription), so its
+   *  modules were left exactly as they are (owner decision 2026-11-30).
+   *  `modules_active` is then empty — it does NOT describe the org. */
+  skipped?: "unbilled";
 }
 
 /**
@@ -241,6 +247,20 @@ export async function syncOrgModulesToPlan(
     }
     planId = options.planId !== undefined ? options.planId : orgRow.plan_id;
     billingStatus = options.billingStatusOverride ?? orgRow.billing_status;
+    // Hand-provisioned orgs ('unbilled': super-admin created, no Stripe)
+    // have no billing state to sync FROM — 'unbilled' is not live, so a
+    // sync against it would suspend every module the plan grants. Only an
+    // explicit override (org create / PATCH plan change pass 'active', the
+    // Stripe paths pass the subscription's status) may move their modules.
+    if (options.billingStatusOverride === undefined && orgRow.billing_status === "unbilled") {
+      return {
+        org_id:         orgId,
+        plan_id:        planId,
+        billing_status: billingStatus,
+        modules_active: [],
+        skipped:        "unbilled",
+      };
+    }
   }
 
   const planModules = new Set<ModuleKey>();

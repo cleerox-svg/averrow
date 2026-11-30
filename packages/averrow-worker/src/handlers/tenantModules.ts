@@ -197,7 +197,11 @@ export async function handleAdminModuleAction(
 // Optional body: { plan_id?, billing_status?, trial_ends_at? }
 // All fields fall back to the current row in `organizations` when
 // omitted, so the no-body call ("just sync to current state") is
-// the common usage.
+// the common usage. Exception: with no `billing_status` in the body,
+// an org whose billing_status is 'unbilled' (hand-provisioned, no
+// Stripe) is a no-op — nothing is written and the result carries
+// `skipped: 'unbilled'` (owner decision 2026-11-30). Pass
+// `billing_status` explicitly to move such an org's modules.
 
 export interface AdminSyncPlanModulesBody {
   plan_id?:        string;
@@ -253,7 +257,9 @@ export async function handleAdminSyncPlanModules(
 // syncOrgModulesToPlan. Used after the 0164 backfill migration to
 // align org_modules rows with the newly populated plan_ids. Safe to
 // re-run — idempotent. Skips orgs with billing_status='cancelled'
-// since their modules should already be suspended.
+// since their modules should already be suspended, and 'unbilled'
+// (hand-provisioned, no Stripe) orgs, whose modules a sync without a
+// billing override would suspend (owner decision 2026-11-30).
 
 export interface BulkSyncResult {
   scanned:   number;
@@ -290,7 +296,7 @@ export async function handleAdminBulkSyncPlanModules(
 
   for (const row of rows.results ?? []) {
     result.scanned += 1;
-    if (row.billing_status === "cancelled") {
+    if (row.billing_status === "cancelled" || row.billing_status === "unbilled") {
       result.skipped += 1;
       continue;
     }
