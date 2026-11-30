@@ -69,16 +69,33 @@ describe('SuperAdminOrgs suspend / reactivate', () => {
     await waitFor(() => expect(mocks.showToast).toHaveBeenCalledWith('Acme suspended', 'success'));
   });
 
-  it('reactivates a suspended org with status "active" and surfaces the revocation warning', async () => {
+  it('reactivates a suspended org with status "active"', async () => {
     mockOrg('suspended');
-    patch.mockResolvedValue({ success: true, data: {}, revocation_pending: true });
+    patch.mockResolvedValue({ success: true, data: {} });
     renderPage();
     await userEvent.click(await screen.findByRole('tab', { name: /settings/i }));
     await userEvent.click(await screen.findByRole('button', { name: 'Reactivate organization' }));
+    expect(await screen.findByText(/need to sign in again/i)).toBeTruthy();
     const buttons = screen.getAllByRole('button', { name: 'Reactivate organization' });
     await userEvent.click(buttons[buttons.length - 1]);
     await waitFor(() => expect(patch).toHaveBeenCalledWith('/api/admin/organizations/org1', { status: 'active' }));
+    await waitFor(() => expect(mocks.showToast).toHaveBeenCalledWith('Acme reactivated', 'success'));
+  });
+
+  it('shows a persistent warning when suspension reports revocation_pending', async () => {
+    let status = 'active';
+    get.mockImplementation(async (path: string) => {
+      if (path.includes('/api/admin/organizations/org1')) return { success: true, data: orgDetail(status) };
+      if (path.includes('/api/admin/organizations')) return { success: true, data: [orgDetail(status)], total: 1 };
+      return { success: true, data: [] };
+    });
+    patch.mockImplementation(async () => { status = 'suspended'; return { success: true, data: {}, revocation_pending: true }; });
+    renderPage();
+    await userEvent.click(await screen.findByRole('tab', { name: /settings/i }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Suspend organization' }));
+    const buttons = screen.getAllByRole('button', { name: 'Suspend organization' });
+    await userEvent.click(buttons[buttons.length - 1]);
     expect(await screen.findByText(/Use Sign out everywhere/i)).toBeTruthy();
-    expect(screen.getByText('Organization status')).toBeTruthy();
+    expect(await screen.findByText('Organization status')).toBeTruthy();
   });
 });
