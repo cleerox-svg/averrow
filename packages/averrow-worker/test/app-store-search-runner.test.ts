@@ -16,7 +16,7 @@ const r = runner as unknown as {
   buildSearchUrl(t: string): string;
   projectApp(a: unknown): R | null;
   searchBrand(t: string, o: R): Promise<R>;
-  runSearches(due: R[], o: R): Promise<{ searched: number; stopped_early: boolean }>;
+  runSearches(due: R[], o: R): Promise<{ searched: number; stopped_early: boolean; rate_limited: boolean; unreported: number }>;
   chunkResults(rs: R[], o?: R): R[][];
   makeTokenProvider(o: R): () => Promise<string>;
   main(o: R): Promise<number>;
@@ -27,6 +27,8 @@ const r = runner as unknown as {
   MAX_BRANDS_PER_POST: number;
   RATE_LIMIT_WAIT_MS: number;
   SEARCH_PACING_MS: number;
+  DEFAULT_DUE_LIMIT: number;
+  MAX_DUE_LIMIT: number;
 };
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
@@ -44,7 +46,8 @@ describe("runner ↔ Worker contract", () => {
     expect(r.GENRE_MAX_CHARS).toBe(ITUNES_RAW_GENRE_MAX_CHARS);
     expect(r.MAX_APPS_PER_BRAND).toBe(APPSTORE_INGEST_MAX_APPS_PER_BRAND);
     expect(r.MAX_BRANDS_PER_POST).toBeLessThanOrEqual(APPSTORE_INGEST_MAX_BRANDS);
-    expect(APPSTORE_DUE_MAX_LIMIT).toBe(250);
+    expect(r.MAX_DUE_LIMIT).toBe(APPSTORE_DUE_MAX_LIMIT);
+    expect(r.DEFAULT_DUE_LIMIT).toBe(250);
   });
 
   it("search URL uses the Worker's former parameters", () => {
@@ -116,8 +119,53 @@ describe("runSearches", () => {
       onResult: async (x: R) => { seen.push(x); },
     });
     for (let i = 1; i < starts.length; i++) expect(starts[i]! - starts[i - 1]!).toBe(r.SEARCH_PACING_MS);
-    expect(out).toEqual({ searched: 4, stopped_early: true }); // starts at 0, 3.2, 6.4, 9.6 s
+    expect(out).toEqual({ searched: 4, stopped_early: true, rate_limited: false, unreported: 0 }); // starts at 0, 3.2, 6.4, 9.6 s
     expect(seen[0]).toEqual({ brand_id: "b0", term: "T0", status: "ok", apps: [] });
+  });
+});
+
+describe("runSearches rate limiting (L1)", () => {
+  const due = (n: number) => Array.from({ length: n }, (_, i) => ({ brand_id: `b${i}`, term: `T${i}` }));
+
+  it("3 consecutive post-retry 429s stop the run; the streak and the rest are not reported", async () => {
+    const c = clock();
+    const fetchImpl = vi.fn(async (url: string) =>
+      new URL(url).searchParams.get("term") === "T0"
+        ? json({ results: [] })
+        : new Response("", { status: 429, statusText: "Too Many Requests" }));
+    const seen: R[] = [];
+    const out = await r.runSearches(due(10), {
+      fetchImpl, sleep: c.sleep, now: c.now, startedAt: c.now(), onResult: async (x: R) => { seen.push(x); },
+    });
+    expect(out).toEqual({ searched: 4, stopped_early: true, rate_limited: true, unreported: 3 });
+    expect(seen.map((x) => x.brand_id)).toEqual(["b0"]);
+  });
+
+  it("a short 429 streak broken by a success is reported", async () => {
+    const c = clock();
+    const fetchImpl = vi.fn(async (url: string) =>
+      ["T1", "T2"].includes(new URL(url).searchParams.get("term")!)
+        ? new Response("", { status: 429 })
+        : json({ results: [] }));
+    const seen: R[] = [];
+    const out = await r.runSearches(due(4), {
+      fetchImpl, sleep: c.sleep, now: c.now, startedAt: c.now(), onResult: async (x: R) => { seen.push(x); },
+    });
+    expect(out.rate_limited).toBe(false);
+    expect(seen.map((x) => `${x.brand_id}:${x.status}`)).toEqual(["b0:ok", "b1:failed", "b2:failed", "b3:ok"]);
+  });
+
+  it("pacing counts from the retry request (end of the 60s wait), not the first attempt", async () => {
+    const c = clock();
+    const starts: Array<[string, number]> = [];
+    let n = 0;
+    const fetchImpl = vi.fn(async (url: string) => {
+      starts.push([new URL(url).searchParams.get("term")!, c.now()]);
+      return ++n === 1 ? new Response("", { status: 429 }) : json({ results: [] });
+    });
+    await r.runSearches(due(2), { fetchImpl, sleep: c.sleep, now: c.now, startedAt: c.now() });
+    // T0 at 0, its retry at 60 s, T1 a full pacing interval after the retry.
+    expect(starts.map(([, t]) => t - starts[0]![1])).toEqual([0, r.RATE_LIMIT_WAIT_MS, r.RATE_LIMIT_WAIT_MS + r.SEARCH_PACING_MS]);
   });
 });
 
@@ -171,7 +219,7 @@ describe("main", () => {
         return opts.itunesStatus ? new Response("", { status: opts.itunesStatus }) : json({ results: [] });
       }
       expect((init?.headers as Record<string, string>).Authorization).toBe("Bearer oidc");
-      if (url === "https://w.example/api/internal/app-store/due?limit=200") return json({ success: true, data: { brands: opts.due } });
+      if (url === "https://w.example/api/internal/app-store/due?limit=250") return json({ success: true, data: { brands: opts.due } });
       if (url === "https://w.example/api/internal/app-store/ingest") {
         posts.push(JSON.parse(String(init?.body)) as R);
         const s = opts.ingestStatus ?? 200;
@@ -192,11 +240,16 @@ describe("main", () => {
     expect(w.posts[0]!.run_id).toBe("42.2");
   });
 
-  it("a bad Apple day (all 429) still exits 0", async () => {
-    const w = worker({ due: due(2), itunesStatus: 429 });
-    const c = clock();
-    expect(await r.main({ env, fetchImpl: w.fetchImpl, sleep: c.sleep, now: c.now, log: quiet })).toBe(0);
-    expect((w.posts[0]!.results as R[]).every((x) => x.status === "failed" && x.http_status === 429)).toBe(true);
+  it("a bad Apple day still exits 0: brand-level failures posted, a runner-level 429 streak not posted", async () => {
+    const w500 = worker({ due: due(2), itunesStatus: 500 });
+    let c = clock();
+    expect(await r.main({ env, fetchImpl: w500.fetchImpl, sleep: c.sleep, now: c.now, log: quiet })).toBe(0);
+    expect((w500.posts[0]!.results as R[]).every((x) => x.status === "failed" && x.http_status === 500)).toBe(true);
+
+    const w429 = worker({ due: due(5), itunesStatus: 429 });
+    c = clock();
+    expect(await r.main({ env, fetchImpl: w429.fetchImpl, sleep: c.sleep, now: c.now, log: quiet })).toBe(0);
+    expect(w429.posts).toEqual([]);
   });
 
   it("nothing due → an empty heartbeat ingest", async () => {

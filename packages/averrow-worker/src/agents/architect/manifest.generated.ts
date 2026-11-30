@@ -77,8 +77,8 @@ export const REPO_MANIFEST: RepoInventory = {
       "reads": [],
       "writes": [],
       "ai_models_referenced": [],
-      "loc": 141,
-      "last_modified": "2026-11-30T13:31:52.059Z"
+      "loc": 222,
+      "last_modified": "2026-11-30T13:51:40.643Z"
     },
     {
       "name": "attributor",
@@ -1078,8 +1078,8 @@ export const REPO_MANIFEST: RepoInventory = {
       "path": "packages/averrow-worker/src/feeds/itunes.ts",
       "source_type": "unknown",
       "schedule": null,
-      "loc": 174,
-      "last_modified": "2026-11-30T13:30:03.451Z"
+      "loc": 213,
+      "last_modified": "2026-11-30T13:51:12.736Z"
     },
     {
       "name": "malwarebazaar",

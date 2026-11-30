@@ -21,6 +21,7 @@ import { checkCostGuard } from "../lib/haiku";
 import { callAnthropicText, AnthropicError, isAiTaskAllowed } from "../lib/anthropic";
 import { HOT_PATH_HAIKU } from "../lib/ai-models";
 import { computeBrandExposureScore } from "../lib/brand-scoring";
+import { store } from "../lib/db-registry";
 import type { Env } from "../types";
 
 // ─── Types ──────────────────────────────────────────────────────
@@ -950,7 +951,7 @@ export function toSqliteUtc(iso: string): string {
 
 /** Seed schedule rows for monitored brands that lack one (≤200 per call). */
 async function seedMissingAppStoreSchedules(env: Env): Promise<void> {
-  const needsSeed = await env.DB.prepare(`
+  const needsSeed = await store(env, "core").prepare(`
     SELECT DISTINCT mb.brand_id
     FROM monitored_brands mb
     LEFT JOIN brand_monitor_schedule bms
@@ -973,7 +974,7 @@ async function seedMissingAppStoreSchedules(env: Env): Promise<void> {
 export async function selectDueAppStoreBrands(env: Env, nowIso: string, limit: number): Promise<BrandRow[]> {
   await seedMissingAppStoreSchedules(env);
   const capped = Math.max(1, Math.min(APPSTORE_DUE_MAX_LIMIT, Math.floor(limit)));
-  const rows = await env.DB.prepare(`
+  const rows = await store(env, "core").prepare(`
     SELECT b.id, b.name, b.canonical_domain AS domain,
            b.aliases, b.brand_keywords, b.official_apps
     FROM brand_monitor_schedule bms
@@ -991,7 +992,7 @@ export async function selectDueAppStoreBrands(env: Env, nowIso: string, limit: n
  * An empty heartbeat may only prove the runner healthy when this is false.
  */
 export async function anyAppStoreBrandDue(env: Env, nowIso: string): Promise<boolean> {
-  const row = await env.DB.prepare(`
+  const row = await store(env, "core").prepare(`
     SELECT 1 AS due
     FROM brand_monitor_schedule bms
     WHERE ${APPSTORE_DUE_SQL}
@@ -1018,7 +1019,7 @@ export async function loadIngestableAppStoreBrands(
     throw new Error(`at most ${APPSTORE_INGEST_MAX_BRANDS} brands per ingest`);
   }
   const placeholders = brandIds.map(() => "?").join(", ");
-  const rows = await env.DB.prepare(`
+  const rows = await store(env, "core").prepare(`
     SELECT b.id, b.name, b.canonical_domain AS domain,
            b.aliases, b.brand_keywords, b.official_apps
     FROM brands b
