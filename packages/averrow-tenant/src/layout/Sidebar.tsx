@@ -15,6 +15,7 @@ import { cn } from '@/lib/cn';
 import { VERSION_LABEL, BUILD_SHA } from '@/lib/version';
 import { Badge } from '@averrow/shared/ui';
 import { AverrowLogo } from './AverrowLogo';
+import { TenantSwitcher } from '@/features/tenant-switch/TenantSwitcher';
 
 const MODULE_ICONS: Record<ModuleKey, LucideIcon> = {
   domain:        Globe,
@@ -104,6 +105,9 @@ export function Sidebar({ open = false, onClose, closeRef }: { open?: boolean; o
         </button>
         </div>
       </div>
+
+      {/* Tenant switcher (hidden below 2 tenants). Sits in the drawer too, so it is reachable on phones. */}
+      <TenantSwitcher />
 
       {/* Route changes close the drawer (Shell); this also closes it when the
           tapped link is the page you're already on. */}

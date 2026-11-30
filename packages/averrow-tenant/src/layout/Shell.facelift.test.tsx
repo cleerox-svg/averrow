@@ -54,8 +54,8 @@ describe('tenant shell facelift', () => {
   });
 
   it.each(FILES)('%s keeps mono for facts only (email, version)', (f) => {
-    // TopBar: email in the trigger + menu; Sidebar: version footer.
-    const allowed: Record<string, number> = { 'TopBar.tsx': 2, 'Sidebar.tsx': 1, 'Shell.tsx': 0 };
+    // Sidebar: version footer (the account menu's email + version live in the shared kit).
+    const allowed: Record<string, number> = { 'TopBar.tsx': 0, 'Sidebar.tsx': 1, 'Shell.tsx': 0 };
     const monoLines = src(f).split('\n').filter((l) => l.includes('font-mono'));
     expect(monoLines.length).toBe(allowed[f]);
     for (const l of monoLines) expect(l).not.toMatch(/Organization|Upgrade|Trial|Loading/);

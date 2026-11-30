@@ -30,6 +30,16 @@ export function setToken(token: string | null): void {
 export interface ApiSuccess<T> { success: true; data: T; total?: number }
 export interface ApiError { success: false; error: string }
 
+/** Non-2xx response: keeps the HTTP status so callers can map 404/403 to copy. */
+export class ApiHttpError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiHttpError';
+    this.status = status;
+  }
+}
+
 // Single-flight cookie-based refresh — concurrent 401s share one
 // attempt. Mirrors ops' ApiClient.tryRefresh.
 let refreshPromise: Promise<boolean> | null = null;
@@ -87,7 +97,7 @@ async function apiFetch<T>(method: string, path: string, body?: unknown): Promis
   if (!res.ok) {
     let parsed: ApiError | null = null;
     try { parsed = await res.json() as ApiError; } catch { /* non-json */ }
-    throw new Error(parsed?.error ?? `${res.status} ${res.statusText}`);
+    throw new ApiHttpError(parsed?.error ?? `${res.status} ${res.statusText}`, res.status);
   }
   return res.json() as Promise<ApiSuccess<T>>;
 }

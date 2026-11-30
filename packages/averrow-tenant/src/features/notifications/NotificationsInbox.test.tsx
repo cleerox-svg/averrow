@@ -8,6 +8,7 @@ import type { Notification } from '@/lib/notifications';
 // Proof-site coverage for the shared PageState kit: a failed query with no
 // data must show the error state, never the "Inbox zero." empty state.
 
+vi.mock('@/lib/auth', () => ({ useAuth: () => ({ user: { id: 'u1', organization: { id: 5 }, organizations: [] }, loading: false }) }));
 vi.mock('@/lib/notifications', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/notifications')>();
   return { ...actual, useTenantNotifications: vi.fn() };

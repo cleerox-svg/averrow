@@ -6,13 +6,36 @@
 // Phase B sprint 2 — viewer-only. Mark-read / snooze / done
 // mutations port in subsequent sprints.
 
-import { Bell, Inbox, Clock, type LucideIcon } from 'lucide-react';
+import { useState } from 'react';
+import { Bell, Inbox, Clock, Building2, type LucideIcon } from 'lucide-react';
 import { PageState, pageStateKind } from '@averrow/shared/ui';
 import { useTenantNotifications, type Notification } from '@/lib/notifications';
 import { cn } from '@/lib/cn';
+import { useAuth } from '@/lib/auth';
+import { switchOrg, safeTenantPath } from '@/lib/tenantSwitch';
 
 export function Notifications() {
   const { data, isLoading, error, refetch } = useTenantNotifications();
+  const { user } = useAuth();
+  const orgs = user?.organizations ?? [];
+  const multiOrg = orgs.length >= 2;
+  const currentOrgId = user?.organization?.id ?? null;
+  const [switchError, setSwitchError] = useState<string | null>(null);
+  const [switchingId, setSwitchingId] = useState<string | null>(null);
+
+  // A notification from another tenant: switch there first (full reload), then
+  // land on its link. The link is validated as an in-app path (safeTenantPath).
+  const openInOrg = async (n: Notification) => {
+    if (n.org_id == null || switchingId) return;
+    setSwitchError(null);
+    setSwitchingId(n.id);
+    try {
+      await switchOrg(n.org_id, undefined, safeTenantPath(n.link));
+    } catch (e) {
+      setSwitchError(e instanceof Error ? e.message : "Couldn't switch tenant. Try again.");
+      setSwitchingId(null);
+    }
+  };
   // Error only replaces the list when there is nothing to show; a failed
   // background refetch keeps the stale list on screen.
   const kind = pageStateKind({
@@ -71,16 +94,44 @@ export function Notifications() {
           onRetry={() => { void refetch(); }}
         />
       )}
+      {switchError && (
+        <p role="alert" className="rounded-lg border border-[var(--sev-critical-border)] bg-[var(--sev-critical-bg)] px-3 py-2 text-[13px] text-[var(--sev-critical-text)]">
+          {switchError}
+        </p>
+      )}
       {data && data.notifications.length > 0 && (
         <section className="space-y-2">
-          {data.notifications.map((n) => <NotificationRow key={n.id} notification={n} />)}
+          {data.notifications.map((n) => {
+            const orgName = multiOrg && n.org_id != null ? orgs.find((o) => o.id === n.org_id)?.name ?? null : null;
+            const otherOrg = orgName !== null && n.org_id !== currentOrgId;
+            return (
+              <NotificationRow
+                key={n.id}
+                notification={n}
+                orgName={orgName}
+                onOpenInOrg={otherOrg ? () => { void openInOrg(n); } : undefined}
+                switching={switchingId === n.id}
+                switchBusy={switchingId !== null}
+              />
+            );
+          })}
         </section>
       )}
     </div>
   );
 }
 
-function NotificationRow({ notification: n }: { notification: Notification }) {
+function NotificationRow({
+  notification: n, orgName, onOpenInOrg, switching, switchBusy,
+}: {
+  notification: Notification;
+  /** Tenant label; only set when the user has 2+ tenants. */
+  orgName?: string | null;
+  /** Set for a notification that belongs to another tenant. */
+  onOpenInOrg?: () => void;
+  switching?: boolean;
+  switchBusy?: boolean;
+}) {
   const isUnread = n.state === 'unread';
   const Border =
     n.severity === 'critical' ? 'border-l-sev-critical' :
@@ -107,9 +158,25 @@ function NotificationRow({ notification: n }: { notification: Notification }) {
             <span className="text-[10px] font-mono uppercase tracking-wider text-white/55">{n.severity}</span>
           </div>
           <h3 className="text-sm font-semibold text-white/90">{n.title}</h3>
+          {orgName && (
+            <p className="mt-1 inline-flex max-w-full items-center gap-1 rounded-full border border-[var(--border-base)] px-2 py-0.5 text-[12px] text-[var(--text-secondary)]">
+              <Building2 size={12} aria-hidden="true" className="shrink-0" />
+              <span className="truncate">{orgName}</span>
+            </p>
+          )}
           <p className="text-[12px] text-white/55 mt-1 leading-relaxed">{n.message}</p>
           {n.recommended_action && (
             <p className="text-[11px] text-primary-text mt-2 font-mono">→ {n.recommended_action}</p>
+          )}
+          {onOpenInOrg && (
+            <button
+              type="button"
+              onClick={onOpenInOrg}
+              disabled={switchBusy}
+              className="ds-focusable mt-2 inline-flex min-h-11 items-center rounded-md px-1 text-[13px] font-medium text-[var(--primary-text)] hover:underline disabled:opacity-60 md:min-h-0"
+            >
+              {switching ? `Switching to ${orgName}…` : n.link ? `Switch to ${orgName} and open` : `Switch to ${orgName}`}
+            </button>
           )}
         </div>
         <span className="text-[10px] font-mono text-white/55 flex-shrink-0">
