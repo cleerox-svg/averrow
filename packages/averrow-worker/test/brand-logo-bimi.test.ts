@@ -253,6 +253,31 @@ describe("validateBimiSvg", () => {
   it("rejects oversize", () => {
     expect(validateBimiSvg(MIN_SVG, BIMI_SVG_MAX_BYTES + 1)).toEqual({ ok: false, reason: "oversize" });
   });
+
+  // Security re-review probes (L-A encoding, L-B href prefix, xml:base).
+  const S = (inner: string, rootAttrs = "", enc = "UTF-8") =>
+    `<?xml version="1.0" encoding="${enc}"?><svg xmlns="http://www.w3.org/2000/svg"${rootAttrs}>${inner}</svg>`;
+  it.each([
+    ["baseline external href", S('<use href="https://evil.example/a.svg#a"/>'), "external_href"],
+    ["digit prefix href", S('<use xmlns:x1="http://www.w3.org/1999/xlink" x1:href="https://evil.example/a.svg#a"/>'), "external_href"],
+    ["underscore prefix href", S('<use xmlns:_x="http://www.w3.org/1999/xlink" _x:href="https://evil.example/a.svg#a"/>'), "external_href"],
+    ["dotted/dashed prefix href", S('<use xmlns:a.b-c="http://www.w3.org/1999/xlink" a.b-c:href="https://evil.example/a.svg#a"/>'), "external_href"],
+    ["ISO-2022-JP onload", S("<g/>", ' o\x1b(Bnload="alert(document.domain)"', "ISO-2022-JP"), "control_character"],
+    ["ISO-2022-JP href", S('<use xmlns:xlink="http://www.w3.org/1999/xlink" xlink:h\x1b(Bref="https://evil/x#a"/>', "", "ISO-2022-JP"), "control_character"],
+    ["ISO-2022-JP url()", S('<rect fill="u\x1b(Brl(https://evil/x#a)"/>', "", "ISO-2022-JP"), "control_character"],
+    ["non-UTF-8 declared encoding alone", S("<g/>", "", "ISO-8859-1"), "non_utf8_encoding"],
+    ["unquoted declared encoding", '<?xml version="1.0" encoding=UTF-16?><svg xmlns="http://www.w3.org/2000/svg"><g/></svg>', "non_utf8_encoding"],
+    ["NUL character", S("<g/>\u0000"), "control_character"],
+    ["xml:base", S('<g xml:base="https://evil.example/"><use href="#a"/></g>'), "xml_base"],
+  ])("rejects %s", (_name, svg, reason) => {
+    expect(ok(svg)).toEqual({ ok: false, reason });
+  });
+
+  it("accepts UTF-8 (any case), no encoding, tabs/CR/LF, and a prefixed #fragment href", () => {
+    expect(ok(S("<g/>", "", "utf-8")).ok).toBe(true);
+    expect(ok('<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg">\t<g/>\r\n</svg>').ok).toBe(true);
+    expect(ok(S('<use xmlns:x1="http://www.w3.org/1999/xlink" x1:href="#a"/>')).ok).toBe(true);
+  });
 });
 
 // ── apply / batch (fake D1) ────────────────────────────────────────
@@ -511,7 +536,7 @@ describe("GET /api/brand-logo/:file", () => {
     const kv = await seededKv();
     const res = await get(kv, "?v=abababab");
     expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toBe("image/svg+xml");
+    expect(res.headers.get("content-type")).toBe("image/svg+xml; charset=utf-8");
     expect(res.headers.get("content-security-policy")).toBe(BRAND_LOGO_CSP);
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");
     expect(res.headers.get("cache-control")).toBe(BRAND_LOGO_CACHE_CONTROL);

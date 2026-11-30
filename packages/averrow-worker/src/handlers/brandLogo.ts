@@ -13,7 +13,8 @@
  * already-stored logos. The response is locked down in case it is opened
  * directly instead of through <img>: `BRAND_LOGO_CSP` (no scripts, no
  * external loads, sandboxed — kept by applySecurityHeaders, see
- * middleware/security.ts), nosniff, and an exact SVG content type.
+ * middleware/security.ts), nosniff, and `image/svg+xml; charset=utf-8` (the bytes were
+ * validated as UTF-8; the charset overrides any other declared encoding).
  */
 
 import type { Env } from "../types";
@@ -63,7 +64,7 @@ export async function handleBrandLogo(request: Request, env: Env, file: string |
   const versionMatches = !!meta?.hash && v !== null && v === meta.hash.slice(0, 8);
   const etag = meta?.hash ? `"${meta.hash.slice(0, 32)}"` : null;
   const headers = new Headers({
-    "Content-Type": "image/svg+xml",
+    "Content-Type": "image/svg+xml; charset=utf-8",
     "Content-Security-Policy": BRAND_LOGO_CSP,
     "X-Content-Type-Options": "nosniff",
     "Cache-Control": versionMatches ? BRAND_LOGO_CACHE_CONTROL : BRAND_LOGO_SHORT_CACHE_CONTROL,

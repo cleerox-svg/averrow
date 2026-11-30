@@ -21,12 +21,14 @@
  *                  DoH-resolved IP checked; manual redirects, each hop
  *                  re-validated and https-only), 5 s per hop, 64 KB cap,
  *                  `image/svg+xml` only;
- *   3. validate  — `validateBimiSvg`: an `<svg>` root in the SVG namespace,
+ *   3. validate  — `validateBimiSvg`: UTF-8 only (no other declared
+ *                  encoding, no control characters), an `<svg>` root in the
+ *                  SVG namespace,
  *                  an ALLOW-LIST of SVG Tiny PS element names, no other
  *                  default namespace, no DOCTYPE / CDATA / processing
  *                  instruction beyond the XML declaration, no character
  *                  references or backslash escapes, no event handlers, hrefs
- *                  only `#fragment`, no javascript: / data: URLs, CSS
+ *                  (any prefix) only `#fragment`, no `xml:base`, no javascript: / data: URLs, CSS
  *                  `@import`, `image-set(` or external `url(...)`. The serve
  *                  route re-runs it, so tightening it retires stored logos;
  *   4. store     — the SVG text in KV (`env.CACHE`, `brand_logo:svg:<id>`,
@@ -198,9 +200,22 @@ export const ALLOWED_SVG_ELEMENTS: ReadonlySet<string> = new Set([
  */
 export function validateBimiSvg(svg: string, byteLength: number): SvgValidation {
   if (byteLength > BIMI_SVG_MAX_BYTES) return { ok: false, reason: "oversize" };
+  // Control characters (other than tab / LF / CR) never belong in a logo,
+  // and an ESC lets an ISO-2022-JP decoder turn `o\x1b(Bnload` into
+  // `onload` in the browser while every check below sees no match.
+  if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(svg)) return { ok: false, reason: "control_character" };
   let rest = svg.replace(/^﻿/, "").replace(/^\s+/, "");
-  // Only ONE processing instruction is allowed: a leading XML declaration.
-  rest = rest.replace(/^<\?xml\s[^?]*\?>/, "");
+  // Only ONE processing instruction is allowed: a leading XML declaration,
+  // and it may only declare UTF-8 (or no encoding). Every check below reads
+  // the text as UTF-8; another declared encoding could decode differently.
+  const decl = /^<\?xml\s[^?]*\?>/.exec(rest);
+  if (decl) {
+    if (/\sencoding\s*=/i.test(decl[0])) {
+      const enc = /\sencoding\s*=\s*(["'])([^"']*)\1/i.exec(decl[0]);
+      if (!enc || enc[2]!.trim().toLowerCase() !== "utf-8") return { ok: false, reason: "non_utf8_encoding" };
+    }
+    rest = rest.slice(decl[0].length);
+  }
   if (rest.includes("<?")) return { ok: false, reason: "processing_instruction" };
   // Comments are inert; drop them for the structural checks. Any other
   // markup declaration (DOCTYPE, ENTITY, CDATA, an unterminated comment)
@@ -231,10 +246,14 @@ export function validateBimiSvg(svg: string, byteLength: number): SvgValidation 
   if (svg.includes("&#")) return { ok: false, reason: "character_reference" };
   if (svg.includes("\\")) return { ok: false, reason: "backslash_escape" };
   if (/[\s"'/]on[a-z]+\s*=/i.test(svg)) return { ok: false, reason: "event_handler_attribute" };
-  for (const m of svg.matchAll(/[\s"'](?:[a-z]+:)?href\s*=\s*(["'])([\s\S]*?)\1/gi)) {
+  // Any attribute whose LOCAL name is href, whatever its prefix (`xlink:`,
+  // `x1:`, `_x:`, `a.b-c:` …), must be a same-document #fragment.
+  for (const m of svg.matchAll(/[\s"'](?:[^\s=:"'<>/]+:)?href\s*=\s*(["'])([\s\S]*?)\1/gi)) {
     if (!m[2]!.trim().startsWith("#")) return { ok: false, reason: "external_href" };
   }
-  if (/[\s"'](?:[a-z]+:)?href\s*=\s*[^"'\s]/i.test(svg)) return { ok: false, reason: "unquoted_href" };
+  if (/[\s"'](?:[^\s=:"'<>/]+:)?href\s*=\s*[^"'\s]/i.test(svg)) return { ok: false, reason: "unquoted_href" };
+  // xml:base re-bases relative references; nothing in a logo needs it.
+  if (/[\s"']xml:base\s*=/i.test(svg)) return { ok: false, reason: "xml_base" };
   if (/javascript\s*:/i.test(svg)) return { ok: false, reason: "javascript_url" };
   if (/\bdata\s*:/i.test(svg)) return { ok: false, reason: "data_url" };
   if (/@import/i.test(svg)) return { ok: false, reason: "css_import" };
