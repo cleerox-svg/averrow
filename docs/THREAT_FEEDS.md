@@ -366,11 +366,12 @@ See `docs/API_REFERENCE.md` for the full feeds API. The operationally important 
 | GET | `/api/feeds/quota` | User | Feed quota usage |
 | GET | `/api/feeds/:id` | User | Get single feed detail |
 | GET | `/api/feeds/:id/history` | User | Per-feed run / pull history |
-| PATCH | `/api/feeds/:id[?force=1]` | Admin | Update feed configuration. Re-enabling a `manual:<reason>` pause is refused 409 unless `force=1`; every enabled-state change and refusal writes `audit_log` (`feed_update_enable` / `feed_update_disable` / `feed_update_refused`) |
-| POST | `/api/feeds/:id/trigger` | Admin | Manually trigger feed ingestion |
+| PATCH | `/api/feeds/:id[?force=1]` | Admin | Update feed configuration. Re-enabling a `manual:<reason>` pause is refused 409 unless `force=1`; every enabled-state change and refusal writes `audit_log` (`feed_update_enable` / `feed_update_disable` / `feed_update_refused`), any other edit `feed_update`; the response masks credential columns |
+| POST | `/api/feeds/:id/trigger[?force=1]` | Admin | Manually trigger feed ingestion. A `manual:<reason>` pause is refused 409 (no pull) unless `force=1`; audited `feed_trigger` / `feed_trigger_refused` before the pull |
 | POST | `/api/feeds/:id/reset` | Admin | Reset circuit breaker |
-| POST | `/api/feeds/:id/unpause[?force=1]` | Admin | Clear a pause (enabled=1, paused_reason=NULL, consecutive_failures=0, health_status='healthy'). A `manual:<reason>` pause (a recorded decision, e.g. migration 0326's licence pauses) is refused 409 unless `force=1`; the bare `manual` reason from the Pause button is not. Every unpause and refusal writes `audit_log` (`feed_unpause` / `feed_unpause_refused`) |
-| POST | `/api/feeds/trigger-all` | Admin | Trigger all feeds |
+| POST | `/api/feeds/:id/unpause[?force=1]` | Admin | Clear a pause (enabled=1, paused_reason=NULL; feed_status consecutive_failures=0, health_status='healthy', next_retry_at=NULL). A `manual:<reason>` pause (a recorded decision, e.g. migration 0326's licence pauses) is refused 409 unless `force=1`; the bare `manual` reason from the Pause button is not. Every unpause and refusal writes `audit_log` (`feed_unpause` / `feed_unpause_refused`) |
+| POST | `/api/feeds/:id/pause` | Admin | Manual pause (enabled=0, paused_reason='manual', keeping an existing `manual:<reason>`); pinned to the read state (concurrent change → 409); audited `feed_pause` |
+| POST | `/api/feeds/trigger-all` | Admin | Trigger all feeds (enabled rows only, so `manual:`-paused feeds are never pulled); audited `feed_trigger_all` |
 | POST | `/api/feeds/trigger-tier/:tier` | Admin | Trigger feeds by tier |
 
 ## Safe Domain Filtering

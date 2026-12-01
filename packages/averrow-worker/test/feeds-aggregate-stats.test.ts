@@ -48,7 +48,7 @@ function makeDb(opts: { statsRow?: Record<string, unknown>; feedExists?: boolean
 
   const respond = (sql: string, binds: unknown[], op: "first" | "run") => {
     calls.push({ sql, binds, op });
-    if (/SELECT\s+feed_name\b[^;]*?\s+FROM\s+feed_configs\s+WHERE\s+feed_name\s*=\s*\?/i.test(sql)) {
+    if (/SELECT\s+(?:feed_name|enabled)\b[^;]*?\s+FROM\s+feed_configs\s+WHERE\s+feed_name\s*=\s*\?/i.test(sql)) {
       return feedExists ? { feed_name: binds[0], enabled: 0, paused_reason: "auto:consecutive_failures" } : null;
     }
     if (/COUNT\(CASE WHEN enabled=1/i.test(sql)) {
@@ -168,7 +168,7 @@ describe("feed mutations bust feeds_aggregate_stats:v1", () => {
   });
 
   it("handlePauseFeed busts both feeds_overview:v2 and feeds_aggregate_stats:v1", async () => {
-    const res = await handlePauseFeed(mutateReq(), env, "some_feed");
+    const res = await handlePauseFeed(mutateReq(), env, "some_feed", "usr_test");
     expect(res.status).toBe(200);
     expect(kv.store.has("feeds_overview:v2")).toBe(false);
     expect(kv.store.has("feeds_aggregate_stats:v1")).toBe(false);
@@ -184,7 +184,7 @@ describe("feed mutations bust feeds_aggregate_stats:v1", () => {
   it("a 404 (feed not found) does NOT bust the caches — no mutation happened", async () => {
     const made = makeEnv({ feedExists: false });
     made.kv.store.set("feeds_aggregate_stats:v1", JSON.stringify({ stale: true }));
-    const res = await handlePauseFeed(mutateReq(), made.env, "ghost_feed");
+    const res = await handlePauseFeed(mutateReq(), made.env, "ghost_feed", "usr_test");
     expect(res.status).toBe(404);
     expect(made.kv.store.has("feeds_aggregate_stats:v1")).toBe(true);
   });
