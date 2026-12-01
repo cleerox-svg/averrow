@@ -231,6 +231,19 @@ export async function seedCount(
 }
 
 /**
+ * Drop a cached count so the next `cachedCount` call recomputes it (a writer
+ * that just changed the counted rows). Best-effort: never throws.
+ */
+export async function invalidateCount(env: { CACHE?: KVNamespace }, key: string): Promise<void> {
+  if (!env.CACHE) return;
+  try {
+    await env.CACHE.delete(CACHE_PREFIX + key);
+  } catch {
+    // Non-fatal — the TTL bounds the staleness.
+  }
+}
+
+/**
  * Snapshot of cache hit/miss stats over the recent ring window. Used
  * by `/api/internal/platform-diagnostics` to verify the cache is
  * doing meaningful work after deploy.

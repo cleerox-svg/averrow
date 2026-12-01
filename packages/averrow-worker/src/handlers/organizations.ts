@@ -17,6 +17,11 @@ import type { Env } from "../types";
 import type { AuthContext } from "../middleware/auth";
 import { LEAD_CONVERSION_PROVISIONED_BY, deactivateOrgPlaceholdersStmt } from "../lib/lead-conversion-placeholder";
 import { isPlatformStaff } from "../middleware/auth";
+import { writeForcedLogout } from "../lib/forced-logout";
+import {
+  ORG_STATUSES, isOrgStatus, normalizeOrgId, writeOrgStatusCache, isInviteOrgActive, listOrgMembersForSuspension,
+  type OrgStatus, type SuspendedOrgMember,
+} from "../lib/org-status";
 import { AVERROW_SOC_LABEL, maskTenantUserRefsForRows } from "./tenantUserMasking";
 
 // ─── SHA-256 helper ─────────────────────────────────────────
@@ -190,8 +195,9 @@ export async function handleCreateOrg(
   // fails the create: a sync error is logged and reported as
   // `module_sync_failed: true`; retry with POST
   // /api/admin/orgs/:orgId/sync-plan-modules body { "billing_status": "active" }
-  // (a no-body call keeps the org's own billing_status — 'unbilled' for a
-  // new org — and would suspend the modules instead).
+  // (a no-body call on a hand-provisioned org — 'unbilled' with no Stripe
+  // subscription, i.e. every new org — is a no-op that returns
+  // `skipped: 'unbilled'` plus a `warning`, so it would not provision anything).
   let moduleSyncFailed = false;
   if (resolvedPlanId) {
     try {
@@ -412,9 +418,13 @@ export async function handleGetOrg(
 export async function handleUpdateOrg(
   request: Request,
   env: Env,
-  orgId: string,
+  orgIdParam: string,
+  ctx: AuthContext,
 ): Promise<Response> {
   const origin = request.headers.get("Origin");
+  // One integer id for every bind and the org_status:<id> cache key.
+  const orgId = normalizeOrgId(orgIdParam);
+  if (orgId === null) return json({ success: false, error: "Organization not found" }, 404, origin);
   const body = await request.json().catch(() => null) as {
     plan?: string;
     max_brands?: number;
@@ -432,7 +442,14 @@ export async function handleUpdateOrg(
   if (body.name !== undefined) { sets.push("name = ?"); vals.push(body.name); }
   if (body.max_brands !== undefined) { sets.push("max_brands = ?"); vals.push(body.max_brands); }
   if (body.max_members !== undefined) { sets.push("max_members = ?"); vals.push(body.max_members); }
-  if (body.status !== undefined) { sets.push("status = ?"); vals.push(body.status); }
+  // Org suspension (lib/org-status.ts): 'active' | 'suspended' only.
+  if (body.status !== undefined) {
+    if (!isOrgStatus(body.status)) {
+      return json({ success: false, error: `Invalid status. Must be one of: ${ORG_STATUSES.join(", ")}` }, 400, origin);
+    }
+    sets.push("status = ?");
+    vals.push(body.status);
+  }
   if (body.webhook_url !== undefined) {
     // SSRF guard (audit M1): reject private/internal/platform targets.
     if (body.webhook_url) {
@@ -465,11 +482,30 @@ export async function handleUpdateOrg(
 
   if (sets.length === 0) return json({ success: false, error: "No valid fields to update" }, 400, origin);
 
+  // Previous status, for the suspend / reactivate side effects below.
+  const before = await store(env, "core").prepare("SELECT status FROM organizations WHERE id = ?")
+    .bind(orgId).first<{ status: string | null }>();
+  if (!before) return json({ success: false, error: "Organization not found" }, 404, origin);
+
   sets.push("updated_at = datetime('now')");
   vals.push(orgId);
 
   await env.DB.prepare(`UPDATE organizations SET ${sets.join(", ")} WHERE id = ?`)
     .bind(...vals).run();
+
+  // Status side effects. The KV status is overwritten with what was just
+  // written (not only deleted) so a reader refilling from a pre-UPDATE read is
+  // corrected at once — residual window documented at writeOrgStatusCache.
+  // Re-sending 'suspended' for an already-suspended org re-runs the session
+  // revocation (idempotent retry after a `revocation_pending` response).
+  let revocationPending = false;
+  if (body.status !== undefined && isOrgStatus(body.status)) {
+    await writeOrgStatusCache(env, orgId, body.status);
+    const statusChanged = body.status !== before.status;
+    if (statusChanged || body.status === "suspended") {
+      revocationPending = await applyOrgStatusChange(request, env, orgId, ctx, before.status, body.status, statusChanged);
+    }
+  }
 
   // Auto-sync module entitlements when the plan changed. This is a
   // super-admin action that explicitly says "this org gets this
@@ -487,14 +523,137 @@ export async function handleUpdateOrg(
       });
     } catch {
       // Don't fail the PATCH on a sync error — the plan itself
-      // saved, and the admin can hit /sync-plan-modules to retry.
+      // saved. Retry with POST /api/admin/orgs/:orgId/sync-plan-modules
+      // (plan_id is read from the org row):
+      //  - hand-provisioned org ('unbilled', no Stripe subscription): body
+      //    { "billing_status": "active" } — a no-body retry is a no-op that
+      //    returns `skipped: 'unbilled'`;
+      //  - Stripe-billed org: NO body, so the stored billing_status decides.
+      //    Never send "active" for it — that would activate modules for a
+      //    past_due / cancelled subscription against Stripe's state.
     }
   }
 
   const org = await env.DB.prepare(`SELECT ${ORG_PUBLIC_SELECT_SQL} FROM organizations WHERE id = ?`)
     .bind(orgId).first<Record<string, unknown>>();
 
+  if (revocationPending) {
+    return json({
+      success: true,
+      data: org ? toPublicOrg(org) : null,
+      revocation_pending: true,
+      warning: "Organization suspended, but some members' existing sessions could not be revoked. Force-logout the affected users to end their current sessions.",
+    }, 200, origin);
+  }
   return json({ success: true, data: org ? toPublicOrg(org) : null }, 200, origin);
+}
+
+/**
+ * Side effects of a status write (PATCH above, after the row and the KV
+ * status are written): audit `org_suspended` / `org_reactivated` on an actual
+ * change — or `org_suspension_revocation_retry` when 'suspended' is re-sent
+ * for an already-suspended org — and on suspension sign the org's customers
+ * out. The audit lists the signed-out user ids (first SIGNED_OUT_AUDIT_CAP)
+ * plus the full count.
+ *
+ * Revocation, per active NON-staff member (staff — incl. the lead-conversion
+ * placeholder — are global and unaffected):
+ *   - no other active org → forced_logout `ts` stamp (every token and refresh
+ *     session issued so far is rejected; sign-in is refused while the only
+ *     seats are suspended — issueSession);
+ *   - other active orgs → only the sessions whose `active_org_id` is this org
+ *     (or NULL: legacy / unresolved — they may carry it) are revoked:
+ *     `sessions.revoked_at` (refresh can never resume them — a listed sid
+ *     alone only blocks refresh while the sid is retained, ~32 min) plus
+ *     their sids on the forced_logout gate (live access tokens).
+ * A failure here never undoes the committed status (requireOrgMember already
+ * refuses the org): it is audited and reported as `revocation_pending`.
+ * Returns true when revocation is pending.
+ */
+/** Cap on user ids listed in the org_suspended audit row (count is always full). */
+const SIGNED_OUT_AUDIT_CAP = 200;
+
+async function applyOrgStatusChange(
+  request: Request,
+  env: Env,
+  orgId: number,
+  ctx: AuthContext,
+  previousStatus: string | null,
+  newStatus: OrgStatus,
+  statusChanged: boolean,
+): Promise<boolean> {
+  let membersSignedOut = 0;
+  const signedOutUserIds: string[] = [];
+  let sessionsRevoked = 0;
+  const failures: Array<{ user_id: string; error: string }> = [];
+
+  if (newStatus === "suspended") {
+    let members: SuspendedOrgMember[] = [];
+    try {
+      members = (await listOrgMembersForSuspension(store(env, "core"), orgId)).filter((m) => !isPlatformStaff(m.role));
+    } catch (err) {
+      failures.push({ user_id: "*", error: err instanceof Error ? err.message : String(err) });
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (const m of members) {
+      try {
+        if (Number(m.other_active_orgs) === 0) {
+          await writeForcedLogout(env, m.user_id, { ts: nowSec });
+        } else {
+          const res = await store(env, "core").prepare(
+            `UPDATE sessions SET revoked_at = datetime('now')
+              WHERE user_id = ? AND revoked_at IS NULL AND (active_org_id = ? OR active_org_id IS NULL)
+              RETURNING id`,
+          ).bind(m.user_id, orgId).all<{ id: string }>();
+          const sids = (res.results ?? []).map((r) => String(r.id));
+          sessionsRevoked += sids.length;
+          if (sids.length > 0) await writeForcedLogout(env, m.user_id, { revokeSids: sids });
+        }
+        membersSignedOut++;
+        if (signedOutUserIds.length < SIGNED_OUT_AUDIT_CAP) signedOutUserIds.push(m.user_id);
+      } catch (err) {
+        failures.push({ user_id: m.user_id, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  }
+
+  const action = !statusChanged
+    ? "org_suspension_revocation_retry"
+    : newStatus === "suspended" ? "org_suspended" : "org_reactivated";
+  await audit(env, {
+    action,
+    userId: ctx.userId,
+    resourceType: "organization",
+    resourceId: String(orgId),
+    details: {
+      org_id: orgId,
+      previous_status: previousStatus,
+      new_status: newStatus,
+      ...(newStatus === "suspended"
+        ? {
+          members_signed_out: membersSignedOut,
+          signed_out_user_ids: signedOutUserIds,
+          signed_out_user_ids_truncated: membersSignedOut > signedOutUserIds.length,
+          sessions_revoked: sessionsRevoked,
+        }
+        : {}),
+    },
+    request,
+  });
+
+  if (failures.length > 0) {
+    await audit(env, {
+      action: "org_suspension_revocation_failed",
+      userId: ctx.userId,
+      resourceType: "organization",
+      resourceId: String(orgId),
+      details: { org_id: orgId, failures },
+      outcome: "failure",
+      request,
+    });
+    return true;
+  }
+  return false;
 }
 
 // ─── Org Member: Get Own Org ──────────────────────────────────
@@ -593,8 +752,22 @@ export async function handleOrgInvite(
   }
 
   // Check member limit
-  const org = await env.DB.prepare("SELECT max_members FROM organizations WHERE id = ?")
-    .bind(orgId).first<{ max_members: number }>();
+  const org = await env.DB.prepare("SELECT max_members, status FROM organizations WHERE id = ?")
+    .bind(orgId).first<{ max_members: number; status: string | null }>();
+  // Org suspension: no new invitations (it reaches here only for super_admin —
+  // requireOrgMember refuses members of a suspended org).
+  if (org && org.status !== "active") {
+    await audit(env, {
+      action: "invite_refused_org_suspended",
+      userId: ctx.userId,
+      resourceType: "organization",
+      resourceId: String(orgId),
+      details: { via: "create", org_id: orgId, email: body.email, org_role: orgRole },
+      outcome: "denied",
+      request,
+    });
+    return json({ success: false, error: "Organization is suspended" }, 409, origin);
+  }
   if (org) {
     const memberCount = await env.DB.prepare(
       "SELECT COUNT(*) AS cnt FROM org_members WHERE org_id = ? AND status = 'active'",
@@ -819,7 +992,27 @@ export async function handleUpdateOrgMember(
   return json({ success: true, data: { message: "Member role updated" } }, 200, origin);
 }
 
-// ─── Org Admin: Assign Brand ──────────────────────────────────
+// ─── Super Admin: Assign Brand ────────────────────────────────
+
+/**
+ * Owner decision 2026-11-30: ONLY a platform `super_admin` may add or remove
+ * an organization's brands. `org_brands` has no brand_id uniqueness, so an org
+ * owner/admin who could claim a brand could claim ANY brand (even one another
+ * org holds) and then read its threats / alerts / lookalikes / takedowns
+ * through the tenant routes and queue its 90-day alert backfill. Every other
+ * caller (org owner/admin, client, and every other staff role: admin,
+ * analyst, auditor, ...) gets a 403. The route keeps `requireOrgMember` as the
+ * outer net; this check is the gate. (Setting the primary brand only reorders
+ * an org's existing brands and stays `requireOrgAdmin`.)
+ */
+export const ORG_BRAND_CHANGE_FORBIDDEN_ERROR =
+  "Only Averrow can add or remove an organization's brands. Contact support.";
+
+function refuseNonSuperAdminBrandChange(ctx: AuthContext, origin: string | null): Response | null {
+  if (ctx.role === "super_admin") return null;
+  return json({ success: false, error: ORG_BRAND_CHANGE_FORBIDDEN_ERROR }, 403, origin);
+}
+
 
 export async function handleAssignOrgBrand(
   request: Request,
@@ -830,11 +1023,8 @@ export async function handleAssignOrgBrand(
 ): Promise<Response> {
   const origin = request.headers.get("Origin");
 
-  if (ctx.role !== "super_admin") {
-    if (ctx.orgId !== orgId) return json({ success: false, error: "Not a member of this organization" }, 403, origin);
-    const level = ORG_ROLE_HIERARCHY[ctx.orgRole ?? ""] ?? 0;
-    if (level < (ORG_ROLE_HIERARCHY.admin ?? 3)) return json({ success: false, error: "Requires org role: admin or higher" }, 403, origin);
-  }
+  const denied = refuseNonSuperAdminBrandChange(ctx, origin);
+  if (denied) return denied;
 
   const body = await request.json().catch(() => null) as {
     brand_id?: string;
@@ -893,7 +1083,7 @@ export async function handleAssignOrgBrand(
   return json({ success: true, data: { message: "Brand assigned" } }, 201, origin);
 }
 
-// ─── Org Admin: Remove Brand ──────────────────────────────────
+// ─── Super Admin: Remove Brand ────────────────────────────────
 
 export async function handleRemoveOrgBrand(
   request: Request,
@@ -904,11 +1094,8 @@ export async function handleRemoveOrgBrand(
 ): Promise<Response> {
   const origin = request.headers.get("Origin");
 
-  if (ctx.role !== "super_admin") {
-    if (ctx.orgId !== orgId) return json({ success: false, error: "Not a member of this organization" }, 403, origin);
-    const level = ORG_ROLE_HIERARCHY[ctx.orgRole ?? ""] ?? 0;
-    if (level < (ORG_ROLE_HIERARCHY.admin ?? 3)) return json({ success: false, error: "Requires org role: admin or higher" }, 403, origin);
-  }
+  const denied = refuseNonSuperAdminBrandChange(ctx, origin);
+  if (denied) return denied;
 
   const result = await env.DB.prepare(
     "DELETE FROM org_brands WHERE org_id = ? AND brand_id = ?",
@@ -937,8 +1124,10 @@ export async function handleRemoveOrgBrand(
  * Makes this brand the org's single primary brand: one batch clears every
  * other brand's flag and sets this one. Only `is_primary: true` is accepted
  * (an org always keeps a primary once one is chosen; to move it, mark a
- * different brand) — anything else is 400. Same gate as assign / remove
- * brand (`requireOrgAdmin`: super_admin, or an org admin/owner of THIS org).
+ * different brand) — anything else is 400. Gate: `requireOrgAdmin`
+ * (super_admin, or an org admin/owner of THIS org). Looser than assign /
+ * remove brand (super_admin only, owner decision 2026-11-30) on purpose: it
+ * only reorders brands the org already holds and never claims one.
  * `is_primary` only drives sort order in tenant module views.
  */
 export async function handleSetOrgBrandPrimary(
@@ -1118,6 +1307,19 @@ export async function handleResendOrgInvite(
 
   if (!invite) {
     return json({ success: false, error: "Invitation not found or already used" }, 404, origin);
+  }
+  // Org suspension: re-sending would mail a link that can't be used.
+  if (!(await isInviteOrgActive(store(env, "core"), Number(orgId)))) {
+    await audit(env, {
+      action: "invite_refused_org_suspended",
+      userId: ctx.userId,
+      resourceType: "invitation",
+      resourceId: invite.id,
+      details: { via: "resend", org_id: orgId },
+      outcome: "denied",
+      request,
+    });
+    return json({ success: false, error: "Organization is suspended" }, 409, origin);
   }
   // Re-sending rotates the token and extends the expiry — for an owner
   // invite that re-grants an owner seat, so it needs the owner-seat rule.

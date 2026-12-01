@@ -25,6 +25,7 @@ import {
   handleOrgInvite, handleRemoveOrgMember, handleTransferOwnership, handleUpdateOrgMember,
 } from "../src/handlers/organizations";
 import { loadOrgScopeForToken, type AuthContext } from "../src/middleware/auth";
+import { resolveActiveOrg } from "../src/lib/active-org";
 import { hashToken } from "../src/lib/hash";
 import type { Env, UserRole } from "../src/types";
 
@@ -152,7 +153,8 @@ describe.skipIf(!hasSqlite())("staff → client demotion deactivates lead_conver
       `SELECT om.org_id FROM org_members om JOIN organizations o ON o.id = om.org_id
        WHERE om.user_id = ? AND om.status = 'active'`).all("root2") as unknown[]).length;
     expect(active).toBe(0);
-    expect(await loadOrgScopeForToken(rig.env.DB, "root2", "client")).toEqual({ org_id: 0, brand_ids: [] });
+    expect((await resolveActiveOrg(rig.env.DB, "root2", "client", { openLast: false })).org).toBeNull();
+    expect(await loadOrgScopeForToken(rig.env.DB, "client", null)).toEqual({ org_id: 0, brand_ids: [] });
     // Other members of those orgs are untouched.
     expect(member(rig.raw, 1, "custAdm")!.status).toBe("active");
   });

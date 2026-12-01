@@ -30,7 +30,7 @@ const BRAND = "brand_shared";
 
 function setup(): { raw: SqliteDb; env: Env } {
   const raw = openDerivedDb([
-    "users", "org_members", "org_brands", "notification_subscriptions", "notification_preferences",
+    "users", "organizations", "org_members", "org_brands", "notification_subscriptions", "notification_preferences",
     "notification_preferences_v2", "notifications", "notification_deliveries", "notification_type_mutes",
   ]);
   const insert = (table: string, row: Record<string, unknown>) => {
@@ -41,6 +41,8 @@ function setup(): { raw: SqliteDb; env: Env } {
   for (const [id, role] of [["usr_a", "client"], ["usr_b", "client"], ["usr_sa", "super_admin"]] as const) {
     insert("users", { id, email: `${id}@example.test`, name: id, role, status: "active" });
   }
+  insert("organizations", { id: ORG_A, name: "Org A", slug: "org-a", status: "active" });
+  insert("organizations", { id: ORG_B, name: "Org B", slug: "org-b", status: "active" });
   insert("org_members", { org_id: ORG_A, user_id: "usr_a", role: "analyst", status: "active" });
   insert("org_members", { org_id: ORG_B, user_id: "usr_b", role: "analyst", status: "active" });
   // Both orgs own (monitor) the SAME brand — the case restrictToOrgMembers

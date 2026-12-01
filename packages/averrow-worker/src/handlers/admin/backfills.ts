@@ -393,7 +393,7 @@ export async function handleBackfillBrandEnrichment(
 
     for (const brand of batch.results) {
       try {
-        const result = await enrichBrand(brand.canonical_domain, env.CACHE, env);
+        const result = await enrichBrand(brand.canonical_domain, env.CACHE, env, brand.id);
 
         // If every field came back null, treat this as a failed attempt:
         // bump the attempt counter but DO NOT set enriched_at, so the

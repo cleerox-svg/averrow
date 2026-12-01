@@ -32,6 +32,7 @@
 //
 // Phase B-followup, post-launch.
 
+import { isOrgActiveForDelivery } from "../lib/org-status";
 import type { Env } from "../types";
 import { decideAbuseMailboxThrottle, extractSenderDomain } from "../lib/abuse-mailbox-throttle";
 import {
@@ -431,8 +432,21 @@ export async function handleAbuseMailboxEmail(
   // got it!" loop that abuse-mailbox responders are notorious for.
   //
   // Backscatter: skip when the header-From can't be trusted (above).
+  //
+  // Suspended org: the ack is an org-branded reply, so it is not sent while
+  // the alias's org is not active (`isOrgActiveForDelivery`, lib/org-status.ts). The row
+  // above is already stored and the triage Workflow below still runs —
+  // ingest and classification continue; only the customer-facing reply
+  // stops. One primary-key read, only when an ack would otherwise go out.
   const triageEligible = !throttle.throttled && !isFollowUp;
-  if (triageEligible && backscatter.send && backscatter.recipient) {
+  const wouldAck = triageEligible && backscatter.send && Boolean(backscatter.recipient);
+  const orgActive = wouldAck
+    ? await isOrgActiveForDelivery(env, aliasRow.org_id)
+    : false;
+  if (wouldAck && !orgActive) {
+    console.warn(`[abuse-mailbox] ack suppressed: org ${aliasRow.org_id} is not active`);
+  }
+  if (wouldAck && orgActive && backscatter.recipient) {
     try {
       const { sendAck } = await import("../lib/abuse-mailbox-responder");
       const ackResult = await sendAck(env, backscatter.recipient, {

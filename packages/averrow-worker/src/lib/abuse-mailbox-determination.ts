@@ -25,9 +25,25 @@
 // we release and retry) is closed by the Resend `Idempotency-Key`
 // (`abuse-determination/<id>`), which makes a retried POST within 24h a
 // no-op at Resend.
+//
+// SUSPENDED ORGS: the determination is an org-branded reply, so it is not
+// sent while the row's org is not active (`ACTIVE_ORG_SQL`). Ingest and
+// classification continue; the row is left unclaimed and unsuppressed, so if
+// the org is reactivated inside ABUSE_RESPONSE_LOOKBACK the sweeper still
+// delivers it, and after that it ages out as backlog. The check is in the
+// row pre-read and in the sweeper's candidate SELECT (so a suspended org's
+// rows never take sweep slots). It is deliberately NOT repeated in the claim
+// UPDATE (kept a literal statement, pinned by test/abuse-mailbox-triage):
+// a suspension landing in the one round trip between pre-read and claim can
+// still let that single determination out.
+
+/** Correlated predicate: the abuse_inbox_messages row's org is active. */
+const ROW_ORG_ACTIVE_SQL = `EXISTS (SELECT 1 FROM organizations o
+                  WHERE o.id = abuse_inbox_messages.org_id AND ${ACTIVE_ORG_SQL})`;
 
 import type { Env } from "../types";
 import { logger } from "./logger";
+import { ACTIVE_ORG_SQL } from "./active-org-sql";
 import {
   ABUSE_RESPONSE_LOOKBACK, IS_ATTACHMENT_FORWARD_SQL, parseJsonSafe, isAuthFail, type AuthTriple,
 } from "./abuse-mailbox-shared";
@@ -43,7 +59,7 @@ export const RESEND_REJECTED_REASON = "determination:resend_rejected";
 export type DeliveryOutcome =
   | "sent"
   | "already_sent"
-  | "not_ready"           // still pending / follow_up / throttled / suppressed / backlog / no forwarder / pre-guard row
+  | "not_ready"           // still pending / follow_up / throttled / suppressed / backlog / no forwarder / pre-guard row / org not active
   | "claimed_elsewhere"   // a concurrent caller won the claim
   | "suppressed"          // permanent responder suppression recorded
   | "send_failed";        // transient failure; claim released for retry
@@ -69,6 +85,8 @@ interface DeterminationRow {
   throttled:                 number | null;
   responder_suppressed_reason: string | null;
   is_attachment_forward:     number | null;
+  /** 1 while the row's org is active (ROW_ORG_ACTIVE_SQL). */
+  org_active:                number | null;
 }
 
 function jsonArrayLength(s: string | null | undefined): number {
@@ -90,7 +108,8 @@ export async function deliverAbuseDetermination(env: Env, messageId: string): Pr
              attachment_count, correlated_threat_ids, promoted_threat_ids,
              responder_guard_version, determination_sent_at, throttled,
              responder_suppressed_reason,
-             ${IS_ATTACHMENT_FORWARD_SQL} AS is_attachment_forward
+             ${IS_ATTACHMENT_FORWARD_SQL} AS is_attachment_forward,
+             ${ROW_ORG_ACTIVE_SQL} AS org_active
       FROM abuse_inbox_messages
       WHERE id = ?
     `).bind(messageId).first<DeterminationRow>();
@@ -110,6 +129,9 @@ export async function deliverAbuseDetermination(env: Env, messageId: string): Pr
   // predates the backscatter guard (e.g. in the window between migration
   // 0273 and the new deploy): never email them.
   if (row.responder_guard_version === null) return "not_ready";
+  // Suspended org: no org-branded reply (see the header). Not stamped —
+  // reactivation inside the lookback lets the sweeper deliver it.
+  if (row.org_active !== 1) return "not_ready";
 
   // Atomic claim — only the caller that flips NULL → now sends. Rows older
   // than the response lookback are backlog and are never emailed.
@@ -214,7 +236,7 @@ export interface SweepResult {
  * (dispatch failed, binding absent, retries exhausted). Bounded to recent
  * rows classified by the automated paths; 'manual' operator verdicts are
  * not auto-emailed (unchanged behaviour). Suppressed, throttled and backlog
- * rows are excluded.
+ * rows are excluded, and so are rows whose org is not active.
  *
  * Never throws: a failure is returned in `error` so the agent run hosting
  * the sweeper (rules pass → AI pass → sweep) still completes.
@@ -237,6 +259,7 @@ export async function sweepAbuseDeterminations(env: Env, opts?: { limit?: number
         AND classification NOT IN ('pending', 'follow_up')
         AND classified_by IN ('rules', 'ai', 'workers_ai')
         AND received_at >= datetime('now', ?)
+        AND ${ROW_ORG_ACTIVE_SQL}
       ORDER BY received_at ASC
       LIMIT ?
     `).bind(ABUSE_RESPONSE_LOOKBACK, limit).all<{ id: string }>();

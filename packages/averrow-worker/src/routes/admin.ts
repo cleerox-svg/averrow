@@ -540,7 +540,7 @@ export function registerAdminRoutes(router: RouterType<IRequest>): void {
   router.patch("/api/admin/organizations/:orgId", async (request: Request & { params: Record<string, string> }, env: Env) => {
     const ctx = await requireSuperAdmin(request, env);
     if (!isAuthContext(ctx)) return ctx;
-    return handleUpdateOrg(request, env, request.params["orgId"] ?? "");
+    return handleUpdateOrg(request, env, request.params["orgId"] ?? "", ctx);
   });
 
   // Tier 3 — abuse-mailbox responder branding + per-tenant alias.

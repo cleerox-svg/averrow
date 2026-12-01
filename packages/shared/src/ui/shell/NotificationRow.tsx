@@ -27,6 +27,8 @@ export interface ShellNotification {
   snoozed_until?: string | null;
   reason_text?: string | null;
   recommended_action?: string | null;
+  /** Small context line item shown under the body (e.g. the tenant a notification belongs to). */
+  contextLabel?: string | null;
 }
 
 export interface SnoozeOption {
@@ -160,8 +162,14 @@ export function NotificationRow({
                 {notification.recommended_action}
               </span>
             )}
-            {((showType && typeLabel) || isSnoozed || isDone) && (
+            {((showType && typeLabel) || notification.contextLabel || isSnoozed || isDone) && (
               <span className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-[var(--text-tertiary)]">
+                {notification.contextLabel ? (
+                  <span className="inline-flex max-w-full items-center gap-1.5 font-medium text-[var(--text-secondary)]">
+                    <span className="truncate" data-testid="notification-context">{notification.contextLabel}</span>
+                    {(showType && typeLabel) || isSnoozed || isDone ? <span aria-hidden="true">·</span> : null}
+                  </span>
+                ) : null}
                 {showType && typeLabel ? <span>{typeLabel}</span> : null}
                 {isSnoozed && notification.snoozed_until && (
                   <span className="inline-flex items-center gap-1 text-[var(--sev-medium-text)]">

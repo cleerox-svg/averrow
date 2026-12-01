@@ -187,3 +187,25 @@ export function sqlContaining(src: string, markers: string[]): string {
   }
   return hits[0]!;
 }
+
+/**
+ * Fixture helper for code that requires the owning org to be ACTIVE
+ * (`ACTIVE_ORG_SQL`, lib/active-org-sql.ts). Tests written before that
+ * requirement insert `org_id`s into these tables without an `organizations`
+ * row; this installs AFTER INSERT triggers that create the missing org as
+ * `status = 'active'`, so the fixture keeps meaning what it meant. An org the
+ * test inserts itself (e.g. a suspended one) is never overwritten.
+ * `organizations` must be among the DB's tables.
+ */
+export function autoActiveOrgs(db: SqliteDb, tablesWithOrgId: string[]): void {
+  for (const t of tablesWithOrgId) {
+    db.exec(`
+      CREATE TRIGGER auto_active_org_${t} AFTER INSERT ON ${t}
+      WHEN NEW.org_id IS NOT NULL
+      BEGIN
+        INSERT OR IGNORE INTO organizations (id, name, slug, status)
+        VALUES (NEW.org_id, 'Org ' || NEW.org_id, 'org-' || NEW.org_id, 'active');
+      END;
+    `);
+  }
+}

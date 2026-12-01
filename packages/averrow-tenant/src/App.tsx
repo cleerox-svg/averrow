@@ -1,7 +1,10 @@
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { queryClient } from '@/lib/queryClient';
 import { AuthProvider } from '@/lib/auth';
 import { Shell } from '@/layout/Shell';
+import { ChooseTenant } from '@/features/tenant-switch/ChooseTenant';
+import { OrgSwitchSync } from '@/features/tenant-switch/OrgSwitchSync';
 import { Modules } from '@/features/modules/Modules';
 import { Settings, TakedownAuthorizationPage } from '@/features/settings/Settings';
 import { AutomationPolicy } from '@/features/settings/AutomationPolicy';
@@ -34,26 +37,15 @@ import { Console } from '@/features/console/Console';
 import { Investigations } from '@/features/investigations/Investigations';
 import { InvestigationDetail } from '@/features/investigations/InvestigationDetail';
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      retry: 1,
-      // Page-load perf: the default staleTime of 0 refetched every query on
-      // every mount (route change, tab switch). 5 min matches Ops' intent;
-      // hot reads (dashboard, alerts, threats) keep their own shorter
-      // per-query staleTime, and every tenant mutation invalidates its keys.
-      staleTime: 5 * 60_000,
-      refetchOnWindowFocus: false,
-    },
-  },
-});
-
 export function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <AuthProvider>
         <BrowserRouter basename="/tenant">
+          <OrgSwitchSync />
           <Routes>
+            {/* Tenant picker: outside the Shell, so nothing org-scoped mounts or fetches. */}
+            <Route path="choose" element={<ChooseTenant />} />
             <Route element={<Shell />}>
               <Route index element={<Modules />} />
               <Route path="console" element={<Console />} />

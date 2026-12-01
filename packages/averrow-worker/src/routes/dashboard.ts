@@ -222,7 +222,7 @@ export function registerDashboardRoutes(router: RouterType<IRequest>): void {
   router.get("/api/notifications", async (request: Request, env: Env) => {
     const ctx = await requireAuth(request, env);
     if (!isAuthContext(ctx)) return ctx;
-    return handleListNotificationsV2(request, env, ctx.userId);
+    return handleListNotificationsV2(request, env, ctx.userId, ctx.role);
   });
   router.post("/api/notifications/:id/read", async (request: Request & { params: Record<string, string> }, env: Env) => {
     const ctx = await requireAuth(request, env);
@@ -247,7 +247,7 @@ export function registerDashboardRoutes(router: RouterType<IRequest>): void {
   router.get("/api/notifications/unread-count", async (request: Request, env: Env) => {
     const ctx = await requireAuth(request, env);
     if (!isAuthContext(ctx)) return ctx;
-    return handleUnreadCount(request, env, ctx.userId);
+    return handleUnreadCount(request, env, ctx.userId, ctx.role);
   });
   router.get("/api/notifications/preferences", async (request: Request, env: Env) => {
     const ctx = await requireAuth(request, env);

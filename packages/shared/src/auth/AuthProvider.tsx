@@ -113,6 +113,19 @@ export function isValidCachedUser(value: unknown): value is SharedAuthUser {
     if (typeof o.plan !== 'string') return false;
     if (typeof o.role !== 'string') return false;
   }
+  // Tenant switching: org_selection_required / organizations drive the /choose
+  // gate, so a wrong-typed value invalidates the cache entry (a refresh that
+  // returns org_selection_required must still validate and route to /choose).
+  if (v.org_selection_required != null && typeof v.org_selection_required !== 'boolean') return false;
+  if (v.tenant_open_last != null && typeof v.tenant_open_last !== 'boolean') return false;
+  if (v.organizations != null) {
+    if (!Array.isArray(v.organizations)) return false;
+    for (const item of v.organizations) {
+      if (!item || typeof item !== 'object') return false;
+      const o = item as Record<string, unknown>;
+      if (typeof o.id !== 'number' || typeof o.name !== 'string' || typeof o.role !== 'string') return false;
+    }
+  }
   return true;
 }
 
@@ -355,6 +368,8 @@ export function AuthProvider({ children, httpClient, config }: AuthProviderProps
     isAuthenticated: !!user,
     isSuperAdmin:    user?.role === 'super_admin',
     hasOrg:          !!user?.organization,
+    organizations:   user?.organizations ?? [],
+    orgSelectionRequired: !!user?.org_selection_required,
     login,
     logout,
     switchAccount,

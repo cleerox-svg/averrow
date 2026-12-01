@@ -6,6 +6,7 @@ import { audit } from "../lib/audit";
 import { emitOrgEvent } from "../lib/org-events";
 import { cachedValue } from "../lib/cached-value";
 import { scopeCacheSegment } from "../lib/scope-cache-key";
+import { countTenantOpenAlerts, invalidateTenantOpenAlertsCount } from "../lib/tenant-open-alerts";
 import type { Env, MonitoringConfigBody } from "../types";
 import { verifyOrgAccess, canPerformHITL, isPlatformStaff, ORG_ROLE_HIERARCHY } from "../middleware/auth";
 import type { AuthContext } from "../middleware/auth";
@@ -232,13 +233,9 @@ async function computeTenantDashboard(env: Env, orgId: string) {
     }
   }
 
-  // Open alerts count
-  const alertCountResult = await env.DB.prepare(`
-    SELECT COUNT(*) AS cnt FROM alerts a
-    JOIN org_brands ob ON ob.brand_id = a.brand_id AND ob.org_id = ?
-    WHERE a.status IN ('new', 'acknowledged', 'investigating')
-      AND (a.org_id IS NULL OR a.org_id = ?)
-  `).bind(orgId, Number(orgId)).first<{ cnt: number }>();
+  // Open alerts count — the shared definition (lib/tenant-open-alerts.ts),
+  // also behind the /api/auth/me tenant picker's `open_alerts`.
+  const openAlertCount = await countTenantOpenAlerts(env.DB, Number(orgId));
 
   // Recent alerts (top 5) — diversified across alert_type so one noisy
   // category (e.g. campaign_impacts_brand) can't crowd out the rest.
@@ -276,7 +273,7 @@ async function computeTenantDashboard(env: Env, orgId: string) {
   return {
     total_brands: brands.length,
     total_active_threats: totalActiveThreats,
-    total_alerts_open: alertCountResult?.cnt ?? 0,
+    total_alerts_open: openAlertCount,
     total_social_profiles: totalSocialProfiles,
     total_impersonation_alerts: totalImpersonation,
     avg_exposure_score: exposureCount > 0 ? Math.round(exposureSum / exposureCount) : null,
@@ -858,6 +855,8 @@ export async function handleTenantUpdateAlert(
     await env.DB.prepare(`
       UPDATE alerts SET ${updates.join(", ")} WHERE id = ?
     `).bind(...updateBindings, alertId).run();
+    // The /me tenant picker's open-alert count for this org (best-effort).
+    if (hasStatus) await invalidateTenantOpenAlertsCount(env, Number(orgId));
 
     // Audit trail
     await audit(env, {
@@ -989,6 +988,7 @@ export async function handleTenantBulkUpdateAlerts(
     await env.DB.prepare(`
       UPDATE alerts SET ${updates.join(", ")} WHERE id IN (${oph})
     `).bind(...binds, ...ownedIds).run();
+    if (hasStatus) await invalidateTenantOpenAlertsCount(env, Number(orgId));
 
     await audit(env, {
       action: "tenant_alert_bulk_update",

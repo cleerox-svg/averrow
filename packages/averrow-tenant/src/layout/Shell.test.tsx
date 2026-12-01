@@ -43,8 +43,10 @@ function installMatchMedia() {
     return {
       matches: false,
       media: query,
-      addEventListener: (_: string, l: MqListener) => mqListeners.add(l),
-      removeEventListener: (_: string, l: MqListener) => mqListeners.delete(l),
+      // Only the drawer's own query is tracked; the kit's bell / account menu
+      // subscribe to their own compact-screen query.
+      addEventListener: (_: string, l: MqListener) => { if (query === '(min-width: 768px)') mqListeners.add(l); },
+      removeEventListener: (_: string, l: MqListener) => { if (query === '(min-width: 768px)') mqListeners.delete(l); },
       addListener: () => {},
       removeListener: () => {},
       dispatchEvent: () => false,

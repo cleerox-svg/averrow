@@ -495,12 +495,14 @@ export const REPO_MANIFEST: RepoInventory = {
         "DB",
         "notification_preferences_v2",
         "notifications",
+        "org_members",
+        "organizations",
         "users"
       ],
       "writes": [],
       "ai_models_referenced": [],
-      "loc": 187,
-      "last_modified": "2026-11-24T06:04:11.731Z"
+      "loc": 209,
+      "last_modified": "2026-12-01T03:04:07.554Z"
     },
     {
       "name": "observer",
@@ -760,6 +762,7 @@ export const REPO_MANIFEST: RepoInventory = {
         "dark_web_mentions",
         "lookalike_domains",
         "org_brands",
+        "organizations",
         "social_mentions",
         "social_profiles",
         "takedown_authorizations",
@@ -778,8 +781,8 @@ export const REPO_MANIFEST: RepoInventory = {
         "url_scan_results"
       ],
       "ai_models_referenced": [],
-      "loc": 1789,
-      "last_modified": "2026-11-30T04:33:48.887Z"
+      "loc": 1808,
+      "last_modified": "2026-12-01T03:04:07.554Z"
     },
     {
       "name": "strategist",
