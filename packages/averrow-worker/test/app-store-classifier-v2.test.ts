@@ -27,6 +27,8 @@ import {
   classifyAppV2,
   compactText,
   confusableSkeleton,
+  digitFoldFor,
+  foldCapitalI,
   genericTokensFromListings,
   isAppStoreEligibleBrand,
   isGenericBrand,
@@ -66,7 +68,7 @@ function brandOf(row: LabelledAppRow): AppStoreBrandV2 {
 function preparedOf(row: LabelledAppRow) {
   const brand = brandOf(row);
   const same = LABELLED_APP_ROWS.filter((x) => x.brand === row.brand);
-  const devs = same.map((x) => ({ developer_id: x.developer_id, developer_name: x.developer_name }));
+  const devs = same.map((x) => ({ developer_id: x.developer_id, developer_name: x.developer_name, qualified: true }));
   const anchored = new Set(same.filter((x) => x.verified_publisher).map((x) => x.developer_id));
   return prepareAppStoreBrandV2(brand, genericTokensFromListings(brandTokenCandidates(brand), devs, anchored));
 }
@@ -99,8 +101,11 @@ function classifyRow(row: LabelledAppRow) {
  *     country-code seller domain caps at suspicious (XYZShareFile, .com.cn).
  *   - S2d (vendor event apps) needs an established / anchored organisation
  *     ("Events by Siemens Energy" → S3u suspicious).
- *   - Safety floor: an exact-name, new, low-rated listing from an unanchored
- *     developer is at least suspicious ("NEX.O" for Nexo → S2a suspicious).
+ *   - Safety floor: an exact-name or brand-led, new, low-rated listing from
+ *     an unanchored developer is at least suspicious ("NEX.O" for Nexo,
+ *     "Oxford University Sports" by an unanchored vendor).
+ *   - A ccTLD seller is only regional on the brand's own label or with a
+ *     corroborated publisher, so XYZShareFile (Q, xyztech.com.cn) alerts again.
  * Still: no O or U row reaches an alert tier; all 3 F rows alert.
  */
 const REVIEWED_DIVERGENCES: Record<number, [string, string, string]> = {
@@ -122,6 +127,7 @@ const REVIEWED_DIVERGENCES: Record<number, [string, string, string]> = {
   37: ["legitimate", "LOW", "S1b"], // O Oracle / Oracle Primavera Cloud / Oracle America, Inc. (prototype S1a official)
   38: ["unrelated", "LOW", "S1e"], // O Oracle / Oracle AI World / Oracle America, Inc. (prototype S1a official)
   39: ["legitimate", "LOW", "S1b"], // O Oracle / Oracle Public Safety Wearable / Oracle America, Inc. (prototype S1a official)
+  41: ["suspicious", "MEDIUM", "S3g"], // O Oxford University / Oxford University Sports / Delcom Productions b.v. (prototype S3g unrelated)
   46: ["suspicious", "MEDIUM", "S1u"], // O Progressive / The Progressive Art Collection / Progressive Insurance (prototype S1c legitimate)
   48: ["third_party", "LOW", "S3e"], // O Prudential / Prudential MyBenefits / PRUDENTIAL FINANCIAL, INC (prototype S1a official)
   53: ["unrelated", "LOW", "S2a"], // O Regions Bank / Regions iTreasury Mobile / Regions Financial (prototype S1a official)
@@ -135,7 +141,6 @@ const REVIEWED_DIVERGENCES: Record<number, [string, string, string]> = {
   64: ["suspicious", "MEDIUM", "S3u"], // O Santander UK / Santander Empresas / Banco Santander Brasil SA (prototype S1c legitimate)
   65: ["suspicious", "MEDIUM", "S3u"], // O Santander UK / Santander Shareholder Investor / Banco Santander SA (prototype S1c legitimate)
   66: ["suspicious", "MEDIUM", "S3u"], // O Santander UK / Santander International / Santander Financial Services PLC (prototype S1c legitimate)
-  75: ["suspicious", "MEDIUM", "S3h"], // Q ShareFile / XYZShareFile / Dalian Xinyuzhi Software Development Co., Ltd. (prototype S3h impersonation)
   77: ["suspicious", "MEDIUM", "S3u"], // O Siemens / Events by Siemens Energy / Siemens Energy AG (prototype S1c legitimate)
   79: ["third_party", "LOW", "S3e"], // O Sobeys / Sobeys: Canada's Grocery Store / Sobeys Capital Incorporated (prototype S1a official)
   84: ["unrelated", "LOW", "S1e"], // O Standard Bank / Standard Bank Namibia App / Standard Bank Namibia Limited (prototype S1c legitimate)
@@ -177,9 +182,9 @@ describe("classifyAppV2 — the 148 labelled rows", () => {
     for (const r of LABELLED_APP_ROWS) cm[`${r.label} ${bucket(r)}`] = (cm[`${r.label} ${bucket(r)}`] ?? 0) + 1;
     expect(cm).toEqual({
       "F ALERT": 3,
-      "O CLEAR": 36, "O REVIEW": 10,
+      "O CLEAR": 35, "O REVIEW": 11,
       "U CLEAR": 91, "U REVIEW": 5,
-      "Q CLEAR": 1, "Q REVIEW": 2,
+      "Q ALERT": 1, "Q CLEAR": 1, "Q REVIEW": 1,
     });
     // v1 alerted 93 of these rows with 3 genuine fakes (3.2%).
     const v1Alerts = LABELLED_APP_ROWS.filter((r) => r.v1 === "impersonation");
@@ -266,15 +271,18 @@ describe("code-review probes (regressions)", () => {
     expect(v(B("Target", "target.com"), L("Target Practice", "Fun Games Studio"))).not.toMatch(/^impersonation/);
     expect(brandKeywordPhrases(B("Statista", "statista.com", { aliases: ["Target", "Statista Research"] }))).toEqual(["statista research"]);
     const acme = B("Acme", "acme.example");
-    const named = (i: number) => ({ developer_id: `u${i}`, developer_name: `Acme ${["Paints", "Roofing", "Tools", "Bakery", "Motors", "Dental", "Fitness", "Plumbing", "Florist", "Realty", "Kitchens", "Optics", "Tyres"][i]} Ltd` });
+    const named = (i: number) => ({ developer_id: `u${i}`, developer_name: `Acme ${["Paints", "Roofing", "Tools", "Bakery", "Motors", "Dental", "Fitness", "Plumbing", "Florist", "Realty", "Kitchens", "Optics", "Tyres"][i]} Ltd`, qualified: true });
     const devs = Array.from({ length: GENERIC_TOKEN_MIN_DEVELOPERS }, (_, i) => named(i));
     expect(GENERIC_TOKEN_MIN_DEVELOPERS).toBe(12);
     expect(genericTokensFromListings(brandTokenCandidates(acme), devs)).toEqual(new Set(["acme"]));
     expect(genericTokensFromListings(brandTokenCandidates(acme), devs.slice(1))).toEqual(new Set());
     // Not counted: the brand itself / a strict claimant, anchored developers, nominative or lure names.
-    expect(genericTokensFromListings(brandTokenCandidates(acme), [...devs.slice(1), { developer_id: "x", developer_name: "Acme Ltd" }])).toEqual(new Set());
-    expect(genericTokensFromListings(brandTokenCandidates(acme), [...devs.slice(1), { developer_id: "y", developer_name: "Acme UK Ltd" }])).toEqual(new Set());
-    expect(genericTokensFromListings(brandTokenCandidates(acme), [...devs.slice(1), { developer_id: "z", developer_name: "Apps for Acme LLC" }])).toEqual(new Set());
+    expect(genericTokensFromListings(brandTokenCandidates(acme), [...devs.slice(1), { developer_id: "x", developer_name: "Acme Ltd", qualified: true }])).toEqual(new Set());
+    expect(genericTokensFromListings(brandTokenCandidates(acme), [...devs.slice(1), { developer_id: "y", developer_name: "Acme UK Ltd", qualified: true }])).toEqual(new Set());
+    expect(genericTokensFromListings(brandTokenCandidates(acme), [...devs.slice(1), { developer_id: "z", developer_name: "Apps for Acme LLC", qualified: true }])).toEqual(new Set());
+    // M2 (round 3): a developer without an aged, >= 18-month-old listing does not count.
+    expect(genericTokensFromListings(brandTokenCandidates(acme), [...devs.slice(1), { ...named(12), qualified: false }])).toEqual(new Set());
+    expect(genericTokensFromListings(brandTokenCandidates(acme), [...devs.slice(1), named(12)])).toEqual(new Set(["acme"]));
     expect(genericTokensFromListings(brandTokenCandidates(acme), devs, new Set(["u0"]))).toEqual(new Set());
     const generic = prepareAppStoreBrandV2(acme, new Set(["acme"]));
     expect(generic.generic).toBe(true);
@@ -306,7 +314,8 @@ describe("code-review probes (regressions)", () => {
     expect(v(st, L("Statista", "IMPERIOPAY LTD", { release_date: isoDaysAgo(200) }))).toBe("impersonation HIGH S3h");
     expect(v(st, L("Statista", "IMPERIOPAY LTD", { release_date: isoDaysAgo(700) }))).not.toMatch(/^impersonation/);
     // Regional: only a real country-code seller domain (not the name or description).
-    expect(v(st, L("Statista", "IMPERIOPAY LTD", { seller_url: "https://imperio.com.cn/" }))).toBe("suspicious MEDIUM S3c");
+    expect(v(st, L("Statista", "IMPERIOPAY LTD", { seller_url: "https://statista.com.cn/" }))).toBe("suspicious MEDIUM S3c");
+    expect(v(st, L("Statista", "IMPERIOPAY LTD", { seller_url: "https://imperio.com.cn/" }))).toBe("impersonation CRITICAL S3c");
     expect(v(st, L("Statista Kenya", "IMPERIOPAY LTD"))).toBe("impersonation HIGH S3h");
     expect(v(st, L("Statista", "IMPERIOPAY LTD", { description: "Market data for Nigeria" }))).toBe("impersonation CRITICAL S3c");
     expect(v(st, L("Statista", "IMPERIOPAY LTD", { seller_url: "https://imperio.io/" }))).toBe("impersonation CRITICAL S3c");
@@ -366,7 +375,7 @@ describe("code re-review round 2 probes (regressions)", () => {
 
   it("N2: companion apps never make a popular brand generic; the data signal reads developer names", () => {
     const companions = [["Skins for Roblox", "Ana Lee"], ["Robux Calc for Roblox", "Mobi Apps LLC"], ["Roblox Maps Guide", "Bo Chen"], ["Wallpapers for Roblox", "Pixel Media Ltd"]]
-      .map(([, d], i) => ({ developer_id: `x${i}`, developer_name: d! }));
+      .map(([, d], i) => ({ developer_id: `x${i}`, developer_name: d!, qualified: true }));
     const g = genericTokensFromListings(brandTokenCandidates(ROBLOX), companions);
     expect(g).toEqual(new Set());
     expect(vg(ROBLOX, L("Roblox", "John Smith"), g)).toBe("impersonation CRITICAL S3c");
@@ -374,10 +383,10 @@ describe("code re-review round 2 probes (regressions)", () => {
     expect(vg(ROBLOX, L("Roblox Login", "John Smith"), g)).toBe("impersonation CRITICAL S2c");
     expect(vg(ROBLOX, L("Roblox Studio Pro", "Roblox Games Ltd"), g)).toBe("impersonation HIGH S3u");
     // 4 junk developers mentioning the brand only in app names: not generic.
-    const junk = Array.from({ length: 4 }, (_, i) => ({ developer_id: `j${i}`, developer_name: `Junk ${i}` }));
+    const junk = Array.from({ length: 4 }, (_, i) => ({ developer_id: `j${i}`, developer_name: `Junk ${i}`, qualified: true }));
     expect(genericTokensFromListings(brandTokenCandidates(PAYPAL), junk)).toEqual(new Set());
     // 11 brand-named developers are not enough either (the bar is 12).
-    const named = Array.from({ length: 11 }, (_, i) => ({ developer_id: `n${i}`, developer_name: `PayPal ${String.fromCharCode(97 + i)}xyz Ltd` }));
+    const named = Array.from({ length: 11 }, (_, i) => ({ developer_id: `n${i}`, developer_name: `PayPal ${String.fromCharCode(97 + i)}xyz Ltd`, qualified: true }));
     expect(genericTokensFromListings(brandTokenCandidates(PAYPAL), named)).toEqual(new Set());
   });
 
@@ -399,7 +408,7 @@ describe("code re-review round 2 probes (regressions)", () => {
     for (const brand of new Set(LABELLED_APP_ROWS.map((r) => r.brand))) {
       const rows = LABELLED_APP_ROWS.filter((r) => r.brand === brand);
       const b = brandOf(rows[0]!);
-      expect(genericTokensFromListings(brandTokenCandidates(b), rows.map((r) => ({ developer_id: r.developer_id, developer_name: r.developer_name }))), brand)
+      expect(genericTokensFromListings(brandTokenCandidates(b), rows.map((r) => ({ developer_id: r.developer_id, developer_name: r.developer_name, qualified: true }))), brand)
         .toEqual(new Set());
     }
   });
@@ -417,10 +426,11 @@ describe("code re-review round 2 probes (regressions)", () => {
     // "studio" / "apps" / "media" / "labs" do not make an organisation.
     expect(classifyAppV2(PAYPAL, L("PayPal", "John Smith Studio"), ctx()).evidence.individual_publisher).toBe(true);
     for (const w of ["Apps", "Media", "Labs"]) expect(classifyAppV2(PAYPAL, L("PayPal", `Jo ${w}`), ctx()).evidence.individual_publisher).toBe(true);
-    // Nominative references stay third_party.
-    expect(v(PAYPAL, L("PayPal for Business", "X Ltd"))).toBe("third_party LOW S2b");
-    expect(v(PAYPAL, L("PayPal Guide", "John Smith"))).toBe("third_party LOW S2b");
-    expect(v(PAYPAL, L("PayPal News", "John Smith"))).toBe("third_party LOW S2b");
+    // Nominative references: brand-led, new and unrated → the round-3 floor makes them suspicious.
+    expect(v(PAYPAL, L("PayPal for Business", "X Ltd"))).toBe("suspicious MEDIUM S2b");
+    expect(v(PAYPAL, L("PayPal Guide", "John Smith"))).toBe("suspicious MEDIUM S2b");
+    expect(v(PAYPAL, L("PayPal News", "John Smith"))).toBe("suspicious MEDIUM S2b");
+    expect(v(PAYPAL, L("Learn PayPal Basics", "John Smith"))).toBe("third_party LOW S2b");
   });
 
   it("N1: a seller URL only adds to corroborated evidence; shared hosting never counts", () => {
@@ -449,7 +459,9 @@ describe("code re-review round 2 probes (regressions)", () => {
     expect(v(PAYPAL, L("PayPal", "John Smith", { seller_url: "https://paypal-help.ng" }))).toBe("impersonation CRITICAL S3c");
     expect(v(PAYPAL, L("PayPal", "John Smith", { description: "made by chad in georgia" }))).toBe("impersonation CRITICAL S3c");
     // A ccTLD seller still caps an organisation's non-exact listing.
-    expect(v(PAYPAL, L("PayPal Tips Kenya", "Nairobi Media Ltd", { seller_url: "https://nmedia.co.ke" }))).toBe("suspicious MEDIUM S3h");
+    // A ccTLD seller caps an organisation's listing only on the brand's own label (or when corroborated).
+    expect(v(PAYPAL, L("PayPal Tips Kenya", "Nairobi Media Ltd", { seller_url: "https://paypal.co.ke" }))).toBe("suspicious MEDIUM S3h");
+    expect(v(PAYPAL, L("PayPal Tips Kenya", "Nairobi Media Ltd", { seller_url: "https://nmedia.co.ke" }))).toBe("impersonation HIGH S3h");
   });
 
   it("S1o: an allowlisted developer_id is official whatever its name", () => {
@@ -464,8 +476,11 @@ describe("code re-review round 2 probes (regressions)", () => {
   it("N6: zero-width / format characters, fullwidth, and I / l / 1 / 0 lookalikes", () => {
     expect(normalizeText("Pay​Pal")).toBe("paypal");
     expect(compactText("Pay‍Pal‮")).toBe("paypal");
-    expect(confusableSkeleton("paypai")).toBe("paypal");
-    expect(confusableSkeleton("g00gle")).toBe("google");
+    expect(foldCapitalI("PayPaI")).toBe("PayPal");
+    expect(foldCapitalI("AI Tools iPhone")).toBe("AI Tools iPhone");
+    expect(confusableSkeleton("paypai")).toBe("paypai");
+    expect(confusableSkeleton("g0ogle", { one: true, zero: true })).toBe("google");
+    expect(confusableSkeleton("g00gle", { one: true, zero: true })).toBe("g00gle");
     expect(v(PAYPAL, L("PayPaI", "John Smith"))).toBe("impersonation CRITICAL S3c");
     expect(v(PAYPAL, L("Pay​Pal", "John Smith"))).toBe("impersonation CRITICAL S3c");
     expect(v(PAYPAL, L("ＰａｙＰａｌ", "John Smith"))).toBe("impersonation CRITICAL S3c");
@@ -482,6 +497,81 @@ describe("code re-review round 2 probes (regressions)", () => {
     expect(registeredDomain("https://evil.co.ug")).toBe("evil.co.ug");
     expect(registeredDomain("https://a.b.paypal.co.uk")).toBe("paypal.co.uk");
     expect(registeredDomain("https://user@paypal.com.evil.io/")).toBe("evil.io");
+  });
+});
+
+describe("code re-review round 3 probes (regressions)", () => {
+  const ok = (brand: AppStoreBrandV2, app: string, dev: string, want: string, over: Partial<AppListingV2> = {}, c: AppClassifyV2Context = ctx()) =>
+    expect(v(brand, L(app, dev, over), c), `${brand.name} / ${app} / ${dev}`).toBe(want);
+
+  it("H1: no lowercase-i folding, no digit folding for short cores or multi-digit words", () => {
+    for (const [brand, app, dev] of [
+      [B("Dell", "dell.com"), "Deli Express", "Joe Smith"], [B("Dell", "dell.com"), "Joe's Deli", "Joe's Deli LLC"],
+      [B("Dell", "dell.com"), "Deli Menu", "Deli Foods"], [B("Ball", "ball.com"), "Bail Bonds Now", "Jane Doe"],
+      [B("Ally", "ally.com"), "A11y Checker", "Jane Doe"], [B("Ally", "ally.com"), "A11y", "Jane Doe"],
+      [B("Gmail", "gmail.com"), "GMall Shop", "Jane Doe"], [B("Lidl", "lidl.com"), "Lidi Notes", "Jane Doe"],
+      [B("Bell", "bell.ca"), "Beli Fashion", "Jane Doe"], [B("Ionos", "ionos.com"), "Lonos Music", "Jane Doe"],
+      [B("Mint", "mint.com"), "Mlnt", "Jane Doe"], [B("Hilton", "hilton.com"), "Hllton Rewards", "Jane Doe"],
+    ] as const) ok(brand, app, dev, "unrelated LOW S2a");
+    // Still caught: capital I after a lowercase letter, one folded digit in a long core.
+    ok(PAYPAL, "PayPaI", "John Smith", "impersonation CRITICAL S3c");
+    ok(PAYPAL, "PayPa1", "John Smith", "impersonation CRITICAL S3c");
+    ok(B("Google", "google.com"), "G0ogle Login", "John Smith", "impersonation CRITICAL S2c");
+    ok(B("Google", "google.com"), "G00gle Login", "John Smith", "unrelated LOW S2a");
+    // Never ownership through folding.
+    ok(PAYPAL, "PayPal", "PayPaI Inc", "impersonation HIGH S3u", {}, ctx({ publishers: pub(5, false) }));
+    ok(PAYPAL, "PayPal", "PayPaI Inc", "third_party LOW S3e", { release_date: isoDaysAgo(1500), rating_count: 9000 });
+    // A core starting with the folded class keeps its digits as they are.
+    expect(digitFoldFor("1password")).toEqual({ one: false, zero: true });
+    expect(digitFoldFor("ally")).toEqual({ one: false, zero: false });
+  });
+
+  it("M1: brand-led companion apps that are new and low-rated reach at least suspicious", () => {
+    for (const app of ["PayPal for Business", "PayPal for iPhone", "PayPal Business Edition", "PayPal News", "PayPal Guide", "PayPal Fan Club"]) {
+      ok(PAYPAL, app, "X Ltd", "suspicious MEDIUM S2b");
+    }
+    ok(B("Coinbase", "coinbase.com"), "Coinbase for Business", "X Ltd", "suspicious MEDIUM S2b");
+    // Old / well-rated companions, or anchored ones, stay third_party.
+    ok(PAYPAL, "PayPal for Business", "X Ltd", "third_party LOW S2b", { release_date: isoDaysAgo(1500), rating_count: 3000 });
+    ok(PAYPAL, "PayPal Guide", "X Ltd", "third_party LOW S2b", {}, ctx({ publishers: pub(1, true) }));
+    ok(PAYPAL, "PayPal Login", "X Ltd", "suspicious MEDIUM S2c", {}, ctx({ publishers: pub(3, true) }));
+    ok(PAYPAL, "PayPal", "John Smith", "suspicious MEDIUM S3c", {}, ctx({ publishers: pub(1, true) }));
+  });
+
+  it("M2: twelve fresh impostor accounts cannot make a brand generic", () => {
+    const names = ["Hub", "Team", "Center", "Desk", "Zone", "Point", "Spot", "Club", "Base", "Lab", "Box", "Net"];
+    const fresh = names.map((n, i) => ({ developer_id: `j${i}`, developer_name: `PayPal Rewards ${n} LLC`, qualified: false }));
+    const g = genericTokensFromListings(brandTokenCandidates(PAYPAL), fresh);
+    expect(g).toEqual(new Set());
+    const prepared = prepareAppStoreBrandV2(PAYPAL, g);
+    for (const app of ["PayPal", "PayPal Login", "PayPal Rewards", "PayPal Cash Back"]) {
+      expect(alertTier.has(classifyAppV2(prepared, L(app, "John Smith"), ctx()).classification), app).toBe(true);
+      expect(alertTier.has(classifyAppV2(prepared, L(app, "PayPal Rewards Hub LLC"), ctx()).classification), app).toBe(true);
+    }
+  });
+
+  it("M3: a cheap ccTLD does not buy the regional cap", () => {
+    ok(PAYPAL, "PayPal Rewards", "John Smith", "impersonation HIGH S3h", { seller_url: "https://paypal-rewards.com.ng" });
+    ok(PAYPAL, "PayPal Login", "PayPal Help Ltd", "impersonation HIGH S3u", { seller_url: "https://x.ng" });
+    ok(PAYPAL, "PayPal Login", "John Smith", "impersonation CRITICAL S2c", { seller_url: "https://x.ng" });
+    // The brand's own label on a ccTLD (absa.co.ug for absa.co.za) is regional.
+    ok(B("Absa", "absa.co.za"), "Absa Uganda Tips", "Kampala Fintech Ltd", "suspicious MEDIUM S3h", { seller_url: "https://www.absa.co.ug/" });
+  });
+
+  it("split names: two adjacent words that join to the core", () => {
+    ok(PAYPAL, "Pay Pal", "John Smith", "impersonation CRITICAL S3c");
+    ok(PAYPAL, "Pay Pal Wallet", "John Smith", "impersonation CRITICAL S2c");
+    ok(PAYPAL, "Pay Pal Login", "John Smith", "impersonation CRITICAL S2c");
+    ok(PAYPAL, "Pay-Pal Login", "John Smith", "impersonation CRITICAL S2c");
+    ok(PAYPAL, "Pay.Pal", "John Smith", "impersonation CRITICAL S3c");
+    ok(PAYPAL, "P ayPal Login", "John Smith", "unrelated LOW S2a"); // a part of 1 character is not a split
+    expect(classifyAppV2(PAYPAL, L("Pay Pal Wallet", "John Smith"), ctx()).evidence.split_name).toBe(true);
+    // Split-only without a lure or the exact name: review only (Sunrun vs "Sun Run").
+    ok(B("Sunrun", "sunrun.com"), "Sun Run Tracker", "John Smith", "suspicious MEDIUM S3h");
+    ok(B("Sunrun", "sunrun.com"), "Sun Run", "John Smith", "impersonation CRITICAL S3c");
+    // Not for short, generic or multi-word cores.
+    ok(B("Ebay", "ebay.com"), "E Bay Deals", "John Smith", "unrelated LOW S2a");
+    ok(B("Target", "target.com"), "Tar Get Deals", "John Smith", "unrelated LOW S2a");
   });
 });
 
@@ -590,7 +680,10 @@ describe.skipIf(!hasSqlite())("D1: batch context, listing-id fix, backfill, repo
 
   it("batch context: data-generic tokens (developer names), trusted seller hosts of THIS brand, wildcard = subdomains only (N7)", async () => {
     const trades = ["Paints", "Roofing", "Tools", "Bakery", "Motors", "Dental", "Fitness", "Plumbing", "Florist", "Realty", "Kitchens", "Optics"];
-    trades.forEach((t, i) => insertListing(`g${i}`, "b1", `g${i}`, `u${i}`, { app_name: `${t} Pro`, developer_name: `Acme ${t} Ltd` }));
+    // Real namesakes: aged listings released years ago. Fresh impostor accounts (recent
+    // releases) under brand b2's name do not count toward genericness.
+    trades.forEach((t, i) => insertListing(`g${i}`, "b1", `g${i}`, `u${i}`, { app_name: `${t} Pro`, developer_name: `Acme ${t} Ltd`, release_date: "2020-01-01T00:00:00Z" }));
+    trades.forEach((t, i) => insertListing(`h${i}`, "b2", `h${i}`, `w${i}`, { app_name: `${t} Pro`, developer_name: `Globex ${t} Ltd` }));
     raw.prepare(`INSERT INTO brand_safe_domains (id, brand_id, domain, source) VALUES
       ('s1', 'b2', 'globex.co.uk', 'manual'), ('s2', 'b2', 'globex-auto.com', 'auto_detected'),
       ('s3', 'b1', 'globex.de', 'manual'), ('s4', 'b2', '*.globex.net', 'manual')`).run();

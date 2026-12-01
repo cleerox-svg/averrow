@@ -62,21 +62,27 @@
  *   S3t  brand token, an organisation, not new                 → third_party
  *
  * A generic brand can never reach an impersonation tier. A regional
- * listing (a real country-code seller domain; never the name or
- * description, which the publisher controls) never counts low ratings as an
- * aggravator — ratings come from the US storefront only — so an alert-tier
- * result is capped at `suspicious`; the cap never applies to an unanchored
- * individual using the exact brand name.
+ * listing never counts low ratings as an aggravator — ratings come from the
+ * US storefront only — so an alert-tier result is capped at `suspicious`.
+ * Regional = a real country-code seller domain that is on the brand's own
+ * label (absa.co.ug for absa.co.za) or from a corroborated publisher; never
+ * the name or description, never an unanchored individual using the exact
+ * brand name.
  *
  * Safety floor (every eligible brand, generic or not): a lure / credential
- * listing led by the brand, or an exact-name listing that is new and
- * low-rated from an unanchored developer, is at least `suspicious`, never
- * `unrelated` / `third_party`.
+ * listing led by the brand, or an exact-name or brand-led listing that is
+ * new and low-rated from an unanchored developer, is at least `suspicious`,
+ * never `unrelated` / `third_party`.
  *
  * Matching: names are NFKD-folded with marks and format characters
  * stripped; brand tokens are matched in a skeleton form (Cyrillic / Greek
- * lookalikes, i / l / 1 and 0 / o folded), next to CJK / Thai characters
- * too. Ownership (strict developer match) never uses the skeleton.
+ * lookalikes; a capital I after a lowercase letter reads as l; a single
+ * digit in a word reads as l / o only for single-word cores of >= 5
+ * characters; lowercase i is never folded), next to CJK / Thai characters
+ * too, and as a split name ("Pay Pal": two adjacent words joining to a
+ * distinctive single-word core of >= 5 characters; a split-only match
+ * without a lure word or the exact name is capped at suspicious).
+ * Ownership (strict developer match) never uses the skeleton.
  */
 
 import { registrableDomain } from "./domain-utils";
@@ -195,6 +201,8 @@ export interface AppEvidenceV2 {
   ineligible_reason?: string;
   /** The safety floor raised an unrelated / third_party verdict to suspicious. */
   safety_floor?: boolean;
+  /** The brand was matched only as two adjacent words ("Pay Pal"). */
+  split_name?: boolean;
 }
 
 export interface AppClassificationV2Result {
@@ -390,6 +398,9 @@ export const NO_DIGIT_FOLD: DigitFold = { one: false, zero: false };
 
 /** A folded digit may only stand in for a letter of a single-word core of >= 5 characters. */
 export const DIGIT_FOLD_MIN_CORE = 5;
+
+/** A split name ("Pay Pal") is only matched for a single-word core this long. */
+export const SPLIT_NAME_MIN_CORE = 5;
 
 /**
  * Digit folding allowed for a brand core: only a single word of at least
@@ -697,11 +708,32 @@ export function classifyAppV2(
   // Plain normalized forms for intent-word tests; skeleton forms (lookalike
   // letters folded) for matching names to brand tokens; developer ownership
   // uses the plain stripped form only.
+  const fold = p.digitFold;
   const appPlain = normalizeText(listing.app_name ?? "");
-  const appName = confusableSkeleton(appPlain);
+  let appName = confusableSkeleton(normalizeText(foldCapitalI(listing.app_name ?? "")), fold);
   const description = normalizeText(listing.description ?? "");
   const devRaw = (listing.developer_name ?? "").trim();
-  const devMatch = confusableSkeleton(normalizeText(devRaw));
+  const devMatch = confusableSkeleton(normalizeText(foldCapitalI(devRaw)), fold);
+  const coreSkeleton = confusableSkeleton(core, fold);
+
+  // Split name ("Pay Pal", "Pay-Pal"): two adjacent app words that join to
+  // exactly the compacted core. Only a single, distinctive word core of >= 5
+  // characters, each part >= 2 characters. The joined form is then matched
+  // like any app name; a split-only match is capped below.
+  let splitOnly = false;
+  const coreCompactSkeleton = compactText(coreSkeleton);
+  if (!generic && !core.includes(" ") && coreCompactSkeleton.length >= SPLIT_NAME_MIN_CORE &&
+    !p.tokens.some((t) => wordIn(t, appName))) {
+    const words = appName.split(" ");
+    for (let i = 0; i + 1 < words.length; i++) {
+      const a = words[i]!, b = words[i + 1]!;
+      if (a.length >= 2 && b.length >= 2 && a + b === coreCompactSkeleton) {
+        appName = [...words.slice(0, i), a + b, ...words.slice(i + 2)].join(" ");
+        splitOnly = true;
+        break;
+      }
+    }
+  }
   const devStripped = stripCompanySuffix(devRaw);
   const host = sellerHost(listing.seller_url);
   const sellerDomain = registeredDomain(listing.seller_url);
@@ -723,7 +755,6 @@ export function classifyAppV2(
   const established = isEstablishedListing(listing.release_date, listing.rating_count, ctx.nowMs);
   const lowUs = (listing.rating_count ?? 0) < LOW_RATING_COUNT;
 
-  const coreSkeleton = confusableSkeleton(core);
   const exactName =
     compactText(appName) === compactText(coreSkeleton) ||
     new RegExp(`^${escapeRegex(coreSkeleton)} (?:${EXACT_NAME_SUFFIXES_SKELETON})$`, "u").test(appName);
@@ -737,8 +768,14 @@ export function classifyAppV2(
   // country-code seller domain (the description and name are attacker-
   // controlled text), and it never shields an unanchored individual using
   // the exact brand name.
+  // A ccTLD is cheap, so it only counts when the seller's registrable label
+  // is the brand's own (absa.co.ug for absa.co.za) or the publisher is
+  // corroborated.
   const sellerTld = sellerDomain ? sellerDomain.split(".").pop() ?? "" : "";
+  const sameLabel = sellerDomain !== null && p.canonicalRegistered !== null &&
+    sellerDomain.split(".")[0] === p.canonicalRegistered.split(".")[0];
   const regional = sellerTld.length === 2 && !VANITY_CCTLDS.has(sellerTld) &&
+    (sameLabel || publisherAnchored || established) &&
     !(individual && exactName && !publisherAnchored);
 
   // Strict developer match, in PLAIN form (no skeleton): the developer name
@@ -769,6 +806,7 @@ export function classifyAppV2(
     exact_name: exactName,
     individual_publisher: individual,
     lure_or_credential: lureOrCredential,
+    ...(splitOnly ? { split_name: true } : {}),
   };
   const result = (
     classification: AppClassificationV2,
@@ -871,10 +909,18 @@ export function classifyAppV2(
   // data signal said): a lure / credential listing led by the brand, or an
   // exact-name listing that is new and low-rated from an unanchored
   // developer, is at least suspicious — never unrelated or third_party.
+  // Also any brand-led listing that is new and low-rated from an unanchored
+  // developer ("<Brand> for Business", "<Brand> News" by a fresh "X Ltd").
   const floor = (lureOrCredential && leadingBrand) ||
-    (exactName && within18m && lowUs && !publisherAnchored);
+    (exactName && within18m && lowUs && !publisherAnchored) ||
+    (leadingBrand && within18m && lowUs && !publisherAnchored);
   if (floor && (verdict.classification === "unrelated" || verdict.classification === "third_party")) {
     evidence.safety_floor = true;
+    return result("suspicious", verdict.rule, "MEDIUM");
+  }
+  // A split-name match ("Sun Run" for Sunrun) without a lure / credential
+  // word and without the exact name is evidence enough for review only.
+  if (splitOnly && !lureOrCredential && !exactName && verdict.classification === "impersonation") {
     return result("suspicious", verdict.rule, "MEDIUM");
   }
   return verdict;
