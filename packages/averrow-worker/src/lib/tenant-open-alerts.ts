@@ -15,11 +15,17 @@
 import { invalidateCount } from "./cached-count";
 import type { Env } from "../types";
 
+/** Alert statuses that count as open (still awaiting a decision). */
+export const OPEN_ALERT_STATUSES = ["new", "acknowledged", "investigating"] as const;
+
+/** SQL list literal of OPEN_ALERT_STATUSES: `('new', 'acknowledged', 'investigating')`. */
+export const OPEN_ALERT_STATUSES_SQL = `(${OPEN_ALERT_STATUSES.map((s) => `'${s}'`).join(", ")})`;
+
 /** Binds: (org_id, org_id). */
 export const TENANT_OPEN_ALERTS_COUNT_SQL = `
     SELECT COUNT(*) AS cnt FROM alerts a
     JOIN org_brands ob ON ob.brand_id = a.brand_id AND ob.org_id = ?
-    WHERE a.status IN ('new', 'acknowledged', 'investigating')
+    WHERE a.status IN ${OPEN_ALERT_STATUSES_SQL}
       AND (a.org_id IS NULL OR a.org_id = ?)
   `;
 

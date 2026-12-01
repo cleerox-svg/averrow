@@ -137,11 +137,10 @@ describe("getActiveAuthorization", () => {
     expect(auth!.scope.modules).toEqual([]);
     expect(auth!.scope.escalation).toBe("manual_only");
     // mode 'off' is the true most-restrictive posture: Sparrow Phase G
-    // refuses every auto-submit. (The legacy high_risk boolean is false
-    // under 'off' because the per-takedown approval gate only applies in
-    // semi_auto.)
+    // refuses every auto-submit. (The legacy high_risk boolean stays true
+    // under 'off': only 'auto' lacks a per-takedown approval gate.)
     expect(auth!.scope.mode).toBe("off");
-    expect(auth!.scope.high_risk_requires_per_takedown_approval).toBe(false);
+    expect(auth!.scope.high_risk_requires_per_takedown_approval).toBe(true);
   });
 });
 

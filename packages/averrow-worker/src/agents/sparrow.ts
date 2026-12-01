@@ -1745,6 +1745,10 @@ export async function runPhaseHAutoFollowup(env: Env): Promise<{ followups: numb
        AND tr.org_id       IS NOT NULL
        AND tr.module_key   IS NOT NULL
        AND json_extract(ta.scope_json, '$.auto_followup_breached_sla_hours') IS NOT NULL
+       -- Follow-up resubmission is automation: only under an explicit
+       -- semi_auto / auto choice. Manual (off) and legacy scopes with no
+       -- mode send nothing (owner decision 2026-12-01).
+       AND json_extract(ta.scope_json, '$.mode') IN ('semi_auto', 'auto')
        AND datetime(
              tr.submitted_at,
              '+' || CAST(json_extract(ta.scope_json, '$.auto_followup_breached_sla_hours') AS INTEGER) || ' hours'
@@ -1776,6 +1780,12 @@ export async function runPhaseHAutoFollowup(env: Env): Promise<{ followups: numb
 
       // Backstop to the candidate SQL (owner decision 2026-12-01).
       if (APP_STORE_TAKEDOWNS_HELD && isAppStoreTakedown(row)) { skipped++; continue; }
+
+      // Backstop to the SQL mode filter: Manual / mode-less scopes never follow up.
+      try {
+        const { normalizeScope } = await import("../lib/takedown-authorizations");
+        if (normalizeScope(JSON.parse(row.scope_json)).mode === "off") { skipped++; continue; }
+      } catch { skipped++; continue; }
 
       // Defensive re-check: the org may have revoked authorization since
       // the original submit. Don't pile on follow-ups for a takedown the

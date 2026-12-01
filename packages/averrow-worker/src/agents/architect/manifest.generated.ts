@@ -692,7 +692,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 757,
-      "last_modified": "2026-11-24T06:04:11.731Z"
+      "last_modified": "2026-12-01T21:47:18.567Z"
     },
     {
       "name": "siteScriptWatch",
@@ -781,8 +781,8 @@ export const REPO_MANIFEST: RepoInventory = {
         "url_scan_results"
       ],
       "ai_models_referenced": [],
-      "loc": 1808,
-      "last_modified": "2026-12-01T03:04:07.554Z"
+      "loc": 1853,
+      "last_modified": "2026-12-01T22:22:39.788Z"
     },
     {
       "name": "strategist",

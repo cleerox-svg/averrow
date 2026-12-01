@@ -21,6 +21,9 @@ import type { Env } from "../types";
 import { verifyOrgAccess } from "../middleware/auth";
 import type { AuthContext } from "../middleware/auth";
 import { refuseStaffTenantWrite } from "../lib/tenant-staff-guard";
+import { audit } from "../lib/audit";
+import { isOrgActive } from "../lib/org-status";
+import { store } from "../lib/db-registry";
 import { maskTenantUserRefsForRows } from "./tenantUserMasking";
 import { MODULE_KEYS, type ModuleKey } from "../lib/entitlements";
 import {
@@ -28,6 +31,7 @@ import {
   recordSignedAuthorization,
   revokeAuthorization,
   normalizeScope,
+  CURRENT_AGREEMENT_VERSION,
   type AuthorizationScope,
   type EscalationMode,
 } from "../lib/takedown-authorizations";
@@ -41,9 +45,14 @@ import {
 // Members must be admin/owner to revoke; analyst/viewer are read-only.
 const ADMIN_ROLES = new Set(["admin", "owner"]);
 
-function canMutateAuthorization(ctx: AuthContext): boolean {
+// The org role is read from org_members (D1), never the JWT claim, so a
+// demoted or removed admin holding an old token is refused immediately.
+async function canMutateAuthorization(env: Env, orgId: string, ctx: AuthContext): Promise<boolean> {
   if (ctx.role === "super_admin") return true;
-  return ADMIN_ROLES.has(ctx.orgRole ?? "");
+  const row = await store(env, "core").prepare(
+    "SELECT role FROM org_members WHERE org_id = ? AND user_id = ? AND status = 'active' LIMIT 1",
+  ).bind(orgId, ctx.userId).first<{ role: string }>();
+  return ADMIN_ROLES.has(row?.role ?? "");
 }
 
 // ─── GET /api/orgs/:orgId/takedown-authorization ───────────────
@@ -76,9 +85,17 @@ export async function handleGetActiveAuthorization(
   // A masked signer (staff or Former user — masking nulled the id) also
   // drops the signing IP / user agent: they identify the person behind the
   // "Averrow SOC" label. The revoke path records no ip/ua columns.
-  const authorization = masked && auth && masked.signed_by_user_id === null && auth.signed_by_user_id
+  let authorization = masked && auth && masked.signed_by_user_id === null && auth.signed_by_user_id
     ? { ...masked, signed_ip: null, signed_user_agent: null }
     : masked;
+  // A staff-recorded Manual authorization never reads as customer-signed:
+  // no customer signer, no ip/ua, and an explicit marker for the UI.
+  if (authorization && auth?.scope.recorded_by === "averrow_staff") {
+    authorization = {
+      ...authorization, signed_by_user_id: null, signed_by_name: "Averrow SOC",
+      signed_ip: null, signed_user_agent: null, recorded_by: "averrow_staff",
+    };
+  }
   return json({
     success: true,
     data: {
@@ -107,20 +124,26 @@ function isSubsetOf(arr: unknown, allowed: readonly string[]): boolean {
   return Array.isArray(arr) && arr.every((v) => typeof v === "string" && allowed.includes(v));
 }
 
-// Loose validation of an inbound scope body. The new mode + semi_auto_rules
-// fields are OPTIONAL here (legacy clients omit them) — normalizeScope()
-// backfills them deterministically before persistence. Only the legacy core
-// fields are strictly required so a malformed body is still rejected.
+// Loose validation of an inbound scope body. Only `mode` is the new REQUIRED
+// field (explicit consent) alongside at least one module; semi_auto_rules and
+// the legacy boolean are optional (normalizeScope() derives the boolean from
+// mode and backfills the rules before persistence).
 function validateScope(scope: unknown): boolean {
   if (!scope || typeof scope !== "object") return false;
   const s = scope as Record<string, unknown>;
   if (!Array.isArray(s.modules) || !s.modules.every(isModuleKey)) return false;
   if (s.max_takedowns_per_month !== null && typeof s.max_takedowns_per_month !== "number") return false;
   if (s.escalation !== "auto_resubmit_on_pivot" && s.escalation !== "manual_only") return false;
-  if (s.auto_followup_breached_sla_hours !== null && typeof s.auto_followup_breached_sla_hours !== "number") return false;
-  if (typeof s.high_risk_requires_per_takedown_approval !== "boolean") return false;
-  // Optional canonical posture.
-  if (s.mode !== undefined && s.mode !== "off" && s.mode !== "semi_auto" && s.mode !== "auto") return false;
+  // Follow-up resubmission is automation: null (off) or a whole number of hours, 1-720.
+  const fu = s.auto_followup_breached_sla_hours;
+  if (fu !== null && (typeof fu !== "number" || !Number.isInteger(fu) || fu < 1 || fu > 720)) return false;
+  if (s.high_risk_requires_per_takedown_approval !== undefined
+      && typeof s.high_risk_requires_per_takedown_approval !== "boolean") return false;
+  // Canonical posture is REQUIRED on signing (owner decision 2026-12-01):
+  // automation is never implied, the signer must choose it explicitly.
+  if (s.mode !== "off" && s.mode !== "semi_auto" && s.mode !== "auto") return false;
+  // At least one module must be covered.
+  if (s.modules.length === 0) return false;
   // Optional semi-auto criteria — each list, if present, must be a subset of
   // the canonical domain.
   if (s.semi_auto_rules !== undefined) {
@@ -132,6 +155,8 @@ function validateScope(scope: unknown): boolean {
   }
   return true;
 }
+
+const SCOPE_ERROR = `Invalid scope. modules must be a non-empty subset of [${MODULE_KEYS.join(", ")}]; max_takedowns_per_month, auto_followup_breached_sla_hours must be null or a whole number of hours from 1 to 720; escalation must be 'auto_resubmit_on_pivot' or 'manual_only'; mode is required and must be 'off', 'semi_auto' or 'auto'`;
 
 export async function handleAdminRecordAuthorization(
   request: Request,
@@ -163,19 +188,85 @@ export async function handleAdminRecordAuthorization(
     return json({ success: false, error: "signed_by_user_id is required" }, 400, origin);
   }
   if (!validateScope(body.scope)) {
+    return json({ success: false, error: SCOPE_ERROR }, 400, origin);
+  }
+  if (body.agreement_version !== CURRENT_AGREEMENT_VERSION) {
     return json({
       success: false,
-      error: `Invalid scope. modules must be a subset of [${MODULE_KEYS.join(", ")}]; max_takedowns_per_month, auto_followup_breached_sla_hours can be number or null; escalation must be 'auto_resubmit_on_pivot' or 'manual_only'; high_risk_requires_per_takedown_approval must be boolean`,
+      error: `agreement_version must be the current version (${CURRENT_AGREEMENT_VERSION})`,
+    }, 409, origin);
+  }
+  // Staff may only record Manual: opting a customer into automation is the
+  // customer's own explicit choice (owner decision 2026-12-01).
+  if (body.scope.mode !== "off") {
+    await audit(env, {
+      action: "takedown_authorization_staff_record_refused", userId: ctx.userId,
+      resourceType: "organization", resourceId: String(orgIdNum),
+      details: { reason: "mode_not_off", mode: body.scope.mode }, outcome: "denied", request,
+    });
+    return json({
+      success: false,
+      error: "Staff can only record a Manual (off) authorization; the customer chooses automation themselves",
+    }, 400, origin);
+  }
+  let orgActive = false;
+  try { orgActive = await isOrgActive(env, orgIdNum); } catch { orgActive = false; }
+  if (!orgActive) {
+    return json({ success: false, error: "Organization not found or not active" }, 404, origin);
+  }
+  // The signer must be an active, non-staff admin/owner of THIS org.
+  const signer = await store(env, "core").prepare(
+    `SELECT om.role FROM org_members om JOIN users u ON u.id = om.user_id
+     WHERE om.org_id = ? AND om.user_id = ? AND om.status = 'active'
+       AND om.role IN ('admin', 'owner') AND u.status = 'active' AND u.role = 'client'
+     LIMIT 1`,
+  ).bind(orgIdNum, body.signed_by_user_id).first<{ role: string }>();
+  if (!signer) {
+    await audit(env, {
+      action: "takedown_authorization_staff_record_refused", userId: ctx.userId,
+      resourceType: "organization", resourceId: String(orgIdNum),
+      details: { reason: "signer_not_customer_admin", signed_by_user_id: body.signed_by_user_id },
+      outcome: "denied", request,
+    });
+    return json({
+      success: false,
+      error: "signed_by_user_id must be an active customer admin or owner of this organization",
     }, 400, origin);
   }
 
+  // Never replace a customer's own choice: refuse while any authorization is active.
+  const existing = await getActiveAuthorization(env, orgIdNum);
+  if (existing) {
+    await audit(env, {
+      action: "takedown_authorization_staff_record_refused", userId: ctx.userId,
+      resourceType: "organization", resourceId: String(orgIdNum),
+      details: { reason: "active_authorization_exists", authorization_id: existing.id },
+      outcome: "denied", request,
+    });
+    return json({
+      success: false,
+      error: "This organization already has an active authorization; the customer must revoke it first",
+    }, 409, origin);
+  }
+
+  // Not customer-signed: no signing ip / user agent, and an explicit marker.
   const auth = await recordSignedAuthorization(env, {
     orgId:            orgIdNum,
     agreementVersion: body.agreement_version,
     signedByUserId:   body.signed_by_user_id,
-    scope:            body.scope,
-    signedIp:         body.signed_ip ?? null,
-    signedUserAgent:  body.signed_user_agent ?? null,
+    scope:            { ...body.scope, recorded_by: "averrow_staff" },
+    signedIp:         null,
+    signedUserAgent:  null,
+  });
+
+  await audit(env, {
+    action: "takedown_authorization_staff_recorded", userId: ctx.userId,
+    resourceType: "organization", resourceId: String(orgIdNum),
+    details: {
+      authorization_id: auth.id, signed_by_user_id: body.signed_by_user_id,
+      agreement_version: body.agreement_version, mode: "off", modules: auth.scope.modules,
+    },
+    request,
   });
 
   return json({
@@ -210,7 +301,7 @@ export async function handleRecordAuthorization(
   // agreement via POST /api/admin/orgs/:orgId/takedown-authorization.
   const staffErr = refuseStaffTenantWrite(ctx, origin);
   if (staffErr) return staffErr;
-  if (!canMutateAuthorization(ctx)) {
+  if (!(await canMutateAuthorization(env, orgId, ctx))) {
     return json({
       success: false,
       error:   "Org admin / owner required to sign takedown authorization",
@@ -232,10 +323,16 @@ export async function handleRecordAuthorization(
   if (typeof body.agreement_version !== "string" || !body.agreement_version.trim()) {
     return json({ success: false, error: "agreement_version is required" }, 400, origin);
   }
+  if (body.agreement_version !== CURRENT_AGREEMENT_VERSION) {
+    return json({
+      success: false,
+      error: "This page is out of date. Reload the page to sign the current authorization agreement.",
+    }, 409, origin);
+  }
   if (!validateScope(body.scope)) {
     return json({
       success: false,
-      error: `Invalid scope. modules must be a subset of [${MODULE_KEYS.join(", ")}]; max_takedowns_per_month, auto_followup_breached_sla_hours can be number or null; escalation must be 'auto_resubmit_on_pivot' or 'manual_only'; high_risk_requires_per_takedown_approval must be boolean`,
+      error: SCOPE_ERROR,
     }, 400, origin);
   }
 
@@ -252,7 +349,7 @@ export async function handleRecordAuthorization(
     orgId:            orgIdNum,
     agreementVersion: body.agreement_version,
     signedByUserId:   ctx.userId,
-    scope:            body.scope,
+    scope:            { ...body.scope, recorded_by: undefined },
     signedIp,
     signedUserAgent,
   });
@@ -283,7 +380,7 @@ export async function handleRevokeAuthorization(
   // agreement via POST /api/admin/orgs/:orgId/takedown-authorization.
   const staffErr = refuseStaffTenantWrite(ctx, origin);
   if (staffErr) return staffErr;
-  if (!canMutateAuthorization(ctx)) {
+  if (!(await canMutateAuthorization(env, orgId, ctx))) {
     return json({
       success: false,
       error: "Org admin / owner required to revoke takedown authorization",

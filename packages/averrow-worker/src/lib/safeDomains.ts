@@ -304,7 +304,7 @@ export const OFFICIAL_DOMAIN_KEYS_PER_QUERY = 33;
  * statement. Pass the rows and a host to `resolveOfficialDomain`.
  */
 export async function loadOfficialDomainMatches(
-  db: D1Database,
+  db: Pick<D1Database, "prepare">,
   hosts: readonly string[],
 ): Promise<OfficialDomainRow[]> {
   const keys = Array.from(new Set(hosts.flatMap((h) => hostAndParents(h))));

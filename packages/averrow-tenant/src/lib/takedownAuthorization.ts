@@ -67,7 +67,7 @@ export const DEFAULT_SEMI_AUTO_RULES: SemiAutoRules = {
 
 /** Customer-facing labels for the three postures. */
 export const MODE_LABELS: Record<AutomationMode, string> = {
-  off: 'Off',
+  off: 'Manual',
   semi_auto: 'Semi-Auto',
   auto: 'Auto',
 };
@@ -85,6 +85,9 @@ export interface TakedownAuthorization {
   signed_by_name?:    string | null;
   signed_ip:          string | null;
   signed_user_agent:  string | null;
+  /** 'averrow_staff' when Averrow recorded this Manual authorization on the
+   *  customer's behalf (it was not signed in their browser). */
+  recorded_by?:       'averrow_staff';
   scope:              AuthorizationScope;
   revoked_at:         string | null;
   revoked_by_user_id: string | null;

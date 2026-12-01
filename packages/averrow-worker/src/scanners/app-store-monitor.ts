@@ -22,6 +22,13 @@ import { callAnthropicText, AnthropicError, isAiTaskAllowed } from "../lib/anthr
 import { HOT_PATH_HAIKU } from "../lib/ai-models";
 import { computeBrandExposureScore } from "../lib/brand-scoring";
 import { store } from "../lib/db-registry";
+import {
+  classifyWithBatchContext,
+  loadAppStoreV2BatchContext,
+  parseJsonArray,
+  shadowUpdateStatement,
+  toAppStoreBrandV2,
+} from "../lib/app-store-classifier-v2";
 import type { Env } from "../types";
 
 // ─── Types ──────────────────────────────────────────────────────
@@ -253,16 +260,6 @@ export interface AppStoreScanResult {
 const STORE_IOS = "ios";
 const MAX_DESCRIPTION_CHARS = 1500;
 
-function parseJsonArray<T>(raw: string | null | undefined): T[] {
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as T[]) : [];
-  } catch {
-    return [];
-  }
-}
-
 function buildBrandContext(brand: BrandRow): BrandContext {
   return {
     name: brand.name,
@@ -352,17 +349,21 @@ export async function scanAppStoreForBrand(
     alertUserId = monitoredBy?.added_by ?? null;
   }
 
+  const written: Array<{ id: string; app: ITunesApp }> = [];
   for (const app of apps) {
     const verdict = classifyApp(ctx, app, STORE_IOS);
     if (verdict.classification === "unknown") continue;
 
-    const listingId = crypto.randomUUID();
     const description = app.description
       ? app.description.slice(0, MAX_DESCRIPTION_CHARS)
       : null;
 
     // Upsert — preserve manual classifications and prior status transitions.
-    await env.DB.prepare(`
+    // RETURNING id: on a conflict the row keeps its ORIGINAL id, so the
+    // fresh UUID bound below is only the id of a brand-new row. Alerts and
+    // results must reference the id actually stored (before this fix 229 of
+    // 283 alerts pointed at a listing id that never existed).
+    const upserted = await env.DB.prepare(`
       INSERT INTO app_store_listings (
         id, brand_id, store, app_id, bundle_id, app_name, developer_name,
         developer_id, seller_url, app_url, icon_url,
@@ -416,14 +417,23 @@ export async function scanAppStoreForBrand(
         severity              = excluded.severity,
         last_checked          = datetime('now'),
         updated_at            = datetime('now')
+      RETURNING id
     `).bind(
-      listingId, brand.id, STORE_IOS, app.app_id, app.bundle_id, app.app_name, app.developer_name,
+      crypto.randomUUID(), brand.id, STORE_IOS, app.app_id, app.bundle_id, app.app_name, app.developer_name,
       app.developer_id, app.seller_url, app.app_url, app.icon_url,
       app.price, app.currency, app.rating, app.rating_count, app.release_date, app.store_updated_at,
       app.version, JSON.stringify(app.categories), description,
       verdict.classification, verdict.confidence, verdict.reason,
       verdict.impersonation_score, JSON.stringify(verdict.signals), verdict.severity,
-    ).run();
+    ).first<{ id: string }>();
+    if (!upserted?.id) {
+      // Without the stored id there is nothing to alert on or report; skip
+      // this app only, the rest of the brand's results still go through.
+      logger.error("app_store_monitor_upsert_no_id", { brand_id: brand.id, app_id: app.app_id });
+      continue;
+    }
+    const listingId = upserted.id;
+    written.push({ id: listingId, app });
 
     // Alert on HIGH/CRITICAL impersonation findings.
     let alertId: string | null = null;
@@ -484,6 +494,19 @@ export async function scanAppStoreForBrand(
     });
   }
 
+  // v2 SHADOW classification: written to the *_v2 columns only, never to
+  // v1's, never alerting. Best-effort — a v2 failure must not fail the scan.
+  if (written.length > 0) {
+    try {
+      await writeAppStoreV2Shadow(env, brand, written);
+    } catch (shadowErr) {
+      logger.warn("app_store_monitor_v2_shadow_error", {
+        brand_id: brand.id,
+        error: shadowErr instanceof Error ? shadowErr.message : String(shadowErr),
+      });
+    }
+  }
+
   // Recompute brand exposure score so the Apps tab's new data reflects
   // in the brand's headline risk score. Scoped to this brand only — pure
   // SQL, no Haiku, ~7 D1 reads. Wrapped so a scoring bug can't fail the
@@ -506,6 +529,49 @@ export async function scanAppStoreForBrand(
   });
 
   return { results, search };
+}
+
+/** Shadow-UPDATE statements per D1 batch. */
+const V2_SHADOW_BATCH = 50;
+
+/**
+ * Compute v2 for the listings one brand scan just wrote and store it in the
+ * shadow columns. Batch context (publisher evidence, data-driven generic
+ * tokens, trusted seller domains) is one set of grouped reads per scan;
+ * publisher evidence counts only listings first seen > 7 days ago, so this
+ * scan's own rows never verify their developer.
+ */
+async function writeAppStoreV2Shadow(
+  env: Env,
+  brand: BrandRow,
+  written: Array<{ id: string; app: ITunesApp }>,
+): Promise<void> {
+  const db = store(env, "core");
+  const batch = await loadAppStoreV2BatchContext(
+    db,
+    new Map([[brand.id, toAppStoreBrandV2({ ...brand, canonical_domain: brand.domain })]]),
+    written.map(({ app }) => app.seller_url),
+    Date.now(),
+  );
+  const stmts: D1PreparedStatement[] = [];
+  for (const { id, app } of written) {
+    const v2 = classifyWithBatchContext(batch, brand.id, {
+      store: STORE_IOS,
+      app_id: app.app_id,
+      bundle_id: app.bundle_id,
+      app_name: app.app_name,
+      developer_name: app.developer_name,
+      developer_id: app.developer_id,
+      seller_url: app.seller_url,
+      rating_count: app.rating_count,
+      release_date: app.release_date,
+      description: app.description,
+    });
+    if (v2) stmts.push(shadowUpdateStatement(db, id, v2));
+  }
+  for (let i = 0; i < stmts.length; i += V2_SHADOW_BATCH) {
+    await db.batch(stmts.slice(i, i + V2_SHADOW_BATCH));
+  }
 }
 
 // ─── AI Fallback (Haiku) ────────────────────────────────────────
