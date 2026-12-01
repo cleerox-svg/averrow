@@ -426,6 +426,20 @@ describe('evidence state: primary capture, labels, timeline', () => {
     expect(document.querySelector('[data-live-to-takedown]')).toHaveTextContent(/Live on .*, then taken down by .* \(live for 2d 0h\)/);
   });
 
+  it('does not claim a takedown from a 404-style capture, but keeps its label', async () => {
+    const notFound = cap({ id: 'nf', page_state: 'takedown', page_state_reason: 'http_404', captured_at: '2026-10-12T10:05:00Z' });
+    await open([notFound, LIVE], 'analyst', undefined, 'live');
+    expect(document.querySelector('[data-live-to-takedown]')).toBeNull();
+    const row = screen.getByRole('button', { name: /Capture 2 of 2: Taken down, Page not found/ });
+    expect(row).toHaveTextContent('Page not found');
+  });
+
+  it('claims a takedown from a host suspension notice', async () => {
+    const susp = cap({ id: 's', page_state: 'takedown', page_state_reason: 'suspension_notice', captured_at: '2026-10-12T10:05:00Z' });
+    await open([susp, LIVE], 'analyst', undefined, 'live');
+    expect(document.querySelector('[data-live-to-takedown]')).toBeInTheDocument();
+  });
+
   it('selecting a takedown capture shows it as secondary proof, live stays the main evidence', async () => {
     await open([DOWN, LIVE], 'analyst', undefined, 'live');
     await userEvent.click(screen.getByRole('button', { name: /Taken down, Cloudflare phishing warning/ }));

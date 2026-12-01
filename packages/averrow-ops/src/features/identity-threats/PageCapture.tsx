@@ -134,12 +134,15 @@ function ReasonText({ c }: { c: PageCapture }) {
 const captureTime = (c: PageCapture): number => parseUtc(c.captured_at ?? c.queued_at).getTime();
 const captureIso = (c: PageCapture): string => c.captured_at ?? c.queued_at;
 
-/** The earliest takedown capture that came after the main (live) one, for the "Live → taken down" line. */
+// A 404/410/451 is not proof of takedown (kits answer 404 to hide); only these are.
+const DEFINITIVE_TAKEDOWN_REASONS = new Set(['cf_phishing_interstitial', 'suspension_notice']);
+
+/** The earliest definitive takedown capture that came after the main (live) one, for the "Live → taken down" line. */
 export function takedownAfter(primary: PageCapture | undefined, captures: PageCapture[]): PageCapture | null {
   if (!primary || primary.page_state !== 'live_login') return null;
   const t0 = captureTime(primary);
   return captures
-    .filter((c) => c.page_state === 'takedown' && captureTime(c) > t0)
+    .filter((c) => c.page_state === 'takedown' && DEFINITIVE_TAKEDOWN_REASONS.has(c.page_state_reason ?? '') && captureTime(c) > t0)
     .sort((a, b) => captureTime(a) - captureTime(b))[0] ?? null;
 }
 
