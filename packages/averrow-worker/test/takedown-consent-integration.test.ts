@@ -227,6 +227,26 @@ describe.skipIf(!hasSqlite())("G21 consent integrity — real schema", () => {
       const ids = submitFollowup.mock.calls.map((c) => (c as unknown as [unknown, { id: string }])[1].id);
       expect(ids).toEqual(["td_live"]);
     });
+
+    it("Phase H sends no follow-up under Manual (off), even with SLA hours set", async () => {
+      setup("off", { slaHours: 24 });
+      insertTakedown("td1", { status: "submitted", submitted_at: sqliteTimestampHoursAgo(100) });
+      const res = await runPhaseHAutoFollowup(env);
+      expect(res.followups).toBe(0);
+      expect(submitFollowup).not.toHaveBeenCalled();
+    });
+
+    it("Phase H follows up under semi_auto when hours are set, and not when they are unset", async () => {
+      setup("semi_auto", { slaHours: 24 });
+      insertTakedown("td1", { status: "submitted", submitted_at: sqliteTimestampHoursAgo(100) });
+      expect((await runPhaseHAutoFollowup(env)).followups).toBe(1);
+
+      setup("semi_auto");
+      insertTakedown("td2", { status: "submitted", submitted_at: sqliteTimestampHoursAgo(100) });
+      submitFollowup.mockClear();
+      expect((await runPhaseHAutoFollowup(env)).followups).toBe(0);
+      expect(submitFollowup).not.toHaveBeenCalled();
+    });
   });
 
   describe("H2 — failed/expired re-open only to draft, clearing approval", () => {

@@ -20,7 +20,7 @@ function scope(
     max_takedowns_per_month: null,
     escalation: "auto_resubmit_on_pivot",
     auto_followup_breached_sla_hours: 72,
-    high_risk_requires_per_takedown_approval: mode === "semi_auto",
+    high_risk_requires_per_takedown_approval: mode !== "auto",
     mode,
     semi_auto_rules: rules,
   });
@@ -98,7 +98,7 @@ describe("evaluateTakedownPolicy — semi_auto target/provider gates", () => {
 });
 
 describe("normalizeScope — backward compatibility", () => {
-  it("derives semi_auto from legacy high_risk=true", () => {
+  it("a legacy scope with high_risk=true has no mode → off (never derived)", () => {
     const s = normalizeScope({
       modules: ["domain"],
       max_takedowns_per_month: 500,
@@ -106,11 +106,11 @@ describe("normalizeScope — backward compatibility", () => {
       auto_followup_breached_sla_hours: null,
       high_risk_requires_per_takedown_approval: true,
     });
-    expect(s.mode).toBe("semi_auto");
+    expect(s.mode).toBe("off");
     expect(s.semi_auto_rules).toEqual(DEFAULT_SEMI_AUTO_RULES);
   });
 
-  it("derives auto from legacy high_risk=false", () => {
+  it("a legacy scope with high_risk=false has no mode → off (never derived)", () => {
     const s = normalizeScope({
       modules: ["domain"],
       max_takedowns_per_month: null,
@@ -118,19 +118,19 @@ describe("normalizeScope — backward compatibility", () => {
       auto_followup_breached_sla_hours: 48,
       high_risk_requires_per_takedown_approval: false,
     });
-    expect(s.mode).toBe("auto");
+    expect(s.mode).toBe("off");
   });
 
   it("keeps the legacy boolean coherent with an explicit mode", () => {
     expect(normalizeScope({ mode: "semi_auto" }).high_risk_requires_per_takedown_approval).toBe(true);
     expect(normalizeScope({ mode: "auto" }).high_risk_requires_per_takedown_approval).toBe(false);
-    expect(normalizeScope({ mode: "off" }).high_risk_requires_per_takedown_approval).toBe(false);
+    expect(normalizeScope({ mode: "off" }).high_risk_requires_per_takedown_approval).toBe(true);
   });
 
   it("defaults an empty object to a safe shape", () => {
     const s = normalizeScope({});
     expect(s.modules).toEqual([]);
-    expect(s.mode).toBe("semi_auto"); // high_risk defaults true → semi_auto
+    expect(s.mode).toBe("off"); // missing mode is always Manual
     expect(s.max_takedowns_per_month).toBeNull();
   });
 });
