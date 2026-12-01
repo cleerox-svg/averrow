@@ -20,6 +20,7 @@ const r = runner as unknown as {
   chunkResults(rs: R[], o?: R): R[][];
   makeTokenProvider(o: R): () => Promise<string>;
   main(o: R): Promise<number>;
+  describeRefusal(res: Response, read: { body: unknown; raw: string }): string;
   STRING_CAPS: Record<string, number>;
   MAX_GENRES: number;
   GENRE_MAX_CHARS: number;
@@ -268,5 +269,49 @@ describe("main", () => {
     const fetchImpl = vi.fn(async (url: string) =>
       url.startsWith("https://gh.example/") ? json({ value: "oidc" }) : json({ success: false, error: "Forbidden" }, 403));
     expect(await r.main({ env, fetchImpl, sleep: clock().sleep, log: quiet })).toBe(1);
+  });
+
+  it("logs the Worker's own error when the Worker refused", async () => {
+    const lines: string[] = [];
+    const fetchImpl = vi.fn(async (url: string) =>
+      url.startsWith("https://gh.example/") ? json({ value: "oidc" }) : json({ success: false, error: "Forbidden: event not allowed" }, 403));
+    expect(await r.main({ env, fetchImpl, sleep: clock().sleep, log: (l: string) => lines.push(l) })).toBe(1);
+    expect(lines).toEqual(["due request refused: HTTP 403 Forbidden: event not allowed"]);
+  });
+
+  it("describes an edge refusal (not a Worker reply) by its headers and body, never the token", async () => {
+    const lines: string[] = [];
+    const page = "<!DOCTYPE html>\n<html><title>Attention Required! | Cloudflare</title></html>";
+    const fetchImpl = vi.fn(async (url: string) =>
+      url.startsWith("https://gh.example/")
+        ? json({ value: "secret-oidc-token" })
+        : new Response(page, { status: 403, headers: { "cf-mitigated": "challenge", "cf-ray": "abc-YYZ", server: "cloudflare", "content-type": "text/html" } }));
+    expect(await r.main({ env, fetchImpl, sleep: clock().sleep, log: (l: string) => lines.push(l) })).toBe(1);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("HTTP 403 not a Worker reply");
+    expect(lines[0]).toContain("cf-mitigated=challenge");
+    expect(lines[0]).toContain("cf-ray=abc-YYZ");
+    expect(lines[0]).toContain("server=cloudflare");
+    expect(lines[0]).toContain("Attention Required! | Cloudflare");
+    expect(lines[0]).not.toContain("secret-oidc-token");
+  });
+
+  it("caps the body snippet and handles an empty body", () => {
+    const long = r.describeRefusal(new Response(null, { status: 403 }), { body: null, raw: "x".repeat(1000) });
+    expect(long).toBe(`not a Worker reply [no diagnostic headers] body: ${"x".repeat(300)}`);
+    expect(r.describeRefusal(new Response(null, { status: 403 }), { body: null, raw: "" })).toContain("body: (empty)");
+  });
+
+  it("an edge-refused ingest is reported with its headers too", async () => {
+    const lines: string[] = [];
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (url.startsWith("https://gh.example/")) return json({ value: "oidc" });
+      if (url.startsWith("https://itunes.apple.com/")) return json({ results: [] });
+      if (url.includes("/due")) return json({ success: true, data: { brands: due(1) } });
+      return new Response("blocked", { status: 403, headers: { "cf-mitigated": "challenge" } });
+    });
+    const c = clock();
+    expect(await r.main({ env, fetchImpl, sleep: c.sleep, now: c.now, log: (l: string) => lines.push(l) })).toBe(1);
+    expect(lines).toContain("REJECTED ingest HTTP 403: not a Worker reply [cf-mitigated=challenge content-type=text/plain;charset=UTF-8] body: blocked");
   });
 });
