@@ -60,6 +60,12 @@ export interface AuthorizationScope {
   mode: AutomationMode;
   /** Per-characteristic auto-submit criteria, applied only when mode==='semi_auto'. */
   semi_auto_rules: SemiAutoRules;
+  /**
+   * Set only by the staff record route: this Manual authorization was recorded
+   * by Averrow on the customer's behalf, not signed in the customer's browser.
+   * The tenant sign route strips it, so a customer can't spoof it.
+   */
+  recorded_by?: "averrow_staff";
 }
 
 /**
@@ -122,6 +128,7 @@ export function normalizeScope(raw: unknown): AuthorizationScope {
     high_risk_requires_per_takedown_approval: mode !== "auto",
     mode,
     semi_auto_rules,
+    ...(s.recorded_by === "averrow_staff" ? { recorded_by: "averrow_staff" as const } : {}),
   };
 }
 

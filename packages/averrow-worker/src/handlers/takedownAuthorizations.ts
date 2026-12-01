@@ -85,9 +85,17 @@ export async function handleGetActiveAuthorization(
   // A masked signer (staff or Former user — masking nulled the id) also
   // drops the signing IP / user agent: they identify the person behind the
   // "Averrow SOC" label. The revoke path records no ip/ua columns.
-  const authorization = masked && auth && masked.signed_by_user_id === null && auth.signed_by_user_id
+  let authorization = masked && auth && masked.signed_by_user_id === null && auth.signed_by_user_id
     ? { ...masked, signed_ip: null, signed_user_agent: null }
     : masked;
+  // A staff-recorded Manual authorization never reads as customer-signed:
+  // no customer signer, no ip/ua, and an explicit marker for the UI.
+  if (authorization && auth?.scope.recorded_by === "averrow_staff") {
+    authorization = {
+      ...authorization, signed_by_user_id: null, signed_by_name: "Averrow SOC",
+      signed_ip: null, signed_user_agent: null, recorded_by: "averrow_staff",
+    };
+  }
   return json({
     success: true,
     data: {
@@ -126,7 +134,9 @@ function validateScope(scope: unknown): boolean {
   if (!Array.isArray(s.modules) || !s.modules.every(isModuleKey)) return false;
   if (s.max_takedowns_per_month !== null && typeof s.max_takedowns_per_month !== "number") return false;
   if (s.escalation !== "auto_resubmit_on_pivot" && s.escalation !== "manual_only") return false;
-  if (s.auto_followup_breached_sla_hours !== null && typeof s.auto_followup_breached_sla_hours !== "number") return false;
+  // Follow-up resubmission is automation: null (off) or a whole number of hours, 1-720.
+  const fu = s.auto_followup_breached_sla_hours;
+  if (fu !== null && (typeof fu !== "number" || !Number.isInteger(fu) || fu < 1 || fu > 720)) return false;
   if (s.high_risk_requires_per_takedown_approval !== undefined
       && typeof s.high_risk_requires_per_takedown_approval !== "boolean") return false;
   // Canonical posture is REQUIRED on signing (owner decision 2026-12-01):
@@ -146,7 +156,7 @@ function validateScope(scope: unknown): boolean {
   return true;
 }
 
-const SCOPE_ERROR = `Invalid scope. modules must be a non-empty subset of [${MODULE_KEYS.join(", ")}]; max_takedowns_per_month, auto_followup_breached_sla_hours can be number or null; escalation must be 'auto_resubmit_on_pivot' or 'manual_only'; mode is required and must be 'off', 'semi_auto' or 'auto'`;
+const SCOPE_ERROR = `Invalid scope. modules must be a non-empty subset of [${MODULE_KEYS.join(", ")}]; max_takedowns_per_month, auto_followup_breached_sla_hours must be null or a whole number of hours from 1 to 720; escalation must be 'auto_resubmit_on_pivot' or 'manual_only'; mode is required and must be 'off', 'semi_auto' or 'auto'`;
 
 export async function handleAdminRecordAuthorization(
   request: Request,
@@ -179,6 +189,12 @@ export async function handleAdminRecordAuthorization(
   }
   if (!validateScope(body.scope)) {
     return json({ success: false, error: SCOPE_ERROR }, 400, origin);
+  }
+  if (body.agreement_version !== CURRENT_AGREEMENT_VERSION) {
+    return json({
+      success: false,
+      error: `agreement_version must be the current version (${CURRENT_AGREEMENT_VERSION})`,
+    }, 409, origin);
   }
   // Staff may only record Manual: opting a customer into automation is the
   // customer's own explicit choice (owner decision 2026-12-01).
@@ -218,13 +234,29 @@ export async function handleAdminRecordAuthorization(
     }, 400, origin);
   }
 
+  // Never replace a customer's own choice: refuse while any authorization is active.
+  const existing = await getActiveAuthorization(env, orgIdNum);
+  if (existing) {
+    await audit(env, {
+      action: "takedown_authorization_staff_record_refused", userId: ctx.userId,
+      resourceType: "organization", resourceId: String(orgIdNum),
+      details: { reason: "active_authorization_exists", authorization_id: existing.id },
+      outcome: "denied", request,
+    });
+    return json({
+      success: false,
+      error: "This organization already has an active authorization; the customer must revoke it first",
+    }, 409, origin);
+  }
+
+  // Not customer-signed: no signing ip / user agent, and an explicit marker.
   const auth = await recordSignedAuthorization(env, {
     orgId:            orgIdNum,
     agreementVersion: body.agreement_version,
     signedByUserId:   body.signed_by_user_id,
-    scope:            body.scope,
-    signedIp:         body.signed_ip ?? null,
-    signedUserAgent:  body.signed_user_agent ?? null,
+    scope:            { ...body.scope, recorded_by: "averrow_staff" },
+    signedIp:         null,
+    signedUserAgent:  null,
   });
 
   await audit(env, {
@@ -317,7 +349,7 @@ export async function handleRecordAuthorization(
     orgId:            orgIdNum,
     agreementVersion: body.agreement_version,
     signedByUserId:   ctx.userId,
-    scope:            body.scope,
+    scope:            { ...body.scope, recorded_by: undefined },
     signedIp,
     signedUserAgent,
   });

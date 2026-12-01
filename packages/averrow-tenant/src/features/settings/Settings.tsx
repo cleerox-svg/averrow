@@ -194,7 +194,9 @@ function AuthorizationDetails({
           <div className="flex-1">
             <h2 className="text-sm font-semibold text-green">Authorization is active</h2>
             <p className="text-[12px] text-white/65 mt-1">
-              Signed {formatDate(auth.signed_at)} · Agreement {auth.agreement_version}
+              {auth.recorded_by === 'averrow_staff'
+                ? `Recorded by Averrow on ${formatDate(auth.signed_at)} (Manual)`
+                : `Signed ${formatDate(auth.signed_at)}`} · Agreement {auth.agreement_version}
             </p>
           </div>
         </div>
@@ -274,8 +276,12 @@ function AuthorizationDetails({
       <section className="rounded-xl border border-white/[0.06] bg-bg-card p-5">
         <h3 className="text-[11px] uppercase tracking-widest font-mono text-white/55 mb-3">Signing record</h3>
         <dl className="space-y-2">
-          <Row label="Signed by"><span className="text-[12px] text-white/75 font-mono">{auth.signed_by_name ?? auth.signed_by_user_id ?? '—'}</span></Row>
-          <Row label="Signed at"><span className="text-[12px] text-white/75 font-mono">{formatDateTime(auth.signed_at)}</span></Row>
+          <Row label={auth.recorded_by === 'averrow_staff' ? 'Recorded by' : 'Signed by'}>
+            <span className="text-[12px] text-white/75 font-mono">
+              {auth.recorded_by === 'averrow_staff' ? 'Averrow' : (auth.signed_by_name ?? auth.signed_by_user_id ?? '—')}
+            </span>
+          </Row>
+          <Row label={auth.recorded_by === 'averrow_staff' ? 'Recorded at' : 'Signed at'}><span className="text-[12px] text-white/75 font-mono">{formatDateTime(auth.signed_at)}</span></Row>
           {auth.signed_ip && (
             <Row label="IP address"><span className="text-[12px] text-white/75 font-mono">{auth.signed_ip}</span></Row>
           )}
@@ -361,9 +367,14 @@ export function SignAuthorizationForm() {
   const [attempted, setAttempted] = useState<boolean>(false);
   const firstModuleRef = useRef<HTMLInputElement>(null);
   const agreeRef = useRef<HTMLInputElement>(null);
+  const followupRef = useRef<HTMLInputElement>(null);
   const modulesMissing = selectedModules.size === 0;
   const showModulesError = attempted && modulesMissing;
   const showAgreeError = attempted && !agreed;
+  const followupNumber = autoFollowup.trim() === '' ? null : Number(autoFollowup);
+  const followupInvalid = followupNumber !== null
+    && (!Number.isInteger(followupNumber) || followupNumber < 1 || followupNumber > 720);
+  const showFollowupError = attempted && followupInvalid;
 
   const toggleModule = (key: ModuleKey) => {
     setSelectedModules((prev) => {
@@ -382,16 +393,16 @@ export function SignAuthorizationForm() {
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (sign.isPending) return;
-    if (modulesMissing || !agreed) {
+    if (modulesMissing || !agreed || followupInvalid) {
       setAttempted(true);
-      (modulesMissing ? firstModuleRef : agreeRef).current?.focus();
+      (modulesMissing ? firstModuleRef : !agreed ? agreeRef : followupRef).current?.focus();
       return;
     }
 
     const capNum = cap.trim() === '' ? null : Number(cap);
     const followupNum = autoFollowup.trim() === '' ? null : Number(autoFollowup);
     if (capNum !== null && (!Number.isFinite(capNum) || capNum < 0)) return;
-    if (followupNum !== null && (!Number.isFinite(followupNum) || followupNum < 0)) return;
+    if (followupNum !== null && (!Number.isInteger(followupNum) || followupNum < 1 || followupNum > 720)) return;
 
     const scope: AuthorizationScope = {
       modules: Array.from(selectedModules),
@@ -412,7 +423,7 @@ export function SignAuthorizationForm() {
   };
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-5">
+    <form onSubmit={handleSubmit} noValidate className="space-y-5">
       <section className="rounded-xl border border-primary/[0.15] bg-primary/[0.03] p-5">
         <div className="flex items-start gap-3">
           <FileSignature className="text-primary-text flex-shrink-0 mt-0.5" size={18} />
@@ -527,13 +538,23 @@ export function SignAuthorizationForm() {
             </label>
             <input
               type="number"
-              min="0"
+              min="1"
+              max="720"
+              step="1"
               placeholder="None"
+              ref={followupRef}
+              aria-invalid={showFollowupError || undefined}
+              aria-describedby={showFollowupError ? 'followup-error' : undefined}
               value={autoFollowup}
               onChange={(e) => setAutoFollowup(e.target.value)}
               className="w-full rounded-lg border border-white/[0.08] bg-bg-page px-3 py-2 text-sm text-white/90 placeholder-white/55 focus:border-primary focus:outline-none"
             />
-            <p className="text-[10px] text-white/55 mt-1">Leave empty for no automatic follow-ups. Follow-ups only apply under Semi-Auto or Auto.</p>
+            <p className="text-[10px] text-white/55 mt-1">Leave empty for no automatic follow-ups, or 1–720 hours. Follow-ups only apply under Semi-Auto or Auto.</p>
+            {showFollowupError && (
+              <p id="followup-error" role="alert" className="text-[12px] text-[color:var(--sev-critical-text)] mt-1">
+                Enter a whole number of hours from 1 to 720, or leave it empty.
+              </p>
+            )}
           </div>
         </div>
 

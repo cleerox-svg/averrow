@@ -5,6 +5,7 @@
 import { describe, it, expect } from "vitest";
 import {
   handleRecordAuthorization, handleAdminRecordAuthorization, handleRevokeAuthorization,
+  handleGetActiveAuthorization,
 } from "../src/handlers/takedownAuthorizations";
 import { normalizeScope, CURRENT_AGREEMENT_VERSION } from "../src/lib/takedown-authorizations";
 import type { AuthContext } from "../src/middleware/auth";
@@ -20,6 +21,7 @@ interface Rig {
   memberRole?: string | null;   // org_members role of the caller (tenant routes)
   signerOk?: boolean;           // staff route: signer lookup result
   orgStatus?: string | null;    // organizations.status; null = no such org
+  existing?: boolean;           // an ACTIVE authorization already exists
 }
 
 function makeEnv(rig: Rig = {}) {
@@ -27,12 +29,15 @@ function makeEnv(rig: Rig = {}) {
   const signerOk = rig.signerOk ?? true;
   const orgStatus = rig.orgStatus === undefined ? "active" : rig.orgStatus;
   const audits: Array<{ action: string; outcome: unknown }> = [];
-  let storedScope: string | null = null;
+  let storedScope: string | null = rig.existing
+    ? JSON.stringify({ modules: ["domain"], mode: "semi_auto" }) : null;
+  let insertBinds: unknown[] = [];
   const DB = {
     prepare(sql: string) {
       return {
         bind: (...binds: unknown[]) => ({
           sql, binds,
+          all: async () => ({ results: [] as unknown[] }),
           run: async () => ({ success: true }),
           first: async <T>() => {
             if (sql.includes("FROM org_members om JOIN users")) {
@@ -57,7 +62,7 @@ function makeEnv(rig: Rig = {}) {
     },
     async batch(stmts: Array<{ sql: string; binds: unknown[] }>) {
       const ins = stmts.find((s) => s.sql.includes("INSERT INTO takedown_authorizations"));
-      if (ins) storedScope = ins.binds[6] as string;
+      if (ins) { storedScope = ins.binds[6] as string; insertBinds = ins.binds; }
       return [];
     },
   };
@@ -68,7 +73,7 @@ function makeEnv(rig: Rig = {}) {
       }),
     }),
   };
-  return { env: { DB, AUDIT_DB, CACHE: new MockKV() } as unknown as Env, stored: () => storedScope, audits };
+  return { env: { DB, AUDIT_DB, CACHE: new MockKV() } as unknown as Env, stored: () => storedScope, audits, binds: () => insertBinds };
 }
 
 const OWNER = {
@@ -159,10 +164,10 @@ describe("tenant sign — agreement version and live org role", () => {
 
 describe("staff record route — Manual only, customer signer, audited", () => {
   const STAFF = { userId: "root", email: "r@averrow.com", role: "super_admin", orgId: null, orgRole: null } as unknown as AuthContext;
-  function record(env: Env, scope: Record<string, unknown>) {
+  function record(env: Env, scope: Record<string, unknown>, version: string = CURRENT_AGREEMENT_VERSION) {
     return handleAdminRecordAuthorization(new Request("https://averrow.com/api/admin/orgs/42/takedown-authorization", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ agreement_version: "msa-2026", signed_by_user_id: "u-owner", scope }),
+      body: JSON.stringify({ agreement_version: version, signed_by_user_id: "u-owner", scope }),
     }), env, "42", STAFF);
   }
   it.each(["semi_auto", "auto"])("mode %s → 400 and an audited refusal", async (mode) => {
@@ -199,5 +204,61 @@ describe("normalizeScope — escalation defaults to manual_only", () => {
     const { high_risk_requires_per_takedown_approval: _drop, ...noLegacy } = baseScope;
     void _drop;
     expect((await sign(env, { ...noLegacy, mode: "off" })).status).toBe(200);
+  });
+});
+
+describe("staff record route — not customer-signed, no replacement, current version", () => {
+  const STAFF = { userId: "root", email: "r@averrow.com", role: "super_admin", orgId: null, orgRole: null } as unknown as AuthContext;
+  const rec = (env: Env, version: string = CURRENT_AGREEMENT_VERSION, extra: Record<string, unknown> = {}) =>
+    handleAdminRecordAuthorization(new Request("https://averrow.com/x", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        agreement_version: version, signed_by_user_id: "u-owner",
+        signed_ip: "9.9.9.9", signed_user_agent: "staff-ua",
+        scope: { ...baseScope, mode: "off", ...extra },
+      }),
+    }), env, "42", STAFF);
+
+  it("stores NULL ip/ua and the averrow_staff marker, even if the body supplies ip/ua", async () => {
+    const { env, stored, binds } = makeEnv();
+    expect((await rec(env)).status).toBe(200);
+    expect(binds()[4]).toBeNull();
+    expect(binds()[5]).toBeNull();
+    expect(JSON.parse(stored() as string).recorded_by).toBe("averrow_staff");
+  });
+  it("409 when an active authorization already exists (customer's choice is not replaced)", async () => {
+    const { env, audits } = makeEnv({ existing: true });
+    expect((await rec(env)).status).toBe(409);
+    expect(audits.map((a) => a.action)).toContain("takedown_authorization_staff_record_refused");
+  });
+  it("409 for a stale agreement_version", async () => {
+    const { env } = makeEnv();
+    expect((await rec(env, "v0.1-draft-2026-05")).status).toBe(409);
+  });
+  it("the tenant GET shows it as Averrow-recorded, never the customer signer", async () => {
+    const { env } = makeEnv();
+    await rec(env);
+    const res = await handleGetActiveAuthorization(new Request("https://averrow.com/x"), env, "42", OWNER);
+    const body = (await res.json()) as { data: { authorization: Record<string, unknown> } };
+    expect(body.data.authorization).toMatchObject({
+      recorded_by: "averrow_staff", signed_by_user_id: null, signed_by_name: "Averrow SOC",
+      signed_ip: null, signed_user_agent: null,
+    });
+  });
+  it("a customer cannot spoof recorded_by on the tenant sign route", async () => {
+    const { env, stored } = makeEnv();
+    await sign(env, { ...baseScope, mode: "off", recorded_by: "averrow_staff" });
+    expect(JSON.parse(stored() as string).recorded_by).toBeUndefined();
+  });
+});
+
+describe("validateScope — auto_followup_breached_sla_hours is null or an integer 1-720", () => {
+  it.each([0, -5, 721, 1.5, "72"])("%s → 400", async (v) => {
+    const { env } = makeEnv();
+    expect((await sign(env, { ...baseScope, mode: "semi_auto", auto_followup_breached_sla_hours: v })).status).toBe(400);
+  });
+  it.each([null, 1, 72, 720])("%s → 200", async (v) => {
+    const { env } = makeEnv();
+    expect((await sign(env, { ...baseScope, mode: "semi_auto", auto_followup_breached_sla_hours: v })).status).toBe(200);
   });
 });

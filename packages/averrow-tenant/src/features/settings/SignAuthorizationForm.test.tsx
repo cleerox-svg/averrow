@@ -113,4 +113,24 @@ describe('SignAuthorizationForm — explicit consent defaults', () => {
     renderWithProviders(<SignAuthorizationForm />);
     expect(screen.getByRole('alert').textContent).toMatch(/Reload the page/);
   });
+
+  it.each(['0', '721', '1.5'])('rejects follow-up hours %s with an inline error and sends nothing', (v) => {
+    renderWithProviders(<SignAuthorizationForm />);
+    fireEvent.click(moduleBoxes()[0]!);
+    fireEvent.change(screen.getByPlaceholderText('None'), { target: { value: v } });
+    agree();
+    fireEvent.click(signButton());
+    expect(mutate).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert').textContent).toMatch(/1 to 720/);
+  });
+
+  it('sends a valid follow-up value', () => {
+    renderWithProviders(<SignAuthorizationForm />);
+    fireEvent.click(moduleBoxes()[0]!);
+    fireEvent.change(screen.getByPlaceholderText('None'), { target: { value: '72' } });
+    agree();
+    fireEvent.click(signButton());
+    const body = mutate.mock.calls[0]![0] as { scope: { auto_followup_breached_sla_hours: number } };
+    expect(body.scope.auto_followup_breached_sla_hours).toBe(72);
+  });
 });
