@@ -4,7 +4,7 @@ import { CopyField, Dialog, Tabs } from '@averrow/shared/ui';
 import { Badge, Button } from '@/design-system/components';
 import { useAuth } from '@/lib/auth';
 import { roleHasPermission } from '@/lib/permissions';
-import { formatDateTime, isFuture, parseUtc, relativeTime, relativeTimeSigned } from '@/lib/time';
+import { formatDateTime, formatSpan, isFuture, parseUtc, relativeTime, relativeTimeSigned } from '@/lib/time';
 import { CaptureError, useCaptureNow } from './useIdentityThreats';
 import { KitMatchBlock } from './KitMatch';
 import { downloadAuthedFile, useAuthedBlobUrl } from './useCaptureBlob';
@@ -93,14 +93,11 @@ const TAKEDOWN_REASONS: Record<string, string> = {
   http_404: 'Page not found',
 };
 
-/** Plain-words label for a capture's page state. Null = captured before classification existed. */
-export function pageStateLabel(state: PageState | null, reason: string | null = null): string {
+/** Short badge label for a capture's page state (badges never wrap). Null = captured before classification existed. */
+export function pageStateLabel(state: PageState | null): string {
   switch (state) {
     case 'live_login': return 'Live fake login page';
-    case 'takedown': {
-      const why = reason ? TAKEDOWN_REASONS[reason] : undefined;
-      return why ? `Taken down: ${why}` : 'Taken down';
-    }
+    case 'takedown': return 'Taken down';
     case 'blocked': return 'Blocked by the kit';
     case 'parked_or_empty': return 'Parked / empty page';
     case 'unreachable': return 'Unreachable';
@@ -108,28 +105,30 @@ export function pageStateLabel(state: PageState | null, reason: string | null = 
   }
 }
 
-export function pageStateBadge(state: PageState | null, reason: string | null = null): ReactNode {
-  const label = pageStateLabel(state, reason);
+/** Plain-words reason for a takedown screen; rendered as wrapping text beside the badge. */
+export function pageStateReason(state: PageState | null, reason: string | null): string | null {
+  return state === 'takedown' && reason ? (TAKEDOWN_REASONS[reason] ?? null) : null;
+}
+
+export function pageStateBadge(state: PageState | null): ReactNode {
+  const label = pageStateLabel(state);
   switch (state) {
     case 'live_login': return <Badge severity="critical">{label}</Badge>;
     case 'takedown': return <Badge status="healthy">{label}</Badge>;
-    case 'blocked':
-    case 'parked_or_empty':
-    case 'unreachable': return <Badge status="inactive">{label}</Badge>;
-    default: return <Badge status="success">{label}</Badge>;
+    default: return <Badge status="inactive">{label}</Badge>;
   }
 }
 
-/** Header badge: the classified state for a finished capture, else the lifecycle status. */
-function headerBadge(c: PageCapture): ReactNode {
-  return c.page_state && (c.status === 'captured' || c.status === 'blocked')
-    ? pageStateBadge(c.page_state, c.page_state_reason)
-    : captureBadge(c.status);
+/** Badge for a capture: its classified state when finished, else the lifecycle status. */
+function stateBadge(c: PageCapture): ReactNode {
+  if (c.status === 'captured') return pageStateBadge(c.page_state);
+  if (c.status === 'blocked' && c.page_state) return pageStateBadge(c.page_state);
+  return captureBadge(c.status);
 }
 
-/** Timeline badge: like the header, but a legacy finished capture reads "Page captured". */
-function timelineBadge(c: PageCapture): ReactNode {
-  return c.status === 'captured' && !c.page_state ? pageStateBadge(null) : headerBadge(c);
+function ReasonText({ c }: { c: PageCapture }) {
+  const why = pageStateReason(c.page_state, c.page_state_reason);
+  return why ? <span data-state-reason className="text-[13px]" style={MUTED}>{why}</span> : null;
 }
 
 const captureTime = (c: PageCapture): number => parseUtc(c.captured_at ?? c.queued_at).getTime();
@@ -353,25 +352,33 @@ function Timeline({ captures, selectedId, primaryId, onSelect }: {
 }) {
   const ordered = [...captures].sort((a, b) => captureTime(a) - captureTime(b));
   return (
-    <div className="mt-3" data-capture-timeline>
+    <div className="mb-3" data-capture-timeline>
       <h5 className={`${LABEL_CLS} m-0 mb-1`} style={MUTED}>Capture timeline</h5>
       <ul className="m-0 list-none p-0">
-        {ordered.map((c) => {
+        {ordered.map((c, i) => {
           const selected = c.id === selectedId;
+          const why = pageStateReason(c.page_state, c.page_state_reason);
+          const name = c.status === 'captured' || (c.status === 'blocked' && c.page_state) ? pageStateLabel(c.page_state) : c.status;
           return (
             <li key={c.id}>
               <button
                 type="button"
                 onClick={() => onSelect(c.id)}
                 aria-pressed={selected}
+                aria-label={`Capture ${i + 1} of ${ordered.length}: ${name}${why ? `, ${why}` : ''}, ${relativeTime(captureIso(c))}${c.recapture_seq > 0 ? `, re-capture ${c.recapture_seq}` : ''}${c.id === primaryId ? ', main evidence' : ''}${selected ? ', viewing' : ''}`}
                 data-capture-id={c.id}
-                className="flex min-h-[44px] w-full cursor-pointer flex-wrap items-center gap-2 rounded-lg border-0 bg-transparent px-2 py-1 text-left text-[13px] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)]"
-                style={{ background: selected ? 'var(--primary-tint)' : 'transparent', color: 'var(--text-primary)' }}
+                className={`flex min-h-[44px] w-full cursor-pointer flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border-0 px-2 py-1 text-left text-[13px] hover:bg-[var(--bg-elevated)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus-ring)] ${selected ? '' : 'bg-transparent'}`}
+                style={{
+                  color: 'var(--text-primary)',
+                  ...(selected ? { background: 'var(--primary-tint)', boxShadow: 'inset 3px 0 0 var(--primary)' } : null),
+                }}
               >
-                {timelineBadge(c)}
-                <span className="font-mono" style={MUTED}><When iso={captureIso(c)} /></span>
+                {stateBadge(c)}
+                {why && <span className="text-[13px]" style={MUTED}>{why}</span>}
+                <span className="font-mono" style={MUTED}>{relativeTime(captureIso(c))}</span>
                 {c.recapture_seq > 0 && <span style={MUTED}>re-capture #{c.recapture_seq}</span>}
                 {c.id === primaryId && <span className="font-mono text-[11px] font-bold uppercase tracking-[0.12em]" style={{ color: 'var(--primary-text)' }}>Main evidence</span>}
+                {selected && <span className="font-mono text-[11px] font-bold uppercase tracking-[0.12em]" style={{ color: 'var(--text-primary)' }}>Viewing</span>}
               </button>
             </li>
           );
@@ -474,12 +481,17 @@ export function PageCaptureGroup({ d }: { d: IdentityDetectionDetail }) {
     <section className="mb-3" aria-label="Page capture">
       <div className="mb-1 flex flex-wrap items-center gap-2">
         <h4 className={LABEL_CLS} style={{ ...MUTED, margin: 0 }}>Page capture</h4>
-        {shown && headerBadge(shown)}
+        {shown && stateBadge(shown)}
+        {shown && <ReasonText c={shown} />}
       </div>
       {taken && primary && (
         <p data-live-to-takedown className="m-0 mb-2 text-[13px]" style={{ color: 'var(--text-primary)' }}>
-          Live on {formatDateTime(captureIso(primary))} → taken down by {formatDateTime(captureIso(taken))}
+          Live on {formatDateTime(captureIso(primary))}, then taken down by {formatDateTime(captureIso(taken))}
+          {captureTime(taken) > captureTime(primary) && <> (live for {formatSpan(captureTime(taken) - captureTime(primary))})</>}
         </p>
+      )}
+      {captures.length > 1 && shown && (
+        <Timeline captures={captures} selectedId={shown.id} primaryId={primary?.id} onSelect={setPickedId} />
       )}
       {pending && !shownPending && (
         <div className="mb-2">{pendingLine(captures.find((c) => c.status === 'queued' || c.status === 'capturing') as PageCapture)}</div>
@@ -488,12 +500,10 @@ export function PageCaptureGroup({ d }: { d: IdentityDetectionDetail }) {
       {recheckAt && (
         <p data-recheck-note className="m-0 mt-2 text-[12px]" style={MUTED}>
           {isFuture(recheckAt) ? <>Next automatic re-check <span title={formatDateTime(recheckAt)}>{relativeTimeSigned(recheckAt)}</span></> : 'Next automatic re-check is due shortly'}
+          <span className="block">Re-checking until the page goes live or is taken down.</span>
         </p>
       )}
       {action}
-      {captures.length > 1 && shown && (
-        <Timeline captures={captures} selectedId={shown.id} primaryId={primary?.id} onSelect={setPickedId} />
-      )}
     </section>
   );
 }

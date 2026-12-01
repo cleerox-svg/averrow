@@ -110,7 +110,7 @@ describe('Page capture group', () => {
 
   it('renders captured state details, via authenticated blob', async () => {
     await open([cap()]);
-    expect(screen.getByText('Captured')).toBeInTheDocument();
+    expect(screen.getByText('Page captured')).toBeInTheDocument();
     expect(screen.getByText('Sign in')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Download HTML/ })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Copy HTML SHA-256' })).toBeInTheDocument();
@@ -319,7 +319,7 @@ describe('polling', () => {
     expect(detailCalls()).toBeGreaterThan(base);
     current = detail([cap()]);
     await act(async () => { await vi.advanceTimersByTimeAsync(CAPTURE_POLL_MS + 100); });
-    await screen.findByText('Captured');
+    await screen.findByText('Page captured');
     const settled = detailCalls();
     await act(async () => { await vi.advanceTimersByTimeAsync(CAPTURE_POLL_MS * 3); });
     expect(detailCalls()).toBe(settled);
@@ -362,9 +362,9 @@ describe('evidence state: primary capture, labels, timeline', () => {
   it('labels each page state in plain words', async () => {
     const states: [PageCapture['page_state'], string | null, string][] = [
       ['live_login', 'password_field', 'Live fake login page'],
-      ['takedown', 'cf_phishing_interstitial', 'Taken down: Cloudflare phishing warning'],
-      ['takedown', 'suspension_notice', 'Taken down: Host suspended the site'],
-      ['takedown', 'http_404', 'Taken down: Page not found'],
+      ['takedown', 'cf_phishing_interstitial', 'Taken down'],
+      ['takedown', 'suspension_notice', 'Taken down'],
+      ['takedown', 'http_404', 'Taken down'],
       ['blocked', 'kit_match', 'Blocked by the kit'],
       ['parked_or_empty', null, 'Parked / empty page'],
       ['unreachable', 'dead_target', 'Unreachable'],
@@ -377,9 +377,31 @@ describe('evidence state: primary capture, labels, timeline', () => {
     }
   });
 
+  it('keeps takedown reasons out of the badge and in a wrapping text line', async () => {
+    const reasons: [string, string][] = [
+      ['cf_phishing_interstitial', 'Cloudflare phishing warning'],
+      ['suspension_notice', 'Host suspended the site'],
+      ['http_404', 'Page not found'],
+    ];
+    for (const [code, text] of reasons) {
+      await open([cap({ id: 'x', page_state: 'takedown', page_state_reason: code })]);
+      const region = screen.getByRole('region', { name: 'Page capture' });
+      expect(region.querySelector('[data-state-reason]')).toHaveTextContent(text);
+      expect(within(region).getByText('Taken down')).toBeInTheDocument();
+      cleanup();
+    }
+  });
+
+  it('renders "Page captured" the same, and neutral, in header and timeline for legacy rows', async () => {
+    await open([cap({ id: 'a', captured_at: '2026-10-10T10:05:00Z' }), cap({ id: 'b', captured_at: '2026-10-11T10:05:00Z' })]);
+    expect(screen.queryByText('Captured')).toBeNull();
+    // header + two timeline rows
+    expect(screen.getAllByText('Page captured')).toHaveLength(3);
+  });
+
   it('keeps the lifecycle label for a legacy capture with null page_state', async () => {
     await open([cap()]);
-    expect(screen.getByText('Captured')).toBeInTheDocument();
+    expect(screen.getByText('Page captured')).toBeInTheDocument();
     expect(screen.queryByText('Live fake login page')).toBeNull();
     expect(document.querySelector('[data-capture-timeline]')).toBeNull();
   });
@@ -390,23 +412,27 @@ describe('evidence state: primary capture, labels, timeline', () => {
     expect(items).toHaveLength(2);
     expect(items[0]).toHaveTextContent('Live fake login page');
     expect(items[0]).toHaveTextContent('Main evidence');
-    expect(items[1]).toHaveTextContent('Taken down: Cloudflare phishing warning');
+    expect(items[1]).toHaveTextContent('Taken down');
+    expect(items[1]).toHaveTextContent('Cloudflare phishing warning');
+    expect(items[0]).toHaveAccessibleName(/^Capture 1 of 2: Live fake login page, .* ago, main evidence, viewing$/);
+    expect(items[1]).toHaveAccessibleName(/^Capture 2 of 2: Taken down, Cloudflare phishing warning, .* ago, re-capture 2$/);
+    expect(items[0]).toHaveTextContent('Viewing');
     expect(items[1]).toHaveTextContent('re-capture #2');
     expect(items[0]).toHaveAttribute('aria-pressed', 'true');
   });
 
   it('reads the live to takedown relationship', async () => {
     await open([DOWN, LIVE], 'analyst', undefined, 'live');
-    expect(document.querySelector('[data-live-to-takedown]')).toHaveTextContent(/Live on .* → taken down by /);
+    expect(document.querySelector('[data-live-to-takedown]')).toHaveTextContent(/Live on .*, then taken down by .* \(live for 2d 0h\)/);
   });
 
   it('selecting a takedown capture shows it as secondary proof, live stays the main evidence', async () => {
     await open([DOWN, LIVE], 'analyst', undefined, 'live');
-    await userEvent.click(screen.getByRole('button', { name: /Taken down: Cloudflare phishing warning/ }));
+    await userEvent.click(screen.getByRole('button', { name: /Taken down, Cloudflare phishing warning/ }));
     expect(screen.getByText('Takedown screen')).toBeInTheDocument();
     expect(document.querySelector('[data-takedown-note]')).toHaveTextContent(/secondary proof/);
     expect(document.querySelector('[data-live-to-takedown]')).toBeInTheDocument();
-    const live = screen.getByRole('button', { name: /Live fake login page/ });
+    const live = screen.getByRole('button', { name: /Capture 1 of 2: Live fake login page/ });
     expect(live).toHaveTextContent('Main evidence');
     await userEvent.click(live);
     expect(screen.getByText('Live sign in')).toBeInTheDocument();
@@ -417,6 +443,7 @@ describe('evidence state: primary capture, labels, timeline', () => {
     const next = new Date(Date.now() + 3 * 3_600_000).toISOString();
     await open([cap({ page_state: 'parked_or_empty', next_recapture_at: next })]);
     expect(document.querySelector('[data-recheck-note]')).toHaveTextContent(/Next automatic re-check in 3h/);
+    expect(document.querySelector('[data-recheck-note]')).toHaveTextContent('Re-checking until the page goes live or is taken down.');
   });
 
   it('says a re-check is due shortly once its time has passed', async () => {
@@ -429,5 +456,14 @@ describe('evidence state: primary capture, labels, timeline', () => {
     const next = new Date(Date.now() + 3_600_000).toISOString();
     await open([cap({ page_state: 'live_login', next_recapture_at: next })]);
     expect(document.querySelector('[data-recheck-note]')).toBeNull();
+  });
+});
+
+describe('timeline placement', () => {
+  it('sits above the capture body', async () => {
+    await open([cap({ id: 'a', page_state: 'live_login' }), cap({ id: 'b', page_state: 'takedown', captured_at: '2026-10-12T10:05:00Z' })], 'analyst', undefined, 'a');
+    const tl = document.querySelector('[data-capture-timeline]') as HTMLElement;
+    const details = screen.getByText('Captured at');
+    expect(tl.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });
