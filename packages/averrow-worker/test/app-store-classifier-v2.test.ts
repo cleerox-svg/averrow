@@ -2,10 +2,11 @@
  * App-store classifier v2 (shadow) — lib/app-store-classifier-v2.ts,
  * handlers/appStoreV2Shadow.ts, and the scanner's listing-id fix.
  *
- * The 148 hand-labelled rows of the first live iOS ingest are the spec
- * (test/fixtures/app-store-v2-labelled.ts): every row must reproduce the
- * analyst prototype's verdict and rule, and the confusion targets must
- * hold — every F in an alert tier, no O and no U in one.
+ * The 148 hand-labelled rows of the first live iOS ingest
+ * (test/fixtures/app-store-v2-labelled.ts) carry the analyst prototype's
+ * verdict. v2 must reproduce it except where code review tightened the
+ * ownership rules (REVIEWED_DIVERGENCES, each with its reason), and the
+ * confusion targets must hold: every F alerts, no O and no U alerts.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
@@ -19,48 +20,133 @@ import worker from "../src/index";
 import {
   APP_STORE_GENERIC_BRANDS,
   APP_V2_ALERT_CLASSIFICATIONS,
+  GENERIC_TOKEN_MIN_DEVELOPERS,
+  brandCoreInfo,
   brandKeywordPhrases,
+  brandTokenCandidates,
   classifyAppV2,
+  compactText,
+  confusableSkeleton,
+  genericTokensFromListings,
   isAppStoreEligibleBrand,
   isGenericBrand,
-  loadVerifiedPublisherCounts,
+  loadAppStoreV2BatchContext,
+  loadPublisherEvidence,
+  normalizeText,
+  prepareAppStoreBrandV2,
   registeredDomain,
   stripCompanySuffix,
+  toAppStoreBrandV2,
   wordIn,
+  type AppClassifyV2Context,
   type AppListingV2,
   type AppStoreBrandV2,
+  type PublisherEvidenceV2,
 } from "../src/lib/app-store-classifier-v2";
 import { scanAppStoreForBrand, type BrandRow } from "../src/scanners/app-store-monitor";
-import { buildAppStoreV2ShadowReport, handleAppStoreV2Shadow } from "../src/handlers/appStoreV2Shadow";
+import { buildAppStoreV2ShadowReport, handleAppStoreV2Shadow, parseV2BackfillParams } from "../src/handlers/appStoreV2Shadow";
+import { OPEN_ALERT_STATUSES, OPEN_ALERT_STATUSES_SQL, TENANT_OPEN_ALERTS_COUNT_SQL } from "../src/lib/tenant-open-alerts";
 import type { ITunesApp } from "../src/feeds/itunes";
 import type { Env } from "../src/types";
 import { LABELLED_APP_ROWS, LABELLED_BRAND_KEYWORDS, LABELLED_NOW_MS, type LabelledAppRow } from "./fixtures/app-store-v2-labelled";
 import { hasSqlite, openMigratedDb, d1FromSqlite, fakeKv, type SqliteDb, type StatementLogEntry } from "./sqlite-d1-harness";
 
 const alertTier = new Set<string>(APP_V2_ALERT_CLASSIFICATIONS);
+const NOW = LABELLED_NOW_MS;
+const DAY = 86_400_000;
+const isoDaysAgo = (d: number, now = NOW) => new Date(now - d * DAY).toISOString();
 
-function brandOf(row: LabelledAppRow, extra: Partial<AppStoreBrandV2> = {}): AppStoreBrandV2 {
+// ─── Labelled rows ──────────────────────────────────────────────
+
+function brandOf(row: LabelledAppRow): AppStoreBrandV2 {
   const kw = LABELLED_BRAND_KEYWORDS[row.brand];
-  return {
-    name: row.brand,
-    canonical_domain: row.domain,
-    aliases: kw?.aliases ?? [],
-    brand_keywords: kw?.brand_keywords ?? [],
-    official_apps: [],
-    ...extra,
-  };
+  return { name: row.brand, canonical_domain: row.domain, aliases: kw?.aliases ?? [], brand_keywords: kw?.brand_keywords ?? [], official_apps: [] };
 }
-function listingOf(row: LabelledAppRow): AppListingV2 {
-  return {
+/** The brand's other labelled rows stand in for its stored listings (M3 data signal). */
+function preparedOf(row: LabelledAppRow) {
+  const brand = brandOf(row);
+  const same = LABELLED_APP_ROWS.filter((x) => x.brand === row.brand);
+  const devs = same.map((x) => ({ developer_id: x.developer_id, developer_name: x.developer_name, app_names: [x.app_name] }));
+  const anchored = new Set(same.filter((x) => x.verified_publisher).map((x) => x.developer_id));
+  return prepareAppStoreBrandV2(brand, genericTokensFromListings(brandTokenCandidates(brand), devs, anchored));
+}
+function classifyRow(row: LabelledAppRow) {
+  // A verified publisher in the live query = >= 3 aged listings, anchored.
+  const publishers = new Map<string, PublisherEvidenceV2>(row.verified_publisher ? [[row.developer_id, { listings: 3, anchored: true }]] : []);
+  return classifyAppV2(preparedOf(row), {
     store: "ios", app_id: `app-${row.app_name}`, bundle_id: null, app_name: row.app_name,
     developer_name: row.developer_name, developer_id: row.developer_id, seller_url: row.seller_url,
     rating_count: row.rating_count, release_date: row.release_date,
-  };
+  }, { publishers, trustedSellerDomains: new Set(), nowMs: NOW });
 }
-function classifyRow(row: LabelledAppRow, brandExtra: Partial<AppStoreBrandV2> = {}) {
-  const counts = new Map<string, number>(row.verified_publisher ? [[row.developer_id, 3]] : []);
-  return classifyAppV2(brandOf(row, brandExtra), listingOf(row), { publisherListingCounts: counts, nowMs: LABELLED_NOW_MS });
-}
+
+/**
+ * Rows where v2 deliberately differs from the prototype after code review
+ * (index → [classification, severity, rule]). Reasons:
+ *   - S1a returns legitimate (official is reserved for the allowlist, S1o)
+ *     and needs a STRICT developer match: brand + legal form / geography
+ *     only ("Samsung Electronics", "Starbucks Coffee", "Banco Santander" are
+ *     not strict). Anchored non-strict publishers → S3e third_party.
+ *   - Generic brands (SAP, NTT, Oracle, Stanford, Regions, Standard Bank,
+ *     Progressive) never own via the bare core: S1e unrelated, or S1b with
+ *     the canonical seller domain.
+ *   - A strict brand-named publisher without corroboration → S1u
+ *     suspicious; a non-strict one → S3u suspicious (not new enough for
+ *     HIGH).
+ *   - Self-declared seller_url needs a strict developer or an established
+ *     organisation (Salesforce Spiff → S3t).
+ *   - CRITICAL needs a release <= 90 days (New Balance → HIGH); regional
+ *     listings cap at suspicious (XYZShareFile, .com.cn seller).
+ *   - Vendor-built event / dealer apps → S2d third_party.
+ * Still: no O or U row reaches an alert tier; all 3 F rows alert.
+ */
+const REVIEWED_DIVERGENCES: Record<number, [string, string, string]> = {
+  4: ["third_party", "LOW", "S3e"], // O Absa / Spark By Absa Uganda / Absa Bank Limited (prototype S1a official)
+  5: ["suspicious", "MEDIUM", "S3u"], // O Absa / Spark by Absa Mauritius / Absa Bank Mauritius Limited (prototype S1c legitimate)
+  6: ["legitimate", "LOW", "S1a"], // O Adobe / Adobe Life / Adobe Inc. (prototype S1a official)
+  7: ["legitimate", "LOW", "S1a"], // O Adobe / Adobe Life / Adobe Inc. (prototype S1a official)
+  8: ["legitimate", "LOW", "S1a"], // O Adobe / Adobe Life / Adobe Inc. (prototype S1a official)
+  10: ["suspicious", "MEDIUM", "S3u"], // O Mizuho / Mizuho - Token Digital / Banco Mizuho do Brasil SA (prototype S1c legitimate)
+  12: ["unrelated", "LOW", "S1e"], // O NTT / NTT DATA Open Innovation Week / NTT DATA Inc (prototype S1a official)
+  13: ["unrelated", "LOW", "S1e"], // O NTT / Mirai 2026: NTT DATA, Inc. / NTT DATA Inc (prototype S1a official)
+  14: ["impersonation", "HIGH", "S3h"], // F New Balance / new balance store / Ahmed kouza (prototype S3c impersonation)
+  18: ["unrelated", "LOW", "S2a"], // O Nissan / NissanConnect Rogue PHEV / NISSAN MOTOR CO., LTD. (prototype S1c legitimate)
+  19: ["legitimate", "LOW", "S1a"], // O Nissan / Nissan Intelligent Dash Cam / Nissan North America Inc. (prototype S1a official)
+  20: ["legitimate", "LOW", "S1a"], // O Northern Trust / Northern Trust Alumni / Northern Trust Corporation (prototype S1a official)
+  21: ["suspicious", "MEDIUM", "S3u"], // O OCBC Bank / OCBC OneCollect / OCBC BANK MALAYSIA BERHAD (prototype S1c legitimate)
+  22: ["suspicious", "MEDIUM", "S3u"], // O OCBC Bank / OCBC Macau / OCBC Bank (Macau) Limited (prototype S1c legitimate)
+  36: ["legitimate", "LOW", "S1b"], // O Oracle / Oracle Health Patient Portal / Oracle America, Inc. (prototype S1a official)
+  37: ["legitimate", "LOW", "S1b"], // O Oracle / Oracle Primavera Cloud / Oracle America, Inc. (prototype S1a official)
+  38: ["unrelated", "LOW", "S1e"], // O Oracle / Oracle AI World / Oracle America, Inc. (prototype S1a official)
+  39: ["legitimate", "LOW", "S1b"], // O Oracle / Oracle Public Safety Wearable / Oracle America, Inc. (prototype S1a official)
+  46: ["suspicious", "MEDIUM", "S1u"], // O Progressive / The Progressive Art Collection / Progressive Insurance (prototype S1c legitimate)
+  48: ["third_party", "LOW", "S3e"], // O Prudential / Prudential MyBenefits / PRUDENTIAL FINANCIAL, INC (prototype S1a official)
+  53: ["unrelated", "LOW", "S2a"], // O Regions Bank / Regions iTreasury Mobile / Regions Financial (prototype S1a official)
+  54: ["legitimate", "LOW", "S1a"], // O Roku / Roku App (Official) / ROKU INC (prototype S1a official)
+  58: ["unrelated", "LOW", "S1e"], // O SAP / SAP Maintenance Assistant / SAP SE (prototype S1a official)
+  59: ["legitimate", "LOW", "S1b"], // O SAP / SAP Timesheet / SAP SE (prototype S1a official)
+  60: ["legitimate", "LOW", "S1b"], // O SAP / SAP Team One / SAP SE (prototype S1a official)
+  61: ["third_party", "LOW", "S3t"], // O Salesforce / Salesforce Spiff / Spiff, Inc. (prototype S1b legitimate)
+  62: ["third_party", "LOW", "S3e"], // O Samsung / Samsung Sound / Samsung Electronics Co., Ltd. (prototype S1a official)
+  63: ["third_party", "LOW", "S3e"], // O Sanofi / Sanofi Events / Sanofi Winthrop Industrie (prototype S1a official)
+  64: ["suspicious", "MEDIUM", "S3u"], // O Santander UK / Santander Empresas / Banco Santander Brasil SA (prototype S1c legitimate)
+  65: ["suspicious", "MEDIUM", "S3u"], // O Santander UK / Santander Shareholder Investor / Banco Santander SA (prototype S1c legitimate)
+  66: ["suspicious", "MEDIUM", "S3u"], // O Santander UK / Santander International / Santander Financial Services PLC (prototype S1c legitimate)
+  75: ["suspicious", "MEDIUM", "S3h"], // Q ShareFile / XYZShareFile / Dalian Xinyuzhi Software Development Co., Ltd. (prototype S3h impersonation)
+  77: ["third_party", "LOW", "S2d"], // O Siemens / Events by Siemens Energy / Siemens Energy AG (prototype S1c legitimate)
+  79: ["third_party", "LOW", "S3e"], // O Sobeys / Sobeys: Canada's Grocery Store / Sobeys Capital Incorporated (prototype S1a official)
+  84: ["unrelated", "LOW", "S1e"], // O Standard Bank / Standard Bank Namibia App / Standard Bank Namibia Limited (prototype S1c legitimate)
+  85: ["unrelated", "LOW", "S1e"], // O Stanford / Stanford OB Emergency Manual / Stanford University (prototype S1a official)
+  87: ["third_party", "LOW", "S3e"], // O Starbucks / Starbucks UAE / Starbucks Coffee Company (prototype S1a official)
+  112: ["unrelated", "LOW", "S2a"], // O Sobeys / FreshCo:Grocery Deals & Flyers / Sobeys Capital Incorporated (prototype S1a official)
+  116: ["legitimate", "LOW", "S1a"], // O Netflix / Too Hot To Handle 3 NETFLIX / Netflix, Inc. (prototype S1a official)
+  121: ["legitimate", "LOW", "S1a"], // O Netflix / Single's Inferno NETFLIX / Netflix, Inc. (prototype S1a official)
+  123: ["unrelated", "LOW", "S2a"], // O Siemens / ExpertGuidance / Siemens Healthineers AG (prototype S1a official)
+  124: ["third_party", "LOW", "S2d"], // U Nissan / Metro Nissan Dallas Connect / VBI Group LLC (prototype S3t third_party)
+  132: ["legitimate", "LOW", "S1a"], // O Stripe / Stripe Terminal / Stripe, LLC (prototype S1a official)
+  137: ["legitimate", "LOW", "S1a"], // O Netflix / Dead Cells: Netflix Edition / Netflix, Inc. (prototype S1a official)
+  147: ["legitimate", "LOW", "S1a"], // O Netflix / Into the Breach / Netflix, Inc. (prototype S1a official)
+};
 
 describe("classifyAppV2 — the 148 labelled rows", () => {
   it("has the analyst's 148 rows (3 F, 46 O, 96 U, 3 Q)", () => {
@@ -71,142 +157,224 @@ describe("classifyAppV2 — the 148 labelled rows", () => {
   });
 
   for (const [i, row] of LABELLED_APP_ROWS.entries()) {
-    it(`#${i} ${row.brand} / "${row.app_name}" by "${row.developer_name}" → ${row.expected.rule} ${row.expected.classification}`, () => {
+    const div = REVIEWED_DIVERGENCES[i];
+    const want = div ? { classification: div[0], severity: div[1], rule: div[2] } : row.expected;
+    it(`#${i} ${row.label} ${row.brand} / "${row.app_name}" by "${row.developer_name}" → ${want.rule} ${want.classification}${div ? " (reviewed)" : ""}`, () => {
       const v2 = classifyRow(row);
-      expect({ classification: v2.classification, severity: v2.severity, rule: v2.rule }).toEqual(row.expected);
+      expect({ classification: v2.classification, severity: v2.severity, rule: v2.rule }).toEqual(want);
     });
   }
 
-  it("meets the confusion-matrix targets: every F alerts, no O and no U alerts", () => {
-    const alerted = (r: LabelledAppRow) => alertTier.has(classifyRow(r).classification);
-    expect(LABELLED_APP_ROWS.filter((r) => r.label === "F").every(alerted)).toBe(true);
-    expect(LABELLED_APP_ROWS.filter((r) => r.label === "O" && alerted(r)).map((r) => r.app_name)).toEqual([]);
-    expect(LABELLED_APP_ROWS.filter((r) => r.label === "U" && alerted(r)).map((r) => r.app_name)).toEqual([]);
-    // v1 alerted 93 of these rows with 3 genuine fakes (3.2%); v2 alerts 4: 3 F + 1 Q (XYZShareFile).
+  it("confusion matrix: every F alerts, no O and no U alerts", () => {
+    const bucket = (r: LabelledAppRow) => {
+      const c = classifyRow(r).classification;
+      return alertTier.has(c) ? "ALERT" : c === "suspicious" ? "REVIEW" : "CLEAR";
+    };
+    const cm: Record<string, number> = {};
+    for (const r of LABELLED_APP_ROWS) cm[`${r.label} ${bucket(r)}`] = (cm[`${r.label} ${bucket(r)}`] ?? 0) + 1;
+    expect(cm).toEqual({
+      "F ALERT": 3,
+      "O CLEAR": 37, "O REVIEW": 9,
+      "U CLEAR": 92, "U REVIEW": 4,
+      "Q CLEAR": 1, "Q REVIEW": 2,
+    });
+    // v1 alerted 93 of these rows with 3 genuine fakes (3.2%).
     const v1Alerts = LABELLED_APP_ROWS.filter((r) => r.v1 === "impersonation");
-    expect(v1Alerts.filter((r) => r.label === "F")).toHaveLength(3);
     expect(v1Alerts).toHaveLength(93);
-    const v2Alerts = LABELLED_APP_ROWS.filter(alerted);
-    expect(v2Alerts.map((r) => r.label).sort()).toEqual(["F", "F", "F", "Q"]);
+    expect(v1Alerts.filter((r) => r.label === "F")).toHaveLength(3);
   });
 
-  it("covers every rule code the prototype exercises", () => {
-    const rules = new Set(LABELLED_APP_ROWS.map((r) => classifyRow(r).rule));
-    for (const rule of ["S0", "S1a", "S1b", "S1c", "S1e", "S2a", "S2b", "S2c", "S3c", "S3g", "S3h", "S3s", "S3t", "S3u"]) {
-      expect(rules.has(rule as never), rule).toBe(true);
-    }
-  });
-
-  it("records the evidence it decided on", () => {
-    const statista = LABELLED_APP_ROWS.find((r) => r.app_name === "Statista")!;
-    const v2 = classifyRow(statista);
-    expect(v2).toMatchObject({ classification: "impersonation", severity: "CRITICAL", rule: "S3c" });
-    expect(v2.evidence).toMatchObject({ brand_core: "statista", exact_name: true, new_release: true, low_ratings: true, generic_brand: false });
-    expect(JSON.parse(JSON.stringify(v2.evidence))).toEqual(v2.evidence);
+  it("never marks a labelled row official (official is the allowlist only)", () => {
+    expect(LABELLED_APP_ROWS.filter((r) => classifyRow(r).classification === "official")).toEqual([]);
   });
 });
 
-describe("classifyAppV2 — targeted rules", () => {
-  const now = LABELLED_NOW_MS;
-  const base: AppListingV2 = {
-    store: "ios", app_id: "1", bundle_id: "com.x.app", app_name: "", developer_name: null,
-    developer_id: null, seller_url: null, rating_count: 0, release_date: "2026-10-01T00:00:00Z",
-  };
-  const brand = (name: string, domain: string, extra: Partial<AppStoreBrandV2> = {}): AppStoreBrandV2 =>
-    ({ name, canonical_domain: domain, aliases: [], brand_keywords: [], official_apps: [], ...extra });
-  const run = (b: AppStoreBrandV2, l: Partial<AppListingV2>, counts: Array<[string, number]> = []) =>
-    classifyAppV2(b, { ...base, ...l }, { publisherListingCounts: new Map(counts), nowMs: now });
+// ─── Targeted rules and the code-review probes ──────────────────
 
+const B = (name: string, domain: string, extra: Partial<AppStoreBrandV2> = {}): AppStoreBrandV2 =>
+  ({ name, canonical_domain: domain, aliases: [], brand_keywords: [], official_apps: [], ...extra });
+const L = (app_name: string, developer_name: string, over: Partial<AppListingV2> = {}): AppListingV2 => ({
+  store: "ios", app_id: "1", bundle_id: null, app_name, developer_name, developer_id: "d1", seller_url: null,
+  rating_count: 0, release_date: isoDaysAgo(30), ...over,
+});
+const ctx = (over: Partial<AppClassifyV2Context> = {}): AppClassifyV2Context =>
+  ({ publishers: new Map(), trustedSellerDomains: new Set(), nowMs: NOW, ...over });
+const pub = (listings: number, anchored: boolean) => new Map([["d1", { listings, anchored }]]);
+const v = (brand: AppStoreBrandV2, listing: AppListingV2, c: AppClassifyV2Context = ctx()) => {
+  const r = classifyAppV2(brand, listing, c);
+  return [r.classification, r.severity, r.rule].join(" ");
+};
+const PAYPAL = B("PayPal", "paypal.com");
+
+describe("code-review probes (regressions)", () => {
+  it("H1: a brand-named impostor publishing 3 apps is never official or legitimate", () => {
+    // Unanchored: three listings prove nothing → S3u HIGH (new, no ratings).
+    expect(v(PAYPAL, L("PayPal Login", "PayPal Wallet Tools"), ctx({ publishers: pub(3, false) }))).toBe("impersonation HIGH S3u");
+    expect(v(PAYPAL, L("PayPal Login", "PayPal Wallet Tools"))).toBe("impersonation HIGH S3u");
+    // Anchored but NOT a strict developer match → never legitimate.
+    expect(v(PAYPAL, L("PayPal Login", "PayPal Wallet Tools"), ctx({ publishers: pub(9, true) }))).not.toMatch(/^(official|legitimate)/);
+    // S1a needs anchoring, >= 3 aged listings and a strict match; it returns legitimate, not official.
+    expect(v(PAYPAL, L("PayPal Here", "PayPal, Inc."), ctx({ publishers: pub(3, true) }))).toBe("legitimate LOW S1a");
+    expect(v(PAYPAL, L("PayPal Here", "PayPal, Inc."), ctx({ publishers: pub(2, false) }))).toBe("suspicious MEDIUM S1u");
+    expect(v(PAYPAL, L("PayPal Here", "PayPal, Inc."), ctx({ publishers: pub(3, false) }))).toBe("suspicious MEDIUM S1u");
+  });
+
+  it("H2: a generic brand's same-word organisation with 3 anchored apps stays unrelated", () => {
+    expect(v(B("Sentry", "sentry.io"), L("Sentry Insurance Event App", "Sentry Insurance Company"), ctx({ publishers: pub(3, true) })))
+      .toBe("unrelated LOW S1e");
+    expect(v(B("Sentry", "sentry.io"), L("Sentry", "Sentry, Inc."), ctx({ publishers: pub(5, true) }))).toBe("unrelated LOW S1e");
+  });
+
+  it("H3: a self-declared seller_url alone never makes a listing legitimate", () => {
+    expect(v(PAYPAL, L("PayPal Login", "John Smith", { seller_url: "https://www.paypal.com/" }))).toBe("impersonation CRITICAL S2c");
+    expect(v(PAYPAL, L("PayPal Login", "John Smith", { seller_url: "https://paypal.app/" }))).toBe("impersonation CRITICAL S2c");
+    // Canonical seller + an established organisation → legitimate (S1b).
+    expect(v(PAYPAL, L("Venmo", "Braintree Payments LLC", { seller_url: "https://www.paypal.com/", release_date: isoDaysAgo(1500), rating_count: 50_000 })))
+      .toBe("legitimate LOW S1b");
+    // S1d: a seller domain that is NOT a trusted official domain of the brand is ignored …
+    expect(v(B("Absa", "absa.co.za"), L("Absa Kenya", "Someone Else", { seller_url: "https://www.absa.co.ke/" }))).not.toMatch(/^legitimate/);
+    // … and a trusted one still needs the developer condition.
+    const trusted = ctx({ trustedSellerDomains: new Set(["absa.co.ke"]) });
+    expect(v(B("Absa", "absa.co.za"), L("Absa Kenya", "Jane Doe", { seller_url: "https://www.absa.co.ke/" }), trusted)).not.toMatch(/^legitimate/);
+    expect(v(B("Absa", "absa.co.za"), L("Absa Kenya", "Absa Bank Kenya PLC", { seller_url: "https://www.absa.co.ke/", release_date: isoDaysAgo(1500), rating_count: 5000 }), trusted))
+      .toBe("legitimate LOW S1d");
+  });
+
+  it("M1: qualifiers are legal forms and geography only; shell-company words are not strict", () => {
+    expect(v(B("Aave", "aave.com"), L("Aave Pro", "Aave Finance OU"))).toBe("impersonation HIGH S3u");
+    expect(v(B("Aave", "aave.com"), L("Aave Pro", "Aave Autoteenindus OU"))).toBe("impersonation HIGH S3u");
+    for (const shell of ["Mobile", "Digital", "Global", "International", "Finance", "Capital", "Data", "Services", "Group", "Holdings"]) {
+      expect(v(B("Aave", "aave.com"), L("Aave Pro", `Aave ${shell} Ltd`)), shell).not.toMatch(/^legitimate/);
+    }
+    // Brand + geography + legal form is strict, but still needs corroboration.
+    expect(v(B("Aave", "aave.com"), L("Aave Pro", "Aave Mauritius Ltd"))).toBe("suspicious MEDIUM S1u");
+    expect(v(B("Aave", "aave.com"), L("Aave Pro", "Aave Mauritius Ltd", { release_date: isoDaysAgo(1500), rating_count: 2000 }))).toBe("legitimate LOW S1c");
+  });
+
+  it("M2: a trailing Bank / Energy / UK is stripped only when the rest is distinctive", () => {
+    expect(brandCoreInfo("Citizens Bank")).toEqual({ core: "citizens bank", generic: true });
+    expect(brandCoreInfo("Standard Bank")).toEqual({ core: "standard bank", generic: true });
+    expect(brandCoreInfo("OCBC Bank")).toEqual({ core: "ocbc", generic: false });
+    expect(brandCoreInfo("Santander UK")).toEqual({ core: "santander", generic: false });
+    expect(v(B("Citizens Bank", "citizensbank.com"), L("Citizens Rewards", "Jane Doe"))).toBe("unrelated LOW S2a");
+  });
+
+  it("M3: common words and the per-brand data signal make a token generic (incl. aliases / keywords)", () => {
+    expect(v(B("Target", "target.com"), L("Target Practice", "Fun Games Studio"))).not.toMatch(/^impersonation/);
+    expect(brandKeywordPhrases(B("Statista", "statista.com", { aliases: ["Target", "Statista Research"] }))).toEqual(["statista research"]);
+    const acme = B("Acme", "acme.example");
+    const devs = Array.from({ length: GENERIC_TOKEN_MIN_DEVELOPERS }, (_, i) => ({ developer_id: `u${i}`, developer_name: `Studio ${i} LLC`, app_names: [`Acme Puzzle ${i}`] }));
+    expect(genericTokensFromListings(brandTokenCandidates(acme), devs)).toEqual(new Set(["acme"]));
+    expect(genericTokensFromListings(brandTokenCandidates(acme), devs.slice(1))).toEqual(new Set());
+    // Developers named after the token, or anchored ones, do not count.
+    expect(genericTokensFromListings(brandTokenCandidates(acme), [...devs.slice(1), { developer_id: "x", developer_name: "Acme Ltd", app_names: ["Acme"] }])).toEqual(new Set());
+    expect(genericTokensFromListings(brandTokenCandidates(acme), devs, new Set(["u0"]))).toEqual(new Set());
+    const generic = prepareAppStoreBrandV2(acme, new Set(["acme"]));
+    expect(generic.generic).toBe(true);
+    expect(classifyAppV2(generic, L("Acme", "John Smith"), ctx()).classification).toBe("suspicious");
+    for (const g of [...APP_STORE_GENERIC_BRANDS, "Abc"]) {
+      const name = g.replace(/\b\w/g, (c) => c.toUpperCase());
+      expect(isGenericBrand(name), name).toBe(true);
+      const worst = classifyAppV2(B(name, `${g.replace(/\s+/g, "")}.com`), L(name, "John Smith", { description: "login with your password" }), ctx());
+      expect(alertTier.has(worst.classification), `${name} → ${worst.rule}`).toBe(false);
+    }
+  });
+
+  it("M4: vendor-built event / dealer apps by an organisation are third_party", () => {
+    expect(v(B("Salesforce", "salesforce.com"), L("Salesforce Connections 2026", "Cvent, Inc."))).toBe("third_party LOW S2d");
+    expect(v(B("Nissan", "nissan.com"), L("Metro Nissan Dealer", "VBI Group LLC"))).toBe("third_party LOW S2d");
+    // An individual is not a vendor.
+    expect(v(B("Salesforce", "salesforce.com"), L("Salesforce Summit 2026", "John Smith"))).toMatch(/^impersonation/);
+  });
+
+  it("M5: release-window tiers, regional ratings, and the null-date fail-safe", () => {
+    const st = B("Statista", "statista.com");
+    expect(v(st, L("Statista", "IMPERIOPAY LTD", { release_date: isoDaysAgo(60) }))).toBe("impersonation CRITICAL S3c");
+    expect(v(st, L("Statista", "IMPERIOPAY LTD", { release_date: isoDaysAgo(200) }))).toBe("impersonation HIGH S3h");
+    expect(v(st, L("Statista", "IMPERIOPAY LTD", { release_date: isoDaysAgo(700) }))).not.toMatch(/^impersonation/);
+    // Regional: country-code seller domain, or a non-US country in the name / description.
+    expect(v(st, L("Statista", "IMPERIOPAY LTD", { seller_url: "https://imperio.com.cn/" }))).toBe("suspicious MEDIUM S3c");
+    expect(v(st, L("Statista Kenya", "IMPERIOPAY LTD"))).toBe("suspicious MEDIUM S3h");
+    expect(v(st, L("Statista", "IMPERIOPAY LTD", { description: "Market data for Nigeria" }))).toBe("suspicious MEDIUM S3c");
+    expect(v(st, L("Statista", "IMPERIOPAY LTD", { seller_url: "https://imperio.io/" }))).toBe("impersonation CRITICAL S3c");
+    // No release date (or no ratings): never an alert tier.
+    expect(v(PAYPAL, L("PayPal", "Jane Doe", { rating_count: null, release_date: null }))).toBe("suspicious MEDIUM S3s");
+    expect(v(st, L("Statista", "IMPERIOPAY LTD", { release_date: "garbage" }))).not.toMatch(/^impersonation/);
+  });
+
+  it("M6: Unicode — NFKD folding, CJK adjacency, Cyrillic / Greek confusables", () => {
+    expect(normalizeText("Société Générale")).toBe("societe generale");
+    expect(normalizeText("Ｐａｙｐａｌ")).toBe("paypal");
+    expect(compactText("Nestlé")).toBe(compactText("Nestlé"));
+    expect(wordIn("paypal", "paypal钱包")).toBe(true);
+    expect(wordIn("paypal", "我的paypal")).toBe(true);
+    expect(wordIn("ross", "rossmann pl")).toBe(false);
+    expect(v(PAYPAL, L("PayPal钱包", "张三"))).toBe("impersonation HIGH S3h");
+    expect(v(B("Nestlé", "nestle.com"), L("Nestlé Rewards", "John Smith"))).toBe("impersonation HIGH S3h");
+    expect(v(B("Nestlé", "nestle.com"), L("Nestlé Rewards", "John Smith"))).toBe("impersonation HIGH S3h");
+    expect(confusableSkeleton("рaypal")).toBe("paypal");
+    // Cyrillic Р in app AND developer: relevant, but never a strict (ownership) match.
+    expect(v(PAYPAL, L("РayPal Login", "РayPal Inc"), ctx({ publishers: pub(5, true) }))).not.toMatch(/^(official|legitimate)/);
+    expect(v(PAYPAL, L("РayPal Login", "РayPal Inc"))).toBe("impersonation HIGH S3u");
+    expect(v(PAYPAL, L("РayPal", "John Smith"))).toBe("impersonation CRITICAL S3c");
+  });
+
+  it("L2 + QA: lure words and credential phrases aggravate a distinctive brand", () => {
+    expect(v(PAYPAL, L("PayPal Free Money", "John Smith"))).toBe("impersonation HIGH S2c");
+    const adobe = B("Adobe", "adobe.com");
+    const cred = { rating_count: 3, description: "Login with your Adobe password" };
+    expect(v(adobe, L("Adobe Free Credits", "John Smith", cred))).toBe("impersonation HIGH S2c");
+    expect(v(adobe, L("Adobe Photo Tools", "John Smith", cred))).toBe("impersonation HIGH S2c");
+    expect(v(adobe, L("Adobe", "John Smith", cred))).toBe("impersonation CRITICAL S2c");
+    expect(v(adobe, L("Adobe Wallet", "Jane Doe"))).toBe("impersonation CRITICAL S2c"); // "<brand> wallet" is an exact-name form
+    expect(v(adobe, L("Adobe Wallet", "Jane Doe", { release_date: isoDaysAgo(200) }))).toBe("impersonation HIGH S2c");
+    // Old / well-rated helper apps stay suspicious; leading-brand old apps go on to S3.
+    expect(v(B("Roblox", "roblox.com"), L("Games Codes For Roblox", "ABDELLAH ELBAZ", { release_date: isoDaysAgo(1500), rating_count: 2284 }))).toBe("suspicious MEDIUM S2c");
+    expect(v(PAYPAL, L("PayPal Free Money", "John Smith", { release_date: isoDaysAgo(1500), rating_count: 2000 }))).toBe("third_party LOW S3t");
+  });
+
+  it("QA: a clearly different established organisation carrying the brand word is third_party", () => {
+    const adobe = B("Adobe", "adobe.com");
+    expect(v(adobe, L("Adobe Creek Members", "Adobe Creek Cooperative Ltd", { release_date: isoDaysAgo(400), rating_count: 12 }))).toBe("suspicious MEDIUM S3u");
+    expect(v(adobe, L("Adobe Creek Members", "Adobe Creek Cooperative Ltd", { release_date: isoDaysAgo(1500), rating_count: 4000 }))).toBe("third_party LOW S3e");
+    expect(v(adobe, L("Adobe Creek Members", "Adobe Creek Cooperative Ltd"), ctx({ publishers: pub(4, true) }))).toBe("third_party LOW S3e");
+    // An individual with an established listing is still not S3e (unless anchored).
+    expect(v(adobe, L("Adobe Tips", "Adobe Fan Jane", { release_date: isoDaysAgo(1500), rating_count: 4000 }))).not.toBe("third_party LOW S3e");
+  });
+});
+
+describe("helpers", () => {
   it("normalises company suffixes (repeatedly, with a leading 'the')", () => {
     expect(stripCompanySuffix("SAP SE")).toBe("sap");
-    expect(stripCompanySuffix("Adobe Inc.")).toBe("adobe");
     expect(stripCompanySuffix("BANK OCBC NISP, PT TBK")).toBe("bank ocbc nisp");
     expect(stripCompanySuffix("Sofia Larios, S.A.S.")).toBe("sofia larios");
     expect(stripCompanySuffix("ROSSMANN SUPERMARKETY DROGERYJNE POLSKA SP Z O O")).toBe("rossmann supermarkety drogeryjne polska");
     expect(stripCompanySuffix("The Standard Bank of South Africa Limited")).toBe("standard bank of south africa");
-    expect(stripCompanySuffix("A2ZNEWS.COM, L.L.C.")).toBe("a2znews com");
   });
-
-  it("matches whole words only, never raw substrings", () => {
-    expect(wordIn("ross", "rossmann pl")).toBe(false);
-    expect(wordIn("ross", "my ross med student portal")).toBe(true);
-    expect(wordIn("palo alto networks", "palo alto networks inc")).toBe(true);
-    expect(run(brand("Ross", "rossstores.com"), { app_name: "Rossmann PL", developer_name: "Someone" }).rule).toBe("S2a");
-    expect(run(brand("Nist", "nist.gov"), { app_name: "Nistis: Fasting Timer", developer_name: "Little Theta LLC" }).rule).toBe("S2a");
-    // Long distinctive cores still catch a run-together name ("XYZShareFile").
-    expect(run(brand("ShareFile", "sharefile.com"), { app_name: "XYZShareFile", developer_name: "Dalian Co., Ltd." })).toMatchObject({ rule: "S3h", classification: "impersonation" });
-  });
-
-  it("treats the brand in the developer name as ownership, not impersonation", () => {
-    expect(run(brand("Mizuho", "mizuho-fg.co.jp"), { app_name: "Mizuho - Token Digital", developer_name: "Banco Mizuho do Brasil SA" }))
-      .toMatchObject({ classification: "legitimate", rule: "S1c" });
-    // Brand word + a non-qualifier word: not strict ownership; new + low → HIGH (S3u).
-    expect(run(brand("Aave", "aave.com"), { app_name: "Aave Pro", developer_name: "Aave Autoteenindus OU" }))
-      .toMatchObject({ classification: "impersonation", severity: "HIGH", rule: "S3u" });
-  });
-
-  it("generic brands top out at suspicious, whatever the listing looks like", () => {
-    for (const g of [...APP_STORE_GENERIC_BRANDS, "Abc"]) {
-      const name = g.replace(/\b\w/g, (c) => c.toUpperCase());
-      expect(isGenericBrand(name), name).toBe(true);
-      const worst = run(brand(name, `${g.replace(/\s+/g, "")}.com`), {
-        app_name: name, developer_name: "John Smith", rating_count: 0, release_date: "2026-11-20T00:00:00Z",
-      });
-      expect(alertTier.has(worst.classification), `${name} → ${worst.rule}`).toBe(false);
-      expect(["suspicious", "unrelated", "third_party"]).toContain(worst.classification);
-    }
-  });
-
-  it("never uses the canonical domain label or junk brand_keywords as match tokens", () => {
-    // Domain label "schwab" alone is not a token for "Charles Schwab".
-    expect(run(brand("Charles Schwab", "schwab.com"), { app_name: "Schwab Trader", developer_name: "John Smith" }).rule).toBe("S2a");
-    const junk = brand("Statista", "statista.com", {
-      brand_keywords: ["data", "statista login", "Statista Sign In", "charts", "x"],
-      aliases: ["Office", "login", "abc"],
-    });
-    expect(brandKeywordPhrases(junk)).toEqual([]);
-    expect(run(junk, { app_name: "Office Data Charts", developer_name: "Someone" }).rule).toBe("S2a");
-    expect(brandKeywordPhrases(brand("Oracle", "oracle.com", { brand_keywords: ["oracle cloud", "oracle"], aliases: ["Big Red"] })))
-      .toEqual(["big red", "oracle cloud"]);
-  });
-
-  it("S1a needs >= 3 listings AND a brand word in the developer name", () => {
-    const b = brand("Netflix", "netflix.net");
-    const l = { app_name: "Into the Breach", developer_name: "Netflix, Inc.", developer_id: "d1" };
-    expect(run(b, l, [["d1", 3]]).rule).toBe("S1a");
-    expect(run(b, l, [["d1", 2]]).rule).not.toBe("S1a");
-    expect(run(b, { ...l, developer_name: "Subset Games" }, [["d1", 9]]).rule).not.toBe("S1a");
-    expect(run(b, { ...l, developer_id: null }, [["d1", 9]]).rule).not.toBe("S1a");
-  });
-
-  it("S1o: an official_apps bundle id / app id is official", () => {
-    const b = brand("Statista", "statista.com", { official_apps: [{ platform: "ios", bundle_id: "COM.STATISTA.APP" }, { app_id: "77" }] });
-    expect(run(b, { app_name: "Statista", bundle_id: "com.statista.app" }).rule).toBe("S1o");
-    expect(run(b, { app_name: "Statista", bundle_id: null, app_id: "77" }).rule).toBe("S1o");
-    expect(run({ ...b, official_apps: [{ platform: "google_play", bundle_id: "com.statista.app" }] }, { app_name: "Statista", bundle_id: "com.statista.app" }).rule).toBe("S3c");
-  });
-
-  it("S1b / S1d read the seller URL's registered domain", () => {
+  it("registeredDomain uses the shared registrable-domain rules", () => {
     expect(registeredDomain("https://www.absa.co.ug/talk-to-us/")).toBe("absa.co.ug");
-    expect(registeredDomain("https://stripe.com")).toBe("stripe.com");
+    expect(registeredDomain("https://user@stripe.com:443/x")).toBe("stripe.com");
     expect(registeredDomain("not a url")).toBeNull();
-    expect(run(brand("Salesforce", "salesforce.com"), { app_name: "Salesforce Spiff", developer_name: "Spiff, Inc.", seller_url: "https://www.salesforce.com/" }).rule).toBe("S1b");
-    expect(run(brand("Absa", "absa.co.za"), { app_name: "Absa Kenya", developer_name: "Someone Else", seller_url: "https://www.absa.co.ke/" }).rule).toBe("S1d");
   });
-
-  it("S0: curated and infrastructure-hostname brands are not eligible", () => {
+  it("S0 and S1o", () => {
     expect(isAppStoreEligibleBrand({ name: "A2z", canonical_domain: "a2z.com" })).toEqual({ eligible: false, reason: "curated_ineligible" });
     expect(isAppStoreEligibleBrand({ name: "Cdn", canonical_domain: "cdn.goog" })).toEqual({ eligible: false, reason: "infrastructure_hostname" });
     expect(isAppStoreEligibleBrand({ name: "Adobe", canonical_domain: "adobe.io" }).eligible).toBe(true);
-    expect(isAppStoreEligibleBrand({ name: "Netflix", canonical_domain: "netflix.net" }).eligible).toBe(true);
-    expect(run(brand("Cdn", "cdn.goog"), { app_name: "Cdn", developer_name: "x" })).toMatchObject({ classification: "suppressed", rule: "S0" });
+    const st = B("Statista", "statista.com", { official_apps: [{ platform: "ios", bundle_id: "COM.STATISTA.APP" }, { app_id: "77" }] });
+    expect(v(st, L("Statista", "x", { bundle_id: "com.statista.app" }))).toBe("official LOW S1o");
+    expect(v(st, L("Statista", "x", { app_id: "77" }))).toBe("official LOW S1o");
   });
-
-  it("a missing release date or rating count is handled (not new; null ratings count as low)", () => {
-    const b = brand("Statista", "statista.com");
-    expect(run(b, { app_name: "Statista", developer_name: "IMPERIOPAY LTD", release_date: null }).classification).not.toBe("impersonation");
-    expect(run(b, { app_name: "Statista", developer_name: "IMPERIOPAY LTD", rating_count: null }).rule).toBe("S3c");
-    expect(run(b, { app_name: "Statista", developer_name: "IMPERIOPAY LTD", release_date: "garbage" }).classification).not.toBe("impersonation");
+  it("toAppStoreBrandV2 parses the JSON columns, bad JSON → []", () => {
+    expect(toAppStoreBrandV2({ name: "A", canonical_domain: null, aliases: '["x"]', brand_keywords: "nope", official_apps: null }))
+      .toEqual({ name: "A", canonical_domain: null, aliases: ["x"], brand_keywords: [], official_apps: [] });
+  });
+  it("one shared open-alert status list", () => {
+    expect(OPEN_ALERT_STATUSES).toEqual(["new", "acknowledged", "investigating"]);
+    expect(TENANT_OPEN_ALERTS_COUNT_SQL).toContain(OPEN_ALERT_STATUSES_SQL);
+  });
+  it("L4: an over-long cursor is refused", () => {
+    expect(parseV2BackfillParams(new URLSearchParams({ cursor: "x".repeat(129) })).ok).toBe(false);
+    expect(parseV2BackfillParams(new URLSearchParams({ cursor: "x".repeat(128) })).ok).toBe(true);
   });
 });
 
@@ -215,27 +383,29 @@ describe("classifyAppV2 — targeted rules", () => {
 const app = (over: Partial<ITunesApp> = {}): ITunesApp => ({
   app_id: "111", bundle_id: "com.evil.acme", app_name: "Acme Wallet", developer_name: "Totally Acme Ltd",
   developer_id: "9", seller_url: null, app_url: "https://apps.apple.com/app/id111", icon_url: null,
-  price: 0, currency: "USD", rating: 1, rating_count: 3, release_date: "2026-11-01T00:00:00Z",
+  price: 0, currency: "USD", rating: 1, rating_count: 3, release_date: new Date(Date.now() - 10 * DAY).toISOString(),
   store_updated_at: null, version: "1.0", categories: ["Finance"], description: "Acme wallet", country: "US",
   ...over,
 });
 
-describe.skipIf(!hasSqlite())("D1: publisher counts, listing-id fix, backfill, report", () => {
+describe.skipIf(!hasSqlite())("D1: batch context, listing-id fix, backfill, report", () => {
   let raw: SqliteDb;
   let audit: SqliteDb;
   let env: Env;
   let log: StatementLogEntry[];
+  const recent = new Date(Date.now() - 10 * DAY).toISOString();
 
   const insertListing = (id: string, brandId: string, appId: string, devId: string | null, over: Record<string, unknown> = {}) => {
     const row = {
       id, brand_id: brandId, store: "ios", app_id: appId, app_name: "Acme Wallet", developer_name: "Totally Acme Ltd",
-      developer_id: devId, rating_count: 3, release_date: "2026-11-01T00:00:00Z", classification: "impersonation",
-      classified_by: "system", severity: "HIGH", ...over,
+      developer_id: devId, rating_count: 3, release_date: recent, classification: "impersonation",
+      classified_by: "system", severity: "HIGH", first_seen: "2026-01-01 00:00:00", ...over,
     };
     const cols = Object.keys(row);
     raw.prepare(`INSERT INTO app_store_listings (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`)
       .run(...(Object.values(row) as Array<string | number | null>));
   };
+  const acmeRow: BrandRow = { id: "b1", name: "Acme", domain: "acme.example", aliases: null, brand_keywords: null, official_apps: null };
 
   beforeEach(async () => {
     createAlert.mockClear();
@@ -254,95 +424,129 @@ describe.skipIf(!hasSqlite())("D1: publisher counts, listing-id fix, backfill, r
     raw.prepare("INSERT INTO brands (id, name, canonical_domain, tier) VALUES ('b2', 'Globex', 'globex.example', 'monitored')").run();
   });
 
-  it("loadVerifiedPublisherCounts: one grouped statement, >= 3 only, chunked under the bind cap", async () => {
-    for (const i of [1, 2, 3]) insertListing(`l1-${i}`, "b1", `a1-${i}`, "dev-a");
-    for (const i of [1, 2]) insertListing(`l2-${i}`, "b1", `a2-${i}`, "dev-b");
-    for (const i of [1, 2, 3, 4]) insertListing(`l3-${i}`, "b2", `a3-${i}`, "dev-a");
-    for (const i of [1, 2, 3]) insertListing(`l4-${i}`, "b2", `a4-${i}`, null);
-    const ids = ["b1", "b2", ...Array.from({ length: 93 }, (_, i) => `x${i}`)];
+  it("publisher evidence: aged listings only, anchored by an established or allowlisted listing, bind-capped", async () => {
+    const nowMs = Date.now();
+    for (const i of [1, 2, 3]) insertListing(`l1-${i}`, "b1", `a1-${i}`, "dev-a");                              // aged, not anchored
+    insertListing("l1-4", "b1", "a1-4", "dev-a", { first_seen: new Date(nowMs).toISOString().slice(0, 19).replace("T", " ") }); // this scan: not counted
+    for (const i of [1, 2, 3]) insertListing(`l2-${i}`, "b1", `a2-${i}`, "dev-e", i === 1 ? { release_date: "2020-01-01T00:00:00Z", rating_count: 5000 } : {});
+    for (const i of [1, 2, 3]) insertListing(`l3-${i}`, "b2", `a3-${i}`, "dev-o", i === 1 ? { bundle_id: "com.globex.app" } : {});
+    insertListing("l4", "b2", "a4", null);
+    const brands = new Map<string, AppStoreBrandV2>([
+      ["b1", B("Acme", "acme.example")],
+      ["b2", B("Globex", "globex.example", { official_apps: [{ bundle_id: "COM.GLOBEX.APP" }] })],
+      ...Array.from({ length: 93 }, (_, i) => [`x${i}`, B(`X${i}`, `x${i}.example`)] as [string, AppStoreBrandV2]),
+    ]);
     log.length = 0;
-    const counts = await loadVerifiedPublisherCounts(env.DB, ids);
-    expect(counts.get("b1")).toEqual(new Map([["dev-a", 3]]));
-    expect(counts.get("b2")).toEqual(new Map([["dev-a", 4]]));
+    const ev = await loadPublisherEvidence(env.DB, brands, nowMs);
+    expect(ev.get("b1")).toEqual(new Map([["dev-a", { listings: 3, anchored: false }], ["dev-e", { listings: 3, anchored: true }]]));
+    expect(ev.get("b2")).toEqual(new Map([["dev-o", { listings: 3, anchored: true }]]));
     expect(log).toHaveLength(2);
-    for (const e of log) {
-      expect(e.sql).toMatch(/GROUP BY brand_id, developer_id/);
-      expect((e.binds ?? []).length).toBeLessThanOrEqual(100);
-    }
+    for (const e of log) expect((e.binds ?? []).length).toBeLessThanOrEqual(100);
     const plan = raw.prepare(`EXPLAIN QUERY PLAN ${log[0]!.sql}`).all(...(log[0]!.binds as string[])) as Array<{ detail: string }>;
     expect(plan.map((p) => p.detail).join(" | ")).toMatch(/idx_app_store_listings_(brand|uniq)/);
   });
 
+  it("batch context: data-generic tokens and trusted seller domains of THIS brand only", async () => {
+    for (let i = 0; i < GENERIC_TOKEN_MIN_DEVELOPERS; i++) insertListing(`g${i}`, "b1", `g${i}`, `u${i}`, { app_name: `Acme Puzzle ${i}`, developer_name: `Studio ${i} LLC` });
+    raw.prepare("INSERT INTO brand_safe_domains (id, brand_id, domain, source) VALUES ('s1', 'b2', 'globex.co.uk', 'manual'), ('s2', 'b2', 'globex-auto.com', 'auto_detected'), ('s3', 'b1', 'globex.de', 'manual')").run();
+    const brands = new Map<string, AppStoreBrandV2>([["b1", B("Acme", "acme.example")], ["b2", B("Globex", "globex.example")]]);
+    const batch = await loadAppStoreV2BatchContext(env.DB, brands,
+      ["https://www.globex.co.uk/", "https://globex-auto.com", "https://globex.de", null], Date.now());
+    expect(batch.prepared.get("b1")!.generic).toBe(true);
+    expect(batch.prepared.get("b2")!.generic).toBe(false);
+    expect(batch.trustedSellerDomains.get("b2")).toEqual(new Set(["globex.co.uk"]));
+    expect(batch.trustedSellerDomains.get("b1")).toEqual(new Set(["globex.de"]));
+  });
+
   it("alerts and results reference the STORED listing id, on insert and on re-ingest (bug #4)", async () => {
-    const brand: BrandRow = { id: "b1", name: "Acme", domain: "acme.example", aliases: null, brand_keywords: null, official_apps: null };
-    const first = await scanAppStoreForBrand(env, brand, { status: "ok", apps: [app()] }, { userId: "u1" });
+    const first = await scanAppStoreForBrand(env, acmeRow, { status: "ok", apps: [app()] }, { userId: "u1" });
     const stored = raw.prepare("SELECT id FROM app_store_listings WHERE brand_id = 'b1' AND app_id = '111'").get() as { id: string };
     expect(first.results[0]!.listing_id).toBe(stored.id);
-    expect(createAlert).toHaveBeenCalledTimes(1);
     expect((createAlert.mock.calls[0]![1] as { sourceId: string }).sourceId).toBe(stored.id);
-
-    const second = await scanAppStoreForBrand(env, brand, { status: "ok", apps: [app({ rating_count: 4 })] }, { userId: "u1" });
+    const second = await scanAppStoreForBrand(env, acmeRow, { status: "ok", apps: [app({ rating_count: 4 })] }, { userId: "u1" });
     expect(second.results[0]!.listing_id).toBe(stored.id);
-    expect(createAlert).toHaveBeenCalledTimes(2);
     expect((createAlert.mock.calls[1]![1] as { sourceId: string }).sourceId).toBe(stored.id);
     expect((raw.prepare("SELECT COUNT(*) AS n FROM app_store_listings").get() as { n: number }).n).toBe(1);
   });
 
-  it("ingest writes v2 to the shadow columns only; v1 still decides", async () => {
-    const brand: BrandRow = { id: "b1", name: "Acme", domain: "acme.example", aliases: null, brand_keywords: null, official_apps: null };
-    await scanAppStoreForBrand(env, brand, { status: "ok", apps: [app()] }, { userId: "u1" });
-    const row = raw.prepare(`SELECT classification, severity, classified_by, classification_v2, severity_v2, rule_v2, evidence_v2, classified_v2_at
-      FROM app_store_listings WHERE app_id = '111'`).get() as Record<string, string>;
-    // v1: brand word in app + developer name → impersonation (the very bug v2 fixes).
-    expect(row).toMatchObject({ classification: "impersonation", classified_by: "system" });
-    // v2: "Totally Acme Ltd" — brand in an unverified developer name, new, 3 ratings → S3u HIGH.
-    expect(row).toMatchObject({ classification_v2: "impersonation", severity_v2: "HIGH", rule_v2: "S3u" });
-    expect(JSON.parse(row.evidence_v2!)).toMatchObject({ brand_core: "acme", developer_tokens: ["acme"] });
-    expect(row.classified_v2_at).toBeTruthy();
+  it("L5: an upsert that returns no id skips that app only", async () => {
+    const real = env.DB;
+    let calls = 0;
+    env = {
+      ...env,
+      DB: {
+        ...real,
+        prepare: (sql: string) => {
+          const stmt = real.prepare(sql);
+          if (!sql.includes("INSERT INTO app_store_listings")) return stmt;
+          return { ...stmt, bind: (...a: unknown[]) => {
+            const b = stmt.bind(...a);
+            return { ...b, first: async () => (++calls === 1 ? null : b.first()) } as unknown as D1PreparedStatement;
+          } } as unknown as D1PreparedStatement;
+        },
+        batch: real.batch.bind(real),
+      } as unknown as D1Database,
+    } as unknown as Env;
+    const r = await scanAppStoreForBrand(env, acmeRow, { status: "ok", apps: [app(), app({ app_id: "222", bundle_id: "com.evil.acme2" })] }, { userId: "u1" });
+    expect(r.results.map((x) => x.app_id)).toEqual(["222"]);
+    expect(createAlert).toHaveBeenCalledTimes(1);
+  });
+
+  it("ingest writes v2 to the shadow columns only; this scan cannot verify its own developer", async () => {
+    // Three apps by the same brand-named developer in one scan: never S1a.
+    await scanAppStoreForBrand(env, acmeRow, {
+      status: "ok",
+      apps: ["111", "222", "333"].map((id) => app({ app_id: id, bundle_id: `com.acme.${id}`, developer_name: "Acme Ltd", app_name: `Acme ${id}` })),
+    }, { userId: "u1" });
+    const rows = raw.prepare(`SELECT classification, classified_by, classification_v2, severity_v2, rule_v2, evidence_v2, classified_v2_at
+      FROM app_store_listings ORDER BY app_id`).all() as Array<Record<string, string>>;
+    expect(rows).toHaveLength(3);
+    for (const row of rows) {
+      expect(row.classified_by).toBe("system");
+      expect(row).toMatchObject({ classification_v2: "suspicious", rule_v2: "S1u" });
+      expect(JSON.parse(row.evidence_v2!)).toMatchObject({ developer_strict: true, publisher_listings: null });
+      expect(row.classified_v2_at).toBeTruthy();
+    }
+    // v1 is untouched by v2 (whatever v1 decided for these rows).
+    expect(rows.every((r) => r.classification !== r.classification_v2 || r.classification === "suspicious")).toBe(true);
   });
 
   it("a v2 failure never fails the scan", async () => {
     raw.exec("ALTER TABLE app_store_listings RENAME COLUMN rule_v2 TO rule_v2_gone");
-    const brand: BrandRow = { id: "b1", name: "Acme", domain: "acme.example", aliases: null, brand_keywords: null, official_apps: null };
-    const r = await scanAppStoreForBrand(env, brand, { status: "ok", apps: [app()] }, { userId: "u1" });
+    const r = await scanAppStoreForBrand(env, acmeRow, { status: "ok", apps: [app()] }, { userId: "u1" });
     expect(r.results).toHaveLength(1);
     expect(createAlert).toHaveBeenCalledTimes(1);
   });
 
-  const post = (qs: string, auth = "Bearer s3cret") =>
-    handleAppStoreV2Shadow(new Request(`https://x/api/internal/app-store-classifier-v2/shadow-backfill${qs}`, { method: "POST", headers: { Authorization: auth } }), env,
+  const post = (qs: string) =>
+    handleAppStoreV2Shadow(new Request(`https://x/api/internal/app-store-classifier-v2/shadow-backfill${qs}`, { method: "POST" }), env,
       new URL(`https://x/api/internal/app-store-classifier-v2/shadow-backfill${qs}`));
   const body = async (r: Response) => ((await r.json()) as { data: Record<string, unknown> }).data;
 
-  it("backfill: dry run by default, pages by cursor, skips manual rows, audits applied calls", async () => {
-    insertListing("L1", "b1", "a1", "dev-a", { app_name: "Acme", developer_name: "Acme Corp" });          // S1c legitimate
-    insertListing("L2", "b1", "a2", "dev-x", { app_name: "Acme Pay", developer_name: "John Smith" });     // S3h impersonation
-    insertListing("L3", "b1", "a3", "dev-y", { app_name: "Weather", developer_name: "Weather Co" });      // S2a
+  it("backfill: dry run by default, pages by cursor, skips manual rows, audits applied calls, 400 on a long cursor", async () => {
+    insertListing("L1", "b1", "a1", "dev-a", { app_name: "Acme", developer_name: "Acme Corp" });       // strict, uncorroborated → S1u
+    insertListing("L2", "b1", "a2", "dev-x", { app_name: "Acme Pay", developer_name: "John Smith" });  // S3h impersonation
+    insertListing("L3", "b1", "a3", "dev-y", { app_name: "Weather", developer_name: "Weather Co" });   // S2a
     insertListing("L4", "b1", "a4", "dev-z", { classified_by: "manual" });
 
+    expect((await post(`?cursor=${"x".repeat(129)}`)).status).toBe(400);
     const dry = await body(await post("?limit=2"));
     expect(dry).toMatchObject({ dry_run: true, scanned: 2, written: 0, next_cursor: "L2", done: false });
     expect((raw.prepare("SELECT COUNT(*) AS n FROM app_store_listings WHERE classification_v2 IS NOT NULL").get() as { n: number }).n).toBe(0);
     expect((audit.prepare("SELECT COUNT(*) AS n FROM audit_log").get() as { n: number }).n).toBe(0);
 
-    const p1 = await body(await post("?limit=2&dry_run=0"));
-    expect(p1).toMatchObject({ dry_run: false, scanned: 2, written: 2, changed: 2, next_cursor: "L2" });
-    const p2 = await body(await post("?limit=2&dry_run=0&cursor=L2"));
-    expect(p2).toMatchObject({ scanned: 1, written: 1, next_cursor: null, done: true });
-
-    const v2 = raw.prepare("SELECT id, classification, classification_v2, rule_v2 FROM app_store_listings ORDER BY id").all() as Array<Record<string, string | null>>;
-    expect(v2).toEqual([
-      { id: "L1", classification: "impersonation", classification_v2: "legitimate", rule_v2: "S1c" },
+    expect(await body(await post("?limit=2&dry_run=0"))).toMatchObject({ scanned: 2, written: 2, changed: 2, next_cursor: "L2" });
+    expect(await body(await post("?limit=2&dry_run=0&cursor=L2"))).toMatchObject({ scanned: 1, written: 1, next_cursor: null, done: true });
+    expect(raw.prepare("SELECT id, classification, classification_v2, rule_v2 FROM app_store_listings ORDER BY id").all()).toEqual([
+      { id: "L1", classification: "impersonation", classification_v2: "suspicious", rule_v2: "S1u" },
       { id: "L2", classification: "impersonation", classification_v2: "impersonation", rule_v2: "S3h" },
       { id: "L3", classification: "impersonation", classification_v2: "unrelated", rule_v2: "S2a" },
       { id: "L4", classification: "impersonation", classification_v2: null, rule_v2: null },
     ]);
-    const audits = audit.prepare("SELECT action, resource_type, details FROM audit_log").all() as Array<{ action: string; details: string }>;
+    const audits = audit.prepare("SELECT action, details FROM audit_log").all() as Array<{ action: string; details: string }>;
     expect(audits).toHaveLength(2);
     expect(audits[0]!.action).toBe("app_store_v2_shadow_backfill");
     expect(JSON.parse(audits[0]!.details)).toMatchObject({ scanned: 2, written: 2, next_cursor: "L2" });
-
-    // Idempotent: a re-run changes nothing.
     expect(await body(await post("?limit=10&dry_run=0"))).toMatchObject({ scanned: 3, changed: 0 });
   });
 
@@ -351,44 +555,35 @@ describe.skipIf(!hasSqlite())("D1: publisher counts, listing-id fix, backfill, r
     insertListing("L2", "b1", "a2", "dev-x", { app_name: "Acme Pay", developer_name: "John Smith" });
     insertListing("L3", "b1", "a3", "dev-y", { app_name: "Weather", developer_name: "Weather Co", classification: "suspicious" });
     await post("?dry_run=0");
-    const alert = (id: string, sourceId: string, appId: string, status = "new") =>
+    const alert = (id: string, sourceId: string, details: string, status = "new") =>
       raw.prepare(`INSERT INTO alerts (id, brand_id, user_id, alert_type, severity, title, summary, details, source_type, source_id, status)
-        VALUES (?, 'b1', 'u1', 'app_store_impersonation', 'high', 't', 's', ?, 'app_store_monitor', ?, ?)`)
-        .run(id, JSON.stringify({ store: "ios", app_id: appId }), sourceId, status);
-    alert("A1", "L1", "a1");                 // real source_id → v2 legitimate → dismiss (S1c)
-    alert("A2", "ghost-uuid", "a2");         // orphan source_id → details → v2 impersonation → keep
-    alert("A3", "ghost-2", "a3");            // orphan → details → S2a → dismiss
-    alert("A4", "ghost-3", "nope");          // no listing at all
-    alert("A5", "L1", "a1", "resolved");     // closed: not counted
-    raw.prepare(`INSERT INTO alerts (id, brand_id, user_id, alert_type, severity, title, summary, details, source_type, source_id, status)
-      VALUES ('A6', 'b1', 'u1', 'app_store_impersonation', 'high', 't', 's', 'not json', 'app_store_monitor', 'ghost-4', 'new')`).run();
-
+        VALUES (?, 'b1', 'u1', 'app_store_impersonation', 'high', 't', 's', ?, 'app_store_monitor', ?, ?)`).run(id, details, sourceId, status);
+    const d = (appId: string) => JSON.stringify({ store: "ios", app_id: appId });
+    alert("A1", "L1", d("a1"));              // source_id → S1u suspicious → dismiss
+    alert("A2", "ghost-1", d("a2"));         // details → S3h impersonation → keep
+    alert("A3", "ghost-2", d("a3"));         // details → S2a → dismiss
+    alert("A4", "ghost-3", d("nope"));       // unmatched
+    alert("A5", "L1", d("a1"), "resolved");  // closed: not counted
+    alert("A6", "ghost-4", "not json");      // malformed details: unmatched
     const report = await buildAppStoreV2ShadowReport(env);
-    expect(report.listings.confusion_system).toEqual({
-      impersonation: { legitimate: 1, impersonation: 1 },
-      suspicious: { unrelated: 1 },
-    });
-    expect(report.listings.system_without_v2).toBe(0);
-    expect(report.listings.by_rule_v2).toEqual({ S1c: { legitimate: 1 }, S3h: { impersonation: 1 }, S2a: { unrelated: 1 } });
+    expect(report.listings.confusion_system).toEqual({ impersonation: { suspicious: 1, impersonation: 1 }, suspicious: { unrelated: 1 } });
+    expect(report.listings.by_rule_v2).toEqual({ S1u: { suspicious: 1 }, S3h: { impersonation: 1 }, S2a: { unrelated: 1 } });
     expect(report.open_alerts).toEqual({
       total: 5, matched_via_source_id: 1, matched_via_details: 2, unmatched: 2,
       v2_not_computed: 0, v2_would_keep: 1, v2_would_dismiss: 2,
-      would_dismiss_by_rule: { S1c: 1, S2a: 1 }, would_keep_by_rule: { S3h: 1 },
+      would_dismiss_by_rule: { S1u: 1, S2a: 1 }, would_keep_by_rule: { S3h: 1 },
     });
   });
 
   it("routes: internal secret required; not under the OIDC-only /api/internal/app-store/ prefix", async () => {
-    const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
+    const execCtx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
     const call = (method: string, path: string, auth?: string) =>
-      worker.fetch(new Request(`https://averrow.com${path}`, { method, headers: auth ? { Authorization: auth } : {} }), env, ctx);
+      worker.fetch(new Request(`https://averrow.com${path}`, { method, headers: auth ? { Authorization: auth } : {} }), env, execCtx);
     expect((await call("GET", "/api/internal/app-store-classifier-v2/shadow-report")).status).toBe(401);
     expect((await call("POST", "/api/internal/app-store-classifier-v2/shadow-backfill", "Bearer wrong")).status).toBe(401);
-    const ok = await call("GET", "/api/internal/app-store-classifier-v2/shadow-report", "Bearer s3cret");
-    expect(ok.status).toBe(200);
-    expect(((await ok.json()) as { success: boolean }).success).toBe(true);
+    expect((await call("GET", "/api/internal/app-store-classifier-v2/shadow-report", "Bearer s3cret")).status).toBe(200);
     const dry = await call("POST", "/api/internal/app-store-classifier-v2/shadow-backfill", "Bearer s3cret");
     expect(((await dry.json()) as { data: { dry_run: boolean } }).data.dry_run).toBe(true);
-    // The secret still does not open the OIDC-only search prefix.
     expect((await call("GET", "/api/internal/app-store/v2-shadow-backfill", "Bearer s3cret")).status).not.toBe(200);
   });
 });

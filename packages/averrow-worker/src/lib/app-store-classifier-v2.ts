@@ -311,6 +311,8 @@ const JUNK_KEYWORD_WORDS: ReadonlySet<string> = new Set([
 ]);
 
 const EVIDENCE_TEXT_MAX = 200;
+/** Second-level labels under a country-code TLD that are registries, not registrants. */
+const CC_SECOND_LEVELS: ReadonlySet<string> = new Set(["co", "com", "ac", "gov", "org", "net", "edu", "or", "ne", "go"]);
 
 /** Scripts written without spaces: a token next to them is still a whole word ("PayPal钱包"). */
 const NO_SPACE_SCRIPTS = "\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\p{Script=Thai}";
@@ -390,7 +392,14 @@ export function stripCompanySuffix(developer: string): string {
 export function registeredDomain(url: string | null): string | null {
   const m = /^https?:\/\/([^/?#]+)/i.exec(url ?? "");
   if (!m) return null;
-  const host = m[1]!.split("@").pop()!.split(":")[0]!;
+  const host = m[1]!.split("@").pop()!.split(":")[0]!.toLowerCase().replace(/\.$/, "");
+  // Country second-level domains ("absa.co.ug", "ocbc.com.mo") the shared
+  // list may not carry: without this a seller on any *.co.ug would share
+  // the registrable domain "co.ug" with the brand.
+  const parts = host.split(".").filter(Boolean);
+  if (parts.length >= 3 && CC_SECOND_LEVELS.has(parts[parts.length - 2]!) && parts[parts.length - 1]!.length === 2) {
+    return parts.slice(-3).join(".");
+  }
   return registrableDomain(host);
 }
 
