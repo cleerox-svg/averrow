@@ -187,13 +187,38 @@ function redactUrlForResponse(raw: string): string {
  * bodies (cloudflare_scanner). The stored text is never rewritten.
  */
 export function sanitizeFeedErrorForResponse(message: string): string {
-  const redacted = message
+  const redacted = boundFeedErrorInput(message)
     .replace(URL_IN_TEXT_RE, (u) => redactUrlForResponse(u))
     .replace(AUTH_SCHEME_RE, (_m, scheme: string) => `${scheme} [redacted]`)
     .replace(CREDENTIAL_PAIR_RE, (_m, name: string, sep: string) => `${name}${sep}[redacted]`);
   return redacted.length > FEED_ERROR_RESPONSE_MAX_CHARS
     ? `${redacted.slice(0, FEED_ERROR_RESPONSE_MAX_CHARS)}… [truncated]`
     : redacted;
+}
+
+/**
+ * Longest input the sanitizer's regexes ever see. They are linear per match
+ * but quadratic on adversarial text (50,000 × '_' took ~3 s), and stored
+ * error texts are unbounded upstream bodies; the output is capped at 300
+ * chars anyway.
+ */
+export const FEED_ERROR_SANITIZE_INPUT_MAX_CHARS = 2_000;
+
+/**
+ * `message` cut to FEED_ERROR_SANITIZE_INPUT_MAX_CHARS BEFORE any regex.
+ * When it is cut, the partial last word is dropped (cut back to the last
+ * whitespace), so a URL, long path token or credential value split at the
+ * boundary is never returned half-unredacted; no whitespace at all → only
+ * the marker. A plain backwards scan, no regex.
+ */
+function boundFeedErrorInput(message: string): string {
+  if (message.length <= FEED_ERROR_SANITIZE_INPUT_MAX_CHARS) return message;
+  let end = FEED_ERROR_SANITIZE_INPUT_MAX_CHARS;
+  // If the char right after the cut is whitespace, the last word is whole.
+  if (!/\s/.test(message.charAt(end))) {
+    while (end > 0 && !/\s/.test(message.charAt(end - 1))) end--;
+  }
+  return `${message.slice(0, end).trimEnd()} … [truncated]`;
 }
 
 /** Sanitize one nullable error column of a response row (sanitizeFeedErrorForResponse). */

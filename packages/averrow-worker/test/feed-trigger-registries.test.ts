@@ -412,6 +412,39 @@ describe("sanitizeFeedErrorForResponse", () => {
       "https://h.test/v1/check returned 500",
     ]) expect(sanitizeFeedErrorForResponse(t)).toBe(t);
   });
+  it("adversarial 50,000-char inputs sanitize in < 50 ms and leak nothing", () => {
+    const inputs = [
+      "_".repeat(50_000),
+      "-key".repeat(12_500),
+      `token=${"S".repeat(50_000)}`,
+      `https://h.test/${"a".repeat(50_000)}?key=SECRETQ`,
+      `${"x ".repeat(999)}https://h.test/p?api_key=SECRETQ`,
+    ];
+    for (const input of inputs) {
+      const t0 = performance.now();
+      const out = sanitizeFeedErrorForResponse(input);
+      const ms = performance.now() - t0;
+      expect(ms).toBeLessThan(50);
+      expect(out.length).toBeLessThanOrEqual(FEED_ERROR_RESPONSE_MAX_CHARS + 20);
+      expect(out).not.toContain("SECRETQ");
+      expect(out).not.toMatch(/S{20}/);
+      expect(out).not.toMatch(/a{20}/);
+    }
+  });
+
+  it("a word split at the input bound is dropped, never returned half-redacted", () => {
+    // A long redacted query pulls later text into the 300-char output; the
+    // second URL's 40-char token segment crosses the 2,000-char bound, so a
+    // plain cut would leave ~15 chars of it (< 32 → no longer redacted).
+    const msg = `https://h.test/p?${"q".repeat(1950)} https://h.test/v/${"Z".repeat(40)}/x`;
+    expect(msg.indexOf("Z")).toBeLessThan(2_000);
+    expect(msg.lastIndexOf("Z")).toBeGreaterThan(2_000);
+    const out = sanitizeFeedErrorForResponse(msg);
+    expect(out.startsWith("https://h.test/p [query redacted]")).toBe(true);
+    expect(out).not.toContain("Z");
+    expect(out.endsWith("[truncated]")).toBe(true);
+  });
+
   it("caps after redaction", () => {
     const out = sanitizeFeedErrorForResponse(`token=${"x".repeat(50)} ` + "y".repeat(1000));
     expect(out.startsWith("token=[redacted] ")).toBe(true);

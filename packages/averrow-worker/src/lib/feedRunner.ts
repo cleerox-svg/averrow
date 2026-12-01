@@ -1257,6 +1257,9 @@ async function runFeedUnmetered(
   return result;
 }
 
+/** Longest ingest error failPull stores (the timeout path writes its own short text). */
+export const FEED_ERROR_MESSAGE_MAX_CHARS = 4_000;
+
 /**
  * runFeed's failure path for an ingest that threw: finalize the row
  * `failed`, penalize the breaker, and ALWAYS reject with the feed error
@@ -1272,7 +1275,8 @@ async function failPull(
   durationMs: number,
   overloadBackoff: boolean,
 ): Promise<never> {
-  const errorMsg = err instanceof Error ? err.message : String(err);
+  // Capped at write: upstream bodies can make this unbounded (feed_pull_history / feed_status.last_error).
+  const errorMsg = (err instanceof Error ? err.message : String(err)).slice(0, FEED_ERROR_MESSAGE_MAX_CHARS);
   console.error(`[runFeed] ${config.feed_name}: FAILED after ${durationMs}ms — ${errorMsg}`);
   if (err instanceof Error && err.stack) console.error(`[runFeed] ${config.feed_name}: stack:`, err.stack);
 
