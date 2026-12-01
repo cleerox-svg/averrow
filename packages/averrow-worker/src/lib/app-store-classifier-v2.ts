@@ -24,14 +24,18 @@
  * Rules, first match wins (codes are stable; stored in rule_v2):
  *
  *   S0   brand not eligible for app-store monitoring            → suppressed
- *   S1o  bundle id / app id on the brand's official_apps       → official
+ *   S1o  bundle id / app id / developer_id on the brand's official_apps
+ *        (staff / customer-entered, trusted whatever the names say) → official
  *   S1a  verified publisher: >= 3 listings older than 7 days, ANCHORED
  *        (an allowlisted listing or an established one) AND a strict
  *        developer-name match                                  → legitimate
- *   S1b  seller_url on the canonical registrable domain AND (strict
- *        developer match OR an established organisation)       → legitimate
- *   S1d  seller_url on a TRUSTED official domain of this brand AND (the
- *        same developer condition)                              → legitimate
+ *   S1b  seller_url on the canonical registrable domain AND corroborated
+ *        (anchored publisher or established listing) AND (strict developer
+ *        match OR an organisation)                              → legitimate
+ *   S1d  seller host is a TRUSTED official domain of this brand (wildcard
+ *        rows cover subdomains only) AND the same conditions   → legitimate
+ *        A seller URL on shared hosting (sites.google.com, *.github.io …)
+ *        never counts; without corroboration the seller URL is ignored.
  *   S1c  strict developer match (brand + legal form / geography only)
  *        corroborated by an anchored publisher or an established listing
  *                                                               → legitimate
@@ -43,8 +47,8 @@
  *        low-rated listing it AGGRAVATES (HIGH / CRITICAL); otherwise
  *        (old, well-rated or generic brand)                     → suspicious
  *   S2b  nominative / fan / tutorial reference                 → third_party
- *   S2d  vendor-built event / conference / dealer app by an organisation
- *                                                               → third_party
+ *   S2d  vendor-built event / conference / dealer app by an ESTABLISHED or
+ *        anchored organisation, brand not the leading word     → third_party
  *   S3e  brand word in the developer name of an anchored publisher or of
  *        an organisation with an established listing (not strict, so not
  *        ownership; not an impostor pattern either)            → third_party
@@ -57,10 +61,22 @@
  *   S3s  brand token + individual publisher + low ratings      → suspicious
  *   S3t  brand token, an organisation, not new                 → third_party
  *
- * A generic brand can never reach an impersonation tier. A "regional"
- * listing (non-US country named, or a country-code seller domain) never
- * counts low ratings as an aggravator: ratings come from the US storefront
- * only, so an alert-tier result is capped at `suspicious` for it.
+ * A generic brand can never reach an impersonation tier. A regional
+ * listing (a real country-code seller domain; never the name or
+ * description, which the publisher controls) never counts low ratings as an
+ * aggravator — ratings come from the US storefront only — so an alert-tier
+ * result is capped at `suspicious`; the cap never applies to an unanchored
+ * individual using the exact brand name.
+ *
+ * Safety floor (every eligible brand, generic or not): a lure / credential
+ * listing led by the brand, or an exact-name listing that is new and
+ * low-rated from an unanchored developer, is at least `suspicious`, never
+ * `unrelated` / `third_party`.
+ *
+ * Matching: names are NFKD-folded with marks and format characters
+ * stripped; brand tokens are matched in a skeleton form (Cyrillic / Greek
+ * lookalikes, i / l / 1 and 0 / o folded), next to CJK / Thai characters
+ * too. Ownership (strict developer match) never uses the skeleton.
  */
 
 import { registrableDomain } from "./domain-utils";
