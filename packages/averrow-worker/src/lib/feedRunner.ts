@@ -453,6 +453,38 @@ export async function dispatchDedicatedIngestFeed(
 }
 
 /**
+ * Run one feed for the manual trigger (POST /api/feeds/:id/trigger) the way
+ * its scheduled path runs it, for any registry (ingest, enrichment, social):
+ *
+ *   - DEDICATED_ENRICHMENT_FEEDS (greynoise, seclookup, pulsedive) go
+ *     straight through runFeed, as dispatchEnrichmentFeed does — they carry
+ *     their own per-run wall-clock guards;
+ *   - every other feed (the ingest pool, the hourly enrichment and social
+ *     loops, the dedicated-cron ingest feeds) goes through
+ *     runFeedWithTimeout with its own, UNCLIPPED timeout (feedRunTimeoutMs,
+ *     incl. FEED_RUN_TIMEOUT_OVERRIDES_MS — e.g. google_safe_browsing 150 s).
+ *     A timeout finalizes the pull row `failed` and applies the breaker
+ *     penalty exactly as a scheduled timeout does, then rejects with
+ *     FeedTimeoutError.
+ *
+ * No loop deadline, schedule-interval or breaker-backoff gate: an operator
+ * trigger is an explicit "pull now". The caller owns the enable / manual-
+ * pause decision and the audit row. Awaited inside an HTTP request, so the
+ * finalizes keep the short D1 retry backoff (overloadBackoff false).
+ */
+export async function runFeedOnDemand(
+  env: Env,
+  config: FeedConfigRow,
+  mod: FeedModule,
+  feeds: TelemetryHandle,
+): Promise<FeedResult> {
+  if (DEDICATED_ENRICHMENT_FEEDS.has(config.feed_name)) {
+    return runFeed(env, config, mod, { overloadBackoff: false, feeds });
+  }
+  return runFeedWithTimeout(env, config, mod, feedRunTimeoutMs(config.feed_name), null, feeds, false);
+}
+
+/**
  * The shared gate for cron-dispatched feeds: the feed_configs row when the
  * feed exists, is enabled, and is not in circuit-breaker backoff; else null.
  * Resolves the feeds family once: the gate reads and the pull it gates use
@@ -776,6 +808,8 @@ async function runFeedWithTimeout(
   timeoutMs: number,
   clippedBy: DeadlineClip | null,
   feedsIn?: TelemetryHandle,
+  /** Passed to runFeed (RunFeedOptions.overloadBackoff). Default true. */
+  overloadBackoff = true,
 ): Promise<FeedResult> {
   const pullId = crypto.randomUUID();
   const startedAt = new Date().toISOString();
@@ -785,7 +819,7 @@ async function runFeedWithTimeout(
   const feeds = feedsIn ?? await resolveFamily(env, "feeds");
   const feedsDb = feeds.db;
 
-  const pull = runFeed(env, config, mod, { pullId, feeds });
+  const pull = runFeed(env, config, mod, { pullId, feeds, overloadBackoff });
   // Consume a late settlement of an abandoned pull. Promise.race below
   // also subscribes, but only this handler survives the race settling.
   let abandoned = false;

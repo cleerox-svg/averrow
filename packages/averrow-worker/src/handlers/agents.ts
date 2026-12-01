@@ -8,6 +8,7 @@ import { handler, parsePagination, parseFilters, buildWhereClause, paginatedResp
 import { getWorkflowAgentStats, type WorkflowAgentStats } from "../lib/workflow-agent-stats";
 import type { Env } from "../types";
 import { telemetryStore } from "../lib/db-route";
+import { audit } from "../lib/audit";
 import {
   byDesc, byId, historyParts, preferFinalizedRun, unionAggregateFirst, unionGrouped,
   unionGroupedResult, unionRows, unionRowsResult,
@@ -729,6 +730,14 @@ export async function handleTriggerAgent(
     if (!mod) return error("Agent not found", 404, origin);
 
     const body = await request.json().catch(() => ({})) as { input?: Record<string, unknown> };
+    // Audited BEFORE the run (like the feed triggers), so a run whose
+    // request dies mid-way still leaves a trace. The run's own outcome is
+    // in agent_runs (triggered_by = userId); a paused / unapproved agent
+    // comes back `circuit_open` with HTTP 200 and the UI reports it.
+    await audit(env, {
+      action: "agent_trigger", userId, resourceType: "agent", resourceId: agentName,
+      details: { agent_id: agentName, input_keys: Object.keys(body.input ?? {}) }, request,
+    });
     const result = await executeAgent(env, mod, body.input ?? {}, userId, "manual");
 
     // A manual run changes the 24h counts / last-run — reflect immediately.
@@ -747,11 +756,16 @@ export async function handleTriggerAllAgents(
 ): Promise<Response> {
   const origin = request.headers.get("Origin");
   try {
+    await audit(env, {
+      action: "agent_trigger_all", userId, resourceType: "agent", resourceId: "*",
+      details: { agents: Object.keys(agentModules).length }, request,
+    });
     const results: Record<string, { status: string; runId: string; error?: string }> = {};
     for (const [name, mod] of Object.entries(agentModules)) {
       const result = await executeAgent(env, mod, {}, userId, "manual");
       results[name] = { status: result.status, runId: result.runId, error: result.error };
     }
+    await env.CACHE.delete('agents_list:v5');
     return success(results, origin);
   } catch (err) {
     console.error("[triggerAll] threw:", err);
@@ -1106,7 +1120,7 @@ export const handleAgentStats = handler(async (_request, env, ctx) => {
 
 // ─── Reset agent circuit breaker ────────────────────────────────
 export async function handleResetAgentCircuit(
-  request: Request, env: Env, agentId: string,
+  request: Request, env: Env, agentId: string, userId: string,
 ): Promise<Response> {
   const origin = request.headers.get("Origin");
   try {
@@ -1116,7 +1130,10 @@ export async function handleResetAgentCircuit(
     }
 
     const configDb = await telemetryStore(env);
-    await configDb.batch([
+    const prior = await configDb.prepare(
+      "SELECT enabled, paused_reason, consecutive_failures FROM agent_configs WHERE agent_id = ?"
+    ).bind(agentId).first<{ enabled: number; paused_reason: string | null; consecutive_failures: number }>();
+    const resetResults = await configDb.batch([
       configDb.prepare(
         `UPDATE agent_configs SET
            enabled = 1,
@@ -1128,6 +1145,17 @@ export async function handleResetAgentCircuit(
          WHERE agent_id = ?`
       ).bind(agentId),
     ]);
+    await audit(env, {
+      action: "agent_reset_circuit", userId, resourceType: "agent", resourceId: agentId,
+      details: {
+        agent_id: agentId,
+        prior_enabled: prior?.enabled ?? null,
+        prior_paused_reason: prior?.paused_reason ?? null,
+        prior_consecutive_failures: prior?.consecutive_failures ?? null,
+        rows: resetResults[0]?.meta?.changes ?? 0,
+      },
+      request,
+    });
 
     // Reflect the cleared breaker immediately (list is KV-cached 5 min).
     await env.CACHE.delete('agents_list:v5');
@@ -1141,7 +1169,7 @@ export async function handleResetAgentCircuit(
 
 // ─── Update agent circuit breaker threshold ─────────────────────
 export async function handleUpdateAgentThreshold(
-  request: Request, env: Env, agentId: string,
+  request: Request, env: Env, agentId: string, userId: string,
 ): Promise<Response> {
   const origin = request.headers.get("Origin");
   try {
@@ -1156,9 +1184,15 @@ export async function handleUpdateAgentThreshold(
       return error("Threshold must be a positive integer or null", 400, origin);
     }
 
-    await (await telemetryStore(env)).prepare(
+    const res = await (await telemetryStore(env)).prepare(
       `UPDATE agent_configs SET consecutive_failure_threshold = ?, updated_at = datetime('now') WHERE agent_id = ?`
     ).bind(threshold, agentId).run();
+    await audit(env, {
+      action: "agent_threshold_update", userId, resourceType: "agent", resourceId: agentId,
+      details: { agent_id: agentId, consecutive_failure_threshold: threshold, rows: res.meta?.changes ?? 0 }, request,
+    });
+    // The list shows the threshold (KV-cached).
+    await env.CACHE.delete('agents_list:v5');
 
     return json({ success: true, data: { agent_id: agentId, consecutive_failure_threshold: threshold } }, 200, origin);
   } catch (err) {
@@ -1169,7 +1203,7 @@ export async function handleUpdateAgentThreshold(
 
 // ─── Manually disable/enable an agent ───────────────────────────
 export async function handleToggleAgent(
-  request: Request, env: Env, agentId: string,
+  request: Request, env: Env, agentId: string, userId: string,
 ): Promise<Response> {
   const origin = request.headers.get("Origin");
   try {
@@ -1181,7 +1215,11 @@ export async function handleToggleAgent(
     const enabled = body.enabled ? 1 : 0;
     const pausedReason = enabled ? null : 'manual';
 
-    await (await telemetryStore(env)).prepare(
+    const configDb = await telemetryStore(env);
+    const prior = await configDb.prepare(
+      "SELECT enabled, paused_reason FROM agent_configs WHERE agent_id = ?"
+    ).bind(agentId).first<{ enabled: number; paused_reason: string | null }>();
+    const res = await configDb.prepare(
       `UPDATE agent_configs SET
          enabled = ?,
          paused_reason = ?,
@@ -1191,6 +1229,16 @@ export async function handleToggleAgent(
          updated_at = datetime('now')
        WHERE agent_id = ?`
     ).bind(enabled, pausedReason, enabled, enabled, enabled, agentId).run();
+    await audit(env, {
+      action: enabled ? "agent_enable" : "agent_disable", userId, resourceType: "agent", resourceId: agentId,
+      details: {
+        agent_id: agentId,
+        prior_enabled: prior?.enabled ?? null,
+        prior_paused_reason: prior?.paused_reason ?? null,
+        rows: res.meta?.changes ?? 0,
+      },
+      request,
+    });
 
     // Reflect the pause/resume immediately (list is KV-cached 5 min).
     await env.CACHE.delete('agents_list:v5');

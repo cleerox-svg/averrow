@@ -1,0 +1,343 @@
+// POST /api/feeds/:id/trigger across all three feed registries — 2026-12-01.
+//
+// Prod: handleTriggerFeed looked the module up in `feedModules` only, so every
+// enrichment (google_safe_browsing …) and social feed answered 501 "Feed
+// module not implemented" before its audit row. Pins: findFeedModule resolves
+// ingest → enrichment → social; trigger pulls an enrichment and a social
+// module (throwaway stubs, no network) with its feed_trigger audit row; the
+// manual:-pause 409 + ?force=1 rule holds for every kind; 501 only for a name
+// in no registry; a triggered pull is capped at the feed's own timeout like
+// its scheduled run; and every feed state change drops the page caches.
+// Also pins the agents-page mutations' audit rows (trigger / toggle /
+// reset-circuit / threshold).
+
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { createRequire } from "node:module";
+import { readFileSync, readdirSync } from "node:fs";
+import { resolve } from "node:path";
+import {
+  FEEDS_CACHE_KEYS, handlePauseFeed, handleResetCircuit, handleTriggerFeed, handleUnpauseFeed, handleUpdateFeed,
+} from "../src/handlers/feeds";
+import { enrichmentModules, feedModules, findFeedModule, socialModules } from "../src/feeds";
+import { FEED_RUN_TIMEOUT_OVERRIDES_MS } from "../src/lib/feedRunner";
+import { resetTelemetryRouteCache } from "../src/lib/db-route";
+import {
+  handleResetAgentCircuit, handleToggleAgent, handleTriggerAgent, handleUpdateAgentThreshold,
+} from "../src/handlers/agents";
+import { agentModules } from "../src/agents";
+import { hasSqlite, d1FromSqlite, fakeKv, type SqliteDb } from "./sqlite-d1-harness";
+import { splitStatements } from "./migration-schema";
+import type { Env } from "../src/types";
+import type { FeedModule } from "../src/feeds/types";
+import type { AgentModule } from "../src/lib/agentRunner";
+
+const TEL_DIR = resolve(__dirname, "..", "migrations-telemetry");
+const MANUAL_REASON = "manual:licence_noncommercial — test";
+
+function telemetryDb(): SqliteDb {
+  const nodeRequire = createRequire(import.meta.url);
+  const { DatabaseSync } = nodeRequire("node:sqlite") as { DatabaseSync: new (p: string) => SqliteDb };
+  const db = new DatabaseSync(":memory:");
+  db.exec("PRAGMA foreign_keys = ON");
+  for (const f of readdirSync(TEL_DIR).filter((x) => x.endsWith(".sql")).sort()) {
+    for (const stmt of splitStatements(readFileSync(resolve(TEL_DIR, f), "utf8"))) db.exec(stmt);
+  }
+  return db;
+}
+
+function seedFeed(db: SqliteDb, name: string, feedType: string, enabled: number, pausedReason: string | null): void {
+  db.prepare(
+    `INSERT INTO feed_configs (feed_name, display_name, schedule_cron, enabled, paused_reason, feed_type, updated_at)
+     VALUES (?, ?, '0 * * * *', ?, ?, ?, '2026-11-20 00:00:00')`,
+  ).run(name, name, enabled, pausedReason, feedType);
+  db.prepare(
+    `INSERT INTO feed_status (feed_name, health_status, consecutive_failures)
+     VALUES (?, 'healthy', 0)`,
+  ).run(name);
+}
+
+type AuditRow = { userId: unknown; action: string; resourceType: unknown; resourceId: unknown; details: Record<string, unknown>; outcome: string };
+
+function auditStub(rows: AuditRow[]) {
+  return {
+    prepare: () => ({
+      bind: (...a: unknown[]) => ({
+        run: async () => {
+          rows.push({
+            userId: a[1], action: String(a[2]), resourceType: a[3], resourceId: a[4],
+            details: JSON.parse(String(a[5])) as Record<string, unknown>, outcome: String(a[8]),
+          });
+          return {};
+        },
+      }),
+    }),
+  };
+}
+
+const post = (path: string, body?: unknown) =>
+  new Request(`https://x${path}`, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body) });
+
+const pullRows = (db: SqliteDb, name: string) =>
+  db.prepare("SELECT status, error_message FROM feed_pull_history WHERE feed_name = ?").all(name) as Array<{ status: string; error_message: string | null }>;
+
+describe("findFeedModule", () => {
+  it("resolves ingest, enrichment and social registries", () => {
+    expect(findFeedModule("urlhaus")).toEqual({ kind: "ingest", mod: feedModules["urlhaus"] });
+    expect(findFeedModule("google_safe_browsing")).toEqual({ kind: "enrichment", mod: enrichmentModules["google_safe_browsing"] });
+    expect(findFeedModule("github")).toEqual({ kind: "social", mod: socialModules["github"] });
+  });
+  it("returns null for an unknown name and for Object.prototype members", () => {
+    expect(findFeedModule("no_such_feed")).toBeNull();
+    expect(findFeedModule("constructor")).toBeNull();
+    expect(findFeedModule("__proto__")).toBeNull();
+  });
+  it("no feed name is registered in two registries", () => {
+    const seen = new Map<string, number>();
+    for (const r of [feedModules, enrichmentModules, socialModules]) {
+      for (const k of Object.keys(r)) seen.set(k, (seen.get(k) ?? 0) + 1);
+    }
+    expect([...seen].filter(([, n]) => n > 1)).toEqual([]);
+  });
+});
+
+describe.skipIf(!hasSqlite())("handleTriggerFeed — every registry", () => {
+  let db: SqliteDb;
+  let audits: AuditRow[];
+  let env: Env;
+  let cache: ReturnType<typeof fakeKv>;
+  let pulls: string[];
+  const added: Array<[Record<string, FeedModule>, string]> = [];
+  const overrides = FEED_RUN_TIMEOUT_OVERRIDES_MS as Record<string, number>;
+
+  function stub(registry: Record<string, FeedModule>, name: string, ingest?: FeedModule["ingest"]): void {
+    registry[name] = {
+      ingest: ingest ?? (async () => {
+        pulls.push(name);
+        return { itemsFetched: 1, itemsNew: 1, itemsDuplicate: 0, itemsError: 0 };
+      }),
+    };
+    added.push([registry, name]);
+  }
+
+  beforeEach(() => {
+    resetTelemetryRouteCache();
+    db = telemetryDb();
+    audits = [];
+    pulls = [];
+    cache = fakeKv(Object.fromEntries(FEEDS_CACHE_KEYS.map((k) => [k, "stale"])));
+    env = { DB: d1FromSqlite(db), CACHE: cache, AUDIT_DB: auditStub(audits) } as unknown as Env;
+  });
+  afterEach(() => {
+    for (const [r, n] of added.splice(0)) delete r[n];
+    delete overrides["zz_hang"];
+  });
+
+  it("an enrichment feed is pulled (no more 501), audited before the pull, and the caches dropped", async () => {
+    stub(enrichmentModules, "zz_enrich");
+    seedFeed(db, "zz_enrich", "enrichment", 1, null);
+    const res = await handleTriggerFeed(post("/api/feeds/zz_enrich/trigger"), env, "zz_enrich", "usr_admin");
+    expect(res.status).toBe(200);
+    expect(pulls).toEqual(["zz_enrich"]);
+    expect(pullRows(db, "zz_enrich")).toEqual([{ status: "success", error_message: null }]);
+    expect(audits).toEqual([{
+      userId: "usr_admin", action: "feed_trigger", resourceType: "feed", resourceId: "zz_enrich", outcome: "success",
+      details: { feed_name: "zz_enrich", feed_kind: "enrichment", prior_enabled: 1, prior_paused_reason: null, force: false },
+    }]);
+    for (const k of FEEDS_CACHE_KEYS) expect(cache.store.has(k)).toBe(false);
+  });
+
+  it("a social feed is pulled and audited", async () => {
+    stub(socialModules, "zz_social");
+    seedFeed(db, "zz_social", "social", 1, null);
+    const res = await handleTriggerFeed(post("/api/feeds/zz_social/trigger"), env, "zz_social", "usr_admin");
+    expect(res.status).toBe(200);
+    expect(pulls).toEqual(["zz_social"]);
+    expect(audits.map((a) => [a.action, a.details.feed_kind])).toEqual([["feed_trigger", "social"]]);
+  });
+
+  it("an auto-paused enrichment feed (just like a scheduled skip) is still pulled on an explicit trigger", async () => {
+    stub(enrichmentModules, "zz_enrich");
+    seedFeed(db, "zz_enrich", "enrichment", 0, "auto:consecutive_failures");
+    expect((await handleTriggerFeed(post("/api/feeds/zz_enrich/trigger"), env, "zz_enrich", "usr_admin")).status).toBe(200);
+    expect(pulls).toEqual(["zz_enrich"]);
+  });
+
+  it("a manual:-paused enrichment / social feed is refused 409 without force, no pull, refusal audited", async () => {
+    stub(enrichmentModules, "zz_enrich");
+    stub(socialModules, "zz_social");
+    seedFeed(db, "zz_enrich", "enrichment", 0, MANUAL_REASON);
+    seedFeed(db, "zz_social", "social", 0, MANUAL_REASON);
+    for (const n of ["zz_enrich", "zz_social"]) {
+      const res = await handleTriggerFeed(post(`/api/feeds/${n}/trigger`), env, n, "usr_admin");
+      expect(res.status).toBe(409);
+    }
+    expect(pulls).toEqual([]);
+    expect(pullRows(db, "zz_enrich")).toEqual([]);
+    expect(audits.map((a) => [a.action, a.outcome, a.details.reason])).toEqual([
+      ["feed_trigger_refused", "denied", "manual_pause_needs_force"],
+      ["feed_trigger_refused", "denied", "manual_pause_needs_force"],
+    ]);
+  });
+
+  it("a manual:-paused enrichment feed with ?force=1 is pulled and audited with force: true", async () => {
+    stub(enrichmentModules, "zz_enrich");
+    seedFeed(db, "zz_enrich", "enrichment", 0, MANUAL_REASON);
+    expect((await handleTriggerFeed(post("/api/feeds/zz_enrich/trigger?force=1"), env, "zz_enrich", "usr_admin")).status).toBe(200);
+    expect(pulls).toEqual(["zz_enrich"]);
+    expect(audits[0]).toMatchObject({ action: "feed_trigger", details: { force: true, feed_kind: "enrichment" } });
+  });
+
+  it("501 only for a name in no registry, with no audit row", async () => {
+    seedFeed(db, "zz_orphan", "enrichment", 1, null);
+    const res = await handleTriggerFeed(post("/api/feeds/zz_orphan/trigger"), env, "zz_orphan", "usr_admin");
+    expect(res.status).toBe(501);
+    expect(audits).toEqual([]);
+  });
+
+  it("a registered module with no feed_configs row is 404 with no audit row", async () => {
+    stub(enrichmentModules, "zz_enrich");
+    const res = await handleTriggerFeed(post("/api/feeds/zz_enrich/trigger"), env, "zz_enrich", "usr_admin");
+    expect(res.status).toBe(404);
+    expect(pulls).toEqual([]);
+    expect(audits).toEqual([]);
+  });
+
+  it("a triggered pull is capped at the feed's own timeout: 504, row failed, breaker penalized", async () => {
+    overrides["zz_hang"] = 50;
+    stub(enrichmentModules, "zz_hang", () => new Promise(() => { /* never settles */ }));
+    seedFeed(db, "zz_hang", "enrichment", 1, null);
+    const res = await handleTriggerFeed(post("/api/feeds/zz_hang/trigger"), env, "zz_hang", "usr_admin");
+    expect(res.status).toBe(504);
+    const rows = pullRows(db, "zz_hang");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.status).toBe("failed");
+    expect(rows[0]!.error_message).toMatch(/^timed out after 0s/);
+    const st = db.prepare("SELECT consecutive_failures, next_retry_at FROM feed_status WHERE feed_name = 'zz_hang'").all()[0] as { consecutive_failures: number; next_retry_at: string | null };
+    expect(st.consecutive_failures).toBe(1);
+    expect(st.next_retry_at).not.toBeNull();
+    expect(audits.map((a) => a.action)).toEqual(["feed_trigger"]);
+    for (const k of FEEDS_CACHE_KEYS) expect(cache.store.has(k)).toBe(false);
+  });
+});
+
+describe.skipIf(!hasSqlite())("feed state changes drop the page caches + reset is audited", () => {
+  let db: SqliteDb;
+  let audits: AuditRow[];
+  let env: Env;
+  let cache: ReturnType<typeof fakeKv>;
+
+  beforeEach(() => {
+    resetTelemetryRouteCache();
+    db = telemetryDb();
+    audits = [];
+    cache = fakeKv(Object.fromEntries(FEEDS_CACHE_KEYS.map((k) => [k, "stale"])));
+    env = { DB: d1FromSqlite(db), CACHE: cache, AUDIT_DB: auditStub(audits) } as unknown as Env;
+    seedFeed(db, "zz_f", "ingest", 0, "auto:consecutive_failures");
+  });
+
+  const allDropped = () => FEEDS_CACHE_KEYS.every((k) => !cache.store.has(k));
+  const reseed = () => { for (const k of FEEDS_CACHE_KEYS) cache.store.set(k, "stale"); };
+
+  it("unpause, pause, PATCH enable/disable, PATCH edit and reset each drop every key", async () => {
+    expect((await handleUnpauseFeed(post("/api/feeds/zz_f/unpause"), env, "zz_f", "u")).status).toBe(200);
+    expect(allDropped()).toBe(true);
+    reseed();
+    expect((await handlePauseFeed(post("/api/feeds/zz_f/pause"), env, "zz_f", "u")).status).toBe(200);
+    expect(allDropped()).toBe(true);
+    reseed();
+    const patch = (body: unknown) => new Request("https://x/api/feeds/zz_f", { method: "PATCH", body: JSON.stringify(body) });
+    expect((await handleUpdateFeed(patch({ enabled: true }), env, "zz_f", "u")).status).toBe(200);
+    expect(allDropped()).toBe(true);
+    reseed();
+    expect((await handleUpdateFeed(patch({ display_name: "New" }), env, "zz_f", "u")).status).toBe(200);
+    expect(allDropped()).toBe(true);
+    reseed();
+    expect((await handleResetCircuit(post("/api/feeds/zz_f/reset"), env, "zz_f", "u")).status).toBe(200);
+    expect(allDropped()).toBe(true);
+  });
+
+  it("reset writes one feed_reset_health audit row", async () => {
+    await handleResetCircuit(post("/api/feeds/zz_f/reset"), env, "zz_f", "usr_admin");
+    expect(audits).toEqual([{
+      userId: "usr_admin", action: "feed_reset_health", resourceType: "feed", resourceId: "zz_f", outcome: "success",
+      details: { feed_name: "zz_f", rows: 1 },
+    }]);
+  });
+});
+
+describe.skipIf(!hasSqlite())("agents page mutations are audited", () => {
+  let db: SqliteDb;
+  let audits: AuditRow[];
+  let env: Env;
+  let cache: ReturnType<typeof fakeKv>;
+  const AGENT = "zz_test_agent";
+  let ran: number;
+
+  beforeEach(() => {
+    resetTelemetryRouteCache();
+    db = telemetryDb();
+    audits = [];
+    ran = 0;
+    cache = fakeKv({ "agents_list:v5": "stale" });
+    env = { DB: d1FromSqlite(db), CACHE: cache, AUDIT_DB: auditStub(audits) } as unknown as Env;
+    (agentModules as Record<string, AgentModule>)[AGENT] = {
+      name: AGENT,
+      execute: async () => { ran++; return { itemsProcessed: 0, itemsCreated: 0, itemsUpdated: 0, output: {} }; },
+    } as unknown as AgentModule;
+    db.prepare("INSERT INTO agent_configs (agent_id, enabled, paused_reason) VALUES (?, 0, 'manual')").run(AGENT);
+  });
+  afterEach(() => {
+    delete (agentModules as Record<string, AgentModule>)[AGENT];
+  });
+
+  it("trigger writes agent_trigger before the run (a paused agent comes back circuit_open, not run)", async () => {
+    const res = await handleTriggerAgent(post(`/api/agents/${AGENT}/trigger`, {}), env, AGENT, "usr_admin");
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { data: { status: string } }).data.status).toBe("circuit_open");
+    expect(ran).toBe(0);
+    expect(audits).toEqual([{
+      userId: "usr_admin", action: "agent_trigger", resourceType: "agent", resourceId: AGENT, outcome: "success",
+      details: { agent_id: AGENT, input_keys: [] },
+    }]);
+  });
+
+  it("trigger of an unknown agent is 404 with no audit row", async () => {
+    const res = await handleTriggerAgent(post("/api/agents/nope/trigger", {}), env, "nope", "usr_admin");
+    expect(res.status).toBe(404);
+    expect(audits).toEqual([]);
+  });
+
+  it("toggle on → agent_enable with the prior state, cache dropped", async () => {
+    const res = await handleToggleAgent(post(`/api/agents/${AGENT}/toggle`, { enabled: true }), env, AGENT, "usr_admin");
+    expect(res.status).toBe(200);
+    expect(audits).toEqual([{
+      userId: "usr_admin", action: "agent_enable", resourceType: "agent", resourceId: AGENT, outcome: "success",
+      details: { agent_id: AGENT, prior_enabled: 0, prior_paused_reason: "manual", rows: 1 },
+    }]);
+    expect(cache.store.has("agents_list:v5")).toBe(false);
+  });
+
+  it("toggle off → agent_disable", async () => {
+    await handleToggleAgent(post(`/api/agents/${AGENT}/toggle`, { enabled: false }), env, AGENT, "usr_admin");
+    expect(audits.map((a) => a.action)).toEqual(["agent_disable"]);
+  });
+
+  it("reset-circuit → agent_reset_circuit with the prior state", async () => {
+    expect((await handleResetAgentCircuit(post(`/api/agents/${AGENT}/reset-circuit`), env, AGENT, "usr_admin")).status).toBe(200);
+    expect(audits).toHaveLength(1);
+    expect(audits[0]).toMatchObject({
+      action: "agent_reset_circuit", userId: "usr_admin",
+      details: { agent_id: AGENT, prior_enabled: 0, prior_paused_reason: "manual", rows: 1 },
+    });
+  });
+
+  it("threshold → agent_threshold_update, cache dropped", async () => {
+    const req = new Request(`https://x/api/agents/${AGENT}/threshold`, { method: "PUT", body: JSON.stringify({ threshold: 4 }) });
+    expect((await handleUpdateAgentThreshold(req, env, AGENT, "usr_admin")).status).toBe(200);
+    expect(audits).toEqual([{
+      userId: "usr_admin", action: "agent_threshold_update", resourceType: "agent", resourceId: AGENT, outcome: "success",
+      details: { agent_id: AGENT, consecutive_failure_threshold: 4, rows: 1 },
+    }]);
+    expect(cache.store.has("agents_list:v5")).toBe(false);
+  });
+});

@@ -6,9 +6,9 @@
 // (lib/telemetry-read.ts). With the feeds flag unset each read is one core
 // statement, exactly the pre-cut-over query.
 import { json } from "../lib/cors";
-import { runAllFeeds, runFeed } from "../lib/feedRunner";
+import { FeedTimeoutError, runAllFeeds, runFeedOnDemand } from "../lib/feedRunner";
 import type { FeedConfigRow } from "../lib/feedRunner";
-import { feedModules } from "../feeds";
+import { feedModules, findFeedModule } from "../feeds";
 import type { Env, UpdateFeedBody } from "../types";
 import { familyStore, resolveFamily } from "../lib/db-route";
 import { audit } from "../lib/audit";
@@ -218,6 +218,7 @@ export async function handleUpdateFeed(request: Request, env: Env, feedName: str
         action: "feed_update", userId, resourceType: "feed", resourceId: feedName,
         details: { feed_name: feedName, fields: Object.keys(changed), changed }, request,
       });
+      await bustFeedsCache(env);
       return json({ success: true, data: await readMaskedFeedConfig(feedsDb, feedName) }, 200, origin);
     }
 
@@ -260,6 +261,7 @@ export async function handleUpdateFeed(request: Request, env: Env, feedName: str
       return json({ success: false, error: "Feed state changed while updating — reload and retry" }, 409, origin);
     }
     await audit(env, { action, userId, resourceType: "feed", resourceId: feedName, details, request });
+    await bustFeedsCache(env);
 
     return json({ success: true, data: await readMaskedFeedConfig(feedsDb, feedName) }, 200, origin);
   } catch (err) {
@@ -269,17 +271,25 @@ export async function handleUpdateFeed(request: Request, env: Env, feedName: str
 
 // ─── Manually trigger a single feed ─────────────────────────────
 //
+// Any registered feed: ingest (feedModules), enrichment (enrichmentModules)
+// or social (socialModules), resolved by findFeedModule. Before 2026-12-01
+// only feedModules was read, so every enrichment / social feed answered 501
+// "Feed module not implemented" before its audit row. 501 now means the
+// name is in no registry.
+//
 // A `manual:<reason>` pause (licence, removed feed …) is refused 409
 // unless `?force=1` — a one-off pull of spamhaus_dbl would breach its
 // licence just like re-enabling it. The audit row is written BEFORE the
 // pull starts (`feed_trigger`, or `feed_trigger_refused`), so a pull whose
-// request dies mid-run still leaves a trace.
+// request dies mid-run still leaves a trace. The pull runs the way its
+// scheduled path does (runFeedOnDemand: own timeout, unclipped; the
+// dedicated-cron enrichment feeds without the wrapper) and is awaited.
 export async function handleTriggerFeed(request: Request, env: Env, feedName: string, userId: string): Promise<Response> {
   const origin = request.headers.get("Origin");
   const force = new URL(request.url).searchParams.get("force") === "1";
   try {
-    const mod = feedModules[feedName];
-    if (!mod) {
+    const found = findFeedModule(feedName);
+    if (!found) {
       return json({ success: false, error: "Feed module not implemented" }, 501, origin);
     }
 
@@ -289,7 +299,10 @@ export async function handleTriggerFeed(request: Request, env: Env, feedName: st
     if (!config) return json({ success: false, error: "Feed not found" }, 404, origin);
 
     const pausedReason = config.paused_reason ?? null;
-    const details = { feed_name: feedName, prior_enabled: config.enabled, prior_paused_reason: pausedReason, force };
+    const details = {
+      feed_name: feedName, feed_kind: found.kind,
+      prior_enabled: config.enabled, prior_paused_reason: pausedReason, force,
+    };
     if (isManualDecisionPause(pausedReason) && !force) {
       await audit(env, {
         action: "feed_trigger_refused", userId, resourceType: "feed", resourceId: feedName,
@@ -302,22 +315,37 @@ export async function handleTriggerFeed(request: Request, env: Env, feedName: st
     }
     await audit(env, { action: "feed_trigger", userId, resourceType: "feed", resourceId: feedName, details, request });
 
-    // Use runFeed() so feed_status and feed_pull_history are properly updated.
-    // Awaited inside this request, so its finalize keeps the short D1 retry
-    // backoff instead of waiting out an overload window (RunFeedOptions).
-    const result = await runFeed(env, config, mod, { overloadBackoff: false, feeds });
+    // runFeed (inside runFeedOnDemand) updates feed_status and
+    // feed_pull_history like a scheduled pull.
+    let result;
+    try {
+      result = await runFeedOnDemand(env, config, found.mod, feeds);
+    } catch (err) {
+      if (!(err instanceof FeedTimeoutError)) throw err;
+      // The pull row is already finalized `failed` and the breaker
+      // penalized, exactly as a scheduled timeout.
+      await bustFeedsCache(env);
+      return json({ success: false, error: `Feed "${feedName}" timed out after ${Math.round(err.timeoutMs / 1000)}s — pull abandoned` }, 504, origin);
+    }
 
     // Bust the feeds_overview cache so the UI sees the new pull
     // immediately (was stale up to 5 min after PR #1178 added KV).
-    try {
-      await env.CACHE.delete('feeds_overview:v2');
-      await env.CACHE.delete('feeds_aggregate_stats:v1');
-    } catch { /* ignore */ }
+    await bustFeedsCache(env);
 
     return json({ success: true, data: result }, 200, origin);
   } catch (err) {
     console.error(`[triggerFeed] "${feedName}" threw:`, err);
     return json({ success: false, error: "An internal error occurred" }, 500, origin);
+  }
+}
+
+/** The page-load KV keys every feed state change / pull must drop:
+ *  /api/feeds/overview, /api/feeds/aggregate-stats, /api/feeds/stats. */
+export const FEEDS_CACHE_KEYS = ["feeds_overview:v2", "feeds_aggregate_stats:v1", "feed_configs_status"] as const;
+
+async function bustFeedsCache(env: Env): Promise<void> {
+  for (const key of FEEDS_CACHE_KEYS) {
+    try { await env.CACHE.delete(key); } catch { /* best-effort */ }
   }
 }
 
@@ -333,10 +361,7 @@ export async function handleTriggerAll(request: Request, env: Env, userId: strin
   try {
     await audit(env, { action: "feed_trigger_all", userId, resourceType: "feed", resourceId: "*", details: {}, request });
     const result = await runAllFeeds(env, feedModules);
-    try {
-      await env.CACHE.delete('feeds_overview:v2');
-      await env.CACHE.delete('feeds_aggregate_stats:v1');
-    } catch { /* ignore */ }
+    await bustFeedsCache(env);
     return json({ success: true, data: result }, 200, origin);
   } catch (err) {
     return json({ success: false, error: "An internal error occurred" }, 500, origin);
@@ -412,13 +437,22 @@ export async function handleIngestionJobs(request: Request, env: Env): Promise<R
 }
 
 // ─── Reset feed health (replaces circuit breaker reset) ─────────
-export async function handleResetCircuit(request: Request, env: Env, feedName: string): Promise<Response> {
+//
+// Clears the health badge only (not enabled / paused_reason / the breaker's
+// consecutive_failures or next_retry_at — unpause owns those). Audited as
+// `feed_reset_health` and drops the feeds page caches.
+export async function handleResetCircuit(request: Request, env: Env, feedName: string, userId: string): Promise<Response> {
   const origin = request.headers.get("Origin");
   try {
     const feedsDb = await familyStore(env, "feeds");
-    await feedsDb.prepare(
+    const res = await feedsDb.prepare(
       `UPDATE feed_status SET health_status = 'healthy', last_failure = NULL WHERE feed_name = ?`
     ).bind(feedName).run();
+    await audit(env, {
+      action: "feed_reset_health", userId, resourceType: "feed", resourceId: feedName,
+      details: { feed_name: feedName, rows: res.meta?.changes ?? 0 }, request,
+    });
+    await bustFeedsCache(env);
     return json({ success: true }, 200, origin);
   } catch (err) {
     return json({ success: false, error: "An internal error occurred" }, 500, origin);
@@ -672,10 +706,7 @@ export async function handleUnpauseFeed(request: Request, env: Env, feedName: st
       request,
     });
 
-    try {
-      await env.CACHE.delete('feeds_overview:v2');
-      await env.CACHE.delete('feeds_aggregate_stats:v1');
-    } catch { /* ignore */ }
+    await bustFeedsCache(env);
 
     return json({ success: true, data: { feed_name: feedName } }, 200, origin);
   } catch (err) {
@@ -723,10 +754,7 @@ export async function handlePauseFeed(request: Request, env: Env, feedName: stri
 
     // Bust the feeds_overview cache so the UI reflects the new state
     // without a stale-cache window.
-    try {
-      await env.CACHE.delete('feeds_overview:v2');
-      await env.CACHE.delete('feeds_aggregate_stats:v1');
-    } catch { /* ignore */ }
+    await bustFeedsCache(env);
 
     return json({ success: true, data: { feed_name: feedName } }, 200, origin);
   } catch (err) {
