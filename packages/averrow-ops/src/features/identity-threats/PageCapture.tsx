@@ -4,11 +4,12 @@ import { CopyField, Dialog, Tabs } from '@averrow/shared/ui';
 import { Badge, Button } from '@/design-system/components';
 import { useAuth } from '@/lib/auth';
 import { roleHasPermission } from '@/lib/permissions';
-import { formatDateTime, relativeTime } from '@/lib/time';
+import { formatDateTime, isFuture, parseUtc, relativeTime, relativeTimeSigned } from '@/lib/time';
 import { CaptureError, useCaptureNow } from './useIdentityThreats';
 import { KitMatchBlock } from './KitMatch';
 import { downloadAuthedFile, useAuthedBlobUrl } from './useCaptureBlob';
-import type { IdentityDetectionDetail, PageCapture, PageCaptureStatus } from './types';
+import { hasPendingCapture } from './useIdentityThreats';
+import type { IdentityDetectionDetail, PageCapture, PageCaptureStatus, PageState } from './types';
 
 const LABEL_CLS = 'font-mono text-[11px] font-bold uppercase tracking-[0.18em]';
 const MUTED = { color: 'var(--text-secondary)' } as const;
@@ -82,6 +83,65 @@ export function captureBadge(status: PageCaptureStatus): ReactNode {
     case 'failed': return <Badge status="failed">Failed</Badge>;
     case 'expired': return <Badge status="inactive">Expired</Badge>;
   }
+}
+
+// ── Page state (what the capture actually shows) ───────────────────────────
+
+const TAKEDOWN_REASONS: Record<string, string> = {
+  cf_phishing_interstitial: 'Cloudflare phishing warning',
+  suspension_notice: 'Host suspended the site',
+  http_404: 'Page not found',
+};
+
+/** Plain-words label for a capture's page state. Null = captured before classification existed. */
+export function pageStateLabel(state: PageState | null, reason: string | null = null): string {
+  switch (state) {
+    case 'live_login': return 'Live fake login page';
+    case 'takedown': {
+      const why = reason ? TAKEDOWN_REASONS[reason] : undefined;
+      return why ? `Taken down: ${why}` : 'Taken down';
+    }
+    case 'blocked': return 'Blocked by the kit';
+    case 'parked_or_empty': return 'Parked / empty page';
+    case 'unreachable': return 'Unreachable';
+    default: return 'Page captured';
+  }
+}
+
+export function pageStateBadge(state: PageState | null, reason: string | null = null): ReactNode {
+  const label = pageStateLabel(state, reason);
+  switch (state) {
+    case 'live_login': return <Badge severity="critical">{label}</Badge>;
+    case 'takedown': return <Badge status="healthy">{label}</Badge>;
+    case 'blocked':
+    case 'parked_or_empty':
+    case 'unreachable': return <Badge status="inactive">{label}</Badge>;
+    default: return <Badge status="success">{label}</Badge>;
+  }
+}
+
+/** Header badge: the classified state for a finished capture, else the lifecycle status. */
+function headerBadge(c: PageCapture): ReactNode {
+  return c.page_state && (c.status === 'captured' || c.status === 'blocked')
+    ? pageStateBadge(c.page_state, c.page_state_reason)
+    : captureBadge(c.status);
+}
+
+/** Timeline badge: like the header, but a legacy finished capture reads "Page captured". */
+function timelineBadge(c: PageCapture): ReactNode {
+  return c.status === 'captured' && !c.page_state ? pageStateBadge(null) : headerBadge(c);
+}
+
+const captureTime = (c: PageCapture): number => parseUtc(c.captured_at ?? c.queued_at).getTime();
+const captureIso = (c: PageCapture): string => c.captured_at ?? c.queued_at;
+
+/** The earliest takedown capture that came after the main (live) one, for the "Live → taken down" line. */
+export function takedownAfter(primary: PageCapture | undefined, captures: PageCapture[]): PageCapture | null {
+  if (!primary || primary.page_state !== 'live_login') return null;
+  const t0 = captureTime(primary);
+  return captures
+    .filter((c) => c.page_state === 'takedown' && captureTime(c) > t0)
+    .sort((a, b) => captureTime(a) - captureTime(b))[0] ?? null;
 }
 
 function Row({ label, children }: { label: string; children: ReactNode }) {
@@ -288,17 +348,58 @@ function CaptureDetails({ capture, detectionHost }: { capture: PageCapture; dete
 
 // ── Group ──────────────────────────────────────────────────────────────────
 
+function Timeline({ captures, selectedId, primaryId, onSelect }: {
+  captures: PageCapture[]; selectedId: string; primaryId: string | undefined; onSelect: (id: string) => void;
+}) {
+  const ordered = [...captures].sort((a, b) => captureTime(a) - captureTime(b));
+  return (
+    <div className="mt-3" data-capture-timeline>
+      <h5 className={`${LABEL_CLS} m-0 mb-1`} style={MUTED}>Capture timeline</h5>
+      <ul className="m-0 list-none p-0">
+        {ordered.map((c) => {
+          const selected = c.id === selectedId;
+          return (
+            <li key={c.id}>
+              <button
+                type="button"
+                onClick={() => onSelect(c.id)}
+                aria-pressed={selected}
+                data-capture-id={c.id}
+                className="flex min-h-[44px] w-full cursor-pointer flex-wrap items-center gap-2 rounded-lg border-0 bg-transparent px-2 py-1 text-left text-[13px] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)]"
+                style={{ background: selected ? 'var(--primary-tint)' : 'transparent', color: 'var(--text-primary)' }}
+              >
+                {timelineBadge(c)}
+                <span className="font-mono" style={MUTED}><When iso={captureIso(c)} /></span>
+                {c.recapture_seq > 0 && <span style={MUTED}>re-capture #{c.recapture_seq}</span>}
+                {c.id === primaryId && <span className="font-mono text-[11px] font-bold uppercase tracking-[0.12em]" style={{ color: 'var(--primary-text)' }}>Main evidence</span>}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
 export function PageCaptureGroup({ d }: { d: IdentityDetectionDetail }) {
   const { user } = useAuth();
   const canCapture = roleHasPermission(user?.role, 'edit_alerts');
   const mutation = useCaptureNow(d.threat_id);
   const captures = d.captures ?? [];
-  const latest = captures[0];
-  const older = captures.slice(1, 5);
+  const primary = captures.find((c) => c.id === d.primary_capture_id) ?? captures[0];
+  const [pickedId, setPickedId] = useState<string | null>(null);
+  const shown = captures.find((c) => c.id === pickedId) ?? primary;
+  // Newest by time, not list position: the list leads with the live capture.
+  const latest = captures.length ? captures.reduce((a, b) => (captureTime(b) > captureTime(a) ? b : a)) : undefined;
   // Compare form hosts to the detection's own domain, not the final URL: a
   // cloaked kit redirects the scanner elsewhere, so final_url can be a decoy.
   const detectionHost = hostOf(d.domain);
-  const pending = latest?.status === 'queued' || latest?.status === 'capturing';
+  const pending = hasPendingCapture(captures);
+  const shownPending = shown?.status === 'queued' || shown?.status === 'capturing';
+  const hasLive = captures.some((c) => c.page_state === 'live_login');
+  const taken = takedownAfter(primary, captures);
+  const recheckAt = !hasLive && latest?.next_recapture_at ? latest.next_recapture_at : null;
+  const secondaryTakedown = !!shown && !!primary && shown.id !== primary.id && shown.page_state === 'takedown' && hasLive;
 
   const errMsg = mutation.error
     ? (mutation.error instanceof CaptureError ? mutation.error.message : "Couldn't queue the capture")
@@ -327,23 +428,25 @@ export function PageCaptureGroup({ d }: { d: IdentityDetectionDetail }) {
     </div>
   );
 
+  const pendingLine = (c: PageCapture) => (
+    <p className="m-0 text-[13px]" role="status" style={{ color: 'var(--text-primary)' }}>
+      {c.status === 'queued' ? 'Queued — capture starts shortly, usually within 10 min' : 'Capturing… usually within 10 min'}
+    </p>
+  );
+
   let body: ReactNode;
-  if (!latest) {
+  if (!shown) {
     body = <p className="m-0 text-[13px]" style={MUTED}>No capture yet. Capture the page to preserve evidence.</p>;
-  } else if (pending) {
-    body = (
-      <p className="m-0 text-[13px]" role="status" style={{ color: 'var(--text-primary)' }}>
-        {latest.status === 'queued' ? 'Queued — capture starts shortly, usually within 10 min' : 'Capturing… usually within 10 min'}
-      </p>
-    );
-  } else if (latest.status === 'failed') {
-    body = <p className="m-0 text-[13px]" style={{ color: 'var(--sev-critical-text)', overflowWrap: 'anywhere' }}>Capture failed: {latest.error ?? 'unknown error'}</p>;
-  } else if (latest.status === 'expired') {
-    body = <p className="m-0 text-[13px]" style={MUTED}>Capture expired{latest.expires_at ? ` on ${formatDateTime(latest.expires_at)}` : ''}. Evidence has been deleted.</p>;
+  } else if (shownPending) {
+    body = pendingLine(shown);
+  } else if (shown.status === 'failed') {
+    body = <p className="m-0 text-[13px]" style={{ color: 'var(--sev-critical-text)', overflowWrap: 'anywhere' }}>Capture failed: {shown.error ?? 'unknown error'}</p>;
+  } else if (shown.status === 'expired') {
+    body = <p className="m-0 text-[13px]" style={MUTED}>Capture expired{shown.expires_at ? ` on ${formatDateTime(shown.expires_at)}` : ''}. Evidence has been deleted.</p>;
   } else {
     body = (
       <>
-        {latest.status === 'blocked' && (
+        {shown.status === 'blocked' && (
           <div
             role="note"
             data-blocked-note
@@ -351,13 +454,18 @@ export function PageCaptureGroup({ d }: { d: IdentityDetectionDetail }) {
             style={{ background: 'var(--sev-high-bg)', border: '1px solid var(--sev-high-border)', color: 'var(--sev-high-text)', overflowWrap: 'anywhere' }}
           >
             <AlertTriangle aria-hidden="true" size={14} style={{ display: 'inline', marginRight: 6, verticalAlign: '-2px' }} />
-            {isDecoyCapture(latest)
-              ? <><strong>Decoy page captured.</strong> The site sent our scanner to <strong className="font-mono">{hostOf(latest.final_url) ?? 'another site'}</strong> instead of the suspected phishing page (a common cloaking trick). The screenshot shows the decoy, not the kit, and is not used as takedown evidence.</>
-              : antiBotMessage(latest.anti_bot_wall)}
+            {isDecoyCapture(shown)
+              ? <><strong>Decoy page captured.</strong> The site sent our scanner to <strong className="font-mono">{hostOf(shown.final_url) ?? 'another site'}</strong> instead of the suspected phishing page (a common cloaking trick). The screenshot shows the decoy, not the kit, and is not used as takedown evidence.</>
+              : antiBotMessage(shown.anti_bot_wall)}
           </div>
         )}
-        <CaptureDetails capture={latest} detectionHost={detectionHost} />
-        <KitMatchBlock kit={latest.kit_matching} />
+        {secondaryTakedown && (
+          <p data-takedown-note className="m-0 mb-2 text-[13px]" style={MUTED}>
+            This is a takedown screen, shown as secondary proof. The live page is the main evidence.
+          </p>
+        )}
+        <CaptureDetails key={shown.id} capture={shown} detectionHost={detectionHost} />
+        <KitMatchBlock kit={shown.kit_matching} />
       </>
     );
   }
@@ -366,22 +474,25 @@ export function PageCaptureGroup({ d }: { d: IdentityDetectionDetail }) {
     <section className="mb-3" aria-label="Page capture">
       <div className="mb-1 flex flex-wrap items-center gap-2">
         <h4 className={LABEL_CLS} style={{ ...MUTED, margin: 0 }}>Page capture</h4>
-        {latest && captureBadge(latest.status)}
+        {shown && headerBadge(shown)}
       </div>
+      {taken && primary && (
+        <p data-live-to-takedown className="m-0 mb-2 text-[13px]" style={{ color: 'var(--text-primary)' }}>
+          Live on {formatDateTime(captureIso(primary))} → taken down by {formatDateTime(captureIso(taken))}
+        </p>
+      )}
+      {pending && !shownPending && (
+        <div className="mb-2">{pendingLine(captures.find((c) => c.status === 'queued' || c.status === 'capturing') as PageCapture)}</div>
+      )}
       {body}
+      {recheckAt && (
+        <p data-recheck-note className="m-0 mt-2 text-[12px]" style={MUTED}>
+          {isFuture(recheckAt) ? <>Next automatic re-check <span title={formatDateTime(recheckAt)}>{relativeTimeSigned(recheckAt)}</span></> : 'Next automatic re-check is due shortly'}
+        </p>
+      )}
       {action}
-      {older.length > 0 && (
-        <div className="mt-3">
-          <h5 className={`${LABEL_CLS} m-0 mb-1`} style={MUTED}>Earlier captures</h5>
-          <ul className="m-0 list-none p-0">
-            {older.map((c) => (
-              <li key={c.id} className="flex flex-wrap items-center gap-2 py-1 text-[13px]">
-                {captureBadge(c.status)}
-                <span className="font-mono" style={MUTED}><When iso={c.captured_at ?? c.queued_at} /></span>
-              </li>
-            ))}
-          </ul>
-        </div>
+      {captures.length > 1 && shown && (
+        <Timeline captures={captures} selectedId={shown.id} primaryId={primary?.id} onSelect={setPickedId} />
       )}
     </section>
   );

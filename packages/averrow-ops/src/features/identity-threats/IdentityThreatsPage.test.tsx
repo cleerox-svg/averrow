@@ -49,6 +49,7 @@ const DETAIL: IdentityDetectionDetail = {
   takedown: null,
   cluster: null,
   captures: [],
+  primary_capture_id: null,
 };
 
 function route(list: (qs: URLSearchParams) => IdentityDetectionList = () => LIST) {
