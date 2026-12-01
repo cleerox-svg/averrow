@@ -46,6 +46,10 @@ jobs:
           node-version: 22
       - name: Search the App Store and ingest results
         env:
-          AVERROW_BASE_URL: https://averrow.com
+          # averrow.ca, not averrow.com: averrow.com's zone runs Cloudflare
+          # Bot Fight Mode, which challenges GitHub's runner IPs (AS8075) and
+          # cannot be skipped by a WAF rule. averrow.ca serves the same Worker
+          # with Bot Fight Mode off. Auth is the OIDC token either way.
+          AVERROW_BASE_URL: https://averrow.ca
           APP_STORE_DUE_LIMIT: "250"
         run: node scripts/app-store-search.mjs

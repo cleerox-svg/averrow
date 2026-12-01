@@ -766,7 +766,12 @@ Both endpoints accept **only** a GitHub Actions OIDC token (no shared secret;
 `event_name` `schedule` or `workflow_dispatch`, `exp − iat` ≤ 15 min (`lib/github-oidc.ts`). A failed JWKS fetch is negative-cached for 30 s.
 Missing / invalid token → 401, a valid token for another repo / ref /
 workflow / event → 403, JWKS unreachable → 503. Every other path under
-`/api/internal/app-store/` is 404.
+`/api/internal/app-store/` is 404. The runner calls the Worker on
+**averrow.ca**, not averrow.com: the averrow.com zone runs Cloudflare Bot
+Fight Mode, which managed-challenges GitHub's runner IPs (AS8075) before the
+Worker sees the request and cannot be skipped by a WAF rule (2026-12-01,
+ray a63541117b3db12d). averrow.ca is a separate zone with Bot Fight Mode off.
+Turning it on there breaks the runner (the job logs `cf-mitigated=challenge`).
 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
