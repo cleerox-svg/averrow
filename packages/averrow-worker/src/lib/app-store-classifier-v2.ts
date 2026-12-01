@@ -45,8 +45,9 @@
  *   S2b  nominative / fan / tutorial reference                 → third_party
  *   S2d  vendor-built event / conference / dealer app by an organisation
  *                                                               → third_party
- *   S3e  brand word in the name of an ESTABLISHED other organisation
- *                                                               → third_party
+ *   S3e  brand word in the developer name of an anchored publisher or of
+ *        an organisation with an established listing (not strict, so not
+ *        ownership; not an impostor pattern either)            → third_party
  *   S3u  brand word in an unverified developer name: released <= 90 days
  *        + low ratings → impersonation HIGH, else               → suspicious
  *   S3g  generic brand: exact name + new + low ratings → suspicious, else
@@ -661,9 +662,14 @@ export function classifyAppV2(
     rule: AppRuleV2,
     severity: AppSeverityV2 = "LOW",
   ): AppClassificationV2Result => ({ classification, severity, rule, evidence });
-  /** An alert-tier verdict; regional listings (US-only ratings) are capped at suspicious. */
+  /**
+   * An alert-tier verdict, capped at suspicious for a regional listing (its
+   * low count is US-storefront only) and for an anchored publisher (one with
+   * an allowlisted or established listing — not an impostor pattern, but not
+   * proof of ownership either).
+   */
   const alertTier = (rule: AppRuleV2, severity: "HIGH" | "CRITICAL"): AppClassificationV2Result =>
-    regional ? result("suspicious", rule, "MEDIUM") : result("impersonation", rule, severity);
+    regional || publisherAnchored ? result("suspicious", rule, "MEDIUM") : result("impersonation", rule, severity);
 
   // S0 — brand not eligible.
   if (!p.eligibility.eligible) {
@@ -721,7 +727,10 @@ export function classifyAppV2(
 
   // ── S3 tiers ──
   if (devLoose) {
-    if (!individual && established) return result("third_party", "S3e");
+    // A clearly different established organisation that carries the brand
+    // word: an anchored publisher, or an organisation with an established
+    // listing (>= 24 months, >= 1,000 ratings).
+    if (publisherAnchored || (!individual && established)) return result("third_party", "S3e");
     return within90d && lowUs ? alertTier("S3u", "HIGH") : result("suspicious", "S3u", "MEDIUM");
   }
   if (generic) {

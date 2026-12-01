@@ -19,15 +19,15 @@
 
 import {
   APP_V2_ALERT_CLASSIFICATIONS,
-  classifyAppV2,
-  loadVerifiedPublisherCounts,
-  parseJsonStringArray,
+  classifyWithBatchContext,
+  loadAppStoreV2BatchContext,
   shadowUpdateStatement,
+  toAppStoreBrandV2,
   type AppClassificationV2,
   type AppClassificationV2Result,
   type AppStoreBrandV2,
-  type OfficialAppV2,
 } from "../lib/app-store-classifier-v2";
+import { OPEN_ALERT_STATUSES_SQL } from "../lib/tenant-open-alerts";
 import { store } from "../lib/db-registry";
 import { audit } from "../lib/audit";
 import type { Env } from "../types";
@@ -46,17 +46,21 @@ export interface V2BackfillParams {
   dryRun: boolean;
 }
 
-export function parseV2BackfillParams(sp: URLSearchParams): V2BackfillParams {
+/** Longest accepted cursor (a listing id). */
+export const V2_BACKFILL_MAX_CURSOR = 128;
+
+export function parseV2BackfillParams(
+  sp: URLSearchParams,
+): { ok: true; value: V2BackfillParams } | { ok: false; error: string } {
   const rawLimit = Number.parseInt(sp.get("limit") ?? "", 10);
   const limit = Number.isFinite(rawLimit)
     ? Math.max(1, Math.min(V2_BACKFILL_MAX_LIMIT, rawLimit))
     : V2_BACKFILL_DEFAULT_LIMIT;
   const cursor = sp.get("cursor");
-  return {
-    limit,
-    cursor: cursor && cursor.length <= 128 ? cursor : null,
-    dryRun: sp.get("dry_run") !== "0",
-  };
+  if (cursor !== null && cursor.length > V2_BACKFILL_MAX_CURSOR) {
+    return { ok: false, error: `cursor longer than ${V2_BACKFILL_MAX_CURSOR} characters` };
+  }
+  return { ok: true, value: { limit, cursor: cursor || null, dryRun: sp.get("dry_run") !== "0" } };
 }
 
 interface ListingRow {
@@ -71,6 +75,7 @@ interface ListingRow {
   seller_url: string | null;
   rating_count: number | null;
   release_date: string | null;
+  description: string | null;
   classification: string | null;
   severity: string | null;
   classification_v2: string | null;
@@ -118,7 +123,7 @@ export async function runAppStoreV2ShadowBackfill(
   const db = store(env, "core");
   const rows = (await db.prepare(`
     SELECT id, brand_id, store, app_id, bundle_id, app_name, developer_name, developer_id,
-           seller_url, rating_count, release_date, classification, severity,
+           seller_url, rating_count, release_date, description, classification, severity,
            classification_v2, rule_v2
     FROM app_store_listings
     WHERE classified_by = 'system' AND id > ?
@@ -134,17 +139,9 @@ export async function runAppStoreV2ShadowBackfill(
       SELECT id, name, canonical_domain, aliases, brand_keywords, official_apps
       FROM brands WHERE id IN (${chunk.map(() => "?").join(", ")})
     `).bind(...chunk).all<BrandRowV2>();
-    for (const r of b.results ?? []) {
-      brands.set(r.id, {
-        name: r.name,
-        canonical_domain: r.canonical_domain,
-        aliases: parseJsonStringArray<string>(r.aliases),
-        brand_keywords: parseJsonStringArray<string>(r.brand_keywords),
-        official_apps: parseJsonStringArray<OfficialAppV2>(r.official_apps),
-      });
-    }
+    for (const r of b.results ?? []) brands.set(r.id, toAppStoreBrandV2(r));
   }
-  const publisherCounts = await loadVerifiedPublisherCounts(db, brandIds);
+  const batch = await loadAppStoreV2BatchContext(db, brands, rows.map((r) => r.seller_url), nowMs);
 
   const result: V2BackfillResult = {
     dry_run: params.dryRun,
@@ -164,15 +161,11 @@ export async function runAppStoreV2ShadowBackfill(
 
   const computed: Array<{ id: string; v2: AppClassificationV2Result }> = [];
   for (const row of rows) {
-    const brand = brands.get(row.brand_id);
-    if (!brand) {
+    const v2 = classifyWithBatchContext(batch, row.brand_id, row);
+    if (!v2) {
       result.skipped_no_brand++;
       continue;
     }
-    const v2 = classifyAppV2(brand, row, {
-      publisherListingCounts: publisherCounts.get(row.brand_id) ?? new Map<string, number>(),
-      nowMs,
-    });
     computed.push({ id: row.id, v2 });
     bump(result.by_classification_v2, v2.classification);
     bump(result.by_rule_v2, v2.rule);
@@ -199,9 +192,6 @@ export async function runAppStoreV2ShadowBackfill(
 }
 
 // ─── Shadow report ──────────────────────────────────────────────
-
-/** Alert statuses that count as open (lib/tenant-open-alerts.ts uses the same set). */
-const OPEN_ALERT_STATUSES_SQL = "('new', 'acknowledged', 'investigating')";
 
 /**
  * Open app_store_impersonation alerts → their listing. The alert's
@@ -340,8 +330,9 @@ export async function handleAppStoreV2Shadow(request: Request, env: Env, url: UR
     return Response.json({ success: true, data: await buildAppStoreV2ShadowReport(env) });
   }
   if (url.pathname === "/api/internal/app-store-classifier-v2/shadow-backfill" && request.method === "POST") {
-    const params = parseV2BackfillParams(url.searchParams);
-    const result = await runAppStoreV2ShadowBackfill(env, params);
+    const parsed = parseV2BackfillParams(url.searchParams);
+    if (!parsed.ok) return Response.json({ success: false, error: parsed.error }, { status: 400 });
+    const result = await runAppStoreV2ShadowBackfill(env, parsed.value);
     if (!result.dry_run) {
       await audit(env, {
         action: "app_store_v2_shadow_backfill",
