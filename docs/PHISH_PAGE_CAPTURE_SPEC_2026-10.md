@@ -95,10 +95,97 @@ Identity Threats detection detail (and attach it to takedowns).
     screenshot_mobile_url: string | null;
     html_download_url: string | null;
     sha256: { desktop: string | null; mobile: string | null; html: string | null };
-  }[]   // newest first, max 5
+    // migration 0342 — see "Page state and re-captures" below
+    page_state: 'live_login'|'takedown'|'blocked'|'parked_or_empty'|'other'|'unreachable'|null;
+    page_state_reason: string | null;
+    has_password_field: boolean | null; credential_inputs: number | null;
+    recapture_seq: number; next_recapture_at: string | null;
+  }[]   // max 5: earliest live_login first (if any), then newest first
+  primary_capture_id: string | null;  // the main evidence to show
   ```
 - Internal (AVERROW_INTERNAL_SECRET): `POST /api/internal/captures/backfill?days=7&limit=200`
   and `POST /api/internal/agents/page_capture/run`.
+
+## Page state and re-captures (2026-12-01, migration 0342)
+Owner goal: the **initial fake login screen** is the primary evidence; a
+takedown screen is fine as secondary proof but never displaces the live page.
+Live data (14 days, 85 captures) showed each threat captured once, ~30 real
+kits, 6 Cloudflare "Suspected Phishing" interstitials (HTTP 403) stored as
+`captured`, NRD landers that may weaponise later, and a mobile `reload()`
+that one-shot kits answered with a decoy.
+
+- **Classification** (`lib/page-capture-state.ts`, pure, unit-tested;
+  stored in `page_captures.page_state` + `page_state_reason` at finalize
+  time; rows captured before 0342 stay NULL — there is no backfill). First
+  match wins:
+  1. off-site decoy redirect → `blocked`;
+  2. Cloudflare phishing interstitial (title "Suspected Phishing", body
+     "suspected phishing site ahead" / "has been flagged as phishing") →
+     `takedown`;
+  3. rendered OK (final 2xx/3xx, or no status), no anti-bot wall, AND a
+     visible password field, OR a visible email/username input inside a
+     `<form>` or beside a submit control, OR an IOK kit match → `live_login`;
+  4. registrar / host suspension notice (curated phrase list; short generic
+     phrases such as "account suspended" count only in the title, because
+     lures say it in body text) → `takedown`;
+  5. final HTTP 404 / 410 / 451 with no credential field → `takedown`;
+  6. anti-bot wall (`cf_challenge`, `blank_page`) → `blocked`;
+  7. parking phrase, a `/lander`-style path, or an empty page → `parked_or_empty`;
+  8. anything else → `other`.
+  A `takedown` capture is stored `captured` with `anti_bot_wall` NULL (never
+  `blocked`). A `failed` capture is `unreachable` only for a dead target
+  (DNS gone, connection reset / refused / closed, our DNS pre-check miss);
+  timeouts, crashes and SSRF refusals stay NULL. Phrase checks are bounded
+  `.includes` over lowercased text — no regex over page text.
+- **Credential fields:** the driver's in-page evaluation counts visible
+  `input[type=password]` and email / username-like inputs (type `email`, or
+  text/tel whose name / id / autocomplete / placeholder / aria-label matches
+  our fixed hint pattern, over a 256-char slice) across at most 200 inputs;
+  stored as `has_password_field` (0/1) and `credential_inputs`. Inputs inside
+  iframes / shadow roots are not counted — the IOK kit match covers those.
+  Kit matching now runs before evidence linking so a match can upgrade the
+  capture to `live_login` (`page_state_reason = kit_match`).
+- **Scheduled re-captures (automatic captures only):** a capture that ends in
+  any state other than `live_login` / `takedown` — `blocked`,
+  `parked_or_empty`, `other`, `unreachable`, or a final non-refusal failure —
+  gets `next_recapture_at` = first capture's `created_at` + 6 h, + 24 h, then
+  + 72 h (`recapture_seq` 1..3, then stop). At the start of every run a
+  bounded sweep (`promoteDueRecaptures`, ≤ 5 rows,
+  `idx_page_captures_recapture_due` partial index) turns each due row into a
+  new `queued` row (`recapture_of`, `recapture_seq + 1`, `recapture_base_at`
+  carried, `requested_by` NULL) and clears the marker in ONE batch — the
+  insert re-checks the marker, so concurrent runs queue one row. The chain
+  stops as soon as ANY capture of the threat (incl. a manual one) is
+  `live_login` or `takedown`; an open manual capture in flight defers the
+  re-capture to a later run. Manual captures never start a chain; SSRF
+  refusals never re-capture. The "never captured" auto-enqueue guard and the
+  7-day `target_key` dedup are unchanged — the sweep is the only new insert
+  path and does not consult the dedup. Claim order: manual, then first
+  captures, then re-captures (newest first within each). Re-captures go
+  through the same SSRF guard and stale-queue rule. Run stats / the
+  `pages_captured` event carry `recaptures_queued`, `recaptures_claimed`,
+  `recaptures_scheduled` and `page_states`.
+- **Mobile screenshot without reload:** the mobile view is a fresh page —
+  its own incognito context (`browser.createBrowserContext()`, time-boxed to
+  1.5 s; else a plain new page with the cookie jar cleared) — that navigates
+  to the target, hardened and guarded exactly like the desktop page. Desktop
+  stays first; with < 4 s of the 20 s page budget left, or on any mobile
+  error, the capture is stored desktop-only. Its requests are not evidence
+  (the collector is frozen).
+- **Evidence selection:** the detail returns the earliest `live_login`
+  capture with a screenshot first (always included, even when older than the
+  newest five) and a top-level `primary_capture_id` (earliest live_login,
+  else newest neutral screenshot, else newest screenshot). `takedown`,
+  `parked_or_empty` and `unreachable` captures are never linked as takedown
+  evidence, at success time or in the catch-up probe (which falls back to an
+  older real capture); a later `live_login` capture links as before (it does
+  not replace an existing `screenshot_url`).
+- **Unverified against the real service:** that Browser Rendering supports
+  `createBrowserContext()` (fallback covered), the in-page field counts on
+  real kits, and the real wording of current suspension pages beyond the
+  curated list. **Known trade-off:** cloaking kits sometimes answer scanners
+  with a 404; rule 5 classifies that as `takedown` and stops the chain.
+  Watch `page_state_reason = 'http_404'` counts after deploy.
 
 ## Network evidence (2026-11-15, migration 0335)
 A capture also stores ONE compact JSON object, `captures/{yyyy}/{mm}/{id}/network.json`,
@@ -112,7 +199,7 @@ so the IOK rules read the real `html`, `headers`, `requests` and `cookies`
   |---|---|---|
   | Main response headers | `page.goto()`'s `HTTPResponse.headers()` (lower-cased names; repeated headers joined with `\n`) | `Canonical-Name: value`, one entry per value, sorted (the form IOK renders); ≤ 100 entries, value ≤ 4096 chars |
   | Main response body as served (pre-JS) | `HTTPResponse.buffer()` (CDP `Network.getResponseBody`: the whole decoded body as one base64 message), **only when its decoded size is known to be ≤ 2 MB** (see below) | text in the JSON object, decoded with the response's charset, cut at 2 MB (`NET_MAX_BODY_BYTES` = the stored HTML cap) |
-  | Request log | the `request` event the driver already handles (every frame, redirects included): method, resource type, URL | ≤ 300 distinct entries, URL ≤ 2 KB; `b: 1` marks a request our interception aborted; later (mobile reload) requests are ignored |
+  | Request log | the `request` event the driver already handles (every frame, redirects included): method, resource type, URL | ≤ 300 distinct entries, URL ≤ 2 KB; `b: 1` marks a request our interception aborted; later (mobile view) requests are ignored |
   | Cookies | `page.cookies()` at the end of the desktop capture (own origin: URL-scoped, then domain-checked) | ≤ 50, name ≤ 128, value ≤ 512, plus domain / path / secure / httpOnly; the jar is cleared at the start of each capture so a previous capture's cookies cannot appear |
 
   Not obtainable here, so not claimed: third-party cookies, WebSocket and

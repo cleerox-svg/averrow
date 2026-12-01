@@ -37,7 +37,7 @@ import {
   type IdpVector,
 } from "../lib/idp-impersonation";
 import { brandTokensFrom } from "../lib/idp-tagging";
-import { CAPTURE_DETAIL_SQL, captureDetailBinds, toCaptureView, type CaptureRow, type CaptureView } from "../lib/page-capture";
+import { CAPTURE_DETAIL_SQL, captureDetailBinds, orderCaptureDetail, toCaptureView, type CaptureRow, type CaptureView } from "../lib/page-capture";
 import { loadKitMatches, type KitMatchView } from "../lib/iok-kit-matches";
 import {
   VECTORS,
@@ -112,10 +112,16 @@ export interface IdentityDetectionDetail extends IdentityDetectionListItem {
   timeline: { first_seen: string | null; last_seen: string | null; created_at: string; enriched_at: string | null };
   takedown: { id: string; status: string; updated_at: string | null } | null;
   cluster: { id: string; name: string | null } | null;
-  /** Page captures (lib/page-capture.ts), newest first, max 5. Screenshot /
-   *  HTML URLs are staff API paths, null unless the object is stored. Each
-   *  carries `kit_matching` (IOK phishing-kit rule matches; context only). */
+  /** Page captures (lib/page-capture.ts), max 5: the primary capture first
+   *  (see primary_capture_id), then newest first. Screenshot / HTML URLs are
+   *  staff API paths, null unless the object is stored. Each carries
+   *  `kit_matching` (IOK phishing-kit rule matches; context only) and
+   *  `page_state`. */
   captures: CaptureView[];
+  /** The capture to show as the main evidence (selectPrimaryCapture: the
+   *  earliest live_login screenshot, else the newest neutral one, else the
+   *  newest screenshot); null when no capture has a stored screenshot. */
+  primary_capture_id: string | null;
 }
 
 // ─── Query parsing ───────────────────────────────────────────────────
@@ -471,7 +477,8 @@ export async function getIdentityDetection(
 
   // Phishing-kit (IOK) matches of the listed captures — staff-only context
   // (migration 0333). One PK-range read; a failure degrades to "no matches".
-  const captureList = captureRows.results ?? [];
+  // Primary evidence (earliest live login screen) first, then newest first.
+  const { rows: captureList, primaryId } = orderCaptureDetail(captureRows.results ?? []);
   let kitMatches = new Map<string, KitMatchView[]>();
   if (captureList.length > 0) {
     try {
@@ -540,6 +547,7 @@ export async function getIdentityDetection(
       : null,
     cluster: row.cluster_id ? { id: row.cluster_id, name: row.cluster_name } : null,
     captures: captureList.map((c) => toCaptureView(c, kitMatches.get(c.id))),
+    primary_capture_id: primaryId,
   };
 }
 

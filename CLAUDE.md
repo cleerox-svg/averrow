@@ -1780,7 +1780,14 @@ lookalike_domains         ← Typosquat scanner results
 page_captures             ← Phishing-page capture queue + evidence index (migration 0290); R2 keys +
                             SHA-256 per object, 180-day expiry; written by the page_capture agent.
                             `kit_ruleset_commit` / `kit_evaluated_at` / `kit_eval_status` (0333; complete |
-                            truncated | partial, NULL = not checked) record the IOK kit-rule evaluation; `net_evidence_*` / `net_requests` / `net_headers` / `net_cookies` (0335) are counters + a status flag for the private `network.json` evidence object (no reader route)
+                            truncated | partial, NULL = not checked) record the IOK kit-rule evaluation; `net_evidence_*` / `net_requests` / `net_headers` / `net_cookies` (0335) are counters + a status flag for the private `network.json` evidence object (no reader route).
+                            0342: `page_state` (live_login | takedown | blocked | parked_or_empty | other |
+                            unreachable, NULL = unclassified; lib/page-capture-state.ts, decided at finalize) +
+                            `page_state_reason`, `has_password_field`, `credential_inputs`; automatic re-captures
+                            `recapture_seq` (0 first, 1..3) / `recapture_of` / `recapture_base_at` /
+                            `next_recapture_at` (+6h/+24h/+72h from the first capture until live_login or
+                            takedown; partial idx_page_captures_recapture_due, promoted ≤5/run at run start).
+                            takedown / parked_or_empty / unreachable captures are never takedown evidence
 page_capture_kit_matches  ← IOK phishing-kit rule matches per capture (migration 0333; PK capture_id + rule_id),
                             replaced on re-evaluation, deleted when the capture expires. Staff-only context:
                             read only by `GET /api/intel/identity-threats/detections/:threatId`, never a

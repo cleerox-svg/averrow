@@ -80,9 +80,13 @@ const PNG_D = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
 const PNG_M = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9, 8, 7]);
 const PUBLIC_IP = "93.184.216.34";
 
+const STATE_MIGRATION = resolve(__dirname, "..", "migrations", "0342_page_capture_state.sql");
+
 function replayCaptureIndexes(db: SqliteDb): void {
-  for (const stmt of splitStatements(readFileSync(MIGRATION, "utf8"))) {
-    if (/^CREATE\s+(UNIQUE\s+)?INDEX/i.test(stmt)) db.exec(stmt);
+  for (const file of [MIGRATION, STATE_MIGRATION]) {
+    for (const stmt of splitStatements(readFileSync(file, "utf8"))) {
+      if (/^CREATE\s+(UNIQUE\s+)?INDEX/i.test(stmt)) db.exec(stmt);
+    }
   }
 }
 

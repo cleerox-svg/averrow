@@ -313,7 +313,16 @@ describe.skipIf(!hasSqlite())("IdP detections drill-down (real SQLite)", () => {
       sha256: { desktop: "dsha", mobile: null, html: "hsha" },
       // Never evaluated (no kit_ruleset_commit) → null commit, no matches.
       kit_matching: { ruleset_commit: null, evaluated_at: null, status: null, matches: [], attribution: "Rules: IOK by phish.report (ODbL)" },
+      // Captured before migration 0342 → unclassified.
+      page_state: null,
+      page_state_reason: null,
+      has_password_field: null,
+      credential_inputs: null,
+      recapture_seq: 0,
+      next_recapture_at: null,
     });
+    // No live_login capture → the newest stored screenshot is the primary.
+    expect(d!.primary_capture_id).toBe("pc_new");
     expect(d!.captures[1]).toMatchObject({ status: "failed", error: "net::ERR", redirect_chain: [], form_action_hosts: [],
       screenshot_desktop_url: null, html_download_url: null, captured_at: null });
 
@@ -350,8 +359,51 @@ describe.skipIf(!hasSqlite())("IdP detections drill-down (real SQLite)", () => {
     // A later manual capture on t02 itself sorts ahead of the alias capture.
     ins.run("pc_t02_manual", "t02", "https://globex-okta.com/login", "globex-okta.com/login", "queued",
       "2026-10-10 11:00:00", "2026-10-10 11:00:00", null);
-    expect((await getIdentityDetection(env, req(), "t02", NOW))!.captures.map((c) => c.id)).toEqual(["pc_t02_manual", "pc_t09"]);
+    const d3 = await getIdentityDetection(env, req(), "t02", NOW);
+    expect(d3!.captures.map((c) => c.id)).toEqual(["pc_t02_manual", "pc_t09"]);
+    // No live_login capture: the list stays newest first, the primary is the
+    // newest capture with a stored screenshot.
+    expect(d3!.primary_capture_id).toBe("pc_t09");
     expect(log.every((l) => !l.error)).toBe(true);
+  });
+
+  it("detail: the EARLIEST live_login capture is the primary and comes first, even when older than the newest 5", async () => {
+    const ins = raw.prepare(
+      `INSERT INTO page_captures (id, threat_id, target_url, target_key, status, queued_at, created_at, desktop_key, page_state, recapture_seq)
+       VALUES (?, 't01', 'https://acme-sso.okta.com/', 'acme-sso.okta.com/', ?, ?, ?, ?, ?, ?)`,
+    );
+    const shot = (id: string): string => `captures/2026/10/${id}/desktop.png`;
+    // The initial fake login screen, then a second live one, then a takedown
+    // notice and re-captures that each show something else.
+    ins.run("pc_live_first", "captured", "2026-10-01 00:00:00", "2026-10-01 00:00:00", shot("pc_live_first"), "live_login", 0);
+    ins.run("pc_live_later", "captured", "2026-10-02 00:00:00", "2026-10-02 00:00:00", shot("pc_live_later"), "live_login", 0);
+    ins.run("pc_live_expired", "expired", "2026-09-30 00:00:00", "2026-09-30 00:00:00", null, "live_login", 0);
+    for (let i = 3; i <= 8; i++) {
+      ins.run(`pc_r${i}`, "captured", `2026-10-0${i} 00:00:00`, `2026-10-0${i} 00:00:00`, shot(`pc_r${i}`), i === 8 ? "takedown" : "other", 1);
+    }
+    const d = await getIdentityDetection(env, req(), "t01", NOW);
+    expect(d!.primary_capture_id).toBe("pc_live_first");
+    expect(d!.captures.map((c) => c.id)).toEqual(["pc_live_first", "pc_r8", "pc_r7", "pc_r6", "pc_r5"]);
+    expect(d!.captures[0]).toMatchObject({ page_state: "live_login" });
+    expect(d!.captures[1]).toMatchObject({ page_state: "takedown", recapture_seq: 1 });
+
+    const sql = log.find((l) => l.sql.includes("FROM page_captures"))!.sql;
+    const plan = raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...captureDetailBinds("t01")).map((r) => String((r as { detail: string }).detail)).join(" | ");
+    expect(plan).not.toMatch(/SCAN (page_captures|pc|pt)\b/);
+    expect(log.every((l) => !l.error)).toBe(true);
+  });
+
+  it("detail: a live_login reached only via a target alias is the primary too", async () => {
+    raw.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, queued_at, created_at, desktop_key, page_state)
+      VALUES ('pc_alias_live', 't09', 'https://globex-okta.com/login', 'globex-okta.com/login', 'captured',
+              '2026-10-09 09:00:00', '2026-10-09 09:00:00', 'k', 'live_login'),
+             ('pc_own_takedown', 't02', 'https://globex-okta.com/login', 'globex-okta.com/login', 'captured',
+              '2026-10-10 09:00:00', '2026-10-10 09:00:00', 'k2', 'takedown')`);
+    raw.exec(`INSERT INTO page_capture_targets (target_key, threat_id, created_at)
+      VALUES ('globex-okta.com/login', 't02', '2026-10-09 09:30:00')`);
+    const d = await getIdentityDetection(env, req(), "t02", NOW);
+    expect(d!.primary_capture_id).toBe("pc_alias_live");
+    expect(d!.captures.map((c) => c.id)).toEqual(["pc_alias_live", "pc_own_takedown"]);
   });
 
   it("detail: captures[].kit_matching carries the capture's IOK matches (staff-only context)", async () => {

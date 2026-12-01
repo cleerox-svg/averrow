@@ -1,0 +1,300 @@
+// Page state + scheduled re-captures (migration 0342,
+// docs/PHISH_PAGE_CAPTURE_SPEC_2026-10.md "Page state and re-captures"):
+// finalize-time classification, the +6h/+24h/+72h chain and its stop rules,
+// the due-sweep, claim ordering and the takedown-evidence exclusion — the real
+// SQL against an in-memory SQLite derived from migrations/ (page_captures
+// indexes replayed from 0290 + 0342). The capture driver is an injected fake.
+
+import { describe, it, expect, beforeEach } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { hasSqlite, openDerivedDb, d1FromSqlite, fakeKv, type SqliteDb, type StatementLogEntry } from "./sqlite-d1-harness";
+import { splitStatements } from "./migration-schema";
+import {
+  CATCHUP_SQL,
+  RECAPTURE_DUE_SQL,
+  catchUpCaptureEvidence,
+  claimCaptures,
+  d1Ts,
+  enqueueAutoCaptures,
+  enqueueManualCapture,
+  promoteDueRecaptures,
+  runPageCapture,
+  type CaptureDriver,
+  type RawCapture,
+} from "../src/lib/page-capture";
+import type { Env } from "../src/types";
+
+const TABLES = ["page_captures", "page_capture_targets", "page_capture_kit_matches", "threats", "takedown_requests", "takedown_evidence", "brands"];
+const MIGRATIONS = ["0290_page_captures.sql", "0342_page_capture_state.sql"].map((f) => resolve(__dirname, "..", "migrations", f));
+const T0 = new Date("2026-12-01T00:05:00Z");
+const hours = (h: number): Date => new Date(T0.getTime() + h * 3_600_000);
+const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+const TARGET = "https://acme-sso-login.com/";
+const resolveHost = async (): Promise<string[]> => ["93.184.216.34"];
+
+const KIT_HTML = "<html><head><title>123 Reg</title></head><body><form action=\"https://www.123-reg.co.uk/order/basket/add\">" +
+  "<input type=\"hidden\" name=\"X-CSRF-Token\" value=\"63c2690a6e94180ff183110c4cd9ff7719014722\"></form></body></html>";
+
+function raw(over: Partial<RawCapture> = {}): RawCapture {
+  return {
+    finalUrl: "https://acme-sso-login.com/signin",
+    httpStatus: 200,
+    redirectChain: [TARGET, "https://acme-sso-login.com/signin"],
+    title: "Welcome",
+    formActions: [],
+    bodyText: "Nothing to see here yet, but this page has some ordinary text on it.",
+    html: "<html><body>Nothing</body></html>",
+    desktopPng: PNG,
+    mobilePng: PNG,
+    blockedNavigation: null,
+    passwordFields: 0,
+    identityInputs: 0,
+    identityNearForm: false,
+    ...over,
+  };
+}
+
+const LIVE = raw({ title: "Sign in to Acme", formActions: [""], bodyText: "Sign in with your Acme account", passwordFields: 1, identityInputs: 1, identityNearForm: true });
+const PARKED = raw({ title: "acme-sso-login.com", bodyText: "This domain may be for sale! Related searches", finalUrl: "https://acme-sso-login.com/lander" });
+const CF_INTERSTITIAL = raw({
+  httpStatus: 403, title: "Suspected Phishing | Cloudflare",
+  bodyText: "Warning: Suspected Phishing Site Ahead! This link has been flagged as phishing.",
+  formActions: [""],
+});
+
+/** One outcome per capture call, in order (the last repeats). */
+function sequenceDriver(outcomes: Array<RawCapture | Error>): { driver: CaptureDriver; calls: string[] } {
+  const calls: string[] = [];
+  let i = 0;
+  return {
+    calls,
+    driver: {
+      async open() {
+        return {
+          async capture(req) {
+            calls.push(req.targetUrl);
+            const o = outcomes[Math.min(i++, outcomes.length - 1)]!;
+            if (o instanceof Error) throw o;
+            return o;
+          },
+          async close() { /* no-op */ },
+        };
+      },
+    },
+  };
+}
+
+describe.skipIf(!hasSqlite())("page state + scheduled re-captures (real SQLite)", () => {
+  let rawDb: SqliteDb;
+  let log: StatementLogEntry[];
+  let db: D1Database;
+  let env: Env;
+
+  const rows = (sql: string, ...p: unknown[]): Array<Record<string, unknown>> =>
+    rawDb.prepare(sql).all(...p) as Array<Record<string, unknown>>;
+  const caps = (): Array<Record<string, unknown>> =>
+    rows(`SELECT id, status, page_state, page_state_reason, recapture_seq, recapture_of, recapture_base_at, next_recapture_at,
+                 has_password_field, credential_inputs, anti_bot_wall, requested_by, created_at
+            FROM page_captures ORDER BY created_at, recapture_seq`);
+  const run = (at: Date, outcomes: Array<RawCapture | Error>) =>
+    runPageCapture(env, { driver: sequenceDriver(outcomes).driver, now: () => at, scheduledTime: at, resolve: resolveHost });
+
+  beforeEach(async () => {
+    rawDb = openDerivedDb(TABLES);
+    for (const f of MIGRATIONS) {
+      for (const stmt of splitStatements(readFileSync(f, "utf8"))) {
+        if (/^CREATE\s+(UNIQUE\s+)?INDEX/i.test(stmt)) rawDb.exec(stmt);
+      }
+    }
+    log = [];
+    db = d1FromSqlite(rawDb, { log });
+    env = {
+      DB: Object.assign(db, { withSession: () => db }),
+      CACHE: fakeKv(),
+      BROWSER: { fetch: async () => new Response("") } as unknown as Fetcher,
+      PHISH_CAPTURES: { put: async () => ({}), delete: async () => undefined } as unknown as R2Bucket,
+    } as unknown as Env;
+    rawDb.exec(`INSERT INTO threats (id, source_feed, threat_type, malicious_domain, malicious_url, technique, status, created_at)
+      VALUES ('t1', 'certstream', 'phishing', 'acme-sso-login.com', '${TARGET}', 'idp_lookalike', 'active', '${d1Ts(T0)}')`);
+    await enqueueAutoCaptures(db, [{ threatId: "t1", maliciousUrl: TARGET }], T0);
+  });
+
+  it("a live kit (password field) → live_login with field counts; no re-capture", async () => {
+    const stats = await run(T0, [LIVE]);
+    expect(stats).toMatchObject({ captured: 1, recaptures_scheduled: 0, page_states: { live_login: 1 } });
+    expect(caps()).toEqual([expect.objectContaining({
+      status: "captured", page_state: "live_login", page_state_reason: "password_field",
+      has_password_field: 1, credential_inputs: 2, next_recapture_at: null, recapture_seq: 0,
+    })]);
+    expect(log.every((l) => !l.error)).toBe(true);
+  });
+
+  it("a driver that reports no field counts stores NULL counts (older / fake drivers)", async () => {
+    const { passwordFields: _p, identityInputs: _i, identityNearForm: _n, ...noCounts } = LIVE;
+    await run(T0, [noCounts as RawCapture]);
+    expect(caps()[0]).toMatchObject({ has_password_field: null, credential_inputs: null, page_state: "other" });
+  });
+
+  it("an IOK kit match upgrades a field-less render to live_login (kit_match)", async () => {
+    const stats = await run(T0, [raw({ html: KIT_HTML, title: "123 Reg", formActions: ["https://www.123-reg.co.uk/order/basket/add"] })]);
+    expect(stats.kit_matches).toBe(1);
+    expect(caps()[0]).toMatchObject({ page_state: "live_login", page_state_reason: "kit_match", next_recapture_at: null });
+  });
+
+  it("Cloudflare's phishing interstitial is stored as `captured` + takedown (not blocked), never linked as evidence, ends the chain", async () => {
+    rawDb.exec(`INSERT INTO takedown_requests (id, brand_id, target_type, target_value, evidence_summary, source_type, source_id, status, created_at)
+      VALUES ('td1', 'b1', 'domain', 'x', 'x', 'threat', 't1', 'draft', '${d1Ts(T0)}')`);
+    const stats = await run(T0, [CF_INTERSTITIAL]);
+    expect(stats).toMatchObject({ captured: 1, blocked: 0, evidence_linked: 0, recaptures_scheduled: 0, page_states: { takedown: 1 } });
+    expect(caps()[0]).toMatchObject({ status: "captured", anti_bot_wall: null, page_state: "takedown", page_state_reason: "cf_phishing_interstitial", next_recapture_at: null });
+    expect(rows(`SELECT COUNT(*) AS n FROM takedown_evidence`)[0]!["n"]).toBe(0);
+    expect(rows(`SELECT screenshot_url FROM takedown_requests`)[0]!["screenshot_url"]).toBeNull();
+  });
+
+  it("parked → +6h, +24h, +72h from the FIRST capture, then the chain stops", async () => {
+    const s0 = await run(T0, [PARKED]);
+    expect(s0.recaptures_scheduled).toBe(1);
+    const first = caps()[0]!;
+    expect(first).toMatchObject({ page_state: "parked_or_empty", next_recapture_at: d1Ts(hours(6)) });
+
+    // Not due yet → nothing promoted.
+    expect(await promoteDueRecaptures(db, hours(5.9))).toBe(0);
+
+    // +6h (a few minutes late): re-capture 1 queued and captured, still parked → next due at +24h from the FIRST.
+    const s1 = await run(hours(6.1), [PARKED]);
+    expect(s1).toMatchObject({ recaptures_queued: 1, recaptures_claimed: 1, recaptures_scheduled: 1 });
+    let all = caps();
+    expect(all).toHaveLength(2);
+    expect(all[0]).toMatchObject({ next_recapture_at: null });
+    expect(all[1]).toMatchObject({
+      recapture_seq: 1, recapture_of: first["id"], recapture_base_at: first["created_at"], requested_by: null,
+      status: "captured", next_recapture_at: d1Ts(hours(24)),
+    });
+
+    await run(hours(24.1), [new Error("navigation failed: net::ERR_CONNECTION_RESET at https://acme-sso-login.com/")]);
+    // A retryable failure re-queues the same row first (attempt cap 3) — drive it to the final failure.
+    await run(hours(24.3), [new Error("navigation failed: net::ERR_CONNECTION_RESET")]);
+    const s2 = await run(hours(24.5), [new Error("navigation failed: net::ERR_CONNECTION_RESET")]);
+    expect(s2).toMatchObject({ failed: 1, recaptures_scheduled: 1, page_states: { unreachable: 1 } });
+    all = caps();
+    expect(all[2]).toMatchObject({ recapture_seq: 2, status: "failed", page_state: "unreachable", next_recapture_at: d1Ts(hours(72)) });
+
+    await run(hours(72.2), [raw({ title: "Hello", bodyText: "A normal looking page with plenty of content on it, nothing more." })]);
+    all = caps();
+    expect(all).toHaveLength(4);
+    expect(all[3]).toMatchObject({ recapture_seq: 3, page_state: "other", next_recapture_at: null });
+    // Nothing left to promote, ever.
+    expect(await promoteDueRecaptures(db, hours(500))).toBe(0);
+    expect(log.every((l) => !l.error)).toBe(true);
+  });
+
+  it("a re-capture that finds the live kit ends the chain and becomes the first live evidence", async () => {
+    await run(T0, [PARKED]);
+    await run(hours(6.1), [LIVE]);
+    const all = caps();
+    expect(all.map((c) => [c["recapture_seq"], c["page_state"], c["next_recapture_at"]])).toEqual([
+      [0, "parked_or_empty", null], [1, "live_login", null],
+    ]);
+  });
+
+  it("a live_login / takedown capture landing from ANY path (e.g. manual) stops a pending chain", async () => {
+    await run(T0, [PARKED]);
+    expect(caps()[0]!["next_recapture_at"]).toBe(d1Ts(hours(6)));
+    // Manual capture before the re-capture is due, finds the kit.
+    expect(await enqueueManualCapture(db, "t1", TARGET, "u1", hours(1))).toMatch(/^pc_/);
+    await run(hours(1), [LIVE]);
+    expect(caps().every((c) => c["next_recapture_at"] === null)).toBe(true);
+    expect(await promoteDueRecaptures(db, hours(7))).toBe(0);
+  });
+
+  it("the due-sweep refuses (and clears the marker) when the threat already has a terminal capture", async () => {
+    await run(T0, [PARKED]);
+    rawDb.exec(`INSERT INTO page_captures (id, threat_id, target_url, status, page_state, created_at, queued_at)
+      VALUES ('pc_manual_td', 't1', '${TARGET}', 'captured', 'takedown', '${d1Ts(hours(1))}', '${d1Ts(hours(1))}')`);
+    expect(await promoteDueRecaptures(db, hours(6.1))).toBe(0);
+    expect(rows(`SELECT COUNT(*) AS n FROM page_captures WHERE next_recapture_at IS NOT NULL`)[0]!["n"]).toBe(0);
+  });
+
+  it("an OPEN row of the threat (manual capture in flight) blocks the insert and keeps the marker for a later run", async () => {
+    await run(T0, [PARKED]);
+    const manual = await enqueueManualCapture(db, "t1", TARGET, "u1", hours(6));
+    expect(manual).toMatch(/^pc_/);
+    expect(await promoteDueRecaptures(db, hours(6.1))).toBe(0);
+    expect(rows(`SELECT COUNT(*) AS n FROM page_captures WHERE next_recapture_at IS NOT NULL`)[0]!["n"]).toBe(1);
+    // The manual capture finishes (not live) → the next sweep promotes.
+    rawDb.exec(`UPDATE page_captures SET status = 'captured', page_state = 'other' WHERE id = '${manual}'`);
+    expect(await promoteDueRecaptures(db, hours(6.2))).toBe(1);
+  });
+
+  it("the due-sweep is idempotent under concurrent runs: one re-capture row", async () => {
+    await run(T0, [PARKED]);
+    const results = await Promise.all([promoteDueRecaptures(db, hours(6.1)), promoteDueRecaptures(db, hours(6.1)), promoteDueRecaptures(db, hours(6.1))]);
+    expect(results.reduce((a, b) => a + b, 0)).toBe(1);
+    expect(rows(`SELECT COUNT(*) AS n FROM page_captures WHERE recapture_seq = 1`)[0]!["n"]).toBe(1);
+    expect(await promoteDueRecaptures(db, hours(6.2))).toBe(0);
+  });
+
+  it("the 7-day target_key dedup does not block a re-capture of the same target", async () => {
+    await run(T0, [PARKED]);
+    // Auto-enqueue for the same target under another threat is deduped (unchanged)…
+    expect(await enqueueAutoCaptures(db, [{ threatId: "t2", maliciousUrl: TARGET }], hours(1))).toBe(0);
+    // …but the re-capture of t1's target is queued.
+    expect(await promoteDueRecaptures(db, hours(6.1))).toBe(1);
+  });
+
+  it("manual captures never start a chain; policy refusals never re-capture", async () => {
+    rawDb.exec(`UPDATE page_captures SET requested_by = 'u1'`);
+    await run(T0, [PARKED]);
+    expect(caps()[0]!["next_recapture_at"]).toBeNull();
+
+    rawDb.exec(`INSERT INTO page_captures (id, threat_id, target_url, status, queued_at, created_at)
+      VALUES ('pc_priv', 't3', 'https://private-host.example/', 'queued', '${d1Ts(T0)}', '${d1Ts(T0)}')`);
+    const stats = await runPageCapture(env, {
+      driver: sequenceDriver([PARKED]).driver, now: () => T0, scheduledTime: T0,
+      resolve: async () => ["10.0.0.7"],
+    });
+    expect(stats.failed).toBe(1);
+    expect(rows(`SELECT status, page_state, next_recapture_at FROM page_captures WHERE id = 'pc_priv'`)[0])
+      .toEqual({ status: "failed", page_state: null, next_recapture_at: null });
+  });
+
+  it("claim order: manual first, then first captures, then re-captures (newest first within each)", async () => {
+    rawDb.exec(`DELETE FROM page_captures`);
+    const ins = rawDb.prepare(`INSERT INTO page_captures (id, threat_id, target_url, status, requested_by, recapture_seq, queued_at, created_at)
+      VALUES (?, ?, 'https://x.example/', 'queued', ?, ?, ?, ?)`);
+    ins.run("re_new", "a", null, 1, "2026-12-01 10:00:00", "2026-12-01 10:00:00");
+    ins.run("first_old", "b", null, 0, "2026-12-01 08:00:00", "2026-12-01 08:00:00");
+    ins.run("first_new", "c", null, 0, "2026-12-01 09:00:00", "2026-12-01 09:00:00");
+    ins.run("manual", "d", "u1", 0, "2026-12-01 07:00:00", "2026-12-01 07:00:00");
+    ins.run("re_newer", "e", null, 2, "2026-12-01 11:00:00", "2026-12-01 11:00:00");
+    expect((await claimCaptures(db, 3, hours(12))).map((c) => c.id).sort()).toEqual(["first_new", "first_old", "manual"]);
+    expect((await claimCaptures(db, 1, hours(12))).map((c) => c.id)).toEqual(["re_newer"]);
+    const [last] = await claimCaptures(db, 1, hours(12));
+    expect(last).toMatchObject({ id: "re_new", recapture_seq: 1 });
+  });
+
+  it("the due-sweep reads the partial index, never scans page_captures", () => {
+    const plan = rawDb.prepare(`EXPLAIN QUERY PLAN ${RECAPTURE_DUE_SQL}`).all(d1Ts(T0), 5)
+      .map((x) => String((x as { detail: string }).detail)).join(" | ");
+    expect(plan).toMatch(/idx_page_captures_recapture_due/);
+    expect(plan).not.toMatch(/SCAN page_captures\b(?! USING INDEX)/);
+  });
+
+  it("evidence catch-up skips takedown / parked captures and falls back to an older real one", async () => {
+    rawDb.exec(`DELETE FROM page_captures`);
+    rawDb.exec(`INSERT INTO takedown_requests (id, brand_id, target_type, target_value, evidence_summary, source_type, source_id, status, created_at)
+      VALUES ('td1', 'b1', 'domain', 'x', 'x', 'threat', 't1', 'draft', '${d1Ts(hours(80))}')`);
+    const ins = rawDb.prepare(`INSERT INTO page_captures (id, threat_id, target_url, status, page_state, desktop_key, created_at, queued_at)
+      VALUES (?, 't1', '${TARGET}', 'captured', ?, ?, ?, ?)`);
+    ins.run("pc_live", "live_login", "captures/2026/12/pc_live/desktop.png", d1Ts(T0), d1Ts(T0));
+    ins.run("pc_parked", "parked_or_empty", "captures/2026/12/pc_parked/desktop.png", d1Ts(hours(6)), d1Ts(hours(6)));
+    ins.run("pc_takedown", "takedown", "captures/2026/12/pc_takedown/desktop.png", d1Ts(hours(72)), d1Ts(hours(72)));
+    const r = await catchUpCaptureEvidence(env, hours(81));
+    expect(r.linked).toBe(1);
+    expect(rows(`SELECT screenshot_url FROM takedown_requests WHERE id = 'td1'`)[0]!["screenshot_url"])
+      .toBe("/api/intel/captures/pc_live/screenshot?variant=desktop");
+    expect(rows(`SELECT id FROM takedown_evidence`)).toEqual([{ id: "tde_pc_live_td1" }]);
+    expect(CATCHUP_SQL).toMatch(/page_state/);
+  });
+});
