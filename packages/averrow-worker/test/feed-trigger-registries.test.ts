@@ -16,7 +16,8 @@ import { createRequire } from "node:module";
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import {
-  FEEDS_CACHE_KEYS, FEED_ERROR_RESPONSE_MAX_CHARS, sanitizeFeedErrorForResponse, handlePauseFeed, handleResetCircuit, handleTriggerFeed, handleUnpauseFeed, handleUpdateFeed,
+  FEEDS_CACHE_KEYS, FEED_ERROR_RESPONSE_MAX_CHARS, sanitizeFeedErrorForResponse, handlePauseFeed,
+  handleGetFeed, handleFeedPullHistory, handleIngestionJobs, handleFeedsOverview, handleResetCircuit, handleTriggerFeed, handleUnpauseFeed, handleUpdateFeed,
 } from "../src/handlers/feeds";
 import { enrichmentModules, feedModules, findFeedModule, socialModules } from "../src/feeds";
 import { FEED_RUN_TIMEOUT_OVERRIDES_MS } from "../src/lib/feedRunner";
@@ -376,12 +377,103 @@ describe.skipIf(!hasSqlite())("agents page mutations are audited", () => {
 });
 
 describe("sanitizeFeedErrorForResponse", () => {
-  it("keeps harmless text and HTTP status words intact", () => {
-    expect(sanitizeFeedErrorForResponse("CF URL Scanner: auth probe failed (HTTP 401): denied"))
-      .toBe("CF URL Scanner: auth probe failed (HTTP 401): denied");
+  const cases: Array<[string, string]> = [
+    [`{"api_key":"S1"}`, `{"api_key":[redacted]}`],
+    [`{'apiKey': 'S2'}`, `{'apiKey': [redacted]}`],
+    [`"Authorization":"Basic S3"`, `"Authorization":[redacted]`],
+    [`auth_token=S4`, `auth_token=[redacted]`],
+    [`client_secret=S5&x=1`, `client_secret=[redacted]&x=1`],
+    [`refresh_token=S6`, `refresh_token=[redacted]`],
+    [`clientSecret=S7`, `clientSecret=[redacted]`],
+    [`ftp://u:S8@h.test/x`, `ftp://h.test/x`],
+    [`https://u:S9@h.test/p?key=S10#f`, `https://h.test/p [query redacted]`],
+    [`https://api.telegram.org/bot123456:AAS11xyz/getUpdates`, `https://api.telegram.org/[redacted]/getUpdates`],
+    [`https://h.test/v1/${"A".repeat(40)}/x`, `https://h.test/v1/[redacted]/x`],
+    [`GET https://h.test/p?token=t1 failed; password: "p w"; token=t2&z`, `GET https://h.test/p [query redacted] failed; password: [redacted]; token=[redacted]&z`],
+  ];
+  for (const [input, want] of cases) {
+    it(`masks ${input}`, () => {
+      expect(sanitizeFeedErrorForResponse(input)).toBe(want);
+    });
+  }
+  it("masks the credential after any auth scheme", () => {
+    for (const scheme of ["Bearer", "Basic", "Token", "ApiKey", "Digest"]) {
+      const out = sanitizeFeedErrorForResponse(`upstream said ${scheme} SECRETVALUE rejected`);
+      expect(out).toBe(`upstream said ${scheme} [redacted] rejected`);
+    }
+    const hdr = sanitizeFeedErrorForResponse("Authorization: Basic dXNlcjpwYXNz");
+    expect(hdr).not.toContain("dXNlcjpwYXNz");
   });
-  it("cuts URLs to origin + path and masks token=/password: values", () => {
-    expect(sanitizeFeedErrorForResponse("GET https://h.test/p?token=t1 failed; password: \"p w\"; token=t2&z"))
-      .toBe("GET https://h.test/p [query redacted] failed; password: [redacted]; token=[redacted]&z");
+  it("keeps ordinary error text intact", () => {
+    for (const t of [
+      "auth probe failed (HTTP 401)",
+      "CF URL Scanner: auth probe failed (HTTP 401): denied",
+      "google_safe_browsing: Web Risk answered 401/403 — check the service account's Web Risk access",
+      "https://h.test/v1/check returned 500",
+    ]) expect(sanitizeFeedErrorForResponse(t)).toBe(t);
+  });
+  it("caps after redaction", () => {
+    const out = sanitizeFeedErrorForResponse(`token=${"x".repeat(50)} ` + "y".repeat(1000));
+    expect(out.startsWith("token=[redacted] ")).toBe(true);
+    expect(out.endsWith("[truncated]")).toBe(true);
+    expect(out.length).toBeLessThanOrEqual(FEED_ERROR_RESPONSE_MAX_CHARS + 20);
+  });
+});
+
+describe.skipIf(!hasSqlite())("feed read routes return sanitized error text (stored text unchanged)", () => {
+  const RAW = "HTTP 500 from https://h.test/v1?key=SECRET1 client_secret=SECRET2";
+  let db: SqliteDb;
+  let env: Env;
+
+  beforeEach(() => {
+    resetTelemetryRouteCache();
+    db = telemetryDb();
+    env = { DB: d1FromSqlite(db), CACHE: fakeKv(), AUDIT_DB: auditStub([]) } as unknown as Env;
+    seedFeed(db, "zz_r", "ingest", 1, null);
+    db.prepare("UPDATE feed_status SET last_error = ? WHERE feed_name = 'zz_r'").run(RAW);
+    db.prepare(
+      `INSERT INTO feed_pull_history (id, feed_name, started_at, completed_at, status, error_message)
+       VALUES ('p1', 'zz_r', datetime('now'), datetime('now'), 'failed', ?)`,
+    ).run(RAW);
+  });
+
+  const get = (path: string) => new Request(`https://x${path}`);
+  const noSecret = (body: unknown) => {
+    const text = JSON.stringify(body);
+    expect(text).not.toContain("SECRET");
+    expect(text).toContain("[query redacted]");
+    expect(text).toContain("client_secret=[redacted]");
+  };
+
+  it("GET /api/feeds/:id", async () => {
+    const res = await handleGetFeed(get("/api/feeds/zz_r"), env, "zz_r");
+    expect(res.status).toBe(200);
+    const body = await res.json() as { data: { pulls: Array<{ error_message: string }> } };
+    expect(body.data.pulls).toHaveLength(1);
+    noSecret(body);
+  });
+
+  it("GET /api/feeds/:id/history", async () => {
+    const res = await handleFeedPullHistory(get("/api/feeds/zz_r/history"), env, "zz_r");
+    const body = await res.json() as { data: Array<{ error_message: string }> };
+    expect(body.data).toHaveLength(1);
+    noSecret(body);
+  });
+
+  it("GET /api/feeds/jobs", async () => {
+    const body = await (await handleIngestionJobs(get("/api/feeds/jobs"), env)).json() as { data: unknown[] };
+    expect(body.data).toHaveLength(1);
+    noSecret(body);
+  });
+
+  it("GET /api/feeds/overview (last_error), and the cached copy is sanitized too", async () => {
+    const body = await (await handleFeedsOverview(get("/api/feeds/overview"), env)).json() as { data: Array<{ feed_name: string; last_error: string }> };
+    expect(body.data.find((r) => r.feed_name === "zz_r")?.last_error).toBeDefined();
+    noSecret(body);
+    noSecret(JSON.parse(String(await env.CACHE.get("feeds_overview:v2"))));
+  });
+
+  it("the stored rows keep the full text", () => {
+    expect((db.prepare("SELECT error_message FROM feed_pull_history WHERE id = 'p1'").all()[0] as { error_message: string }).error_message).toBe(RAW);
   });
 });

@@ -110,9 +110,12 @@ export async function handleGetFeed(request: Request, env: Env, feedName: string
       binds: [feedName, p.limit],
     }), { key: byId, sort: byDesc("started_at"), limit: 20 });
 
-    const result = maskFeedCredentials(feed as Record<string, unknown>);
+    const result = withSanitizedError(maskFeedCredentials(feed as Record<string, unknown>), "last_error");
 
-    return json({ success: true, data: { feed: result, pulls } }, 200, origin);
+    return json({
+      success: true,
+      data: { feed: result, pulls: pulls.map((r) => withSanitizedError(r as Record<string, unknown>, "error_message")) },
+    }, 200, origin);
   } catch (err) {
     return json({ success: false, error: "An internal error occurred" }, 500, origin);
   }
@@ -128,27 +131,75 @@ function redactUrlForAudit(url: string): string {
   }
 }
 
-/** Longest feed error text returned to a client (the pull row keeps the full text). */
+/** Longest feed error text returned to a client (the stored row keeps the full text). */
 export const FEED_ERROR_RESPONSE_MAX_CHARS = 300;
 
+/** Any `scheme://…` URL inside free text. */
+const URL_IN_TEXT_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>()]+/gi;
+/** A path segment that looks like a credential: a long opaque token, or a Telegram `bot<id>:<token>`. */
+const TOKEN_PATH_SEGMENT_RE = /^(?:[A-Za-z0-9_-]{32,}|bot\d+:[A-Za-z0-9_-]+)$/i;
+/** `Authorization`-style scheme + credential (masks the credential, keeps the scheme). */
+const AUTH_SCHEME_RE = /\b(Bearer|Basic|Token|ApiKey|Digest)\s+[A-Za-z0-9._~+/=:-]+/gi;
 /**
- * A feed pull error made safe to return in an HTTP response: every URL cut
- * to origin + path (redactUrlForAudit — a query may hold an API key, e.g.
- * dataplane / digitalside / phishdestroy put their request URL in the
- * error), `key=value`-style credentials and `Bearer` tokens masked, and the
- * whole text truncated to FEED_ERROR_RESPONSE_MAX_CHARS.
+ * `name<sep>value` where the name ENDS in a credential word, incl. snake /
+ * kebab / camel prefixes (auth_token, client_secret, refresh-token, apiKey)
+ * and quoted JSON / dict keys ({"api_key":"S"}, {'apiKey': 'S'}). The
+ * separator must be `=` or `:` — plain prose ("auth probe failed (HTTP
+ * 401)") never matches.
+ */
+const CREDENTIAL_PAIR_RE =
+  /(?<![A-Za-z0-9])([A-Za-z0-9_-]*?(?:api[_-]?key|access[_-]?key|token|secret|password|passwd|auth|authorization|key|credentials?|session|sig|signature))(["']?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s"'&,;)}\]]+)/gi;
+
+/**
+ * A URL cut to scheme + host + path for a response: userinfo dropped (any
+ * scheme — ftp://u:p@h too), query / fragment replaced by `[query
+ * redacted]`. Path segments are kept (they say which endpoint failed), so a
+ * token embedded in an ordinary path segment is NOT masked — except a
+ * segment of 32+ [A-Za-z0-9_-] chars or a Telegram `bot<id>:<token>`, which
+ * become `[redacted]`.
+ */
+function redactUrlForResponse(raw: string): string {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return "[unparseable url]";
+  }
+  const path = u.pathname
+    .split("/")
+    .map((seg) => {
+      let decoded = seg;
+      try { decoded = decodeURIComponent(seg); } catch { /* keep raw */ }
+      return TOKEN_PATH_SEGMENT_RE.test(decoded) ? "[redacted]" : seg;
+    })
+    .join("/");
+  const base = `${u.protocol}//${u.host}${path}`;
+  return u.search || u.hash ? `${base} [query redacted]` : base;
+}
+
+/**
+ * A feed error text (feed_pull_history.error_message, feed_status.last_error,
+ * a trigger's thrown error) made safe to return in an HTTP response: URLs
+ * through redactUrlForResponse, auth-scheme credentials (`Basic X`, `Bearer
+ * X`, …) and credential-named `key=value` / `"key":"value"` pairs masked,
+ * then truncated to FEED_ERROR_RESPONSE_MAX_CHARS. Feed errors can carry
+ * request URLs (dataplane, digitalside_osint, phishdestroy) and upstream
+ * bodies (cloudflare_scanner). The stored text is never rewritten.
  */
 export function sanitizeFeedErrorForResponse(message: string): string {
   const redacted = message
-    .replace(/\bhttps?:\/\/[^\s"'<>()]+/gi, (u) => redactUrlForAudit(u))
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
-    .replace(
-      /\b(api[_-]?key|apikey|key|token|access[_-]?token|secret|password|passwd|auth|authorization|sig|signature)(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s&,;)]+)/gi,
-      (_m, k: string, sep: string) => `${k}${sep}[redacted]`,
-    );
+    .replace(URL_IN_TEXT_RE, (u) => redactUrlForResponse(u))
+    .replace(AUTH_SCHEME_RE, (_m, scheme: string) => `${scheme} [redacted]`)
+    .replace(CREDENTIAL_PAIR_RE, (_m, name: string, sep: string) => `${name}${sep}[redacted]`);
   return redacted.length > FEED_ERROR_RESPONSE_MAX_CHARS
     ? `${redacted.slice(0, FEED_ERROR_RESPONSE_MAX_CHARS)}… [truncated]`
     : redacted;
+}
+
+/** Sanitize one nullable error column of a response row (sanitizeFeedErrorForResponse). */
+function withSanitizedError<T extends Record<string, unknown>>(row: T, col: string): T {
+  const v = row[col];
+  return typeof v === "string" ? { ...row, [col]: sanitizeFeedErrorForResponse(v) } : row;
 }
 
 async function readMaskedFeedConfig(feedsDb: D1Database, feedName: string): Promise<Record<string, unknown> | null> {
@@ -460,7 +511,7 @@ export async function handleIngestionJobs(request: Request, env: Env): Promise<R
       sql: "SELECT * FROM feed_pull_history WHERE 1 = 1/*split*/ ORDER BY started_at DESC LIMIT ?",
       binds: [p.limit],
     }), { key: byId, sort: byDesc("started_at"), limit });
-    return json({ success: true, data: rows }, 200, origin);
+    return json({ success: true, data: rows.map((r) => withSanitizedError(r as Record<string, unknown>, "error_message")) }, 200, origin);
   } catch (err) {
     return json({ success: false, error: "An internal error occurred" }, 500, origin);
   }
@@ -612,7 +663,7 @@ export async function handleFeedsOverview(request: Request, env: Env): Promise<R
     }
 
     const data = (rows as Record<string, unknown>[]).map(r => ({
-      ...r,
+      ...withSanitizedError(r, "last_error"),
       pulls_per_hour:    pullsMap.get(r.feed_name as string)    ?? new Array(24).fill(0),
       ingested_per_hour: ingestedMap.get(r.feed_name as string) ?? new Array(24).fill(0),
       errors_per_hour:   errorsMap.get(r.feed_name as string)   ?? new Array(24).fill(0),
@@ -813,7 +864,7 @@ export async function handleFeedPullHistory(request: Request, env: Env, feedName
       binds: [feedName, p.limit],
     }), { key: byId, sort: byDesc("started_at"), limit });
 
-    return json({ success: true, data: rows }, 200, origin);
+    return json({ success: true, data: rows.map((r) => withSanitizedError(r as Record<string, unknown>, "error_message")) }, 200, origin);
   } catch (err) {
     return json({ success: false, error: "An internal error occurred" }, 500, origin);
   }
