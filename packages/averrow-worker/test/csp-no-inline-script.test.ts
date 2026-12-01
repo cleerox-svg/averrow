@@ -17,6 +17,12 @@ import { buildContentSecurityPolicy, applySecurityHeaders } from "../src/middlew
 import { renderPrivacyPage } from "../src/templates/privacy";
 import { renderTermsPage } from "../src/templates/terms";
 import { renderNotFoundPage } from "../src/templates/not-found";
+import { renderInviteAcceptPage, renderInviteErrorPage } from "../src/templates/invite-accept";
+import { renderIncidentArchivePage } from "../src/templates/incident-archive";
+import { renderIncidentDetailPage } from "../src/templates/incident-detail";
+import { renderAdminPortalPage, renderInternalStaffPage, renderTeamDirectoryPage, renderStaffContactsPage } from "../src/templates/honeypot-pages";
+import { serveLrxRadarPage } from "../src/templates/honeypot-lrx";
+import { serveHoneypotPage } from "../src/honeypot";
 import { renderMagicLinkConfirmPage } from "../src/templates/magic-link-confirm";
 import { renderStatusPage } from "../src/templates/status";
 import { wrapPage, THEME_PREPAINT_SCRIPT } from "../src/templates/shared";
@@ -48,10 +54,13 @@ describe("script-src has no 'unsafe-inline'", () => {
   it("public/_headers (static assets: marketing, /ops, /tenant)", () => {
     const file = readFileSync(join(PUBLIC, "_headers"), "utf8");
     const csps = file.split("\n").filter((l) => l.trim().startsWith("Content-Security-Policy:"));
-    expect(csps).toHaveLength(1);
-    expect(directive(csps[0]!.trim().slice("Content-Security-Policy:".length).trim(), "script-src")).not.toContain("'unsafe-inline'");
-    // style-src is deliberately unchanged (style="" attributes), see security.ts.
-    expect(directive(csps[0]!, "style-src")).toContain("'unsafe-inline'");
+    expect(csps).toHaveLength(3); // `/*`, `/ops/*`, `/tenant/*` (see security.test.ts for the split)
+    for (const line of csps) {
+      const csp = line.trim().slice("Content-Security-Policy:".length).trim();
+      expect(directive(csp, "script-src")).not.toContain("'unsafe-inline'");
+      // style-src is deliberately unchanged (style="" attributes), see security.ts.
+      expect(directive(csp, "style-src")).toContain("'unsafe-inline'");
+    }
   });
 });
 
@@ -70,6 +79,16 @@ describe("Worker-rendered pages have no inline script", () => {
     ["404", () => renderNotFoundPage()],
     ["magic-link confirm", () => renderMagicLinkConfirmPage("tok", "jane@acme.com")],
     ["status", () => renderStatusPage(stubEnv)],
+    ["incident archive", () => renderIncidentArchivePage(stubEnv)],
+    ["incident detail (not found)", async () => (await renderIncidentDetailPage(stubEnv, "nope")).html],
+    ["invite accept", () => renderInviteAcceptPage({ email: "a@b.co", role: "analyst", orgName: "Acme", authUrl: "/api/auth/x", expiresAt: "2026-12-31T00:00:00Z" })],
+    ["invite error", () => renderInviteErrorPage("expired")],
+    ["honeypot admin portal", () => renderAdminPortalPage()],
+    ["honeypot internal staff", () => renderInternalStaffPage()],
+    ["honeypot team directory", () => renderTeamDirectoryPage()],
+    ["honeypot staff contacts", () => renderStaffContactsPage()],
+    ...["contact", "team", "careers", "about", "press"].map((p): [string, () => Promise<string>] => [`honeypot page ${p}`, () => serveHoneypotPage(p).text()]),
+    ...["/", "/contact", "/about"].map((p): [string, () => Promise<string>] => [`lrxradar honeypot ${p}`, () => serveLrxRadarPage(p).text()]),
   ];
 
   it.each(pages)("%s", async (_name, render) => {
@@ -82,6 +101,39 @@ describe("Worker-rendered pages have no inline script", () => {
       expect(s.src.startsWith("/js/"), s.src).toBe(true);
       expect(existsSync(join(PUBLIC, s.src)), s.src).toBe(true);
     }
+  });
+
+  // Renderers that need rich input (qualified report, page-capture views, the OAuth /
+  // invite-landing responses) are covered by scanning their SOURCE: any HTML-producing
+  // file under these paths may only reference external scripts or JSON data blocks.
+  it("no HTML-producing source file embeds an inline script or an on*= handler", () => {
+    const SRC = resolve(__dirname, "../src");
+    const files: string[] = [];
+    const walk = (dir: string) => {
+      for (const name of readdirSync(dir)) {
+        const p = join(dir, name);
+        if (statSync(p).isDirectory()) walk(p);
+        else if (/\.ts$/.test(name)) files.push(p);
+      }
+    };
+    for (const d of ["templates", "handlers", "routes", "agents"]) walk(join(SRC, d));
+    for (const f of ["honeypot.ts", "honeypot-generator.ts", "dmarc-receiver.ts"]) files.push(join(SRC, f));
+    // These parse / sanitise third-party HTML (they never emit it).
+    const PARSERS = new Set(["handlers/abuseMailboxEmail.ts"]);
+    const bad: string[] = [];
+    for (const f of files) {
+      const rel = f.slice(SRC.length + 1);
+      if (PARSERS.has(rel)) continue;
+      const text = readFileSync(f, "utf8");
+      for (const m of text.matchAll(/<script\b([^>]*)>/gi)) {
+        const attrs = m[1] ?? "";
+        if (/\bsrc=/.test(attrs) || /type="application\/(ld\+)?json"/.test(attrs)) continue;
+        bad.push(`${rel}: <script${attrs}>`);
+      }
+      for (const m of text.matchAll(/\s(on[a-z]+)=\\?["']/g)) bad.push(`${rel}: ${m[1]}=`);
+      if (/href=\\?["']javascript:/i.test(text)) bad.push(`${rel}: javascript: href`);
+    }
+    expect(bad).toEqual([]);
   });
 
   it("the pre-paint script is a blocking external script (no defer/async: runs before paint)", () => {
@@ -147,6 +199,37 @@ describe("inline-script scanner / externalizer", () => {
     expect(v.join("\n")).toMatch(/importmap/);
     expect(v.join("\n")).toMatch(/handler <button onclick/);
     expect(v.join("\n")).toMatch(/javascript: URL <a href/);
+  });
+
+  it("flags attributes on <script>/<style> tags, entity-encoded javascript: URLs and srcdoc payloads", () => {
+    const cases: Record<string, string> = {
+      "script onload": '<script src="/a.js" onload="x()"></script>',
+      "style onload": "<style onload=x()>a{}</style>",
+      "hex entity": '<a href="jav&#x61;script:alert(1)">x</a>',
+      "decimal entity, no semicolon": '<a href="&#106avascript:alert(1)">x</a>',
+      "named colon + tab": '<a href="javascript&colon;alert(1)">x</a><a href="java&Tab;script:1">y</a>',
+      "raw tab in scheme": '<a href="java\tscript:alert(1)">x</a>',
+      "srcdoc script": '<iframe srcdoc="&lt;script&gt;alert(1)&lt;/script&gt;"></iframe>',
+      "srcdoc handler": `<iframe srcdoc='<img src=x onerror=alert(1)>'></iframe>`,
+      "form action": '<form action="JaVaScRiPt:alert(1)"></form>',
+    };
+    for (const [name, html] of Object.entries(cases)) expect(findInlineScriptViolations(html), name).not.toEqual([]);
+    // Benign look-alikes stay clean.
+    expect(findInlineScriptViolations('<a href="/javascript-guide" title="javascript:">x</a><iframe srcdoc="&lt;p&gt;hi&lt;/p&gt;"></iframe>')).toEqual([]);
+  });
+
+  it("strips defer/async when externalizing, keeps module type, drops empty inline scripts", () => {
+    const files = new Map<string, string>();
+    const out = externalizeInlineScripts(
+      '<head><script defer async>a()</script><script type="module" async>b()</script><script>   \n </script><script nomodule>c()</script></head>',
+      { urlBase: "/_astro/", emit: (n, s) => files.set(n, s) },
+    );
+    expect(findInlineScriptViolations(out)).toEqual([]);
+    expect(files.size).toBe(3);
+    expect(out).not.toMatch(/\b(defer|async)\b/);
+    expect(out).toMatch(/<script type="module" src="\/_astro\/inline-[0-9a-f]{12}\.js"><\/script>/);
+    expect(out).toMatch(/<script nomodule src=/);
+    expect(findScripts(out)).toHaveLength(3);
   });
 
   it("externalizes in place, keeps attributes and order, dedupes by content, leaves JSON-LD", () => {

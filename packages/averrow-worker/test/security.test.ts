@@ -63,16 +63,34 @@ describe("applySecurityHeaders", () => {
     }
   });
 
-  it("static-asset CSP (public/_headers) matches the Worker CSP for the scan pages", () => {
+  it("static-asset CSP (public/_headers): scan policy site-wide, Turnstile-free policy for /ops/* and /tenant/*", () => {
     // Static pages such as / and /scan/ are served by ASSETS before the
     // Worker runs, so they get the _headers policy, not applySecurityHeaders.
-    // _headers can't widen CSP per path (duplicate headers are comma-joined
-    // into a second, intersecting policy), so it carries the scan-page
-    // policy site-wide.
+    // `/*` carries the scan-page policy (Turnstile); the /ops/* and /tenant/*
+    // rules DETACH it (`! Content-Security-Policy`, Cloudflare _headers) and set
+    // the stricter one, so those paths end up with exactly one CSP header
+    // (otherwise matching rules would be comma-joined into two policies).
     const headersFile = readFileSync(join(__dirname, "../public/_headers"), "utf8");
-    const line = headersFile.split("\n").find((l) => l.trim().startsWith("Content-Security-Policy:"))!;
-    const fileCsp = line.trim().slice("Content-Security-Policy:".length).trim();
-    expect(fileCsp).toBe(buildContentSecurityPolicy("/scan/"));
+    const blocks = new Map<string, string[]>();
+    let cur: string | null = null;
+    for (const raw of headersFile.split("\n")) {
+      if (/^\//.test(raw)) { cur = raw.trim(); blocks.set(cur, [...(blocks.get(cur) ?? [])]); }
+      else if (cur && /^\s+\S/.test(raw)) blocks.get(cur)!.push(raw.trim());
+    }
+    const cspOf = (rule: string) => (blocks.get(rule) ?? []).filter((l) => l.startsWith("Content-Security-Policy:")).map((l) => l.slice("Content-Security-Policy:".length).trim());
+    expect(cspOf("/*")).toEqual([buildContentSecurityPolicy("/scan/")]);
+    expect(blocks.get("/*")).not.toContain("! Content-Security-Policy");
+    for (const rule of ["/ops/*", "/tenant/*"]) {
+      const lines = blocks.get(rule)!;
+      // detach first, then exactly one replacement
+      expect(lines.indexOf("! Content-Security-Policy"), rule).toBeGreaterThanOrEqual(0);
+      expect(lines.indexOf("! Content-Security-Policy")).toBeLessThan(lines.findIndex((l) => l.startsWith("Content-Security-Policy:")));
+      expect(cspOf(rule)).toEqual([buildContentSecurityPolicy(rule.replace("*", ""))]);
+      expect(cspOf(rule)[0]).not.toContain("challenges.cloudflare.com");
+      expect(directive(cspOf(rule)[0]!, "frame-src")).toBe("");
+    }
+    // No other rule sets a CSP (a second matching one would be comma-joined).
+    for (const [rule] of blocks) if (!["/*", "/ops/*", "/tenant/*"].includes(rule)) expect(cspOf(rule), rule).toEqual([]);
   });
 
   it("never allows a public JS CDN as a script or style source", () => {

@@ -18,7 +18,45 @@ import { createHash } from 'node:crypto';
 /** <script type=…> values that are data blocks the browser never executes. */
 export const DATA_SCRIPT_TYPES = ['application/ld+json', 'application/json'];
 
-const TOKEN_RE = /<!--[\s\S]*?-->|<script\b((?:"[^"]*"|'[^']*'|[^>"'])*)>([\s\S]*?)<\/script\s*>|<style\b[^>]*>[\s\S]*?<\/style\s*>|<([a-zA-Z][^\s/>]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>/gi;
+// Groups: 1 script attrs, 2 script body, 3 style attrs, 4 other tag name, 5 other tag attrs.
+const TOKEN_RE = /<!--[\s\S]*?-->|<script\b((?:"[^"]*"|'[^']*'|[^>"'])*)>([\s\S]*?)<\/script\s*>|<style\b((?:"[^"]*"|'[^']*'|[^>"'])*)>[\s\S]*?<\/style\s*>|<([a-zA-Z][^\s/>]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>/gi;
+
+const NAMED_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", colon: ':', tab: '\t', newline: '\n', nbsp: '\u00a0', lpar: '(', rpar: ')', sol: '/', num: '#' };
+
+/** Decode the HTML character references a browser would decode in an attribute
+ *  value (numeric, hex, and the few named ones that matter for URL schemes). A
+ *  reference without its `;` is decoded too, as browsers do. */
+export function decodeEntities(v) {
+  return v.replace(/&(?:#x([0-9a-f]+)|#(\d+)|([a-z]+));?/gi, (all, hex, dec, name) => {
+    if (hex !== undefined || dec !== undefined) {
+      const cp = hex !== undefined ? parseInt(hex, 16) : parseInt(dec, 10);
+      return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    }
+    const k = name.toLowerCase();
+    return Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, k) ? NAMED_ENTITIES[k] : all;
+  });
+}
+
+const URL_ATTRS = ['href', 'src', 'action', 'formaction', 'xlink:href', 'data', 'poster', 'background', 'ping'];
+
+/** True when an attribute value is a javascript: URL after entity decoding,
+ *  with the tab / newline / CR a browser strips inside the scheme removed. */
+function isJavascriptUrl(value) {
+  const d = decodeEntities(value).replace(/[\t\n\r]/g, '');
+  return /^[\s\u0000-\u001f]*javascript:/i.test(d);
+}
+
+function attrViolations(tagName, attrsRaw, depth) {
+  const out = [];
+  for (const a of parseAttrs(attrsRaw)) {
+    if (/^on[a-z]+$/.test(a.name)) out.push(`inline handler <${tagName} ${a.name}=…>`);
+    else if (URL_ATTRS.includes(a.name) && isJavascriptUrl(a.value ?? '')) out.push(`javascript: URL <${tagName} ${a.name}=…>`);
+    else if (a.name === 'srcdoc' && depth < 3) {
+      for (const v of scan(decodeEntities(a.value ?? ''), depth + 1)) out.push(`srcdoc of <${tagName}>: ${v}`);
+    }
+  }
+  return out;
+}
 const ATTR_RE = /([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
 
 /** Parse an attribute string into [{ name (lowercase), value }]. */
@@ -59,19 +97,23 @@ export function findScripts(html) {
 
 /** Violations of the no-inline-script policy in one HTML document (empty = clean). */
 export function findInlineScriptViolations(html) {
+  return scan(html, 0);
+}
+
+function scan(html, depth) {
   const out = [];
-  for (const s of findScripts(html)) {
-    if (s.src !== undefined) continue; // external: fine (origin is CSP's job)
-    if (s.data) continue;
-    if (s.executable) out.push(`inline <script${s.type ? ` type="${s.type}"` : ''}>: ${s.body.trim().slice(0, 60).replace(/\s+/g, ' ')}`);
-    else out.push(`inline <script type="${s.type}"> (not a data type we allow)`);
-  }
   for (const m of html.matchAll(TOKEN_RE)) {
-    if (m[3] === undefined) continue;
-    for (const a of parseAttrs(m[4] ?? '')) {
-      if (/^on[a-z]+$/.test(a.name)) out.push(`inline handler <${m[3]} ${a.name}=…>`);
-      else if (['href', 'src', 'action', 'formaction', 'xlink:href', 'data'].includes(a.name) &&
-        /^[\s\u0000-\u001f]*javascript:/i.test(a.value ?? '')) out.push(`javascript: URL <${m[3]} ${a.name}=…>`);
+    if (/^<script\b/i.test(m[0])) {
+      const s = findScripts(m[0])[0];
+      if (s.src === undefined && !s.data && s.body.trim() !== '') {
+        if (s.executable) out.push(`inline <script${s.type ? ` type="${s.type}"` : ''}>: ${s.body.trim().slice(0, 60).replace(/\s+/g, ' ')}`);
+        else out.push(`inline <script type="${s.type}"> (not a data type we allow)`);
+      }
+      out.push(...attrViolations('script', m[1] ?? '', depth));
+    } else if (/^<style\b/i.test(m[0])) {
+      out.push(...attrViolations('style', m[3] ?? '', depth));
+    } else if (m[4] !== undefined) {
+      out.push(...attrViolations(m[4], m[5] ?? '', depth));
     }
   }
   return out;
@@ -94,15 +136,22 @@ export function cspHash(source) {
  * at `${urlBase}${fileName}`. Returns the rewritten HTML.
  */
 export function externalizeInlineScripts(html, { prefix = 'inline', urlBase = '/', emit }) {
-  const scripts = findScripts(html).filter((s) => s.src === undefined && s.executable && s.body.trim() !== '');
+  const scripts = findScripts(html).filter((s) => s.src === undefined && s.executable);
   let out = '';
   let last = 0;
   for (const s of scripts) {
+    out += html.slice(last, s.start);
+    last = s.end;
+    // An empty inline script does nothing: drop it rather than mint an empty file.
+    if (s.body.trim() === '') continue;
     const fileName = `${prefix}-${contentHash(s.body)}.js`;
     emit(fileName, s.body);
-    const rest = s.attrList.filter((a) => a.name !== 'src').map((a) => (a.value === null ? a.name : `${a.name}="${a.value.replace(/"/g, '&quot;')}"`));
-    out += html.slice(last, s.start) + `<script${rest.length ? ' ' + rest.join(' ') : ''} src="${urlBase}${fileName}"></script>`;
-    last = s.end;
+    // defer / async are ignored on an inline classic script but take effect once
+    // it has a src (they would change its timing), so they are not carried over.
+    const rest = s.attrList
+      .filter((a) => a.name !== 'src' && a.name !== 'defer' && a.name !== 'async')
+      .map((a) => (a.value === null ? a.name : `${a.name}="${a.value.replace(/"/g, '&quot;')}"`));
+    out += `<script${rest.length ? ' ' + rest.join(' ') : ''} src="${urlBase}${fileName}"></script>`;
   }
   return out + html.slice(last);
 }

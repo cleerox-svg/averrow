@@ -55,7 +55,11 @@
 # sets the same header on the shells it serves itself (routes/public.ts), since
 # those responses don't come straight from ASSETS.
 /ops/*
+  ! Content-Security-Policy
+  Content-Security-Policy: default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://*.basemaps.cartocdn.com https://*.tile.openstreetmap.org https://www.google.com https://*.google.com https://t3.gstatic.com https://*.gstatic.com https://*.mzstatic.com https://*.googleusercontent.com; connect-src 'self' https://averrow.com https://www.averrow.com https://averrow.ca https://www.averrow.ca https://trustradar.ca https://www.trustradar.ca https://accounts.google.com https://oauth2.googleapis.com https://*.basemaps.cartocdn.com https://basemaps.cartocdn.com https://cloudflareinsights.com; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self' https://accounts.google.com
   X-Robots-Tag: noindex, nofollow
 
 /tenant/*
+  ! Content-Security-Policy
+  Content-Security-Policy: default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://*.basemaps.cartocdn.com https://*.tile.openstreetmap.org https://www.google.com https://*.google.com https://t3.gstatic.com https://*.gstatic.com https://*.mzstatic.com https://*.googleusercontent.com; connect-src 'self' https://averrow.com https://www.averrow.com https://averrow.ca https://www.averrow.ca https://trustradar.ca https://www.trustradar.ca https://accounts.google.com https://oauth2.googleapis.com https://*.basemaps.cartocdn.com https://basemaps.cartocdn.com https://cloudflareinsights.com; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self' https://accounts.google.com
   X-Robots-Tag: noindex, nofollow

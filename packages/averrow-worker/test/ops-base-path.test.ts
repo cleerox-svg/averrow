@@ -144,7 +144,7 @@ describe("app shells are kept out of search results", () => {
   it("public/_headers sets noindex on /ops/* and /tenant/*, and the served robots.txt still lets crawlers see it", () => {
     const headers = read(resolve(WORKER, "public/_headers"));
     for (const prefix of ["/ops", "/tenant"]) {
-      expect(headers).toMatch(new RegExp(`^${prefix}/\\*\\n  X-Robots-Tag: noindex, nofollow$`, "m"));
+      expect(headers).toMatch(new RegExp(`^${prefix}/\\*\\n(?:  .*\\n)*  X-Robots-Tag: noindex, nofollow$`, "m"));
     }
     const robots = read(resolve(WORKER, "public/robots.txt"));
     for (const prefix of ["ops", "tenant"]) {

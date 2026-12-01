@@ -13,3 +13,4 @@ export function externalizeInlineScripts(
   html: string,
   opts: { prefix?: string; urlBase?: string; emit: (fileName: string, source: string) => void },
 ): string;
+export function decodeEntities(value: string): string;
