@@ -16,7 +16,7 @@ import { createRequire } from "node:module";
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import {
-  FEEDS_CACHE_KEYS, handlePauseFeed, handleResetCircuit, handleTriggerFeed, handleUnpauseFeed, handleUpdateFeed,
+  FEEDS_CACHE_KEYS, FEED_ERROR_RESPONSE_MAX_CHARS, sanitizeFeedErrorForResponse, handlePauseFeed, handleResetCircuit, handleTriggerFeed, handleUnpauseFeed, handleUpdateFeed,
 } from "../src/handlers/feeds";
 import { enrichmentModules, feedModules, findFeedModule, socialModules } from "../src/feeds";
 import { FEED_RUN_TIMEOUT_OVERRIDES_MS } from "../src/lib/feedRunner";
@@ -202,6 +202,39 @@ describe.skipIf(!hasSqlite())("handleTriggerFeed — every registry", () => {
     expect(audits).toEqual([]);
   });
 
+  it("a pull that throws → 502 with the feed's message (URL query + key redacted), caches dropped, row failed once", async () => {
+    stub(enrichmentModules, "zz_throw", async () => {
+      throw new Error("upstream HTTP 500 from https://api.example.test/v1/check?key=SECRET123&x=1 api_key=SECRET456 Bearer abc.def");
+    });
+    seedFeed(db, "zz_throw", "enrichment", 1, null);
+    const res = await handleTriggerFeed(post("/api/feeds/zz_throw/trigger"), env, "zz_throw", "usr_admin");
+    expect(res.status).toBe(502);
+    const body = await res.json() as { success: boolean; error: string };
+    expect(body.success).toBe(false);
+    expect(body.error).toContain("Feed zz_throw failed: upstream HTTP 500 from https://api.example.test/v1/check [query redacted]");
+    expect(body.error).toContain("api_key=[redacted]");
+    expect(body.error).toContain("Bearer [redacted]");
+    expect(body.error).not.toContain("SECRET");
+    expect(body.error).not.toContain("abc.def");
+    const rows = pullRows(db, "zz_throw");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.status).toBe("failed");
+    const st = db.prepare("SELECT consecutive_failures FROM feed_status WHERE feed_name = 'zz_throw'").all()[0] as { consecutive_failures: number };
+    expect(st.consecutive_failures).toBe(1);
+    for (const k of FEEDS_CACHE_KEYS) expect(cache.store.has(k)).toBe(false);
+    expect(audits.map((a) => a.action)).toEqual(["feed_trigger"]);
+  });
+
+  it("a long feed error is truncated in the response", async () => {
+    stub(enrichmentModules, "zz_long", async () => { throw new Error("x".repeat(5000)); });
+    seedFeed(db, "zz_long", "enrichment", 1, null);
+    const res = await handleTriggerFeed(post("/api/feeds/zz_long/trigger"), env, "zz_long", "usr_admin");
+    expect(res.status).toBe(502);
+    const body = await res.json() as { error: string };
+    expect(body.error.length).toBeLessThanOrEqual(FEED_ERROR_RESPONSE_MAX_CHARS + 20);
+    expect(body.error.endsWith("[truncated]")).toBe(true);
+  });
+
   it("a triggered pull is capped at the feed's own timeout: 504, row failed, breaker penalized", async () => {
     overrides["zz_hang"] = 50;
     stub(enrichmentModules, "zz_hang", () => new Promise(() => { /* never settles */ }));
@@ -339,5 +372,16 @@ describe.skipIf(!hasSqlite())("agents page mutations are audited", () => {
       details: { agent_id: AGENT, consecutive_failure_threshold: 4, rows: 1 },
     }]);
     expect(cache.store.has("agents_list:v5")).toBe(false);
+  });
+});
+
+describe("sanitizeFeedErrorForResponse", () => {
+  it("keeps harmless text and HTTP status words intact", () => {
+    expect(sanitizeFeedErrorForResponse("CF URL Scanner: auth probe failed (HTTP 401): denied"))
+      .toBe("CF URL Scanner: auth probe failed (HTTP 401): denied");
+  });
+  it("cuts URLs to origin + path and masks token=/password: values", () => {
+    expect(sanitizeFeedErrorForResponse("GET https://h.test/p?token=t1 failed; password: \"p w\"; token=t2&z"))
+      .toBe("GET https://h.test/p [query redacted] failed; password: [redacted]; token=[redacted]&z");
   });
 });

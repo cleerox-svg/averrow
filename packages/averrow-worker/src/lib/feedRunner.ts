@@ -481,6 +481,9 @@ export async function runFeedOnDemand(
   if (DEDICATED_ENRICHMENT_FEEDS.has(config.feed_name)) {
     return runFeed(env, config, mod, { overloadBackoff: false, feeds });
   }
+  // After a timeout the abandoned pull is not under waitUntil, so it is
+  // cancelled once the 504 is sent — harmless: its row is already finalized
+  // (guarded finalizes) and a row left 'partial' is reaped.
   return runFeedWithTimeout(env, config, mod, feedRunTimeoutMs(config.feed_name), null, feeds, false);
 }
 

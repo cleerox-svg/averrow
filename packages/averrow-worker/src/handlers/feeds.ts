@@ -128,6 +128,29 @@ function redactUrlForAudit(url: string): string {
   }
 }
 
+/** Longest feed error text returned to a client (the pull row keeps the full text). */
+export const FEED_ERROR_RESPONSE_MAX_CHARS = 300;
+
+/**
+ * A feed pull error made safe to return in an HTTP response: every URL cut
+ * to origin + path (redactUrlForAudit — a query may hold an API key, e.g.
+ * dataplane / digitalside / phishdestroy put their request URL in the
+ * error), `key=value`-style credentials and `Bearer` tokens masked, and the
+ * whole text truncated to FEED_ERROR_RESPONSE_MAX_CHARS.
+ */
+export function sanitizeFeedErrorForResponse(message: string): string {
+  const redacted = message
+    .replace(/\bhttps?:\/\/[^\s"'<>()]+/gi, (u) => redactUrlForAudit(u))
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
+    .replace(
+      /\b(api[_-]?key|apikey|key|token|access[_-]?token|secret|password|passwd|auth|authorization|sig|signature)(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s&,;)]+)/gi,
+      (_m, k: string, sep: string) => `${k}${sep}[redacted]`,
+    );
+  return redacted.length > FEED_ERROR_RESPONSE_MAX_CHARS
+    ? `${redacted.slice(0, FEED_ERROR_RESPONSE_MAX_CHARS)}… [truncated]`
+    : redacted;
+}
+
 async function readMaskedFeedConfig(feedsDb: D1Database, feedName: string): Promise<Record<string, unknown> | null> {
   const row = await feedsDb.prepare("SELECT * FROM feed_configs WHERE feed_name = ?").bind(feedName).first<Record<string, unknown>>();
   return row ? maskFeedCredentials(row) : null;
@@ -321,11 +344,18 @@ export async function handleTriggerFeed(request: Request, env: Env, feedName: st
     try {
       result = await runFeedOnDemand(env, config, found.mod, feeds);
     } catch (err) {
-      if (!(err instanceof FeedTimeoutError)) throw err;
-      // The pull row is already finalized `failed` and the breaker
-      // penalized, exactly as a scheduled timeout.
+      // Either way runFeed / the timeout path has already finalized the pull
+      // row `failed` and penalized the breaker (or left it to the reaper), so
+      // the page caches are stale — drop them before answering.
       await bustFeedsCache(env);
-      return json({ success: false, error: `Feed "${feedName}" timed out after ${Math.round(err.timeoutMs / 1000)}s — pull abandoned` }, 504, origin);
+      if (err instanceof FeedTimeoutError) {
+        return json({ success: false, error: `Feed "${feedName}" timed out after ${Math.round(err.timeoutMs / 1000)}s — pull abandoned` }, 504, origin);
+      }
+      // The pull itself failed (`Feed <name> failed: <ingest error>`): 502
+      // with that message, sanitized — feed errors can carry upstream bodies
+      // and request URLs whose query strings may hold a key.
+      console.error(`[triggerFeed] "${feedName}" pull failed:`, err);
+      return json({ success: false, error: sanitizeFeedErrorForResponse(err instanceof Error ? err.message : String(err)) }, 502, origin);
     }
 
     // Bust the feeds_overview cache so the UI sees the new pull
