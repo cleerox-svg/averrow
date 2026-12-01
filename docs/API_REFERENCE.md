@@ -1149,7 +1149,7 @@ _Retired in PR-D (2026-10), no client after the Home views were removed in #1756
 | POST | `/api/admin/brand-candidates/aggregate` | Admin | Aggregate candidate brands from threat data |
 | POST | `/api/admin/brand-candidates/:id/promote` | Admin | Promote a candidate into the brand catalog |
 | POST | `/api/admin/brand-candidates/:id/reject` | Admin | Reject a brand candidate |
-| POST | `/api/admin/brand-scores/recompute-all` | Admin | Recompute brand scores for the monitored + customer tier brands (same path as the daily `brand_scores` cron; writes an `agent_runs` row, trigger `manual`). Returns the batch summary (`scanned`, `scored`, `skipped`, `errors`, `overloads`, `duration_ms`, `budget_hit`) + `status` (`success`/`partial`) + `message`; 500 when the batch throws |
+| POST | `/api/admin/brand-scores/recompute-all` | Admin | Recompute brand scores for the monitored + customer tier brands (same path as the daily `brand_scores` cron; writes an `agent_runs` row; re-scores brands already snapshotted today, which the cron skips). Returns the batch summary (`scanned`, `scored`, `skipped`, `errors`, `overloads`, `duration_ms`, `budget_hit`) + `status` (`success`/`partial`) + `message`; 500 when the batch throws |
 | POST | `/api/admin/brand-firmographics/enrich` | Admin | Run the SEC/Wikidata firmographics enricher batch |
 | POST | `/api/admin/import-tranco` | SuperAdmin | Import Tranco top sites |
 | POST | `/api/admin/honeypot/generate` | SuperAdmin | Generate honeypot sites |

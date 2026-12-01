@@ -595,7 +595,7 @@ and the event write retries with a fixed id (`INSERT OR IGNORE`).
 | Property | Value |
 |----------|-------|
 | **File** | `packages/averrow-worker/src/handlers/brandScores.ts` (`runBrandScores`) + `src/lib/brand-scoring.ts` (`computeBrandScoresBatch`) |
-| **Trigger** | Scheduled — dedicated cron `16 0 * * *` (`cron/orchestrator.ts`, exact `event.cron` match). Manual: `POST /api/admin/brand-scores/recompute-all` (same wrapper, trigger `manual`) |
+| **Trigger** | Scheduled — dedicated cron `16 0 * * *` (`cron/orchestrator.ts`, exact `event.cron` match). Manual: `POST /api/admin/brand-scores/recompute-all` (same wrapper; trigger `manual` appears only in the event payload — `agent_runs` has no trigger column) |
 | **Purpose** | Daily Brand Health + Brand Exposure scores (`brands` columns) and one `brand_score_snapshots` row per brand per day |
 
 Handler-dispatched writer following the `daily_snapshots` pattern: an
@@ -610,16 +610,25 @@ the summary: `scanned`, `scored`, `skipped`, `errors`, `overloads`,
 
 Scope (2026-12-01, owner decision): `tier IN ('monitored','customer')`
 (`MONITORED_BRAND_PREDICATE_SQL`, `lib/monitored-brands.ts`), deleted/merged
-excluded, ordered customer first, then least recently scored
-(`brand_health_updated_at`, NULL first), then id — so a run cut short by the
-budget leaves the stalest brands at the head of the next day's list.
-Concurrency 4 (`BRAND_SCORES_CONCURRENCY`); no wave starts after the 10-min
-budget (`BRAND_SCORES_BUDGET_MS`). A brand rejected with a D1 overload error
-is retried as a unit (every statement is re-runnable) with `withD1Retry`
-overload backoff (`D1_OVERLOAD_RETRY_BASE_MS`, 3 retries), never starting a
-retry that would end after the budget; the wave waits for it, so the whole
-batch pauses past the 10 s window. Non-overload errors are counted and the
-batch moves on. Pure SQL — no AI call.
+excluded, ordered customer first, then by the brand's last snapshot day
+(`MAX(snapshot_day)` from `brand_score_snapshots`, a PK-prefix seek; never
+snapshotted first), then id. It deliberately does not order by
+`brand_health_updated_at`: the analyst (hourly) and the dark-web / social /
+app-store scanners and brand page re-score brands without writing a snapshot,
+which would push the most active brands to the back. A run cut short by the
+budget therefore leaves the unreached brands (older snapshot day) at the head
+of the next day's list. The cron skips brands already snapshotted today (a
+same-day re-run is near-free); the manual route re-scores every target.
+Concurrency 4 (`BRAND_SCORES_CONCURRENCY`); no wave, pause or retry starts
+after the 10-min budget (`BRAND_SCORES_BUDGET_MS`). When any brand of a wave
+is rejected with a D1 overload error, the whole batch pauses ONCE for
+`BRAND_SCORES_OVERLOAD_PAUSE_MS` (10.5 s, past D1's rolling 10 s window), then
+retries only the overloaded brands as a unit (every statement is re-runnable),
+at most `BRAND_SCORES_OVERLOAD_RETRIES` (2) times each; brands out of retries
+are counted as errors and the batch pauses once more before the next wave. A
+pause that would end past the budget is not started: the overloaded brands
+count as errors and the run stops `budget_hit`. Non-overload errors are
+counted once and never retried. Pure SQL — no AI call.
 
 Why: the previous whole-catalog batch (~140K brands, 20 concurrent, 12 min)
 sent ~182K queries in one run, drew 3,660 of the core DB's 4,380 overload

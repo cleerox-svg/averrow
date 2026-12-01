@@ -40,8 +40,10 @@ import {
 // (c) for spot-fixing if the daily job failed silently.
 //
 // Scores monitored+customer tier brands only; tracked tier is
-// scored on-demand via per-brand recompute. Writes agent_runs
-// (agent_id 'brand_scores', trigger 'manual') like the cron.
+// scored on-demand via per-brand recompute. Writes an agent_runs row
+// (agent_id 'brand_scores') like the cron; trigger 'manual' is recorded
+// only in the brand_scores_computed agent_events payload. Unlike the cron
+// it re-scores brands that already have today's snapshot.
 
 export async function handleRecomputeBrandScores(request: Request, env: Env): Promise<Response> {
   const origin = request.headers.get("Origin");

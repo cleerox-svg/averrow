@@ -43,9 +43,11 @@ export interface BrandScoresRunResult {
   error?: string;
 }
 
-export interface BrandScoresRunOptions extends Omit<BrandScoresBatchOptions, "onProgress"> {
+export interface BrandScoresRunOptions extends Omit<BrandScoresBatchOptions, "onProgress" | "skipScoredToday"> {
   /** Finalize retry backoff (tests). */
   finalizeBackoffMs?: readonly number[];
+  /** Overload retry base for the completion event write (tests). */
+  overloadBaseMs?: number;
 }
 
 const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -91,7 +93,14 @@ export async function runBrandScores(
 
   try {
     summary = await computeBrandScoresBatch(env, {
-      ...opts,
+      budgetMs: opts.budgetMs,
+      concurrency: opts.concurrency,
+      overloadPauseMs: opts.overloadPauseMs,
+      now: opts.now,
+      sleep: opts.sleep,
+      // The cron skips brands already snapshotted today (a same-day re-run
+      // is near-free); a manual recompute re-scores every target.
+      skipScoredToday: trigger === "cron",
       onProgress: async (scored) => {
         waves++;
         if (!runId || waves % BRAND_SCORES_HEARTBEAT_EVERY_WAVES !== 0) return;

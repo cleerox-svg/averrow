@@ -21,14 +21,14 @@
  * dark-web/social/app-store scanners) trigger this on signal changes.
  *
  * Daily batch: `computeBrandScoresBatch(env)` — the monitored +
- * customer tier brands, 4 at a time, with D1-overload back-off.
+ * customer tier brands, 4 at a time, with a batch-wide D1-overload pause.
  * Writes columns + a brand_score_snapshots row per brand per day.
  * Run tracking: handlers/brandScores.ts (agent_id 'brand_scores').
  */
 
 import type { Env } from "../types";
 import { countExposureLookalikes } from "./lookalike-exposure";
-import { D1_OVERLOAD_RETRY_BASE_MS, isD1OverloadError, withD1Retry } from "./d1-retry";
+import { isD1OverloadError } from "./d1-retry";
 import { MONITORED_BRAND_PREDICATE_SQL } from "./monitored-brands";
 
 const WEIGHTS = {
@@ -265,46 +265,67 @@ function countJsonEntries(json: string | null | undefined): number {
 // and still scored only ~5K brands — 718 monitored and 1 customer brand
 // never got a score. Owner decision 2026-12-01:
 //   1. scope = MONITORED_BRAND_PREDICATE_SQL (lib/monitored-brands.ts),
-//      customer brands first, then least-recently scored, then id;
+//      customer brands first, then by last SNAPSHOT day (never
+//      snapshotted first), then id. Not `brand_health_updated_at`: the
+//      per-brand recompute callers (analyst hourly, the scanners, the
+//      brand page) stamp it without writing a snapshot, so ordering by it
+//      put the most active brands last on a budget-hit day;
 //   2. concurrency 20 → 4;
-//   3. a D1 overload rejection backs the brand off past the 10 s window
-//      (withD1Retry + D1_OVERLOAD_RETRY_BASE_MS) instead of being counted
-//      and stepped over at full speed. A wave waits for all its brands,
-//      so the whole batch pauses while one brand backs off. No retry
-//      starts after the wall-clock budget;
+//   3. a D1 overload rejection pauses the WHOLE batch once past D1's
+//      10-second window (BRAND_SCORES_OVERLOAD_PAUSE_MS), then retries only
+//      the overloaded brands of that wave, at most
+//      BRAND_SCORES_OVERLOAD_RETRIES times each. No pause or retry starts
+//      past the wall-clock budget;
 //   4. run tracking lives in handlers/brandScores.ts (agent_id
 //      'brand_scores').
 //
 // When the budget is hit the loop exits cleanly and reports
-// `budget_hit: true`; the least-recently-scored ordering means the next
-// day starts with the brands this run did not reach.
+// `budget_hit: true`. The brands it did not reach keep an older (or no)
+// snapshot day, so they sort ahead of every brand this run scored and the
+// next run starts with them (customer brands always first).
 
 export const BRAND_SCORES_CONCURRENCY = 4;
 
 /**
- * Wall-clock budget for starting a wave (and for starting any overload
- * retry), from batch start. 10 min leaves the 15-min scheduled invocation
- * room for the run finalize + event (≤ ~45 s with overload backoff) and the
- * BIMI logo refresh (90 s budget) that follows in the same cron branch.
+ * Wall-clock budget for starting a wave, a pause or a retry, from batch
+ * start. 10 min leaves the 15-min scheduled invocation room for the run
+ * finalize + event (≤ ~45 s with overload backoff) and the BIMI logo
+ * refresh (90 s budget) that follows in the same cron branch.
  */
 export const BRAND_SCORES_BUDGET_MS = 10 * 60_000;
 
-/** Overload retries per brand (3 s, 6 s, 12 s + jitter with the default base). */
-export const BRAND_SCORES_OVERLOAD_RETRIES = 3;
+/**
+ * Batch-wide pause after a wave saw a D1 overload rejection: past the
+ * rolling 10-second window D1 rejects every statement in, plus margin
+ * (same value as the diagnostics overload retrier).
+ */
+export const BRAND_SCORES_OVERLOAD_PAUSE_MS = 10_500;
+
+/** Retries per overloaded brand (each after one shared pause). */
+export const BRAND_SCORES_OVERLOAD_RETRIES = 2;
 
 /**
  * Target list: monitored + customer tier, trash bin excluded, customer
- * brands first so the budget can never starve them, then least recently
- * scored (NULL first — never scored), then id for a stable order.
+ * brands first so the budget can never starve them, then by the brand's
+ * last snapshot day (NULL = never snapshotted, first), then id.
+ * `last_day` is one PK-prefix seek per brand on brand_score_snapshots
+ * (brand_id, snapshot_day). Bind 1 = a YYYY-MM-DD day to skip brands that
+ * already have a snapshot for it, or NULL to score every target.
  * Exported for tests.
  */
 export const BRAND_SCORES_TARGETS_SQL = `
-  SELECT b.id FROM brands b
-  WHERE ${MONITORED_BRAND_PREDICATE_SQL}
-    AND COALESCE(b.monitoring_status, '') NOT IN ('deleted', 'merged')
-  ORDER BY CASE WHEN b.tier = 'customer' THEN 0 ELSE 1 END,
-           b.brand_health_updated_at ASC,
-           b.id ASC`;
+  SELECT id FROM (
+    SELECT b.id AS id,
+           b.tier AS tier,
+           (SELECT MAX(s.snapshot_day) FROM brand_score_snapshots s WHERE s.brand_id = b.id) AS last_day
+    FROM brands b
+    WHERE ${MONITORED_BRAND_PREDICATE_SQL}
+      AND COALESCE(b.monitoring_status, '') NOT IN ('deleted', 'merged')
+  )
+  WHERE ?1 IS NULL OR last_day IS NULL OR last_day < ?1
+  ORDER BY CASE WHEN tier = 'customer' THEN 0 ELSE 1 END,
+           last_day ASC,
+           id ASC`;
 
 export interface BatchScoreSummary {
   scanned: number;
@@ -323,64 +344,66 @@ export interface BrandScoresBatchOptions {
   budgetMs?: number;
   /** Override BRAND_SCORES_CONCURRENCY (tests). */
   concurrency?: number;
-  /** Overload retry base (tests); default D1_OVERLOAD_RETRY_BASE_MS. */
-  overloadBaseMs?: number;
+  /** Override BRAND_SCORES_OVERLOAD_PAUSE_MS (tests). */
+  overloadPauseMs?: number;
+  /**
+   * Skip brands that already have today's snapshot (the cron, so a re-run
+   * the same day is near-free). The manual recompute leaves it off so a
+   * weight change can be re-applied to every brand.
+   */
+  skipScoredToday?: boolean;
   /** Clock (tests). */
   now?: () => number;
+  /** Sleep used for the overload pause (tests). */
+  sleep?: (ms: number) => Promise<void>;
   /** Progress callback after each wave (run heartbeat). */
   onProgress?: (scored: number) => Promise<void>;
 }
 
 const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+const realSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+type Attempt = "ok" | "overload" | "error";
 
 export async function computeBrandScoresBatch(
   env: Env,
   opts: BrandScoresBatchOptions = {},
 ): Promise<BatchScoreSummary> {
   const now = opts.now ?? Date.now;
+  const sleep = opts.sleep ?? realSleep;
   const start = now();
   const deadline = start + (opts.budgetMs ?? BRAND_SCORES_BUDGET_MS);
   const concurrency = Math.max(1, opts.concurrency ?? BRAND_SCORES_CONCURRENCY);
-  const overloadBaseMs = opts.overloadBaseMs ?? D1_OVERLOAD_RETRY_BASE_MS;
+  const pauseMs = opts.overloadPauseMs ?? BRAND_SCORES_OVERLOAD_PAUSE_MS;
   const db = env.DB;
+  const today = new Date().toISOString().slice(0, 10);
   const summary: BatchScoreSummary = {
     scanned: 0, scored: 0, skipped: 0, errors: 0, overloads: 0,
     duration_ms: 0, budget_hit: false,
   };
 
-  // Counters incremented inside the wave closures; race-free because
-  // JS is single-threaded between awaits.
-  let overloads = 0;
-  const countOverload = <T>(fn: () => Promise<T>) => async (): Promise<T> => {
-    try {
-      return await fn();
-    } catch (err) {
-      if (isD1OverloadError(errText(err))) overloads++;
-      throw err;
-    }
+  /** One batch-wide pause past the overload window; false = it would end past the budget. */
+  const pause = async (): Promise<boolean> => {
+    if (now() + pauseMs > deadline) return false;
+    await sleep(pauseMs);
+    return true;
   };
-  // Overload-only retry (non-overload errors keep the old behaviour:
-  // count and continue). The retry deadline is converted to the real
-  // clock withD1Retry uses, so an injected `now` still bounds it.
-  const overloadRetry = <T>(fn: () => Promise<T>, label: string): Promise<T> =>
-    withD1Retry(countOverload(fn), {
-      label,
-      retries: BRAND_SCORES_OVERLOAD_RETRIES,
-      overloadBaseMs,
-      shouldRetry: (err) => isD1OverloadError(errText(err)),
-      deadline: Date.now() + Math.max(0, deadline - now()),
-    });
 
-  const targets = await overloadRetry(
-    () => db.prepare(BRAND_SCORES_TARGETS_SQL).all<{ id: string }>(),
-    "brand_scores targets",
-  );
-  summary.scanned = targets.results.length;
-
-  const today = new Date().toISOString().slice(0, 10);
-
-  let scored = 0;
-  let errors = 0;
+  // Target read: same shared pause on overload, same per-statement bound.
+  let targets: { id: string }[] | null = null;
+  for (let attempt = 0; targets === null; attempt++) {
+    try {
+      const r = await db.prepare(BRAND_SCORES_TARGETS_SQL)
+        .bind(opts.skipScoredToday ? today : null)
+        .all<{ id: string }>();
+      targets = r.results;
+    } catch (err) {
+      if (!isD1OverloadError(errText(err))) throw err;
+      summary.overloads++;
+      if (attempt >= BRAND_SCORES_OVERLOAD_RETRIES || !(await pause())) throw err;
+    }
+  }
+  summary.scanned = targets.length;
 
   const scoreOne = async (id: string): Promise<void> => {
     const result = await computeBrandExposureScore(env, id);
@@ -423,30 +446,52 @@ export async function computeBrandScoresBatch(
   };
 
   // Every statement in scoreOne is safe to re-run (reads, an idempotent
-  // UPDATE of the brand's score columns, an ON CONFLICT upsert), so the
-  // whole brand is retried as a unit on an overload rejection.
-  const scoreWithRetry = async (id: string): Promise<void> => {
+  // UPDATE of the brand's score columns, an ON CONFLICT upsert), so an
+  // overloaded brand is retried as a unit.
+  const attemptOne = async (id: string): Promise<Attempt> => {
     try {
-      await overloadRetry(() => scoreOne(id), `brand_scores ${id}`);
-      scored++;
-    } catch {
-      errors++;
+      await scoreOne(id);
+      return "ok";
+    } catch (err) {
+      return isD1OverloadError(errText(err)) ? "overload" : "error";
     }
   };
 
-  for (let i = 0; i < targets.results.length; i += concurrency) {
+  // Counters are race-free: JS is single-threaded between awaits.
+  outer: for (let i = 0; i < targets.length; i += concurrency) {
     if (now() >= deadline) {
       summary.budget_hit = true;
       break;
     }
-    const wave = targets.results.slice(i, i + concurrency);
-    await Promise.all(wave.map(({ id }) => scoreWithRetry(id)));
-    if (opts.onProgress) await opts.onProgress(scored);
+    let pending = targets.slice(i, i + concurrency).map((t) => t.id);
+    for (let attempt = 0; pending.length > 0; attempt++) {
+      const outcomes = await Promise.all(pending.map((id) => attemptOne(id)));
+      const overloaded: string[] = [];
+      outcomes.forEach((o, k) => {
+        if (o === "ok") summary.scored++;
+        else if (o === "error") summary.errors++;
+        else overloaded.push(pending[k]!);
+      });
+      if (overloaded.length === 0) break;
+      summary.overloads += overloaded.length;
+      const outOfRetries = attempt >= BRAND_SCORES_OVERLOAD_RETRIES;
+      if (outOfRetries) summary.errors += overloaded.length;
+      // Last wave and nothing left to retry: no one to pause for.
+      if (outOfRetries && i + concurrency >= targets.length) break;
+      // One shared pause for the whole wave — before retrying its
+      // overloaded brands, or before the next wave once they are out of
+      // retries — so nothing re-fires into the same 10 s window.
+      if (!(await pause())) {
+        if (!outOfRetries) summary.errors += overloaded.length;
+        summary.budget_hit = true;
+        break outer;
+      }
+      if (outOfRetries) break;
+      pending = overloaded;
+    }
+    if (opts.onProgress) await opts.onProgress(summary.scored);
   }
 
-  summary.scored = scored;
-  summary.errors = errors;
-  summary.overloads = overloads;
   summary.skipped = summary.scanned - summary.scored - summary.errors;
   summary.duration_ms = now() - start;
   return summary;

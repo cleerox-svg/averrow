@@ -761,16 +761,23 @@ social:       15 */6 * * * (every 6h at :15 — dispatches social_discovery + so
 brand_scores: 16 0 * * *   (daily at 00:16 UTC — computeBrandScoresBatch over the
                              monitored + customer tier brands only
                              (`MONITORED_BRAND_PREDICATE_SQL`, ~1,867; deleted/merged
-                             excluded; customer first, then least recently scored by
-                             `brand_health_updated_at`, then id); writes one
-                             brand_score_snapshots row per brand. Tracked-tier brands
-                             are scored only by the per-brand recompute callers.
-                             Concurrency 4 (`BRAND_SCORES_CONCURRENCY`), 10-min budget
-                             for starting a wave (`BRAND_SCORES_BUDGET_MS`). A D1
-                             overload rejection retries the brand past the 10 s window
-                             (`withD1Retry` overload base, 3 retries, never starting
-                             after the budget; the wave — so the batch — waits);
-                             other errors are counted once. 2026-12-01: the old
+                             excluded; customer first, then by last snapshot day —
+                             `MAX(brand_score_snapshots.snapshot_day)`, PK seek, never
+                             snapshotted first — then id; NOT `brand_health_updated_at`,
+                             which the analyst / scanners stamp without a snapshot); the
+                             cron skips brands already snapshotted today, the manual
+                             route does not; writes one brand_score_snapshots row per
+                             brand. Tracked-tier brands are scored only by the
+                             per-brand recompute callers. Concurrency 4
+                             (`BRAND_SCORES_CONCURRENCY`), 10-min budget for starting a
+                             wave, pause or retry (`BRAND_SCORES_BUDGET_MS`). A wave
+                             with any D1 overload rejection pauses the WHOLE batch once
+                             (`BRAND_SCORES_OVERLOAD_PAUSE_MS` 10.5 s, past D1's 10 s
+                             window), then retries only its overloaded brands (≤ 2
+                             retries each; one more pause before the next wave if they
+                             ran out); a pause that would end past the budget is not
+                             started — the batch stops `budget_hit`. Other errors are
+                             counted once, never retried. 2026-12-01: the old
                              whole-catalog scope (~140K brands, concurrency 20, 12 min)
                              sent ~182K queries per run, drew 3,660 of the day's 4,380
                              core overload rejections, failed the 00:10 strategist run
@@ -778,7 +785,8 @@ brand_scores: 16 0 * * *   (daily at 00:16 UTC — computeBrandScoresBatch over 
                              Handler-dispatched writer (`handlers/brandScores.ts`
                              `runBrandScores`, also used by `POST
                              /api/admin/brand-scores/recompute-all` as trigger
-                             'manual'): `agent_runs` agent_id 'brand_scores' (success;
+                             'manual', recorded only in the event payload): `agent_runs`
+                             agent_id 'brand_scores' (success;
                              `partial` with completed_at when the budget ran out or a
                              brand failed; `failed` only if the batch threw;
                              records_processed = brands scored; heartbeat every 25
