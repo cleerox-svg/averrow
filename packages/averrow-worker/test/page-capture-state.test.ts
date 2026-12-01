@@ -3,7 +3,9 @@
 
 import { describe, it, expect } from "vitest";
 import {
+  DEFINITIVE_TAKEDOWN_REASONS,
   RECAPTURE_OFFSETS_HOURS,
+  endsRecaptureChain,
   classifyCaptureFailure,
   classifyCapturePage,
   nextRecaptureAt,
@@ -141,24 +143,39 @@ describe("nextRecaptureAt", () => {
 
   it("+6h, +24h, +72h from the FIRST capture, then stop", () => {
     expect(RECAPTURE_OFFSETS_HOURS).toEqual([6, 24, 72]);
-    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "other", baseAt: base, now: at(0.1) })).toEqual(at(6));
-    expect(nextRecaptureAt({ requestedBy: null, seq: 1, state: "parked_or_empty", baseAt: base, now: at(6.2) })).toEqual(at(24));
-    expect(nextRecaptureAt({ requestedBy: null, seq: 2, state: "blocked", baseAt: base, now: at(24.2) })).toEqual(at(72));
-    expect(nextRecaptureAt({ requestedBy: null, seq: 3, state: "other", baseAt: base, now: at(72.2) })).toBeNull();
+    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "other", reason: null, baseAt: base, now: at(0.1) })).toEqual(at(6));
+    expect(nextRecaptureAt({ requestedBy: null, seq: 1, state: "parked_or_empty", reason: null, baseAt: base, now: at(6.2) })).toEqual(at(24));
+    expect(nextRecaptureAt({ requestedBy: null, seq: 2, state: "blocked", reason: null, baseAt: base, now: at(24.2) })).toEqual(at(72));
+    expect(nextRecaptureAt({ requestedBy: null, seq: 3, state: "other", reason: null, baseAt: base, now: at(72.2) })).toBeNull();
   });
 
   it("failed (unclassified) and unreachable captures re-capture too", () => {
-    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: null, baseAt: base, now: at(0.2) })).toEqual(at(6));
-    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "unreachable", baseAt: base, now: at(0.2) })).toEqual(at(6));
+    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: null, reason: null, baseAt: base, now: at(0.2) })).toEqual(at(6));
+    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "unreachable", reason: null, baseAt: base, now: at(0.2) })).toEqual(at(6));
   });
 
-  it("live_login / takedown stop the chain; manual captures never start one", () => {
-    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "live_login", baseAt: base, now: at(0) })).toBeNull();
-    expect(nextRecaptureAt({ requestedBy: null, seq: 1, state: "takedown", baseAt: base, now: at(6) })).toBeNull();
-    expect(nextRecaptureAt({ requestedBy: "u1", seq: 0, state: "other", baseAt: base, now: at(0) })).toBeNull();
+  it("live_login / a DEFINITIVE takedown stop the chain; manual captures never start one", () => {
+    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "live_login", reason: "password_field", baseAt: base, now: at(0) })).toBeNull();
+    expect(nextRecaptureAt({ requestedBy: null, seq: 1, state: "takedown", reason: "cf_phishing_interstitial", baseAt: base, now: at(6) })).toBeNull();
+    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "takedown", reason: "suspension_notice", baseAt: base, now: at(0) })).toBeNull();
+    expect(nextRecaptureAt({ requestedBy: "u1", seq: 0, state: "other", reason: null, baseAt: base, now: at(0) })).toBeNull();
+  });
+
+  it("an HTTP 404/410/451 takedown is NOT definitive (cloaking kits 404 scanners): the schedule continues", () => {
+    for (const reason of ["http_404", "http_410", "http_451"]) {
+      expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "takedown", reason, baseAt: base, now: at(0.1) })).toEqual(at(6));
+      expect(nextRecaptureAt({ requestedBy: null, seq: 2, state: "takedown", reason, baseAt: base, now: at(24.1) })).toEqual(at(72));
+      expect(endsRecaptureChain("takedown", reason)).toBe(false);
+    }
+    expect(endsRecaptureChain("takedown", "cf_phishing_interstitial")).toBe(true);
+    expect(endsRecaptureChain("takedown", "suspension_notice")).toBe(true);
+    expect(endsRecaptureChain("takedown", null)).toBe(false);
+    expect(endsRecaptureChain("live_login", "kit_match")).toBe(true);
+    expect(endsRecaptureChain("parked_or_empty", "parking_page")).toBe(false);
+    expect(DEFINITIVE_TAKEDOWN_REASONS).toEqual(["cf_phishing_interstitial", "suspension_notice"]);
   });
 
   it("a due time already past is clamped to now", () => {
-    expect(nextRecaptureAt({ requestedBy: null, seq: 1, state: "other", baseAt: base, now: at(30) })).toEqual(at(30));
+    expect(nextRecaptureAt({ requestedBy: null, seq: 1, state: "other", reason: null, baseAt: base, now: at(30) })).toEqual(at(30));
   });
 });

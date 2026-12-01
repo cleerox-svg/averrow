@@ -46,8 +46,9 @@ import {
 import { deleteKitMatchesStmt, recordKitMatches, toKitMatchingView, type KitMatchView, type KitMatchingView } from "./iok-kit-matches";
 import { telemetryStore } from "./db-route";
 import {
-  CHAIN_TERMINAL_STATES,
   NON_EVIDENCE_STATES,
+  chainTerminalSql,
+  endsRecaptureChain,
   classifyCaptureFailure,
   classifyCapturePage,
   nextRecaptureAt,
@@ -1389,12 +1390,15 @@ export async function maybeDailySweep(
 // threat's FIRST capture (RECAPTURE_OFFSETS_HOURS, lib/page-capture-state.ts):
 // kits registered at certificate issuance often go live hours later, and
 // cloaked kits sometimes let a later visit through. The chain stops as soon as
-// ANY capture of the threat is live_login (we have the kit) or takedown
-// (proof it is gone). Manual captures never start a chain. The auto-enqueue
-// "never captured" guard and the 7-day target_key dedup are untouched: a
-// re-capture is a new row created ONLY by promoteDueRecaptures.
+// ANY capture of the threat is live_login (we have the kit) or a DEFINITIVE
+// takedown (Cloudflare phishing interstitial / suspension notice —
+// endsRecaptureChain). An HTTP 404/410/451 "takedown" does NOT stop it:
+// cloaking kits answer scanners with a 404. Manual captures never start a
+// chain. The auto-enqueue "never captured" guard and the 7-day target_key
+// dedup are untouched: a re-capture is a new row created ONLY by
+// promoteDueRecaptures.
 
-const CHAIN_TERMINAL_SQL = CHAIN_TERMINAL_STATES.map((s) => `'${s}'`).join(", ");
+const CHAIN_TERMINAL_SQL = chainTerminalSql("o.");
 
 /** SQLite `datetime` text → Date (ISO strings pass through). */
 function parseD1Ts(v: string | null | undefined): Date | null {
@@ -1405,8 +1409,8 @@ function parseD1Ts(v: string | null | undefined): Date | null {
 
 /**
  * Stamp `next_recapture_at` on a finished automatic capture — unless the
- * threat already has a live_login / takedown capture (checked in the same
- * statement, idx_page_captures_threat_created). 2 binds.
+ * threat already has a live_login / definitive-takedown capture (checked in
+ * the same statement, idx_page_captures_threat_created). 2 binds.
  */
 export function scheduleRecaptureStmt(db: D1Database, captureId: string, dueAt: Date): D1PreparedStatement {
   return db.prepare(
@@ -1414,7 +1418,7 @@ export function scheduleRecaptureStmt(db: D1Database, captureId: string, dueAt: 
       WHERE id = ? AND threat_id IS NOT NULL AND requested_by IS NULL
         AND NOT EXISTS (SELECT 1 FROM page_captures o
                          WHERE o.threat_id = page_captures.threat_id
-                           AND o.page_state IN (${CHAIN_TERMINAL_SQL}))`,
+                           AND ${CHAIN_TERMINAL_SQL})`,
   ).bind(d1Ts(dueAt), captureId);
 }
 
@@ -1427,23 +1431,26 @@ export function stopRecaptureChainStmt(db: D1Database, threatId: string): D1Prep
 }
 
 /**
- * After a capture finished in `state` (null = failed, not a dead target):
- * stop the threat's chain on a terminal state, else schedule the next
- * re-capture when one is left. Returns "scheduled" | "stopped" | "none".
+ * After a capture finished in `state` / `reason` (state null = failed, not a
+ * dead target): stop the threat's chain on live_login or a definitive
+ * takedown (endsRecaptureChain), else schedule the next re-capture when one
+ * is left — an http_<status> takedown keeps the schedule. Returns
+ * "scheduled" | "stopped" | "none".
  */
 export async function scheduleNextRecapture(
   db: D1Database,
   row: Pick<ClaimedCapture, "id" | "threat_id" | "requested_by" | "queued_at" | "recapture_seq" | "recapture_base_at" | "created_at">,
   state: PageState | null,
+  reason: string | null,
   now: Date,
 ): Promise<"scheduled" | "stopped" | "none"> {
   if (!row.threat_id) return "none";
-  if (state !== null && CHAIN_TERMINAL_STATES.includes(state)) {
+  if (endsRecaptureChain(state, reason)) {
     await stopRecaptureChainStmt(db, row.threat_id).run();
     return "stopped";
   }
   const baseAt = parseD1Ts(row.recapture_base_at) ?? parseD1Ts(row.created_at) ?? parseD1Ts(row.queued_at) ?? now;
-  const due = nextRecaptureAt({ requestedBy: row.requested_by, seq: row.recapture_seq ?? 0, state, baseAt, now });
+  const due = nextRecaptureAt({ requestedBy: row.requested_by, seq: row.recapture_seq ?? 0, state, reason, baseAt, now });
   if (!due) return "none";
   const res = await scheduleRecaptureStmt(db, row.id, due).run();
   return (res.meta?.changes ?? 0) > 0 ? "scheduled" : "none";
@@ -1461,7 +1468,8 @@ export const RECAPTURE_DUE_SQL =
  * atomic batch:
  *   1. INSERT the re-capture (recapture_of = the due row, seq + 1, the chain's
  *      base time carried over, requested_by NULL) only while the due row is
- *      still marked, the threat has no live_login / takedown capture and no
+ *      still marked, the threat has no live_login / definitive-takedown
+ *      capture (an http_<status> takedown does not count) and no
  *      OPEN row (the one-open-row-per-threat partial unique index backstops
  *      it — INSERT OR IGNORE);
  *   2. clear the marker — unless an OTHER open row (e.g. a manual capture in
@@ -1491,7 +1499,7 @@ export async function promoteDueRecaptures(
           WHERE p.id = ? AND p.next_recapture_at IS NOT NULL AND p.next_recapture_at <= ?
             AND p.threat_id IS NOT NULL
             AND NOT EXISTS (SELECT 1 FROM page_captures o
-                             WHERE o.threat_id = p.threat_id AND o.page_state IN (${CHAIN_TERMINAL_SQL}))
+                             WHERE o.threat_id = p.threat_id AND ${CHAIN_TERMINAL_SQL})
             AND NOT EXISTS (SELECT 1 FROM page_captures o
                              WHERE o.threat_id = p.threat_id AND o.status IN ('queued', 'capturing'))`,
       ).bind(newId, ts, ts, id, ts),
@@ -1510,13 +1518,19 @@ export async function promoteDueRecaptures(
 
 /** A kit rule matched: re-classify with that signal and persist an upgrade to
  *  live_login. Returns the (possibly unchanged) state. */
-async function upgradeStateOnKitMatch(db: D1Database, captureId: string, stored: StoredCapture): Promise<PageState> {
+async function upgradeStateOnKitMatch(
+  db: D1Database,
+  captureId: string,
+  stored: StoredCapture,
+): Promise<{ state: PageState; reason: string }> {
   const re = classifyCapturePage({ ...stored.stateInput, kitMatched: true });
-  if (re.state !== "live_login" || stored.pageState === "live_login") return stored.pageState;
+  if (re.state !== "live_login" || stored.pageState === "live_login") {
+    return { state: stored.pageState, reason: stored.pageStateReason };
+  }
   await db.prepare(
     `UPDATE page_captures SET page_state = ?, page_state_reason = ? WHERE id = ?`,
   ).bind(re.state, re.reason, captureId).run();
-  return re.state;
+  return re;
 }
 
 // ─── The run (AgentModule body) ──────────────────────────────────────
@@ -1617,12 +1631,13 @@ async function afterCapture(
   db: D1Database,
   row: ClaimedCapture,
   state: PageState | null,
+  reason: string | null,
   now: Date,
   stats: PageCaptureRunStats,
 ): Promise<void> {
   if (state) stats.page_states[state] = (stats.page_states[state] ?? 0) + 1;
   try {
-    if ((await scheduleNextRecapture(db, row, state, now)) === "scheduled") stats.recaptures_scheduled++;
+    if ((await scheduleNextRecapture(db, row, state, reason, now)) === "scheduled") stats.recaptures_scheduled++;
   } catch (err) {
     stats.recapture_errors = (typeof stats.recapture_errors === "number" ? stats.recapture_errors : 0) + 1;
     console.warn(`[page-capture] re-capture scheduling failed for ${row.id}: ${err instanceof Error ? err.message : String(err)}`);
@@ -1726,9 +1741,10 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
         // which decides evidence linking and the re-capture chain below.
         const kitMatched = await matchKitRules(env.DB, row, raw, stored, clock(), stats);
         let state = stored.pageState;
+        let reason = stored.pageStateReason;
         if (kitMatched > 0 && state !== "live_login") {
           try {
-            state = await upgradeStateOnKitMatch(env.DB, row.id, stored);
+            ({ state, reason } = await upgradeStateOnKitMatch(env.DB, row.id, stored));
           } catch (err) {
             console.warn(`[page-capture] state upgrade failed for ${row.id}: ${err instanceof Error ? err.message : String(err)}`);
           }
@@ -1738,7 +1754,7 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
         } catch (err) {
           console.warn(`[page-capture] evidence link failed for ${row.id}: ${err instanceof Error ? err.message : String(err)}`);
         }
-        await afterCapture(env.DB, row, state, clock(), stats);
+        await afterCapture(env.DB, row, state, reason, clock(), stats);
       } catch (err) {
         if (err instanceof CaptureSupersededError) {
           stats.requeued++;
@@ -1752,7 +1768,10 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
           stats.failed++;
           // A policy refusal (SSRF guard) is never retried, so it never
           // re-captures either; any other final failure may go live later.
-          if (!refused) await afterCapture(env.DB, row, classifyCaptureFailure(msg, false), clock(), stats);
+          if (!refused) {
+            const failState = classifyCaptureFailure(msg, false);
+            await afterCapture(env.DB, row, failState, failState ? "dead_target" : null, clock(), stats);
+          }
         }
       }
     }

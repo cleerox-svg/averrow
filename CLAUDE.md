@@ -1785,8 +1785,9 @@ page_captures             ← Phishing-page capture queue + evidence index (migr
                             unreachable, NULL = unclassified; lib/page-capture-state.ts, decided at finalize) +
                             `page_state_reason`, `has_password_field`, `credential_inputs`; automatic re-captures
                             `recapture_seq` (0 first, 1..3) / `recapture_of` / `recapture_base_at` /
-                            `next_recapture_at` (+6h/+24h/+72h from the first capture until live_login or
-                            takedown; partial idx_page_captures_recapture_due, promoted ≤5/run at run start).
+                            `next_recapture_at` (+6h/+24h/+72h from the first capture until live_login or a
+                            DEFINITIVE takedown — cf_phishing_interstitial / suspension_notice; an http_404/410/451
+                            takedown never ends the chain (cloaking kits 404 scanners); partial idx_page_captures_recapture_due, promoted ≤5/run at run start).
                             takedown / parked_or_empty / unreachable captures are never takedown evidence
 page_capture_kit_matches  ← IOK phishing-kit rule matches per capture (migration 0333; PK capture_id + rule_id),
                             replaced on re-evaluation, deleted when the capture expires. Staff-only context:

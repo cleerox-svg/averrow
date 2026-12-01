@@ -189,6 +189,37 @@ describe.skipIf(!hasSqlite())("page state + scheduled re-captures (real SQLite)"
     expect(log.every((l) => !l.error)).toBe(true);
   });
 
+  it("an HTTP 404 'takedown' (cloaking kits 404 scanners) keeps the +6h/+24h/+72h schedule; a later live kit ends it", async () => {
+    const NOT_FOUND = raw({ httpStatus: 404, title: "404 Not Found", bodyText: "Not Found. The requested URL was not found on this server." });
+    const s0 = await run(T0, [NOT_FOUND]);
+    expect(s0).toMatchObject({ captured: 1, recaptures_scheduled: 1, page_states: { takedown: 1 } });
+    expect(caps()[0]).toMatchObject({ status: "captured", page_state: "takedown", page_state_reason: "http_404", next_recapture_at: d1Ts(hours(6)) });
+
+    // The 404 capture does not block the due-sweep or the next schedule.
+    const s1 = await run(hours(6.1), [NOT_FOUND]);
+    expect(s1).toMatchObject({ recaptures_queued: 1, recaptures_scheduled: 1 });
+    expect(caps()[1]).toMatchObject({ recapture_seq: 1, page_state_reason: "http_404", next_recapture_at: d1Ts(hours(24)) });
+
+    await run(hours(24.1), [LIVE]);
+    expect(caps().map((c) => [c["recapture_seq"], c["page_state"], c["next_recapture_at"]])).toEqual([
+      [0, "takedown", null], [1, "takedown", null], [2, "live_login", null],
+    ]);
+    expect(await promoteDueRecaptures(db, hours(100))).toBe(0);
+  });
+
+  it("an http_404 capture landing from another path does not stop a pending chain; a suspension notice does", async () => {
+    await run(T0, [PARKED]);
+    const ins = rawDb.prepare(`INSERT INTO page_captures (id, threat_id, target_url, status, page_state, page_state_reason, created_at, queued_at)
+      VALUES (?, 't1', '${TARGET}', 'captured', 'takedown', ?, ?, ?)`);
+    ins.run("pc_m404", "http_404", d1Ts(hours(1)), d1Ts(hours(1)));
+    expect(await promoteDueRecaptures(db, hours(6.1))).toBe(1);
+    // Re-capture 1 is open; settle it non-terminal, then a suspension notice appears.
+    rawDb.exec(`UPDATE page_captures SET status = 'captured', page_state = 'other', next_recapture_at = '${d1Ts(hours(24))}' WHERE recapture_seq = 1`);
+    ins.run("pc_msusp", "suspension_notice", d1Ts(hours(7)), d1Ts(hours(7)));
+    expect(await promoteDueRecaptures(db, hours(24.1))).toBe(0);
+    expect(rows(`SELECT COUNT(*) AS n FROM page_captures WHERE next_recapture_at IS NOT NULL`)[0]!["n"]).toBe(0);
+  });
+
   it("a re-capture that finds the live kit ends the chain and becomes the first live evidence", async () => {
     await run(T0, [PARKED]);
     await run(hours(6.1), [LIVE]);
@@ -210,8 +241,8 @@ describe.skipIf(!hasSqlite())("page state + scheduled re-captures (real SQLite)"
 
   it("the due-sweep refuses (and clears the marker) when the threat already has a terminal capture", async () => {
     await run(T0, [PARKED]);
-    rawDb.exec(`INSERT INTO page_captures (id, threat_id, target_url, status, page_state, created_at, queued_at)
-      VALUES ('pc_manual_td', 't1', '${TARGET}', 'captured', 'takedown', '${d1Ts(hours(1))}', '${d1Ts(hours(1))}')`);
+    rawDb.exec(`INSERT INTO page_captures (id, threat_id, target_url, status, page_state, page_state_reason, created_at, queued_at)
+      VALUES ('pc_manual_td', 't1', '${TARGET}', 'captured', 'takedown', 'cf_phishing_interstitial', '${d1Ts(hours(1))}', '${d1Ts(hours(1))}')`);
     expect(await promoteDueRecaptures(db, hours(6.1))).toBe(0);
     expect(rows(`SELECT COUNT(*) AS n FROM page_captures WHERE next_recapture_at IS NOT NULL`)[0]!["n"]).toBe(0);
   });

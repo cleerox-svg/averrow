@@ -15,8 +15,27 @@
 export const PAGE_STATES = ["live_login", "takedown", "blocked", "parked_or_empty", "other", "unreachable"] as const;
 export type PageState = (typeof PAGE_STATES)[number];
 
-/** States that end a re-capture chain: we have the kit, or proof it is gone. */
-export const CHAIN_TERMINAL_STATES: readonly PageState[] = ["live_login", "takedown"];
+/**
+ * Takedown reasons that are DEFINITIVE proof the kit is gone: a provider's
+ * phishing interstitial or a suspension notice. An HTTP 404 / 410 / 451
+ * (`http_<status>`) is still classified `takedown` for display, but it is NOT
+ * definitive — cloaking kits answer scanners with a 404 — so it never ends a
+ * re-capture chain.
+ */
+export const DEFINITIVE_TAKEDOWN_REASONS: readonly string[] = ["cf_phishing_interstitial", "suspension_notice"];
+
+/** True when a capture ends its threat's re-capture chain: `live_login` (we
+ *  have the kit) or a definitive takedown. */
+export function endsRecaptureChain(state: PageState | null, reason: string | null): boolean {
+  if (state === "live_login") return true;
+  return state === "takedown" && reason !== null && DEFINITIVE_TAKEDOWN_REASONS.includes(reason);
+}
+
+/** SQL twin of endsRecaptureChain over a page_captures alias (`o.`). */
+export function chainTerminalSql(alias: string): string {
+  const reasons = DEFINITIVE_TAKEDOWN_REASONS.map((r) => `'${r}'`).join(", ");
+  return `(${alias}page_state = 'live_login' OR (${alias}page_state = 'takedown' AND ${alias}page_state_reason IN (${reasons})))`;
+}
 
 /** States whose screenshot is never linked as takedown evidence (they show
  *  no kit: a takedown notice, a lander, or nothing). */
@@ -249,6 +268,8 @@ export interface RecaptureInput {
   seq: number;
   /** The capture's state (null = failed but not a dead target, or unclassified). */
   state: PageState | null;
+  /** page_state_reason — decides whether a `takedown` is definitive. */
+  reason: string | null;
   /** When the threat's FIRST capture was created. */
   baseAt: Date;
   now: Date;
@@ -256,12 +277,13 @@ export interface RecaptureInput {
 
 /**
  * When the next automatic re-capture is due, or null when the chain stops:
- * manual capture, a terminal state (live_login / takedown), or all three
- * re-captures spent. A due time already in the past is clamped to `now`.
+ * manual capture, live_login or a DEFINITIVE takedown (endsRecaptureChain —
+ * an http_404/410/451 takedown keeps the schedule), or all three re-captures
+ * spent. A due time already in the past is clamped to `now`.
  */
 export function nextRecaptureAt(input: RecaptureInput): Date | null {
   if (input.requestedBy !== null) return null;
-  if (input.state !== null && CHAIN_TERMINAL_STATES.includes(input.state)) return null;
+  if (endsRecaptureChain(input.state, input.reason)) return null;
   const seq = Math.max(0, Math.floor(input.seq));
   const hours = RECAPTURE_OFFSETS_HOURS[seq];
   if (hours === undefined) return null;

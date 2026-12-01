@@ -128,7 +128,10 @@ that one-shot kits answered with a decoy.
   4. registrar / host suspension notice (curated phrase list; short generic
      phrases such as "account suspended" count only in the title, because
      lures say it in body text) → `takedown`;
-  5. final HTTP 404 / 410 / 451 with no credential field → `takedown`;
+  5. final HTTP 404 / 410 / 451 with no credential field → `takedown`
+     with reason `http_404` / `http_410` / `http_451` — shown as a takedown,
+     but NOT definitive (cloaking kits answer scanners with a 404), so it
+     never ends the re-capture chain;
   6. anti-bot wall (`cf_challenge`, `blank_page`) → `blocked`;
   7. parking phrase, a `/lander`-style path, or an empty page → `parked_or_empty`;
   8. anything else → `other`.
@@ -145,9 +148,9 @@ that one-shot kits answered with a decoy.
   iframes / shadow roots are not counted — the IOK kit match covers those.
   Kit matching now runs before evidence linking so a match can upgrade the
   capture to `live_login` (`page_state_reason = kit_match`).
-- **Scheduled re-captures (automatic captures only):** a capture that ends in
-  any state other than `live_login` / `takedown` — `blocked`,
-  `parked_or_empty`, `other`, `unreachable`, or a final non-refusal failure —
+- **Scheduled re-captures (automatic captures only):** a capture that does
+  not end the chain — `blocked`, `parked_or_empty`, `other`, `unreachable`,
+  an `http_<status>` takedown, or a final non-refusal failure —
   gets `next_recapture_at` = first capture's `created_at` + 6 h, + 24 h, then
   + 72 h (`recapture_seq` 1..3, then stop). At the start of every run a
   bounded sweep (`promoteDueRecaptures`, ≤ 5 rows,
@@ -156,7 +159,10 @@ that one-shot kits answered with a decoy.
   carried, `requested_by` NULL) and clears the marker in ONE batch — the
   insert re-checks the marker, so concurrent runs queue one row. The chain
   stops as soon as ANY capture of the threat (incl. a manual one) is
-  `live_login` or `takedown`; an open manual capture in flight defers the
+  `live_login` or a DEFINITIVE takedown — reason `cf_phishing_interstitial`
+  or `suspension_notice` (`DEFINITIVE_TAKEDOWN_REASONS` /
+  `endsRecaptureChain`, with the SQL twin `chainTerminalSql` used by the
+  schedule and due-sweep statements); an open manual capture in flight defers the
   re-capture to a later run. Manual captures never start a chain; SSRF
   refusals never re-capture. The "never captured" auto-enqueue guard and the
   7-day `target_key` dedup are unchanged — the sweep is the only new insert
@@ -183,9 +189,11 @@ that one-shot kits answered with a decoy.
 - **Unverified against the real service:** that Browser Rendering supports
   `createBrowserContext()` (fallback covered), the in-page field counts on
   real kits, and the real wording of current suspension pages beyond the
-  curated list. **Known trade-off:** cloaking kits sometimes answer scanners
-  with a 404; rule 5 classifies that as `takedown` and stops the chain.
-  Watch `page_state_reason = 'http_404'` counts after deploy.
+  curated list. An `http_<status>` takedown is still excluded from takedown
+  evidence (its screenshot shows no kit) and does not affect
+  `primary_capture_id`; only the chain treats it as non-definitive. After
+  deploy, watch how often an `http_404` capture is followed by a
+  `live_login` re-capture.
 
 ## Network evidence (2026-11-15, migration 0335)
 A capture also stores ONE compact JSON object, `captures/{yyyy}/{mm}/{id}/network.json`,
