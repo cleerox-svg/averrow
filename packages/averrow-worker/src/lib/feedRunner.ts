@@ -1422,7 +1422,7 @@ async function penalizeFeedFailure(
  *   - feed_configs: enabled = 1, paused_reason = NULL
  *   - feed_status:  consecutive_failures = 0,
  *                   health_status = 'healthy',
- *                   last_error = NULL
+ *                   last_error = NULL, next_retry_at = NULL
  *
  * No notification fires — operators don't need a "thing recovered"
  * popup; they get one already if the recovered feed promptly
@@ -1458,7 +1458,8 @@ async function autoRecoverStalePausedFeeds(feedsDb: D1Database): Promise<number>
           `UPDATE feed_status
              SET consecutive_failures = 0,
                  health_status = 'healthy',
-                 last_error = NULL
+                 last_error = NULL,
+                 next_retry_at = NULL
            WHERE feed_name = ?`
         ).bind(row.feed_name),
       ]);

@@ -626,7 +626,7 @@ const FEED_CONFIDENCE_80 = new Set([
   "urlhaus", "openphish", "phishing_database", "phishstats",
 ]);
 const FEED_CONFIDENCE_70 = new Set([
-  "tweetfeed", "mastodon_ioc", "otx_alienvault", "digitalside_osint", "circl_osint", "urlscanio",
+  "tweetfeed", "mastodon_ioc", "otx_alienvault", "digitalside_osint", "circl_osint",
 ]);
 // Speculative sources: certificate transparency, generated typosquat
 // permutations and newly-registered-domain lists name candidates, not

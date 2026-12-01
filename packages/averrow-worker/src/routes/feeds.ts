@@ -57,12 +57,12 @@ export function registerFeedRoutes(router: RouterType<IRequest>): void {
   router.patch("/api/feeds/:id", async (request: Request & { params: Record<string, string> }, env: Env) => {
     const ctx = await requireAdmin(request, env);
     if (!isAuthContext(ctx)) return ctx;
-    return handleUpdateFeed(request, env, request.params["id"] ?? "");
+    return handleUpdateFeed(request, env, request.params["id"] ?? "", ctx.userId);
   });
   router.post("/api/feeds/:id/trigger", async (request: Request & { params: Record<string, string> }, env: Env) => {
     const ctx = await requireAdmin(request, env);
     if (!isAuthContext(ctx)) return ctx;
-    return handleTriggerFeed(request, env, request.params["id"] ?? "");
+    return handleTriggerFeed(request, env, request.params["id"] ?? "", ctx.userId);
   });
   router.post("/api/feeds/:id/reset", async (request: Request & { params: Record<string, string> }, env: Env) => {
     const ctx = await requireAdmin(request, env);
@@ -72,12 +72,12 @@ export function registerFeedRoutes(router: RouterType<IRequest>): void {
   router.post("/api/feeds/:id/unpause", async (request: Request & { params: Record<string, string> }, env: Env) => {
     const ctx = await requireAdmin(request, env);
     if (!isAuthContext(ctx)) return ctx;
-    return handleUnpauseFeed(request, env, request.params["id"] ?? "");
+    return handleUnpauseFeed(request, env, request.params["id"] ?? "", ctx.userId);
   });
   router.post("/api/feeds/:id/pause", async (request: Request & { params: Record<string, string> }, env: Env) => {
     const ctx = await requireAdmin(request, env);
     if (!isAuthContext(ctx)) return ctx;
-    return handlePauseFeed(request, env, request.params["id"] ?? "");
+    return handlePauseFeed(request, env, request.params["id"] ?? "", ctx.userId);
   });
   router.post("/api/feeds", async (request: Request, env: Env) => {
     const origin = request.headers.get("Origin");
@@ -90,7 +90,7 @@ export function registerFeedRoutes(router: RouterType<IRequest>): void {
   router.post("/api/feeds/trigger-all", async (request: Request, env: Env) => {
     const ctx = await requireAdmin(request, env);
     if (!isAuthContext(ctx)) return ctx;
-    return handleTriggerAll(request, env);
+    return handleTriggerAll(request, env, ctx.userId);
   });
   router.post("/api/feeds/trigger-tier/:tier", async (request: Request & { params: Record<string, string> }, env: Env) => {
     const ctx = await requireAdmin(request, env);

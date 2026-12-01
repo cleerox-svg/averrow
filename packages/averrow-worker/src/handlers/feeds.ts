@@ -11,6 +11,7 @@ import type { FeedConfigRow } from "../lib/feedRunner";
 import { feedModules } from "../feeds";
 import type { Env, UpdateFeedBody } from "../types";
 import { familyStore, resolveFamily } from "../lib/db-route";
+import { audit } from "../lib/audit";
 import { byDesc, byId, historyParts, unionGrouped, unionRows } from "../lib/telemetry-read";
 
 /** Mask a credential for safe display: show last 4 chars only */
@@ -18,6 +19,18 @@ function maskSecret(val: string | null): string | null {
   if (!val) return null;
   if (val.length <= 4) return "****";
   return "****" + val.slice(-4);
+}
+
+/** feed_configs credential columns: never returned or audited in clear. */
+const FEED_CREDENTIAL_COLUMNS = ["api_key_encrypted", "taxii_username"] as const;
+
+/** A feed_configs row with every credential column masked (maskSecret). */
+function maskFeedCredentials<T extends Record<string, unknown>>(row: T): T {
+  const out: Record<string, unknown> = { ...row };
+  for (const col of FEED_CREDENTIAL_COLUMNS) {
+    if (col in out) out[col] = maskSecret(out[col] as string | null);
+  }
+  return out as T;
 }
 
 /** Latest pull per feed (count + duration), across both DBs during the cut-over. */
@@ -65,8 +78,7 @@ export async function handleListFeeds(request: Request, env: Env): Promise<Respo
     const avgDurMap = new Map(avgDurations.map(r => [r.feed_name, r.avg_duration_ms]));
 
     const masked = configs.results.map((r: Record<string, unknown>) => ({
-      ...r,
-      api_key_encrypted: maskSecret(r.api_key_encrypted as string | null),
+      ...maskFeedCredentials(r),
       last_pull_count: lastPullMap.get(r.feed_name as string)?.last_pull_count ?? null,
       avg_duration_ms: avgDurMap.get(r.feed_name as string) ?? null,
     }));
@@ -98,8 +110,7 @@ export async function handleGetFeed(request: Request, env: Env, feedName: string
       binds: [feedName, p.limit],
     }), { key: byId, sort: byDesc("started_at"), limit: 20 });
 
-    const result: Record<string, unknown> = { ...feed as Record<string, unknown> };
-    result.api_key_encrypted = maskSecret(result.api_key_encrypted as string | null);
+    const result = maskFeedCredentials(feed as Record<string, unknown>);
 
     return json({ success: true, data: { feed: result, pulls } }, 200, origin);
   } catch (err) {
@@ -107,50 +118,86 @@ export async function handleGetFeed(request: Request, env: Env, feedName: string
   }
 }
 
+/** origin + path of a URL (no query / fragment, which may hold a key). */
+function redactUrlForAudit(url: string): string {
+  try {
+    const u = new URL(url);
+    return u.search || u.hash ? `${u.origin}${u.pathname} [query redacted]` : `${u.origin}${u.pathname}`;
+  } catch {
+    return "[unparseable url]";
+  }
+}
+
+async function readMaskedFeedConfig(feedsDb: D1Database, feedName: string): Promise<Record<string, unknown> | null> {
+  const row = await feedsDb.prepare("SELECT * FROM feed_configs WHERE feed_name = ?").bind(feedName).first<Record<string, unknown>>();
+  return row ? maskFeedCredentials(row) : null;
+}
+
 // ─── Update feed config ─────────────────────────────────────────
-export async function handleUpdateFeed(request: Request, env: Env, feedName: string): Promise<Response> {
+//
+// `enabled` changes get the same protection as POST /unpause
+// (handleUnpauseFeed): re-enabling a `manual:<reason>` pause is refused 409
+// with nothing changed unless `?force=1`; the write is pinned to the
+// enabled / paused_reason read here (a concurrent change → 409); every
+// enabled-state write and every refusal is audited (`feed_update_enable` /
+// `feed_update_disable` / `feed_update_refused`). Disabling keeps an
+// existing `manual:<reason>` instead of downgrading it to the bare
+// `manual`, which would otherwise let a disable + unpause skip the force
+// check. Edits that don't send `enabled` are unchanged and need no force.
+export async function handleUpdateFeed(request: Request, env: Env, feedName: string, userId: string): Promise<Response> {
   const origin = request.headers.get("Origin");
+  const force = new URL(request.url).searchParams.get("force") === "1";
   try {
     const body = await request.json() as UpdateFeedBody;
     const updates: string[] = [];
     const values: unknown[] = [];
+    const enabling = body.enabled != null ? Boolean(body.enabled) : null;
+    // Audit view of the edit: field → new value. source_url can carry an
+    // API key in its query string, so only its origin + path is recorded.
+    const changed: Record<string, unknown> = {};
 
-    if (body.enabled != null) {
+    if (enabling !== null) {
       updates.push("enabled = ?");
-      values.push(body.enabled ? 1 : 0);
+      values.push(enabling ? 1 : 0);
       // Mirror the new pause metadata so manual vs auto-pause stays
       // distinguishable from now on. Disabling via this endpoint is
-      // by definition a human action → 'manual'. Re-enabling clears
-      // the marker.
-      if (body.enabled) {
+      // by definition a human action → 'manual' (a recorded `manual:`
+      // decision is kept). Re-enabling clears the marker.
+      if (enabling) {
         updates.push("paused_reason = NULL");
       } else {
-        updates.push("paused_reason = 'manual'");
+        updates.push(`paused_reason = ${KEEP_MANUAL_DECISION_ELSE_MANUAL_SQL}`);
       }
     }
     if (body.display_name) {
       updates.push("display_name = ?");
       values.push(body.display_name);
+      changed.display_name = body.display_name;
     }
     if (body.description != null) {
       updates.push("description = ?");
       values.push(body.description);
+      changed.description = body.description;
     }
     if (body.source_url) {
       updates.push("source_url = ?");
       values.push(body.source_url);
+      changed.source_url = redactUrlForAudit(body.source_url);
     }
     if (body.schedule_cron) {
       updates.push("schedule_cron = ?");
       values.push(body.schedule_cron);
+      changed.schedule_cron = body.schedule_cron;
     }
     if (body.rate_limit != null) {
       updates.push("rate_limit = ?");
       values.push(body.rate_limit);
+      changed.rate_limit = body.rate_limit;
     }
     if (body.batch_size != null) {
       updates.push("batch_size = ?");
       values.push(body.batch_size);
+      changed.batch_size = body.batch_size;
     }
 
     if (updates.length === 0) {
@@ -161,20 +208,75 @@ export async function handleUpdateFeed(request: Request, env: Env, feedName: str
     values.push(feedName);
 
     const feedsDb = await familyStore(env, "feeds");
-    await feedsDb.prepare(
-      `UPDATE feed_configs SET ${updates.join(", ")} WHERE feed_name = ?`
-    ).bind(...values).run();
 
-    const updated = await feedsDb.prepare("SELECT * FROM feed_configs WHERE feed_name = ?").bind(feedName).first();
-    return json({ success: true, data: updated }, 200, origin);
+    if (enabling === null) {
+      const res = await feedsDb.prepare(
+        `UPDATE feed_configs SET ${updates.join(", ")} WHERE feed_name = ?`
+      ).bind(...values).run();
+      if ((res.meta?.changes ?? 0) === 0) return json({ success: false, error: "Feed not found" }, 404, origin);
+      await audit(env, {
+        action: "feed_update", userId, resourceType: "feed", resourceId: feedName,
+        details: { feed_name: feedName, fields: Object.keys(changed), changed }, request,
+      });
+      return json({ success: true, data: await readMaskedFeedConfig(feedsDb, feedName) }, 200, origin);
+    }
+
+    const existing = await feedsDb.prepare(
+      "SELECT enabled, paused_reason FROM feed_configs WHERE feed_name = ?"
+    ).bind(feedName).first<{ enabled: number; paused_reason: string | null }>();
+    if (!existing) return json({ success: false, error: "Feed not found" }, 404, origin);
+    const details = {
+      feed_name: feedName,
+      prior_enabled: existing.enabled,
+      prior_paused_reason: existing.paused_reason,
+      enabled: enabling,
+      force,
+      fields: Object.keys(changed),
+      changed,
+    };
+
+    if (enabling && isManualDecisionPause(existing.paused_reason) && !force) {
+      await audit(env, {
+        action: "feed_update_refused", userId, resourceType: "feed", resourceId: feedName,
+        details: { ...details, reason: "manual_pause_needs_force" }, outcome: "denied", request,
+      });
+      return json({
+        success: false,
+        error: `Feed "${feedName}" was paused by a recorded decision (${existing.paused_reason}). Resolve that first, then re-enable with ?force=1.`,
+      }, 409, origin);
+    }
+
+    const action = enabling ? "feed_update_enable" : "feed_update_disable";
+    // Pinned to the state read above, like handleUnpauseFeed.
+    const res = await feedsDb.prepare(
+      `UPDATE feed_configs SET ${updates.join(", ")}
+        WHERE feed_name = ? AND enabled = ? AND paused_reason IS ?`
+    ).bind(...values, existing.enabled, existing.paused_reason).run();
+    if ((res.meta?.changes ?? 0) === 0) {
+      await audit(env, {
+        action, userId, resourceType: "feed", resourceId: feedName,
+        details: { ...details, reason: "concurrent_change" }, outcome: "failure", request,
+      });
+      return json({ success: false, error: "Feed state changed while updating — reload and retry" }, 409, origin);
+    }
+    await audit(env, { action, userId, resourceType: "feed", resourceId: feedName, details, request });
+
+    return json({ success: true, data: await readMaskedFeedConfig(feedsDb, feedName) }, 200, origin);
   } catch (err) {
     return json({ success: false, error: "An internal error occurred" }, 500, origin);
   }
 }
 
 // ─── Manually trigger a single feed ─────────────────────────────
-export async function handleTriggerFeed(request: Request, env: Env, feedName: string): Promise<Response> {
+//
+// A `manual:<reason>` pause (licence, removed feed …) is refused 409
+// unless `?force=1` — a one-off pull of spamhaus_dbl would breach its
+// licence just like re-enabling it. The audit row is written BEFORE the
+// pull starts (`feed_trigger`, or `feed_trigger_refused`), so a pull whose
+// request dies mid-run still leaves a trace.
+export async function handleTriggerFeed(request: Request, env: Env, feedName: string, userId: string): Promise<Response> {
   const origin = request.headers.get("Origin");
+  const force = new URL(request.url).searchParams.get("force") === "1";
   try {
     const mod = feedModules[feedName];
     if (!mod) {
@@ -183,8 +285,22 @@ export async function handleTriggerFeed(request: Request, env: Env, feedName: st
 
     // One feeds route for the config read and the pull it starts.
     const feeds = await resolveFamily(env, "feeds");
-    const config = await feeds.db.prepare("SELECT * FROM feed_configs WHERE feed_name = ?").bind(feedName).first<FeedConfigRow>();
+    const config = await feeds.db.prepare("SELECT * FROM feed_configs WHERE feed_name = ?").bind(feedName).first<FeedConfigRow & { paused_reason?: string | null }>();
     if (!config) return json({ success: false, error: "Feed not found" }, 404, origin);
+
+    const pausedReason = config.paused_reason ?? null;
+    const details = { feed_name: feedName, prior_enabled: config.enabled, prior_paused_reason: pausedReason, force };
+    if (isManualDecisionPause(pausedReason) && !force) {
+      await audit(env, {
+        action: "feed_trigger_refused", userId, resourceType: "feed", resourceId: feedName,
+        details: { ...details, reason: "manual_pause_needs_force" }, outcome: "denied", request,
+      });
+      return json({
+        success: false,
+        error: `Feed "${feedName}" was paused by a recorded decision (${pausedReason}). Resolve that first, then trigger with ?force=1.`,
+      }, 409, origin);
+    }
+    await audit(env, { action: "feed_trigger", userId, resourceType: "feed", resourceId: feedName, details, request });
 
     // Use runFeed() so feed_status and feed_pull_history are properly updated.
     // Awaited inside this request, so its finalize keeps the short D1 retry
@@ -206,9 +322,16 @@ export async function handleTriggerFeed(request: Request, env: Env, feedName: st
 }
 
 // ─── Trigger all feeds (full ingest cycle) ──────────────────────
-export async function handleTriggerAll(request: Request, env: Env): Promise<Response> {
+//
+// runAllFeeds reads `feed_configs WHERE enabled = 1` only, so a disabled
+// feed — every `manual:` pause included — is never pulled here (only
+// autoRecoverStalePausedFeeds may re-enable first, and it touches
+// 'auto:consecutive_failures' rows only). One `feed_trigger_all` audit row
+// per call, written before the run.
+export async function handleTriggerAll(request: Request, env: Env, userId: string): Promise<Response> {
   const origin = request.headers.get("Origin");
   try {
+    await audit(env, { action: "feed_trigger_all", userId, resourceType: "feed", resourceId: "*", details: {}, request });
     const result = await runAllFeeds(env, feedModules);
     try {
       await env.CACHE.delete('feeds_overview:v2');
@@ -446,38 +569,108 @@ export async function handleFeedsOverview(request: Request, env: Env): Promise<R
 //   1. feed_configs: enabled = 1, paused_reason = NULL
 //   2. feed_status:  consecutive_failures = 0,
 //                    health_status = 'healthy',
-//                    last_error = NULL
+//                    last_error = NULL, next_retry_at = NULL
 //
 // D1 doesn't expose multi-statement transactions to Workers, but
 // db.batch([...]) runs the statements atomically from the caller's
 // point of view. If any statement fails the whole batch is rejected.
 // Both tables are in the feeds family, so the batch runs on ONE DB.
-export async function handleUnpauseFeed(request: Request, env: Env, feedName: string): Promise<Response> {
+//
+// A `manual:<reason>` pause is a recorded decision (licence, retired
+// upstream, removed feed — set by migrations such as 0326), not a
+// breaker trip: unpausing it is refused 409 unless the caller passes
+// `?force=1`. The bare `manual` reason written by the Pause button /
+// PATCH is not covered, so Pause → Resume keeps working from the UI.
+// Every unpause and every refusal writes one `audit_log` row
+// (`feed_unpause` / `feed_unpause_refused`); before 2026-12-01 there was
+// none, which is how spamhaus_dbl was silently re-enabled on telemetry
+// and then looped through auto-pause / auto-recovery.
+export const MANUAL_PAUSE_PREFIX = "manual:";
+
+export function isManualDecisionPause(pausedReason: string | null | undefined): boolean {
+  return typeof pausedReason === "string" && pausedReason.startsWith(MANUAL_PAUSE_PREFIX);
+}
+
+/** SQL for a disable's paused_reason: keep a `manual:<reason>` decision
+ *  (case-sensitive, like isManualDecisionPause), else the bare 'manual'. */
+const KEEP_MANUAL_DECISION_ELSE_MANUAL_SQL =
+  "CASE WHEN substr(paused_reason, 1, 7) = 'manual:' THEN paused_reason ELSE 'manual' END";
+
+export async function handleUnpauseFeed(request: Request, env: Env, feedName: string, userId: string): Promise<Response> {
   const origin = request.headers.get("Origin");
+  const force = new URL(request.url).searchParams.get("force") === "1";
   try {
     const feedsDb = await familyStore(env, "feeds");
-    // Sanity check: feed must exist
     const existing = await feedsDb.prepare(
-      "SELECT feed_name FROM feed_configs WHERE feed_name = ?"
-    ).bind(feedName).first();
+      "SELECT feed_name, enabled, paused_reason FROM feed_configs WHERE feed_name = ?"
+    ).bind(feedName).first<{ feed_name: string; enabled: number; paused_reason: string | null }>();
     if (!existing) return json({ success: false, error: "Feed not found" }, 404, origin);
 
-    await feedsDb.batch([
+    const prior = { prior_enabled: existing.enabled, prior_paused_reason: existing.paused_reason };
+
+    if (isManualDecisionPause(existing.paused_reason) && !force) {
+      await audit(env, {
+        action: "feed_unpause_refused",
+        userId,
+        resourceType: "feed",
+        resourceId: feedName,
+        details: { feed_name: feedName, ...prior, force, reason: "manual_pause_needs_force" },
+        outcome: "denied",
+        request,
+      });
+      return json({
+        success: false,
+        error: `Feed "${feedName}" was paused by a recorded decision (${existing.paused_reason}). Resolve that first, then unpause with ?force=1.`,
+      }, 409, origin);
+    }
+
+    // Pinned to the state read above: a concurrent pause / auto-pause
+    // between the read and this write matches 0 rows instead of being
+    // silently overwritten. feed_status is reset only if the config is
+    // now enabled and clear (the EXISTS checks the row's current state,
+    // after statement 1). next_retry_at is cleared too, so a resumed feed
+    // doesn't wait out its old breaker backoff.
+    const results = await feedsDb.batch([
       feedsDb.prepare(
         `UPDATE feed_configs
            SET enabled = 1,
                paused_reason = NULL,
                updated_at = datetime('now')
-           WHERE feed_name = ?`
-      ).bind(feedName),
+           WHERE feed_name = ? AND enabled = ? AND paused_reason IS ?`
+      ).bind(feedName, existing.enabled, existing.paused_reason),
       feedsDb.prepare(
         `UPDATE feed_status
            SET consecutive_failures = 0,
                health_status = 'healthy',
-               last_error = NULL
-           WHERE feed_name = ?`
-      ).bind(feedName),
+               last_error = NULL,
+               next_retry_at = NULL
+           WHERE feed_name = ?
+             AND EXISTS (SELECT 1 FROM feed_configs
+                          WHERE feed_name = ? AND enabled = 1 AND paused_reason IS NULL)`
+      ).bind(feedName, feedName),
     ]);
+
+    if ((results[0]?.meta?.changes ?? 0) === 0) {
+      await audit(env, {
+        action: "feed_unpause",
+        userId,
+        resourceType: "feed",
+        resourceId: feedName,
+        details: { feed_name: feedName, ...prior, force, reason: "concurrent_change" },
+        outcome: "failure",
+        request,
+      });
+      return json({ success: false, error: "Feed state changed while unpausing — reload and retry" }, 409, origin);
+    }
+
+    await audit(env, {
+      action: "feed_unpause",
+      userId,
+      resourceType: "feed",
+      resourceId: feedName,
+      details: { feed_name: feedName, ...prior, force },
+      request,
+    });
 
     try {
       await env.CACHE.delete('feeds_overview:v2');
@@ -494,28 +687,39 @@ export async function handleUnpauseFeed(request: Request, env: Env, feedName: st
 // ─── Manually pause a feed ──────────────────────────────────────
 //
 // Counterpart to handleUnpauseFeed. Sets enabled=0 +
-// paused_reason='manual'. Does NOT touch feed_status — preserves
+// paused_reason='manual' (an existing `manual:<reason>` decision is
+// kept, so pause + unpause can't skip the force check). Does NOT touch feed_status — preserves
 // the failure history so an operator's manual pause doesn't
 // pretend the feed was healthy.
 //
 // The feed runner skips disabled feeds, so this is the kill-switch
 // for noisy or known-broken sources without retiring the config row.
-export async function handlePauseFeed(request: Request, env: Env, feedName: string): Promise<Response> {
+export async function handlePauseFeed(request: Request, env: Env, feedName: string, userId: string): Promise<Response> {
   const origin = request.headers.get("Origin");
   try {
     const feedsDb = await familyStore(env, "feeds");
     const existing = await feedsDb.prepare(
-      "SELECT feed_name FROM feed_configs WHERE feed_name = ?"
-    ).bind(feedName).first();
+      "SELECT enabled, paused_reason FROM feed_configs WHERE feed_name = ?"
+    ).bind(feedName).first<{ enabled: number; paused_reason: string | null }>();
     if (!existing) return json({ success: false, error: "Feed not found" }, 404, origin);
+    const details = { feed_name: feedName, prior_enabled: existing.enabled, prior_paused_reason: existing.paused_reason };
 
-    await feedsDb.prepare(
+    // Pinned to the state read above, like unpause / PATCH.
+    const res = await feedsDb.prepare(
       `UPDATE feed_configs
          SET enabled = 0,
-             paused_reason = 'manual',
+             paused_reason = ${KEEP_MANUAL_DECISION_ELSE_MANUAL_SQL},
              updated_at = datetime('now')
-         WHERE feed_name = ?`
-    ).bind(feedName).run();
+         WHERE feed_name = ? AND enabled = ? AND paused_reason IS ?`
+    ).bind(feedName, existing.enabled, existing.paused_reason).run();
+    if ((res.meta?.changes ?? 0) === 0) {
+      await audit(env, {
+        action: "feed_pause", userId, resourceType: "feed", resourceId: feedName,
+        details: { ...details, reason: "concurrent_change" }, outcome: "failure", request,
+      });
+      return json({ success: false, error: "Feed state changed while pausing — reload and retry" }, 409, origin);
+    }
+    await audit(env, { action: "feed_pause", userId, resourceType: "feed", resourceId: feedName, details, request });
 
     // Bust the feeds_overview cache so the UI reflects the new state
     // without a stale-cache window.
