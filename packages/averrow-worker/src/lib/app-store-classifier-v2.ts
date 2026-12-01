@@ -576,12 +576,16 @@ export function isEstablishedListing(
   return ms <= monthsAgoUtc(nowMs, ESTABLISHED_MIN_AGE_MONTHS) && (ratingCount ?? 0) >= ESTABLISHED_MIN_RATINGS;
 }
 
+function isPreparedBrand(b: AppStoreBrandV2 | PreparedAppStoreBrandV2): b is PreparedAppStoreBrandV2 {
+  return "kind" in b && b.kind === "prepared";
+}
+
 export function classifyAppV2(
   brandInput: AppStoreBrandV2 | PreparedAppStoreBrandV2,
   listing: AppListingV2,
   ctx: AppClassifyV2Context,
 ): AppClassificationV2Result {
-  const p = "kind" in brandInput && brandInput.kind === "prepared" ? brandInput : prepareAppStoreBrandV2(brandInput);
+  const p = isPreparedBrand(brandInput) ? brandInput : prepareAppStoreBrandV2(brandInput);
   const { core, generic } = p;
 
   const appName = matchForm(listing.app_name ?? "");
