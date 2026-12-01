@@ -639,6 +639,23 @@ async function handleFetch(request: Request, env: Env, ctx: ExecutionContext): P
         return Response.json({ success: true, data: result });
       }
 
+      // GET  /api/internal/app-store-classifier-v2/shadow-report
+      // POST /api/internal/app-store-classifier-v2/shadow-backfill?limit=N[&cursor=<listingId>][&dry_run=0]
+      // App-store classifier v2 SHADOW (handlers/appStoreV2Shadow.ts): the
+      // report is read-only (v1 × v2 confusion, open alerts v2 would
+      // dismiss by rule); the backfill writes only the *_v2 columns, is a
+      // DRY RUN unless dry_run=0, and audits each applied call. Deliberately
+      // NOT under /api/internal/app-store/ (GitHub-OIDC-only prefix above).
+      if (url.pathname.startsWith('/api/internal/app-store-classifier-v2/')) {
+        const internalSecret = (env as unknown as Record<string, unknown>).AVERROW_INTERNAL_SECRET as string | undefined;
+        const authHeader = request.headers.get('Authorization');
+        if (!timingSafeBearerEq(authHeader, internalSecret)) {
+          return new Response('Unauthorized', { status: 401 });
+        }
+        const { handleAppStoreV2Shadow } = await import('./handlers/appStoreV2Shadow');
+        return await handleAppStoreV2Shadow(request, env, url);
+      }
+
       // POST /api/internal/brand-logos/backfill?limit=N[&cursor=<brandId>][&force=1][&dry_run=0]
       // Walks ELIGIBLE brands (tier monitored/customer + trusted canonical
       // domain, not shared hosting) in id order after `cursor`, processing up

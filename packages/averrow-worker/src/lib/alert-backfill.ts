@@ -103,9 +103,11 @@ const DEDUP_CHUNK = 90;
  * only when the live writer's `sourceId` IS the stored row id. That holds
  * for lookalikes (`row.id`), for CT (the monitor skips certificates it
  * already has, so its sourceId is always the stored id) and for a row the
- * live writer inserted fresh, but the social / app-store / dark-web writers pass a freshly minted
- * UUID as `sourceId`, and where their upsert kept an EXISTING row that UUID
- * is not the stored id — so live-alert dedup is partial, not guaranteed.
+ * live writer inserted fresh, and for app-store (the upsert's RETURNING id,
+ * since 2026-12-01; older app-store alerts carry an orphan UUID), but the
+ * social / dark-web writers pass a freshly minted UUID as `sourceId`, and
+ * where their upsert kept an EXISTING row that UUID is not the stored id —
+ * so live-alert dedup is partial, not guaranteed.
  * The SOURCES names stay the summary / KV row-key labels.
  */
 const ALERT_SOURCE_TYPE = {

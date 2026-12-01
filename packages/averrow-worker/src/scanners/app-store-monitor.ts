@@ -22,6 +22,12 @@ import { callAnthropicText, AnthropicError, isAiTaskAllowed } from "../lib/anthr
 import { HOT_PATH_HAIKU } from "../lib/ai-models";
 import { computeBrandExposureScore } from "../lib/brand-scoring";
 import { store } from "../lib/db-registry";
+import {
+  classifyAppV2,
+  loadVerifiedPublisherCounts,
+  shadowUpdateStatement,
+  type AppStoreBrandV2,
+} from "../lib/app-store-classifier-v2";
 import type { Env } from "../types";
 
 // ─── Types ──────────────────────────────────────────────────────
@@ -352,17 +358,21 @@ export async function scanAppStoreForBrand(
     alertUserId = monitoredBy?.added_by ?? null;
   }
 
+  const written: Array<{ id: string; app: ITunesApp }> = [];
   for (const app of apps) {
     const verdict = classifyApp(ctx, app, STORE_IOS);
     if (verdict.classification === "unknown") continue;
 
-    const listingId = crypto.randomUUID();
     const description = app.description
       ? app.description.slice(0, MAX_DESCRIPTION_CHARS)
       : null;
 
     // Upsert — preserve manual classifications and prior status transitions.
-    await env.DB.prepare(`
+    // RETURNING id: on a conflict the row keeps its ORIGINAL id, so the
+    // fresh UUID bound below is only the id of a brand-new row. Alerts and
+    // results must reference the id actually stored (before this fix 229 of
+    // 283 alerts pointed at a listing id that never existed).
+    const upserted = await env.DB.prepare(`
       INSERT INTO app_store_listings (
         id, brand_id, store, app_id, bundle_id, app_name, developer_name,
         developer_id, seller_url, app_url, icon_url,
@@ -416,14 +426,20 @@ export async function scanAppStoreForBrand(
         severity              = excluded.severity,
         last_checked          = datetime('now'),
         updated_at            = datetime('now')
+      RETURNING id
     `).bind(
-      listingId, brand.id, STORE_IOS, app.app_id, app.bundle_id, app.app_name, app.developer_name,
+      crypto.randomUUID(), brand.id, STORE_IOS, app.app_id, app.bundle_id, app.app_name, app.developer_name,
       app.developer_id, app.seller_url, app.app_url, app.icon_url,
       app.price, app.currency, app.rating, app.rating_count, app.release_date, app.store_updated_at,
       app.version, JSON.stringify(app.categories), description,
       verdict.classification, verdict.confidence, verdict.reason,
       verdict.impersonation_score, JSON.stringify(verdict.signals), verdict.severity,
-    ).run();
+    ).first<{ id: string }>();
+    if (!upserted?.id) {
+      throw new Error(`app_store_listings upsert returned no id (brand ${brand.id}, app ${app.app_id})`);
+    }
+    const listingId = upserted.id;
+    written.push({ id: listingId, app });
 
     // Alert on HIGH/CRITICAL impersonation findings.
     let alertId: string | null = null;
@@ -484,6 +500,19 @@ export async function scanAppStoreForBrand(
     });
   }
 
+  // v2 SHADOW classification: written to the *_v2 columns only, never to
+  // v1's, never alerting. Best-effort — a v2 failure must not fail the scan.
+  if (written.length > 0) {
+    try {
+      await writeAppStoreV2Shadow(env, brand, written);
+    } catch (shadowErr) {
+      logger.warn("app_store_monitor_v2_shadow_error", {
+        brand_id: brand.id,
+        error: shadowErr instanceof Error ? shadowErr.message : String(shadowErr),
+      });
+    }
+  }
+
   // Recompute brand exposure score so the Apps tab's new data reflects
   // in the brand's headline risk score. Scoped to this brand only — pure
   // SQL, no Haiku, ~7 D1 reads. Wrapped so a scoring bug can't fail the
@@ -506,6 +535,46 @@ export async function scanAppStoreForBrand(
   });
 
   return { results, search };
+}
+
+/** Shadow-UPDATE statements per D1 batch. */
+const V2_SHADOW_BATCH = 50;
+
+/**
+ * Compute v2 for the listings one brand scan just wrote and store it in the
+ * shadow columns. Runs AFTER the upserts so the verified-publisher counts
+ * (one grouped read) include this scan's rows.
+ */
+async function writeAppStoreV2Shadow(
+  env: Env,
+  brand: BrandRow,
+  written: Array<{ id: string; app: ITunesApp }>,
+): Promise<void> {
+  const db = store(env, "core");
+  const counts = (await loadVerifiedPublisherCounts(db, [brand.id])).get(brand.id) ?? new Map<string, number>();
+  const brandV2: AppStoreBrandV2 = {
+    name: brand.name,
+    canonical_domain: brand.domain,
+    aliases: parseJsonArray<string>(brand.aliases),
+    brand_keywords: parseJsonArray<string>(brand.brand_keywords),
+    official_apps: parseJsonArray<OfficialApp>(brand.official_apps),
+  };
+  const nowMs = Date.now();
+  const stmts = written.map(({ id, app }) =>
+    shadowUpdateStatement(db, id, classifyAppV2(brandV2, {
+      store: STORE_IOS,
+      app_id: app.app_id,
+      bundle_id: app.bundle_id,
+      app_name: app.app_name,
+      developer_name: app.developer_name,
+      developer_id: app.developer_id,
+      seller_url: app.seller_url,
+      rating_count: app.rating_count,
+      release_date: app.release_date,
+    }, { publisherListingCounts: counts, nowMs })));
+  for (let i = 0; i < stmts.length; i += V2_SHADOW_BATCH) {
+    await db.batch(stmts.slice(i, i + V2_SHADOW_BATCH));
+  }
 }
 
 // ─── AI Fallback (Haiku) ────────────────────────────────────────
