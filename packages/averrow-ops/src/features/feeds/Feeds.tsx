@@ -245,7 +245,7 @@ const ACTION_VERB: Record<'trigger' | 'pause' | 'unpause', string> = {
 // a key React reuses one instance, so a finished Resume's green check shows
 // up on the Pause button that replaces it.
 export function FeedActionButton({
-  feedName, action, label, icon, tone, onSuccess, onPhase, onError, disabled,
+  feedName, action, label, icon, tone, onSuccess, onPhase, onError, onStale, disabled,
 }: {
   feedName: string;
   action:   'trigger' | 'pause' | 'unpause';
@@ -257,6 +257,8 @@ export function FeedActionButton({
   onSuccess?: (message: string, action: 'trigger' | 'pause' | 'unpause') => void;
   /** Open/running phase, so the card can make the sibling actions inert. */
   onPhase?: (action: 'trigger' | 'pause' | 'unpause', active: boolean) => void;
+  /** This button unmounted while its confirm was open (the card flipped). */
+  onStale?: () => void;
   /** Failure (text + how to retry / dismiss), rendered by the card BELOW the
    *  action row so a failure never moves the buttons; null when cleared. */
   onError?: (action: 'trigger' | 'pause' | 'unpause', info: FeedActionError | null) => void;
@@ -297,11 +299,23 @@ export function FeedActionButton({
   const { confirm, dismiss } = a;
   useEffect(() => {
     onPhase?.(action, a.state === 'confirming' || a.state === 'loading');
+    // Always release the siblings when this button goes away (the card flips
+    // Pause <-> Resume on a refetch), or they would stay disabled.
+    return () => onPhase?.(action, false);
   }, [a.state, action, onPhase]);
+
+  // A confirm that is open when the button unmounts never acts: tell the card
+  // so it can say why the question vanished.
+  const stateRef = useRef(a.state);
+  stateRef.current = a.state;
+  useEffect(() => () => { if (stateRef.current === 'confirming') onStale?.(); }, [onStale]);
+
+  // No cleanup on purpose: a failure outlives its button (Pause returning 409
+  // because someone else paused it swaps the button before the text is read).
+  // It clears when this action leaves the error state, or the card clears it.
   useEffect(() => {
-    if (!errorText) return;
-    onError?.(action, { text: errorText, retry: confirm, dismiss });
-    return () => onError?.(action, null);
+    if (errorText) onError?.(action, { text: errorText, retry: confirm, dismiss });
+    else onError?.(action, null);
   }, [errorText, action, confirm, dismiss, onError]);
 
   return (
@@ -336,6 +350,7 @@ type FeedActionName = 'trigger' | 'pause' | 'unpause';
 
 export function FeedActions({ feed }: { feed: FeedOverview }) {
   const [announce, setAnnounce] = useState('');
+  const [note, setNote] = useState('');
   const [active, setActive] = useState<Partial<Record<FeedActionName, boolean>>>({});
   const [errors, setErrors] = useState<Partial<Record<FeedActionName, FeedActionError>>>({});
   const rowRef = useRef<HTMLDivElement>(null);
@@ -367,21 +382,33 @@ export function FeedActions({ feed }: { feed: FeedOverview }) {
   };
   const onPhase = useCallback((action: FeedActionName, on: boolean) => {
     setActive(prev => (!!prev[action] === on ? prev : { ...prev, [action]: on }));
+    if (on) {
+      // A new action started: a pending focus hand-off must not steal focus,
+      // and earlier failures / notes are superseded.
+      focusCounterpart.current = false;
+      setNote('');
+      setErrors(prev => (Object.keys(prev).length ? {} : prev));
+    }
   }, []);
   const onError = useCallback((action: FeedActionName, info: FeedActionError | null) => {
     setErrors(prev => {
+      if (!info && !prev[action]) return prev;
       const next = { ...prev };
       if (info) next[action] = info; else delete next[action];
       return next;
     });
   }, []);
+  const onStale = useCallback(() => setNote('Feed state changed, reopen to act'), []);
 
   // While one action is open (confirm) or running, its siblings are inert.
   const othersBusy = (me: FeedActionName) =>
     (Object.keys(active) as FeedActionName[]).some(k => k !== me && active[k]);
   const failures = (Object.keys(errors) as FeedActionName[]).map(k => ({ k, e: errors[k]! }));
 
-  const common = { feedName: feed.feed_name, onSuccess, onPhase, onError } as const;
+  const common = { feedName: feed.feed_name, onSuccess, onPhase, onError, onStale } as const;
+  // Retry needs the originating button; an orphaned failure can only be dismissed.
+  const rendered = (k: FeedActionName) =>
+    !decision && (k === 'trigger' || (k === 'pause' ? running : !running));
 
   return (
     <div className="pt-1 border-t" style={{ borderColor: 'var(--border-base)' }}>
@@ -420,8 +447,10 @@ export function FeedActions({ feed }: { feed: FeedOverview }) {
         <div className="flex items-center gap-1" onClick={(ev) => ev.stopPropagation()}>
           {failures.map(({ k, e }) => (
             <Fragment key={k}>
-              <KitButton type="button" variant="ghost" size="sm" onClick={e.retry}>Retry</KitButton>
-              <KitButton type="button" variant="ghost" size="sm" onClick={e.dismiss}>Dismiss</KitButton>
+              {rendered(k) && (
+                <KitButton type="button" variant="ghost" size="sm" onClick={e.retry}>Retry</KitButton>
+              )}
+              <KitButton type="button" variant="ghost" size="sm" onClick={() => { e.dismiss(); onError(k, null); }}>Dismiss</KitButton>
             </Fragment>
           ))}
         </div>
@@ -431,6 +460,9 @@ export function FeedActions({ feed }: { feed: FeedOverview }) {
           <span className="flex items-center gap-1 font-mono text-[11px]" style={{ color: 'var(--green-text)' }}>
             <Check size={12} aria-hidden="true" /> {announce}
           </span>
+        )}
+        {!announce && note && (
+          <span className="font-mono text-[11px]" style={{ color: 'var(--text-secondary)' }}>{note}</span>
         )}
       </div>
     </div>

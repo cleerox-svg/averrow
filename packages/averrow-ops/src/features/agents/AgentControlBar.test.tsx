@@ -93,4 +93,40 @@ describe('AgentControlBar confirm step', () => {
     await click('Dismiss');
     expect(screen.queryByText(/nope/)).toBeNull();
   });
+
+  it('when the open item disappears the confirm closes and the others are usable again', async () => {
+    const { rerender } = renderWithProviders(<AgentControlBar agent={tripped} />);
+    await click(/^Reset circuit$/);
+    expect(screen.getByRole('button', { name: /^Trigger now$/ })).toBeDisabled();
+    rerender(<AgentControlBar agent={closed} />);
+    expect(screen.queryByText('Reset circuit?')).toBeNull();
+    expect(screen.getByRole('button', { name: /^Trigger now$/ })).toBeEnabled();
+    expect(screen.getByRole('button', { name: /^Pause$/ })).toBeEnabled();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('when the agent state flips during a Pause confirm nothing is sent and a note explains', async () => {
+    const { rerender } = renderWithProviders(<AgentControlBar agent={closed} />);
+    await click(/^Pause$/);
+    expect(screen.getByText('Pause agent?')).toBeInTheDocument();
+    rerender(<AgentControlBar agent={paused} />);
+    expect(screen.queryByText('Pause agent?')).toBeNull();
+    expect(screen.queryByText('Resume agent?')).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Confirm/ })).toBeNull();
+    expect(await screen.findByText(/Agent state changed/)).toBeInTheDocument();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('a toggle Retry whose intent no longer applies does not reopen a confirm', async () => {
+    post.mockResolvedValueOnce({ success: false, error: 'conflict', status: 409 });
+    const { rerender } = renderWithProviders(<AgentControlBar agent={closed} />);
+    await click(/^Pause$/);
+    await userEvent.click(confirmBtn('pause agent'));
+    await screen.findByText(/Action failed: conflict/);
+    rerender(<AgentControlBar agent={paused} />);
+    await click('Retry');
+    expect(screen.queryByText(/Agent \w+\?|Pause agent\?|Resume agent\?/)).toBeNull();
+    expect(await screen.findByText(/Agent state changed/)).toBeInTheDocument();
+    expect(post).toHaveBeenCalledTimes(1);
+  });
 });

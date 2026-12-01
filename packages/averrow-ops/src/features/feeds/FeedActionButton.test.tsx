@@ -143,6 +143,59 @@ describe('feed actions', () => {
   });
 });
 
+describe('feed actions when the card flips under them', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it('a confirm open when its button unmounts re-enables the siblings, sends nothing, and says why', async () => {
+    const { rerenderFeed } = setup(PAUSED);
+    await userEvent.click(screen.getByRole('button', { name: /^resume$/i }));
+    expect(trigger()).toBeDisabled();
+    rerenderFeed(RUNNING);
+    expect(await screen.findByRole('button', { name: /^pause$/i })).toBeEnabled();
+    expect(trigger()).toBeEnabled();
+    expect(post).not.toHaveBeenCalled();
+    expect(screen.getByText(/Feed state changed/)).toBeInTheDocument();
+  });
+
+  it('a running action whose button unmounts re-enables the siblings', async () => {
+    post.mockReturnValue(new Promise(() => {}));
+    const { rerenderFeed } = setup(PAUSED);
+    await userEvent.click(screen.getByRole('button', { name: /^resume$/i }));
+    await userEvent.click(confirm('resume'));
+    expect(trigger()).toBeDisabled();
+    rerenderFeed(RUNNING);
+    await screen.findByRole('button', { name: /^pause$/i });
+    expect(trigger()).toBeEnabled();
+  });
+
+  it('a failure survives the button swap, can only be dismissed, and Dismiss clears it', async () => {
+    post.mockResolvedValue({ success: false, error: 'Already running', status: 409 });
+    const { rerenderFeed } = setup(PAUSED);
+    await userEvent.click(screen.getByRole('button', { name: /^resume$/i }));
+    await userEvent.click(confirm('resume'));
+    await screen.findByText('Resume failed: Already running');
+    rerenderFeed(RUNNING);
+    await screen.findByRole('button', { name: /^pause$/i });
+    expect(screen.getByText('Resume failed: Already running')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByText(/Resume failed/)).toBeNull();
+  });
+
+  it('does not steal focus after the operator started another action', async () => {
+    post.mockResolvedValue({ success: true });
+    const { rerenderFeed } = setup(PAUSED);
+    await userEvent.click(screen.getByRole('button', { name: /^resume$/i }));
+    await userEvent.click(confirm('resume'));
+    await screen.findByText('Resumed');
+    await userEvent.click(trigger());
+    expect(confirm()).toHaveFocus();
+    rerenderFeed(RUNNING);
+    await screen.findByRole('button', { name: /^pause$/i });
+    expect(confirm()).toHaveFocus();
+  });
+});
+
 describe('feed helpers', () => {
   it('interpretFeedPull', () => {
     expect(interpretFeedPull(undefined).ok).toBe(true);
