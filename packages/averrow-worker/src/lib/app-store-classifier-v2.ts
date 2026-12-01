@@ -161,6 +161,8 @@ export interface PreparedAppStoreBrandV2 {
   generic: boolean;
   /** Tokens matched against app / developer names (skeleton form). */
   tokens: string[];
+  /** Digit folding this brand allows in the skeleton. */
+  digitFold: DigitFold;
   /** Phrases a developer name may strictly equal (plain form; excludes a generic core). */
   ownershipPhrases: string[];
   eligibility: { eligible: boolean; reason: string | null };
@@ -376,22 +378,62 @@ export function compactText(s: string): string {
   return foldMarks(s).toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 }
 
-/**
- * Map Cyrillic / Greek lookalike letters onto Latin and fold i / l / 1 / |
- * to "l" and 0 to "o" ("PayPaI" with a capital I reads as "paypal"). For
- * RELEVANCE matching only (app / developer name vs brand token), never for
- * ownership. Expects normalized (lowercase) input.
- */
-export function confusableSkeleton(s: string): string {
-  let out = "";
-  for (const ch of s) {
-    const c = CONFUSABLES[ch] ?? ch;
-    out += c === "i" || c === "1" || c === "|" ? "l" : c === "0" ? "o" : c;
-  }
-  return out;
+/** Which digits a brand allows to be read as letters (see digitFoldFor). */
+export interface DigitFold {
+  /** 1 → l */
+  one: boolean;
+  /** 0 → o */
+  zero: boolean;
 }
 
-const EXACT_NAME_SUFFIXES_SKELETON = EXACT_NAME_SUFFIXES.map(confusableSkeleton).join("|");
+export const NO_DIGIT_FOLD: DigitFold = { one: false, zero: false };
+
+/** A folded digit may only stand in for a letter of a single-word core of >= 5 characters. */
+export const DIGIT_FOLD_MIN_CORE = 5;
+
+/**
+ * Digit folding allowed for a brand core: only a single word of at least
+ * DIGIT_FOLD_MIN_CORE characters ("Ally" vs "A11y" never matches), and not
+ * for a class the core itself starts with ("1Password").
+ */
+export function digitFoldFor(core: string): DigitFold {
+  const c = compactText(core);
+  if (core.includes(" ") || c.length < DIGIT_FOLD_MIN_CORE) return NO_DIGIT_FOLD;
+  return { one: !/^[l1]/u.test(c), zero: !/^[o0]/u.test(c) };
+}
+
+/**
+ * Capital I right after a lowercase letter in the same word reads as l
+ * ("PayPaI"). Raw (cased) app / developer names only, relevance only.
+ */
+export function foldCapitalI(raw: string): string {
+  return raw.replace(/(?<=\p{Ll})I/gu, "l");
+}
+
+/**
+ * Comparison skeleton for RELEVANCE matching only (app / developer name vs
+ * brand token), never ownership. Expects normalized (lowercase) input.
+ * Cyrillic / Greek lookalikes map onto Latin and "|" onto "l"; lowercase i
+ * is never folded (Dell ≠ "Deli"). A digit is read as a letter (1 → l,
+ * 0 → o) only when `fold` allows it and it is the only digit in its word
+ * ("A11y", "2026" stay as they are).
+ */
+export function confusableSkeleton(s: string, fold: DigitFold = NO_DIGIT_FOLD): string {
+  return s.split(" ").map((word) => {
+    const digits = (word.match(/[0-9]/gu) ?? []).length;
+    let out = "";
+    for (const ch of word) {
+      const c = CONFUSABLES[ch] ?? ch;
+      if (c === "|") out += "l";
+      else if (digits === 1 && c === "1" && fold.one) out += "l";
+      else if (digits === 1 && c === "0" && fold.zero) out += "o";
+      else out += c;
+    }
+    return out;
+  }).join(" ");
+}
+
+const EXACT_NAME_SUFFIXES_SKELETON = EXACT_NAME_SUFFIXES.join("|");
 
 /**
  * `needle` occurs in the normalized `haystack` as a whole word: bounded by
@@ -548,13 +590,15 @@ export function prepareAppStoreBrandV2(
 ): PreparedAppStoreBrandV2 {
   const { core, generic } = brandCoreInfo(brand.name, dataGenericTokens);
   const phrases = brandKeywordPhrases(brand, dataGenericTokens);
+  const digitFold = digitFoldFor(core);
   const canonical = (brand.canonical_domain ?? "").toLowerCase().replace(/\.$/, "");
   return {
     kind: "prepared",
     brand,
     core,
     generic,
-    tokens: [...new Set([core, ...phrases].filter(Boolean).map(confusableSkeleton))],
+    tokens: [...new Set([core, ...phrases].filter(Boolean).map((t) => confusableSkeleton(t, digitFold)))],
+    digitFold,
     ownershipPhrases: [...new Set([...(generic ? [] : [core]), ...phrases].filter(Boolean))],
     eligibility: isAppStoreEligibleBrand(brand),
     canonical,
@@ -569,14 +613,22 @@ export function prepareAppStoreBrandV2(
 export interface BrandDeveloperV2 {
   developer_id: string | null;
   developer_name: string | null;
+  /**
+   * A real namesake, not a fresh account: the developer has a listing first
+   * seen > 7 days ago that was released >= 18 months ago (an established
+   * listing is older still). Only these count toward genericness.
+   */
+  qualified: boolean;
 }
 
 /**
  * M3 data signal: candidate tokens that >= GENERIC_TOKEN_MIN_DEVELOPERS
  * distinct unrelated developers carry as a whole word in their OWN name.
- * Not counted: anchored publishers, developers that strictly match the
- * token (the brand, or something claiming to be it), and nominative /
- * lure-genre developer names ("Skins for Roblox", "Free Robux Studio").
+ * Not counted: developers without an aged, >= 18-month-old listing (fresh
+ * impostor accounts cannot buy genericness), anchored publishers,
+ * developers that strictly match the token (the brand, or something
+ * claiming to be it), and nominative / lure-genre developer names
+ * ("Skins for Roblox", "Free Robux Studio").
  * Static common words are generic already, so they are skipped.
  */
 export function genericTokensFromListings(
@@ -590,6 +642,7 @@ export function genericTokensFromListings(
     const t = confusableSkeleton(token);
     const seen = new Set<string>();
     for (const d of developers) {
+      if (!d.qualified) continue;
       if (d.developer_id && anchoredDeveloperIds.has(d.developer_id)) continue;
       const name = d.developer_name ?? "";
       const plain = normalizeText(name);
@@ -887,27 +940,35 @@ export async function loadPublisherEvidence(
   return out;
 }
 
-/** Each brand's distinct developers (input to the M3 data signal; app names are not needed). */
+/**
+ * Each brand's distinct developers (input to the M3 data signal; app names
+ * are not needed), with `qualified` = a listing first seen > 7 days ago and
+ * released >= 18 months ago.
+ */
 export async function loadBrandDevelopers(
   db: Pick<D1Database, "prepare">,
   brandIds: readonly string[],
+  nowMs: number,
 ): Promise<Map<string, BrandDeveloperV2[]>> {
   const out = new Map<string, BrandDeveloperV2[]>();
   const ids = [...new Set(brandIds)];
+  const agedCutoff = sqliteUtc(nowMs - VERIFIED_PUBLISHER_MIN_AGE_DAYS * 86_400_000);
+  const releasedCutoff = new Date(monthsAgoUtc(nowMs, HIGH_RELEASE_MONTHS)).toISOString();
   for (let i = 0; i < ids.length; i += V2_BRAND_CHUNK) {
     const chunk = ids.slice(i, i + V2_BRAND_CHUNK);
     const rows = await db.prepare(`
-      SELECT brand_id, NULLIF(developer_id, '') AS developer_id, MAX(developer_name) AS developer_name
+      SELECT brand_id, NULLIF(developer_id, '') AS developer_id, MAX(developer_name) AS developer_name,
+             MAX(CASE WHEN first_seen <= ? AND release_date IS NOT NULL AND release_date <= ? THEN 1 ELSE 0 END) AS qualified
       FROM app_store_listings
       WHERE brand_id IN (${chunk.map(() => "?").join(", ")})
         AND developer_name IS NOT NULL AND developer_name <> ''
       GROUP BY brand_id, COALESCE(NULLIF(developer_id, ''), developer_name)
-    `).bind(...chunk)
-      .all<{ brand_id: string; developer_id: string | null; developer_name: string | null }>();
+    `).bind(agedCutoff, releasedCutoff, ...chunk)
+      .all<{ brand_id: string; developer_id: string | null; developer_name: string | null; qualified: number }>();
     for (const r of rows.results ?? []) {
       let list = out.get(r.brand_id);
       if (!list) out.set(r.brand_id, (list = []));
-      list.push({ developer_id: r.developer_id, developer_name: r.developer_name });
+      list.push({ developer_id: r.developer_id, developer_name: r.developer_name, qualified: Number(r.qualified) === 1 });
     }
   }
   return out;
@@ -930,7 +991,7 @@ export async function loadAppStoreV2BatchContext(
 ): Promise<AppStoreV2BatchContext> {
   const ids = [...brands.keys()];
   const publishers = await loadPublisherEvidence(db, brands, nowMs);
-  const developers = await loadBrandDevelopers(db, ids);
+  const developers = await loadBrandDevelopers(db, ids, nowMs);
   const prepared = new Map<string, PreparedAppStoreBrandV2>();
   for (const [id, brand] of brands) {
     const anchored = new Set([...(publishers.get(id) ?? new Map<string, PublisherEvidenceV2>())]
