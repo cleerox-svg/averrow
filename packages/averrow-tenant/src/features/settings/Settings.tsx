@@ -338,15 +338,17 @@ function NotSignedYetReadOnly() {
 }
 
 // Tenant-side signing flow. Admin/owner only.
-function SignAuthorizationForm() {
+export function SignAuthorizationForm() {
   const sign = useSignAuthorization();
+  // Consent is explicit (owner decision 2026-12-01): nothing is pre-selected
+  // and the posture starts at Manual, so automation is never implied.
   const [selectedModules, setSelectedModules] = useState<Set<ModuleKey>>(
-    () => new Set(ALL_MODULE_KEYS),
+    () => new Set<ModuleKey>(),
   );
   const [cap, setCap] = useState<string>(''); // empty = unlimited
   const [escalation, setEscalation] = useState<EscalationMode>('auto_resubmit_on_pivot');
   const [autoFollowup, setAutoFollowup] = useState<string>('72');
-  const [mode, setMode] = useState<AutomationMode>('semi_auto');
+  const [mode, setMode] = useState<AutomationMode>('off');
   const [autoSeverities, setAutoSeverities] = useState<Set<string>>(
     () => new Set(DEFAULT_SEMI_AUTO_RULES.auto_severities),
   );
@@ -371,7 +373,7 @@ function SignAuthorizationForm() {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!agreed) return;
+    if (!agreed || selectedModules.size === 0) return;
 
     const capNum = cap.trim() === '' ? null : Number(cap);
     const followupNum = autoFollowup.trim() === '' ? null : Number(autoFollowup);
@@ -384,7 +386,7 @@ function SignAuthorizationForm() {
       escalation,
       auto_followup_breached_sla_hours: followupNum,
       // Kept in sync with mode for backward compatibility.
-      high_risk_requires_per_takedown_approval: mode === 'semi_auto',
+      high_risk_requires_per_takedown_approval: mode !== 'auto',
       mode,
       semi_auto_rules: {
         auto_severities: Array.from(autoSeverities),
@@ -543,10 +545,10 @@ function SignAuthorizationForm() {
           </div>
           <p className="text-[11px] text-white/55 mt-2 leading-relaxed">
             {mode === 'off'
-              ? 'Averrow drafts takedowns; you pick which ones to submit, manually.'
+              ? 'Manual: nothing is sent without your approval. Averrow drafts takedowns and you choose which ones to submit.'
               : mode === 'semi_auto'
-                ? 'Takedowns matching the rules below auto-submit; everything else waits in your queue for approval.'
-                : 'Every takedown in scope auto-submits. You can still withdraw any request from the queue.'}
+                ? 'Semi-Auto: takedowns matching the rules below are submitted automatically; everything else waits in your queue for your approval.'
+                : 'Auto: every takedown in the modules you selected is submitted automatically, without waiting for your approval. You can still withdraw a request from the queue.'}
           </p>
         </div>
 
@@ -614,7 +616,9 @@ function SignAuthorizationForm() {
           {sign.isPending ? 'Signing…' : <><FileSignature size={14} /> Sign authorization</>}
         </button>
         {selectedModules.size === 0 && (
-          <p className="text-[11px] text-white/55">Select at least one module to enable signing.</p>
+          <p role="alert" className="text-[12px] text-sev-critical">
+            Select at least one module to sign. Nothing is covered until you choose it.
+          </p>
         )}
       </section>
     </form>
