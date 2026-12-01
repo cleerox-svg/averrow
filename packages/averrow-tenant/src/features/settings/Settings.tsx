@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { CheckCircle2, ShieldOff, FileSignature, AlertTriangle, Users } from 'lucide-react';
 import { useAuth } from '@/lib/auth';
@@ -264,7 +264,7 @@ function AuthorizationDetails({
           <Row label="Auto-followup">
             <span className="text-[13px] text-white/85">
               {auth.scope.auto_followup_breached_sla_hours === null
-                ? 'Off'
+                ? 'None'
                 : `After ${auth.scope.auto_followup_breached_sla_hours}h SLA breach`}
             </span>
           </Row>
@@ -346,8 +346,9 @@ export function SignAuthorizationForm() {
     () => new Set<ModuleKey>(),
   );
   const [cap, setCap] = useState<string>(''); // empty = unlimited
-  const [escalation, setEscalation] = useState<EscalationMode>('auto_resubmit_on_pivot');
-  const [autoFollowup, setAutoFollowup] = useState<string>('72');
+  const [escalation, setEscalation] = useState<EscalationMode>('manual_only');
+  // Empty = no automatic follow-ups (follow-up resubmission is automation).
+  const [autoFollowup, setAutoFollowup] = useState<string>('');
   const [mode, setMode] = useState<AutomationMode>('off');
   const [autoSeverities, setAutoSeverities] = useState<Set<string>>(
     () => new Set(DEFAULT_SEMI_AUTO_RULES.auto_severities),
@@ -356,6 +357,13 @@ export function SignAuthorizationForm() {
   const [autoProviderTypes, setAutoProviderTypes] = useState<Set<string>>(() => new Set());
   const [agreed, setAgreed] = useState<boolean>(false);
   const [expanded, setExpanded] = useState<boolean>(false);
+  // Errors appear only after a blocked submit; a fresh form shows neutral hints.
+  const [attempted, setAttempted] = useState<boolean>(false);
+  const firstModuleRef = useRef<HTMLInputElement>(null);
+  const agreeRef = useRef<HTMLInputElement>(null);
+  const modulesMissing = selectedModules.size === 0;
+  const showModulesError = attempted && modulesMissing;
+  const showAgreeError = attempted && !agreed;
 
   const toggleModule = (key: ModuleKey) => {
     setSelectedModules((prev) => {
@@ -373,7 +381,12 @@ export function SignAuthorizationForm() {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!agreed || selectedModules.size === 0) return;
+    if (sign.isPending) return;
+    if (modulesMissing || !agreed) {
+      setAttempted(true);
+      (modulesMissing ? firstModuleRef : agreeRef).current?.focus();
+      return;
+    }
 
     const capNum = cap.trim() === '' ? null : Number(cap);
     const followupNum = autoFollowup.trim() === '' ? null : Number(autoFollowup);
@@ -445,11 +458,20 @@ export function SignAuthorizationForm() {
         <h3 className="text-sm font-semibold text-white/90">Scope</h3>
 
         <div>
-          <label className="block text-[11px] uppercase tracking-wider font-mono text-white/55 mb-2">
+          <div
+            id="modules-label"
+            className="block text-[11px] uppercase tracking-wider font-mono text-white/55 mb-2"
+          >
             Modules covered ({selectedModules.size} of {ALL_MODULE_KEYS.length})
-          </label>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-            {ALL_MODULE_KEYS.map((m) => {
+          </div>
+          <div
+            role="group"
+            aria-labelledby="modules-label"
+            aria-invalid={showModulesError || undefined}
+            aria-describedby={showModulesError ? 'modules-error' : 'modules-hint'}
+            className="grid grid-cols-1 sm:grid-cols-2 gap-1.5"
+          >
+            {ALL_MODULE_KEYS.map((m, i) => {
               const on = selectedModules.has(m);
               return (
                 <label
@@ -461,16 +483,26 @@ export function SignAuthorizationForm() {
                   }`}
                 >
                   <input
+                    ref={i === 0 ? firstModuleRef : undefined}
                     type="checkbox"
                     checked={on}
                     onChange={() => toggleModule(m)}
-                    className="accent-amber"
+                    className="accent-[var(--primary)]"
                   />
                   <span className="text-[12px] text-white/85">{MODULE_LABELS[m]}</span>
                 </label>
               );
             })}
           </div>
+          {showModulesError ? (
+            <p id="modules-error" role="alert" className="text-[12px] text-[color:var(--sev-critical-text)] mt-2">
+              Choose at least one module — Averrow only acts on the modules you select.
+            </p>
+          ) : (
+            <p id="modules-hint" className="text-[11px] text-white/55 mt-2">
+              Choose at least one module — Averrow only acts on the modules you select.
+            </p>
+          )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -496,12 +528,12 @@ export function SignAuthorizationForm() {
             <input
               type="number"
               min="0"
-              placeholder="Off"
+              placeholder="None"
               value={autoFollowup}
               onChange={(e) => setAutoFollowup(e.target.value)}
               className="w-full rounded-lg border border-white/[0.08] bg-bg-page px-3 py-2 text-sm text-white/90 placeholder-white/55 focus:border-primary focus:outline-none"
             />
-            <p className="text-[10px] text-white/55 mt-1">Re-submit after provider misses SLA.</p>
+            <p className="text-[10px] text-white/55 mt-1">Leave empty for no automatic follow-ups. Follow-ups only apply under Semi-Auto or Auto.</p>
           </div>
         </div>
 
@@ -519,18 +551,37 @@ export function SignAuthorizationForm() {
           </select>
         </div>
 
-        {/* Automation level — the Off / Semi-Auto / Auto dial */}
+        {/* Automation level — the Manual / Semi-Auto / Auto dial */}
         <div>
-          <label className="block text-[11px] uppercase tracking-wider font-mono text-white/55 mb-2">
+          <div id="mode-label" className="block text-[11px] uppercase tracking-wider font-mono text-white/55 mb-2">
             Automation level
-          </label>
-          <div className="grid grid-cols-3 gap-1.5">
+          </div>
+          <div
+            role="radiogroup"
+            aria-labelledby="mode-label"
+            aria-describedby="mode-desc"
+            className="grid grid-cols-3 gap-1.5"
+            onKeyDown={(e) => {
+              const order: AutomationMode[] = ['off', 'semi_auto', 'auto'];
+              const dir = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1
+                : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+              if (dir === 0) return;
+              e.preventDefault();
+              const next = order[(order.indexOf(mode) + dir + order.length) % order.length]!;
+              setMode(next);
+              const radios = e.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]');
+              radios[order.indexOf(next)]?.focus();
+            }}
+          >
             {(['off', 'semi_auto', 'auto'] as AutomationMode[]).map((m) => {
               const on = mode === m;
               return (
                 <button
                   key={m}
                   type="button"
+                  role="radio"
+                  aria-checked={on}
+                  tabIndex={on ? 0 : -1}
                   onClick={() => setMode(m)}
                   className={`rounded-lg border px-3 py-2 text-center transition-colors ${
                     on
@@ -543,12 +594,12 @@ export function SignAuthorizationForm() {
               );
             })}
           </div>
-          <p className="text-[11px] text-white/55 mt-2 leading-relaxed">
+          <p id="mode-desc" aria-live="polite" className="text-[11px] text-white/55 mt-2 leading-relaxed">
             {mode === 'off'
-              ? 'Manual: nothing is sent without your approval. Averrow drafts takedowns and you choose which ones to submit.'
+              ? 'Manual: Averrow drafts takedowns and nothing is sent until you approve each one.'
               : mode === 'semi_auto'
                 ? 'Semi-Auto: takedowns matching the rules below are submitted automatically; everything else waits in your queue for your approval.'
-                : 'Auto: every takedown in the modules you selected is submitted automatically, without waiting for your approval. You can still withdraw a request from the queue.'}
+                : 'Auto: every takedown in your selected modules is submitted automatically, with no approval step. Review your module selection and monthly cap before choosing this.'}
           </p>
         </div>
 
@@ -556,6 +607,7 @@ export function SignAuthorizationForm() {
         {mode === 'semi_auto' && (
           <div className="space-y-4 rounded-lg border border-primary/[0.18] bg-primary/[0.03] p-4">
             <p className="text-[11px] text-white/55 leading-relaxed">
+              <strong className="text-white/80">Review these pre-filled criteria before signing</strong> — they decide what goes out without your approval.
               Choose what auto-submits without waiting for you. A takedown must match <strong className="text-white/80">all</strong> the
               criteria you set below to go out automatically.
             </p>
@@ -593,33 +645,38 @@ export function SignAuthorizationForm() {
         <label className="flex items-start gap-2.5 cursor-pointer">
           <input
             type="checkbox"
+            ref={agreeRef}
             checked={agreed}
             onChange={(e) => setAgreed(e.target.checked)}
-            className="accent-amber mt-0.5"
+            aria-invalid={showAgreeError || undefined}
+            aria-describedby={showAgreeError ? 'agree-error' : undefined}
+            className="accent-[var(--primary)] mt-0.5"
           />
           <span className="text-[12px] text-white/85 leading-relaxed">
             I have authority to act on behalf of this organization and accept the terms of the Takedown Submission Authorization ({AGREEMENT_VERSION}) above.
           </span>
         </label>
 
+        {showAgreeError && (
+          <p id="agree-error" role="alert" className="text-[12px] text-[color:var(--sev-critical-text)]">
+            Confirm that you have authority and accept the agreement to sign.
+          </p>
+        )}
+
         {sign.error && (
-          <p className="text-[12px] text-sev-critical">
+          <p role="alert" className="text-[12px] text-[color:var(--sev-critical-text)]">
             {sign.error instanceof Error ? sign.error.message : 'Signing failed'}
           </p>
         )}
 
         <button
           type="submit"
-          disabled={!agreed || sign.isPending || selectedModules.size === 0}
-          className="inline-flex items-center gap-1.5 px-4 py-2 bg-primary text-[color:var(--btn-primary-ink,#0a0a0a)] rounded-lg font-semibold text-sm hover:bg-primary-pressed disabled:opacity-55 disabled:cursor-not-allowed transition-colors"
+          aria-disabled={!agreed || sign.isPending || modulesMissing}
+          onClick={(e) => { if (sign.isPending) e.preventDefault(); }}
+          className="inline-flex items-center gap-1.5 px-4 py-2 bg-primary text-[color:var(--primary-ink)] rounded-lg font-semibold text-sm hover:bg-primary-pressed aria-disabled:opacity-55 aria-disabled:cursor-not-allowed transition-colors"
         >
           {sign.isPending ? 'Signing…' : <><FileSignature size={14} /> Sign authorization</>}
         </button>
-        {selectedModules.size === 0 && (
-          <p role="alert" className="text-[12px] text-sev-critical">
-            Select at least one module to sign. Nothing is covered until you choose it.
-          </p>
-        )}
       </section>
     </form>
   );

@@ -67,7 +67,7 @@ export const DEFAULT_SEMI_AUTO_RULES: SemiAutoRules = {
 
 /** Customer-facing labels for the three postures. */
 export const MODE_LABELS: Record<AutomationMode, string> = {
-  off: 'Off',
+  off: 'Manual',
   semi_auto: 'Semi-Auto',
   auto: 'Auto',
 };

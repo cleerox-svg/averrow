@@ -15,7 +15,9 @@
 // takedown_authorizations.agreement_version. It must change on every
 // substantive copy revision so customers re-consent when terms shift.
 
-export const AGREEMENT_VERSION = 'v0.1-draft-2026-05';
+// Must equal the worker's CURRENT_AGREEMENT_VERSION (lib/takedown-authorizations.ts):
+// the server refuses a signature carrying any other version (stale-tab guard).
+export const AGREEMENT_VERSION = 'v0.2-draft-2026-12';
 
 export const AGREEMENT_TITLE = 'Takedown Submission Authorization';
 

@@ -25,7 +25,7 @@ const POSTURE_ORDER: AutomationMode[] = ['off', 'semi_auto', 'auto'];
 
 const POSTURE_META: Record<AutomationMode, { label: string; icon: LucideIcon; blurb: string; accent: string }> = {
   off: {
-    label: 'Off',
+    label: 'Manual',
     icon: Hand,
     blurb: 'Averrow drafts takedowns and triages signals, but submits nothing to a provider without a human. You select what goes out, manually.',
     accent: 'text-white/80',
@@ -152,7 +152,7 @@ function TakedownPolicy({ auth }: { auth: TakedownAuthorization | null }) {
           label="Automation level"
           value={
             s.mode === 'off'
-              ? 'Off — manual selection only'
+              ? 'Manual — nothing is sent without your approval'
               : s.mode === 'semi_auto'
                 ? 'Semi-Auto — policy-matched submit, rest wait for approval'
                 : 'Auto — all in-scope takedowns submit'
