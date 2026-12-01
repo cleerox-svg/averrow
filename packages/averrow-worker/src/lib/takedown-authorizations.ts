@@ -34,7 +34,7 @@ export type EscalationMode = "auto_resubmit_on_pivot" | "manual_only";
  * Replaces the old derive-from-boolean model where
  * `high_risk_requires_per_takedown_approval` implied the posture. That
  * boolean is retained for backward compatibility and kept in sync:
- * mode==='semi_auto' ⇔ high_risk_requires_per_takedown_approval===true.
+ * mode!=='auto' ⇔ high_risk_requires_per_takedown_approval===true.
  */
 export type AutomationMode = "off" | "semi_auto" | "auto";
 
@@ -58,10 +58,10 @@ export interface AuthorizationScope {
  * Fill a partial / legacy scope object with the full canonical shape.
  *
  * Backward compatibility: authorizations signed before the mode/rules
- * fields existed carry only the five legacy fields. We derive `mode` from
- * `high_risk_requires_per_takedown_approval` (true → semi_auto, false →
- * auto) so the stored intent is honored, and seed `semi_auto_rules` with
- * the conservative default. New signings always write explicit fields.
+ * fields existed carry only the five legacy fields. `mode` is NOT derived
+ * from `high_risk_requires_per_takedown_approval`: a missing or unknown
+ * mode is `off` (Manual), and `semi_auto_rules` is seeded with the
+ * conservative default. New signings must carry an explicit mode.
  *
  * This is also the validation-time normalizer the handlers call after
  * loose-validating an inbound body, so persisted scope_json always has the
@@ -79,18 +79,14 @@ export function normalizeScope(raw: unknown): AuthorizationScope {
     typeof s.auto_followup_breached_sla_hours === "number"
       ? s.auto_followup_breached_sla_hours
       : null;
-  const high_risk =
-    typeof s.high_risk_requires_per_takedown_approval === "boolean"
-      ? s.high_risk_requires_per_takedown_approval
-      : true;
 
-  // mode: explicit when present, else derived from the legacy boolean.
-  let mode: AutomationMode;
-  if (s.mode === "off" || s.mode === "semi_auto" || s.mode === "auto") {
-    mode = s.mode;
-  } else {
-    mode = high_risk ? "semi_auto" : "auto";
-  }
+  // mode: explicit when present. A missing or unknown mode is ALWAYS 'off'
+  // (owner decision 2026-12-01: takedowns auto-submit only when a tenant
+  // admin/owner explicitly chose automation). It is never derived from the
+  // legacy boolean. Live prod had no active authorization on this date
+  // (org 1's only one is revoked), so this changes no live org.
+  const mode: AutomationMode =
+    s.mode === "off" || s.mode === "semi_auto" || s.mode === "auto" ? s.mode : "off";
 
   const rawRules = (s.semi_auto_rules && typeof s.semi_auto_rules === "object"
     ? s.semi_auto_rules
@@ -112,9 +108,9 @@ export function normalizeScope(raw: unknown): AuthorizationScope {
     max_takedowns_per_month,
     escalation,
     auto_followup_breached_sla_hours,
-    // Keep the legacy boolean coherent with the canonical mode: only
-    // semi_auto has a per-takedown approval gate.
-    high_risk_requires_per_takedown_approval: mode === "semi_auto",
+    // Keep the legacy boolean coherent with the canonical mode: only auto lacks one;
+    // off and semi_auto keep a per-takedown approval gate.
+    high_risk_requires_per_takedown_approval: mode !== "auto",
     mode,
     semi_auto_rules,
   };

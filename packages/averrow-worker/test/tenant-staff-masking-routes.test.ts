@@ -201,6 +201,7 @@ const CROSSOVER_STAFF = ["super_admin", "placeholder", "admin_legacy"] as const;
 const AUTH_SCOPE = {
   modules: ["domain"], max_takedowns_per_month: null, escalation: "manual_only",
   auto_followup_breached_sla_hours: null, high_risk_requires_per_takedown_approval: true,
+  mode: "off",
 };
 
 interface WriteCase { name: string; method: string; path: string; body?: unknown; client: Who; ok: number }

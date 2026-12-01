@@ -108,9 +108,8 @@ function isSubsetOf(arr: unknown, allowed: readonly string[]): boolean {
 }
 
 // Loose validation of an inbound scope body. The new mode + semi_auto_rules
-// fields are OPTIONAL here (legacy clients omit them) — normalizeScope()
-// backfills them deterministically before persistence. Only the legacy core
-// fields are strictly required so a malformed body is still rejected.
+// is REQUIRED (explicit consent), as is at least one module; semi_auto_rules
+// stays optional and normalizeScope() backfills it before persistence.
 function validateScope(scope: unknown): boolean {
   if (!scope || typeof scope !== "object") return false;
   const s = scope as Record<string, unknown>;
@@ -119,8 +118,11 @@ function validateScope(scope: unknown): boolean {
   if (s.escalation !== "auto_resubmit_on_pivot" && s.escalation !== "manual_only") return false;
   if (s.auto_followup_breached_sla_hours !== null && typeof s.auto_followup_breached_sla_hours !== "number") return false;
   if (typeof s.high_risk_requires_per_takedown_approval !== "boolean") return false;
-  // Optional canonical posture.
-  if (s.mode !== undefined && s.mode !== "off" && s.mode !== "semi_auto" && s.mode !== "auto") return false;
+  // Canonical posture is REQUIRED on signing (owner decision 2026-12-01):
+  // automation is never implied, the signer must choose it explicitly.
+  if (s.mode !== "off" && s.mode !== "semi_auto" && s.mode !== "auto") return false;
+  // At least one module must be covered.
+  if (s.modules.length === 0) return false;
   // Optional semi-auto criteria — each list, if present, must be a subset of
   // the canonical domain.
   if (s.semi_auto_rules !== undefined) {
@@ -165,7 +167,7 @@ export async function handleAdminRecordAuthorization(
   if (!validateScope(body.scope)) {
     return json({
       success: false,
-      error: `Invalid scope. modules must be a subset of [${MODULE_KEYS.join(", ")}]; max_takedowns_per_month, auto_followup_breached_sla_hours can be number or null; escalation must be 'auto_resubmit_on_pivot' or 'manual_only'; high_risk_requires_per_takedown_approval must be boolean`,
+      error: `Invalid scope. modules must be a subset of [${MODULE_KEYS.join(", ")}]; max_takedowns_per_month, auto_followup_breached_sla_hours can be number or null; escalation must be 'auto_resubmit_on_pivot' or 'manual_only'; high_risk_requires_per_takedown_approval must be boolean; mode is required and must be 'off', 'semi_auto' or 'auto'; at least one module is required`,
     }, 400, origin);
   }
 
@@ -235,7 +237,7 @@ export async function handleRecordAuthorization(
   if (!validateScope(body.scope)) {
     return json({
       success: false,
-      error: `Invalid scope. modules must be a subset of [${MODULE_KEYS.join(", ")}]; max_takedowns_per_month, auto_followup_breached_sla_hours can be number or null; escalation must be 'auto_resubmit_on_pivot' or 'manual_only'; high_risk_requires_per_takedown_approval must be boolean`,
+      error: `Invalid scope. modules must be a subset of [${MODULE_KEYS.join(", ")}]; max_takedowns_per_month, auto_followup_breached_sla_hours can be number or null; escalation must be 'auto_resubmit_on_pivot' or 'manual_only'; high_risk_requires_per_takedown_approval must be boolean; mode is required and must be 'off', 'semi_auto' or 'auto'; at least one module is required`,
     }, 400, origin);
   }
 

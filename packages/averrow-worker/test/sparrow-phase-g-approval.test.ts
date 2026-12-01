@@ -56,7 +56,8 @@ class MockKV {
 
 const USERS: Record<string, string> = { "u-cust": "client", "u-staff": "analyst" };
 
-function makeEnv(candidates: Candidate[], mode: Mode) {
+/** "legacy" = a scope stored before `mode` existed: no mode, boolean false. */
+function makeEnv(candidates: Candidate[], mode: Mode | "legacy") {
   const flips: string[] = [];
   const DB = {
     prepare(sql: string) {
@@ -76,10 +77,16 @@ function makeEnv(candidates: Candidate[], mode: Mode) {
           },
           first: async <T>() => {
             if (sql.includes("FROM takedown_authorizations")) {
-              const scope = {
-                modules: ["domain"], max_takedowns_per_month: null,
-                mode, semi_auto_rules: DEFAULT_SEMI_AUTO_RULES,
-              };
+              const scope = mode === "legacy"
+                ? {
+                    modules: ["domain"], max_takedowns_per_month: null,
+                    escalation: "manual_only", auto_followup_breached_sla_hours: null,
+                    high_risk_requires_per_takedown_approval: false,
+                  }
+                : {
+                    modules: ["domain"], max_takedowns_per_month: null,
+                    mode, semi_auto_rules: DEFAULT_SEMI_AUTO_RULES,
+                  };
               return {
                 id: "auth-1", org_id: 42, agreement_version: "msa-2026-05", status: "active",
                 signed_at: "2026-05-07T00:00:00Z", signed_by_user_id: "u-owner",
@@ -187,6 +194,13 @@ describe("Sparrow Phase G — customer approval is provenance-checked (G21)", ()
 
   it("off: nothing auto-files — not even a customer-approved row (Sparrow's Manual semantics unchanged)", async () => {
     const { env } = makeEnv([STAFF_SET, CUSTOMER_APPROVED, POLICY_AUTO_DRAFT], "off");
+    const res = await runPhaseGAutoSubmit(env);
+    expect(res.submitted).toBe(0);
+    expect(dispatchSubmission).not.toHaveBeenCalled();
+  });
+
+  it("legacy authorization with no mode is Manual: nothing auto-files (2026-12-01)", async () => {
+    const { env } = makeEnv([STAFF_SET, CUSTOMER_APPROVED, POLICY_AUTO_DRAFT], "legacy");
     const res = await runPhaseGAutoSubmit(env);
     expect(res.submitted).toBe(0);
     expect(dispatchSubmission).not.toHaveBeenCalled();

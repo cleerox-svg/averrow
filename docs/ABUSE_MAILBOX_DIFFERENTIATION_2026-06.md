@@ -61,8 +61,9 @@ The user's Atlassian idea maps to a real buyer requirement.
   `wrangler.toml:301` `TAKEDOWN_SEND_MODE='live'`; NetBeacon/GoDaddy/Web
   Risk `auto_submit_enabled=1` (migration 0226).
 - Layered consent: entitlement + signed authorization + monthly cap +
-  per-provider gate + policy mode. Conservative default is `semi_auto`
-  (auto LOW/MEDIUM only); customers can opt into full `auto`.
+  per-provider gate + policy mode. Default is Manual (`off`, changed
+  2026-12-01): a tenant admin/owner must explicitly choose `semi_auto` (auto
+  LOW/MEDIUM only) or full `auto`.
 - Sources that auto-takedown today: malicious **URL scans**, **social**
   impersonations, **app-store** listings, confirmed **dark-web** mentions.
 - Post-takedown verification + resurrection re-alerting (Phase F); SLA
