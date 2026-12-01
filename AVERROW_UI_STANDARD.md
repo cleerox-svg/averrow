@@ -1091,6 +1091,18 @@ JSON-LD / `application/json` data blocks are not executed and stay inline.
   `packages/shared/scripts/inline-scripts.mjs`) to `buildContentSecurityPolicy`
   AND `public/_headers`, with a test that recomputes the hash from the source,
   rather than re-adding `'unsafe-inline'`.
+- **Known, accepted violation (owner decision 2026-12-01):** every production
+  HTML page logs ONE blocked inline script, `window.__CF$cv$params=…`. It is
+  Cloudflare's JavaScript Detections (Bot Fight Mode), injected at the edge,
+  so it is not in the repo and never shows in local `wrangler dev` tests. Its
+  body changes per request, so no hash can allow it; Cloudflare only stamps it
+  with a nonce taken from a per-request CSP header, which static `_headers`
+  pages cannot carry. Effect: Cloudflare loses that one bot-scoring signal;
+  visitors are not blocked and nothing on our pages breaks. Do NOT re-add
+  `'unsafe-inline'` to silence it. Options if this ever matters: turn JS
+  Detections off (Super Bot Fight Mode / Enterprise only), or serve the app
+  shells through the Worker with a per-request nonce. When checking CSP on
+  production, ignore exactly this violation and treat any other as a regression.
 
 ## Appearance & theme model (facelift 2026-11)
 
