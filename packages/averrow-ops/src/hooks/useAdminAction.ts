@@ -37,11 +37,11 @@ export function useAdminAction<T = unknown>(
   const [message, setMessage] = useState('');
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const clearTimer = () => {
+  const clearTimer = useCallback(() => {
     if (timer.current) clearTimeout(timer.current);
     timer.current = null;
-  };
-  useEffect(() => clearTimer, []);
+  }, []);
+  useEffect(() => clearTimer, [clearTimer]);
 
   const execute = useCallback(async () => {
     clearTimer();
@@ -65,15 +65,20 @@ export function useAdminAction<T = unknown>(
     } finally {
       optsRef.current.onSettled?.();
     }
-  }, [endpoint]);
+  }, [endpoint, clearTimer]);
+
+  // Stable identities: callers (e.g. Feeds) hand these to effects and to a parent.
+  const confirm = useCallback(() => { clearTimer(); setState('confirming'); }, [clearTimer]);
+  const cancel = useCallback(() => { clearTimer(); setState('idle'); }, [clearTimer]);
+  const dismiss = useCallback(() => { clearTimer(); setError(''); setState('idle'); }, [clearTimer]);
 
   return {
     state,
     error,
     message,
-    confirm: () => { clearTimer(); setState('confirming'); },
-    cancel: () => { clearTimer(); setState('idle'); },
-    dismiss: () => { clearTimer(); setError(''); setState('idle'); },
+    confirm,
+    cancel,
+    dismiss,
     execute,
   };
 }

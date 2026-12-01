@@ -89,6 +89,38 @@ describe('feed actions', () => {
     expect(screen.getByRole('button', { name: /^resume$/i })).toHaveFocus();
   });
 
+  it('Retry puts focus on Confirm, and on the action button once the run settles', async () => {
+    post.mockResolvedValueOnce({ success: false, error: 'boom' }).mockResolvedValueOnce({ success: true, data: { itemsNew: 1 } });
+    setup();
+    await userEvent.click(trigger());
+    await userEvent.click(confirm());
+    await userEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+    expect(confirm()).toHaveFocus();
+    await userEvent.click(confirm());
+    await screen.findByText('1 new');
+    expect(trigger()).toHaveFocus();
+  });
+
+  it('siblings are disabled while a confirm is open', async () => {
+    setup();
+    await userEvent.click(trigger());
+    expect(screen.getByRole('button', { name: /^resume$/i })).toBeDisabled();
+    await userEvent.keyboard('{Escape}');
+    expect(screen.getByRole('button', { name: /^resume$/i })).toBeEnabled();
+  });
+
+  it('a failure renders below the action row and does not move the buttons', async () => {
+    post.mockResolvedValue({ success: false, error: 'x'.repeat(200) });
+    setup();
+    const row = screen.getByRole('button', { name: /^resume$/i }).closest('[class*="flex-wrap"]') as HTMLElement;
+    await userEvent.click(trigger());
+    await userEvent.click(confirm());
+    const msg = await screen.findByText(/Run now failed/);
+    expect(row.contains(msg)).toBe(false);
+    expect(row.contains(screen.getByRole('button', { name: /^resume$/i }))).toBe(true);
+    expect(row.contains(trigger())).toBe(true);
+  });
+
   it('a pull that ran but only produced errors is an error, not a green check', async () => {
     post.mockResolvedValue({ success: true, data: { itemsFetched: 4, itemsNew: 0, itemsDuplicate: 0, itemsError: 4 } });
     setup();
