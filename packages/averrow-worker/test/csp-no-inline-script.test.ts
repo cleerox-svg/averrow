@@ -226,8 +226,10 @@ describe("inline-script scanner / externalizer", () => {
     );
     expect(findInlineScriptViolations(out)).toEqual([]);
     expect(files.size).toBe(3);
-    expect(out).not.toMatch(/\b(defer|async)\b/);
-    expect(out).toMatch(/<script type="module" src="\/_astro\/inline-[0-9a-f]{12}\.js"><\/script>/);
+    expect(out).not.toMatch(/\bdefer\b/);
+    // async stays only on the module (meaningful there), never on classic scripts.
+    expect(out.match(/\basync\b/g)).toHaveLength(1);
+    expect(out).toMatch(/<script type="module" async src="\/_astro\/inline-[0-9a-f]{12}\.js"><\/script>/);
     expect(out).toMatch(/<script nomodule src=/);
     expect(findScripts(out)).toHaveLength(3);
   });

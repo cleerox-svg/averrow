@@ -146,10 +146,13 @@ export function externalizeInlineScripts(html, { prefix = 'inline', urlBase = '/
     if (s.body.trim() === '') continue;
     const fileName = `${prefix}-${contentHash(s.body)}.js`;
     emit(fileName, s.body);
-    // defer / async are ignored on an inline classic script but take effect once
-    // it has a src (they would change its timing), so they are not carried over.
+    // Classic: defer / async are ignored while the script is inline but take effect
+    // once it has a src (they would change its timing), so they are not carried over.
+    // Module: `defer` is a no-op either way, but `async` is meaningful on an inline
+    // module (run as soon as ready, not after parse), so it is kept.
+    const isModule = s.type === 'module';
     const rest = s.attrList
-      .filter((a) => a.name !== 'src' && a.name !== 'defer' && a.name !== 'async')
+      .filter((a) => a.name !== 'src' && a.name !== 'defer' && !(a.name === 'async' && !isModule))
       .map((a) => (a.value === null ? a.name : `${a.name}="${a.value.replace(/"/g, '&quot;')}"`));
     out += `<script${rest.length ? ' ' + rest.join(' ') : ''} src="${urlBase}${fileName}"></script>`;
   }

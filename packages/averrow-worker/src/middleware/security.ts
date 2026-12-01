@@ -10,7 +10,8 @@ const TURNSTILE_ORIGIN = "https://challenges.cloudflare.com";
  * homepage hero form, /scan and the /assess form. Only these get
  * challenges.cloudflare.com in script-src / connect-src / frame-src
  * (appsec L1). Today all three pages are static assets served with the
- * public/_headers policy; this keeps any Worker-rendered response on those
+ * public/_headers policy (its `/*` rule gives EVERY static marketing page the
+ * Turnstile policy; only /ops/* and /tenant/* are narrowed by their own rules); this keeps any Worker-rendered response on those
  * paths consistent with it, and every other Worker response stricter.
  */
 export function cspAllowsTurnstile(pathname: string | undefined): boolean {

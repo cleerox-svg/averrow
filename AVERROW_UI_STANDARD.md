@@ -1065,8 +1065,8 @@ NEVER use:          text-white/20 or below on readable content
 
 ## No inline scripts (CSP, 2026-12)
 
-`script-src` is `'self' https://static.cloudflareinsights.com` (+ Turnstile on
-`/`, `/scan`, `/assess`) on every page we serve: no `'unsafe-inline'`, no
+`script-src` is `'self' https://static.cloudflareinsights.com` (+ Turnstile: on `/`, `/scan`, `/assess` for Worker
+responses; every static marketing page via `_headers` `/*`; never `/ops/*` or `/tenant/*`) on every page we serve: no `'unsafe-inline'`, no
 `'unsafe-eval'`, no `on*=` attributes, no `javascript:` URLs. (`style-src`
 still has `'unsafe-inline'` for `style=""` attributes; out of scope here.)
 JSON-LD / `application/json` data blocks are not executed and stay inline.
