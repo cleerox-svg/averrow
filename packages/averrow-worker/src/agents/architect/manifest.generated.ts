@@ -71,13 +71,14 @@ export const REPO_MANIFEST: RepoInventory = {
       "path": "packages/averrow-worker/src/agents/appStoreMonitor.ts",
       "entrypoint": "appStoreMonitorAgent",
       "triggers": [
-        "cron"
+        "cron",
+        "queue"
       ],
       "reads": [],
       "writes": [],
       "ai_models_referenced": [],
-      "loc": 85,
-      "last_modified": "2026-11-30T13:26:56.011Z"
+      "loc": 222,
+      "last_modified": "2026-11-30T13:51:40.643Z"
     },
     {
       "name": "attributor",
@@ -211,7 +212,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 1911,
-      "last_modified": "2026-11-30T04:23:45.637Z"
+      "last_modified": "2026-11-30T04:33:48.883Z"
     },
     {
       "name": "ct-monitor",
@@ -250,7 +251,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 690,
-      "last_modified": "2026-11-30T04:23:45.637Z"
+      "last_modified": "2026-11-30T04:33:48.883Z"
     },
     {
       "name": "curator",
@@ -356,7 +357,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 3878,
-      "last_modified": "2026-11-30T04:23:45.641Z"
+      "last_modified": "2026-11-30T04:33:48.883Z"
     },
     {
       "name": "geo-campaign-assessment",
@@ -501,7 +502,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 209,
-      "last_modified": "2026-11-30T18:22:21.886Z"
+      "last_modified": "2026-12-01T03:04:07.554Z"
     },
     {
       "name": "observer",
@@ -781,7 +782,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 1808,
-      "last_modified": "2026-11-30T18:23:37.531Z"
+      "last_modified": "2026-12-01T03:04:07.554Z"
     },
     {
       "name": "strategist",
@@ -1049,7 +1050,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "unknown",
       "schedule": null,
       "loc": 314,
-      "last_modified": "2026-11-30T04:23:45.641Z"
+      "last_modified": "2026-11-30T04:33:48.887Z"
     },
     {
       "name": "greynoise",
@@ -1078,10 +1079,10 @@ export const REPO_MANIFEST: RepoInventory = {
     {
       "name": "itunes",
       "path": "packages/averrow-worker/src/feeds/itunes.ts",
-      "source_type": "http",
+      "source_type": "unknown",
       "schedule": null,
-      "loc": 190,
-      "last_modified": "2026-11-30T13:26:56.011Z"
+      "loc": 213,
+      "last_modified": "2026-11-30T13:51:12.736Z"
     },
     {
       "name": "malwarebazaar",

@@ -297,6 +297,25 @@ async function handleFetch(request: Request, env: Env, ctx: ExecutionContext): P
         });
       }
 
+      // ─── Off-platform app-store search (GitHub Actions OIDC) ───────
+      // GET  /api/internal/app-store/due     POST /api/internal/app-store/ingest
+      // Authenticated ONLY by a GitHub Actions OIDC token minted for this
+      // repo's app-store-search workflow on master (lib/github-oidc.ts) —
+      // never by AVERROW_INTERNAL_SECRET. Routed ABOVE the blanket internal
+      // POST / GET secret guards, and the whole /api/internal/app-store/
+      // prefix is answered here (404 for anything else), so no other route
+      // under it can be reached without OIDC.
+      if (url.pathname.startsWith('/api/internal/app-store/')) {
+        const { handleAppStoreDue, handleAppStoreIngest } = await import('./handlers/appStoreSearchIngest');
+        if (url.pathname === '/api/internal/app-store/due' && request.method === 'GET') {
+          return handleAppStoreDue(request, env);
+        }
+        if (url.pathname === '/api/internal/app-store/ingest' && request.method === 'POST') {
+          return handleAppStoreIngest(request, env);
+        }
+        return Response.json({ success: false, error: 'Not found' }, { status: 404 });
+      }
+
       // ─── Blanket internal POST guard (S3.2) ───────────────────────
       // Requires AVERROW_INTERNAL_SECRET for ALL POST /api/internal/*
       // requests, mirroring the GET guard further below. Placed ABOVE

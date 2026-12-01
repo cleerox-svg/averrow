@@ -694,7 +694,7 @@ These cron-driven scanners feed the threat mesh. Each delegates to a scanner mod
 | **Watchdog** | Event-driven | Social-mention threat classifier — Haiku-classifies unclassified mentions, escalates high/critical findings |
 | **Mockingbird** (`social_monitor`) | Every 6h | Catches social impersonators across Twitter / LinkedIn / Instagram / TikTok / GitHub / YouTube |
 | **Outrider** (`social_discovery`) | Every 6h | Discovers brand-owned social handles before Mockingbird monitors them |
-| **Marshal** (`app_store_monitor`) | Every 6h | iOS App Store impersonation scanner — bundle-ID + name similarity |
+| **Marshal** (`app_store_monitor`) | Every 6h (ingest) + 6h health check | iOS App Store impersonation scanner — bundle-ID + name similarity. The iTunes search runs OFF-platform on GitHub Actions (`app-store-search.yml`, :37 every 6h; Apple 429s the shared Cloudflare egress IPs) and posts to `POST /api/internal/app-store/ingest` (GitHub OIDC), which runs this agent with trigger `api`. The Worker's `13 */6 * * *` cron run is a health check: no searches, `partial` + high output when no successful ingest landed in 13h, drains the AI queue |
 | **Sounder** (`dark_web_monitor`) | Every 6h | Pastebin / breach-archive monitoring for brand mentions, plus the RansomLook ransomware leak-site ingest (CC BY 4.0); a failed ransomware pull ends the run `partial` with a high-severity `agent_outputs` row |
 | **Herald** (`trademark_monitor`) | Hourly tick | Phase 1 trademark monitoring — seeds brand marks + unifies wordmark misuse across social / app-store / domain signals (no external cost). See docs/TRADEMARK_MONITORING.md |
 | **Recon** (`auto_seeder`) | Weekly (Sun 05:07 UTC) | Plants spam-trap addresses into harvester channels and tracks per-location yield |

@@ -1,0 +1,51 @@
+# Off-platform iOS App Store search for the app_store_monitor agent.
+#
+# Apple rate-limits the iTunes Search API per source IP, and the Averrow
+# Worker egresses from Cloudflare IPs shared with many tenants, so the search
+# runs here and the results are posted to the Worker, which keeps all
+# classification / upsert / alert / schedule logic.
+#
+# Auth is this job's GitHub OIDC token (audience averrow-app-store-search).
+# The Worker accepts it only for this workflow file on refs/heads/master,
+# triggered by schedule or workflow_dispatch (lib/github-oidc.ts). No secrets.
+#
+# Schedule: minute 37 every 6 hours — off the Worker's :07 mesh and :13
+# app-store health-check grids. Renaming this file or the branch breaks the
+# Worker's workflow_ref pin.
+name: App Store search
+
+on:
+  schedule:
+    - cron: "37 */6 * * *"
+  workflow_dispatch:
+
+# Nothing at the workflow level; the job asks for exactly what it needs.
+permissions: {}
+
+concurrency:
+  group: app-store-search
+  cancel-in-progress: false
+
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      # Actions pinned to full commit SHAs (lightweight tags, resolved with
+      # `git ls-remote --tags`). setup-node stays: ubuntu-latest's default
+      # Node is not guaranteed to be >= 22.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Search the App Store and ingest results
+        env:
+          AVERROW_BASE_URL: https://averrow.com
+          APP_STORE_DUE_LIMIT: "250"
+        run: node scripts/app-store-search.mjs
