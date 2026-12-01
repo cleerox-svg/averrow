@@ -20,7 +20,7 @@ function scope(
     max_takedowns_per_month: null,
     escalation: "auto_resubmit_on_pivot",
     auto_followup_breached_sla_hours: 72,
-    high_risk_requires_per_takedown_approval: mode === "semi_auto",
+    high_risk_requires_per_takedown_approval: mode !== "auto",
     mode,
     semi_auto_rules: rules,
   });

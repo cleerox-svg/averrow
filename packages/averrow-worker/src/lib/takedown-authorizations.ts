@@ -36,6 +36,14 @@ export type EscalationMode = "auto_resubmit_on_pivot" | "manual_only";
  * boolean is retained for backward compatibility and kept in sync:
  * mode!=='auto' ⇔ high_risk_requires_per_takedown_approval===true.
  */
+/**
+ * The agreement version a NEW signature must carry. A tab opened before the
+ * explicit-consent change (2026-12-01) pre-fills automation defaults and sends
+ * the old version, so the server refuses it. Keep equal to the tenant's
+ * AGREEMENT_VERSION (averrow-tenant/src/lib/takedown-msa.ts).
+ */
+export const CURRENT_AGREEMENT_VERSION = "v0.2-draft-2026-12";
+
 export type AutomationMode = "off" | "semi_auto" | "auto";
 
 export interface AuthorizationScope {
@@ -73,8 +81,9 @@ export function normalizeScope(raw: unknown): AuthorizationScope {
   const modules = Array.isArray(s.modules) ? (s.modules as ModuleKey[]) : [];
   const max_takedowns_per_month =
     typeof s.max_takedowns_per_month === "number" ? s.max_takedowns_per_month : null;
+  // Resubmitting on pivot is automation: it is only chosen when stored as such.
   const escalation: EscalationMode =
-    s.escalation === "manual_only" ? "manual_only" : "auto_resubmit_on_pivot";
+    s.escalation === "auto_resubmit_on_pivot" ? "auto_resubmit_on_pivot" : "manual_only";
   const auto_followup_breached_sla_hours =
     typeof s.auto_followup_breached_sla_hours === "number"
       ? s.auto_followup_breached_sla_hours

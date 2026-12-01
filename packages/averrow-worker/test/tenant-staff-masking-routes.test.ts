@@ -52,6 +52,7 @@ import { signJWT } from "../src/lib/jwt";
 import type { AuthContext } from "../src/middleware/auth";
 import { hasSqlite, openDerivedDb, d1FromSqlite, fakeKv, type SqliteDb } from "./sqlite-d1-harness";
 import type { Env, JWTPayload } from "../src/types";
+import { CURRENT_AGREEMENT_VERSION } from "../src/lib/takedown-authorizations";
 
 const SECRET = "test-secret-tenant-staff-masking";
 
@@ -215,7 +216,7 @@ const WRITES: WriteCase[] = [
   { name: "create takedown", method: "POST", path: "/api/orgs/7/takedowns", body: { brand_id: "b1", target_type: "url", target_value: "https://x.example", evidence_summary: "e" }, client: "client_analyst", ok: 201 },
   { name: "update takedown", method: "PATCH", path: "/api/orgs/7/takedowns/td7", body: { status: "requested" }, client: "client_analyst", ok: 200 },
   { name: "abuse-mailbox status", method: "PATCH", path: "/api/orgs/7/modules/abuse-mailbox/messages/m1/status", body: { status: "resolved" }, client: "client_analyst", ok: 200 },
-  { name: "sign takedown authorization", method: "POST", path: "/api/orgs/7/takedown-authorization", body: { agreement_version: "v2", scope: AUTH_SCOPE }, client: "client_admin", ok: 200 },
+  { name: "sign takedown authorization", method: "POST", path: "/api/orgs/7/takedown-authorization", body: { agreement_version: CURRENT_AGREEMENT_VERSION, scope: AUTH_SCOPE }, client: "client_admin", ok: 200 },
   { name: "revoke takedown authorization", method: "DELETE", path: "/api/orgs/7/takedown-authorization", body: { reason: "x" }, client: "client_admin", ok: 200 },
 ];
 
