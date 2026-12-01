@@ -13,17 +13,18 @@
 //     + recent-pulls history (last 20)
 //   - Inline Trigger / Pause / Resume buttons
 
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useFeeds, useFeedStats, useFeedHistory } from '@/hooks/useFeeds';
 import type { FeedOverview, FeedPullRecord } from '@/hooks/useFeeds';
 import { useAdminAction } from '@/hooks/useAdminAction';
+import { ActionError } from '@/components/ui/ActionError';
+import { Button as KitButton } from '@averrow/shared/ui';
 import {
   Card,
   StatTile,
   StatGrid,
   PageHeader,
-  Button,
   Badge,
   FilterBar,
   PageState,
@@ -73,7 +74,7 @@ function failurePatternFor(f: FeedOverview): FailurePattern {
     return {
       severity: 'medium',
       label:    'Retired / decision pause',
-      reason:   (f.paused_reason ?? '').slice('manual:'.length).trim() || 'Paused by a recorded decision',
+      reason:   `Reason: ${(f.paused_reason ?? '').slice('manual:'.length).trim() || 'recorded decision'}`,
     };
   }
   if (f.paused_reason === 'manual') {
@@ -249,7 +250,9 @@ export function FeedActionButton({
   const queryClient = useQueryClient();
   const a = useAdminAction<FeedPullResult>(`/api/feeds/${feedName}/${action}`, {
     interpret: action === 'trigger' ? interpretFeedPull : undefined,
-    onSuccess: () => {
+    // Also after a failure: the backend writes feed_status / pull history
+    // when a pull fails or times out, so the card must refetch either way.
+    onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: ['feeds-overview'] });
       void queryClient.invalidateQueries({ queryKey: ['feeds-aggregate-stats'] });
       void queryClient.invalidateQueries({ queryKey: ['feed-history', feedName] });
@@ -257,68 +260,90 @@ export function FeedActionButton({
   });
   const color =
     tone === 'primary'  ? 'var(--primary-as-text)' :
-    tone === 'green'    ? 'var(--green)' :
-                          'var(--sev-high)';
+    tone === 'green'    ? 'var(--green-text)' :
+                          'var(--sev-high-text)';
   const stop = (e: React.SyntheticEvent) => e.stopPropagation();
+  const verb = ACTION_VERB[action];
 
-  if (a.state === 'confirming') {
-    return (
-      <div className="flex items-center gap-1 flex-wrap" onClick={stop}>
-        <span className="font-mono text-[11px] font-semibold" style={{ color: 'var(--text-secondary)' }}>
-          {ACTION_VERB[action]}?
-        </span>
-        <Button type="button" variant="primary" size="sm" onClick={(e) => { stop(e); void a.execute(); }}>
-          Confirm
-        </Button>
-        <Button type="button" variant="ghost" size="sm" onClick={(e) => { stop(e); a.cancel(); }}>
-          Cancel
-        </Button>
-      </div>
-    );
-  }
-  if (a.state === 'loading') {
-    return (
-      <span className="flex items-center gap-1 font-mono text-[11px] min-h-9" style={{ color }} onClick={stop} role="status">
-        <Loader2 size={12} className="animate-spin" /> {ACTION_VERB[action]}…
-      </span>
-    );
-  }
-  if (a.state === 'success') {
-    return (
-      <span className="flex items-center gap-1 font-mono text-[11px] min-h-9" style={{ color: 'var(--green-text)' }} onClick={stop} role="status">
-        <Check size={12} /> {a.message || 'Done'}
-      </span>
-    );
-  }
+  // Focus: Confirm on entering the confirm row; back to the idle button when
+  // leaving it (cancel, Escape, or after confirming), so keyboard users keep
+  // their place instead of dropping to <body>.
+  const idleRef = useRef<HTMLButtonElement>(null);
+  const confirmRef = useRef<HTMLButtonElement>(null);
+  const prevState = useRef(a.state);
+  useEffect(() => {
+    if (a.state === 'confirming') confirmRef.current?.focus();
+    else if (prevState.current === 'confirming' || (prevState.current === 'error' && a.state === 'idle')) {
+      idleRef.current?.focus();
+    }
+    prevState.current = a.state;
+  }, [a.state]);
+
+  const busy = a.state === 'loading';
+  const live =
+    busy ? `${verb}…` :
+    a.state === 'success' ? (a.message || 'Done') :
+    a.state === 'error' ? `${verb} failed: ${a.error}` : '';
+
   return (
-    <>
-      <Button
-        type="button"
-        variant="ghost"
-        size="sm"
-        onClick={(e) => { stop(e); a.confirm(); }}
-        icon={icon}
-        style={{ color }}
-      >
-        {label}
-      </Button>
-      {a.state === 'error' && (
+    <div className="flex flex-wrap items-center gap-1" onClick={stop}>
+      {a.state === 'confirming' ? (
         <div
-          role="alert"
-          className="basis-full flex items-start gap-2 font-mono text-[11px]"
-          style={{ color: 'var(--sev-high-text)' }}
-          onClick={stop}
+          role="group"
+          aria-label={`Confirm ${verb.toLowerCase()} for ${feedName}`}
+          className="flex items-center gap-1 flex-wrap"
+          onKeyDown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); a.cancel(); } }}
         >
-          <X size={12} className="mt-0.5 flex-shrink-0" />
-          <span className="flex-1 min-w-0 break-words line-clamp-3" title={a.error}>
-            {ACTION_VERB[action]} failed: {a.error}
+          <span className="font-mono text-[11px] font-semibold" style={{ color: 'var(--text-secondary)' }}>
+            {verb}?
           </span>
-          <button type="button" className="underline flex-shrink-0 min-h-9 px-1" onClick={(e) => { stop(e); a.dismiss(); }}>
-            Dismiss
-          </button>
+          <KitButton
+            ref={confirmRef}
+            type="button"
+            variant="primary"
+            size="sm"
+            aria-label={`Confirm ${verb.toLowerCase()} for ${feedName}`}
+            onClick={() => { void a.execute(); }}
+          >
+            Confirm
+          </KitButton>
+          <KitButton type="button" variant="ghost" size="sm" onClick={a.cancel}>
+            Cancel
+          </KitButton>
         </div>
+      ) : (
+        <KitButton
+          ref={idleRef}
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-busy={busy}
+          onClick={() => { if (!busy) a.confirm(); }}
+          style={{ color }}
+        >
+          {busy ? <Loader2 size={12} className="animate-spin" /> : icon}
+          {busy ? `${verb}…` : label}
+        </KitButton>
       )}
-    </>
+      {/* Persistent live region: always mounted so assistive tech announces
+          result text inserted into it. */}
+      <div
+        role="status"
+        aria-live="polite"
+        className={live ? 'basis-full' : 'hidden'}
+      >
+        {a.state === 'success' && (
+          <span className="flex items-center gap-1 font-mono text-[11px]" style={{ color: 'var(--green-text)' }}>
+            <Check size={12} aria-hidden="true" /> {live}
+          </span>
+        )}
+        {a.state === 'error' && (
+          <div style={{ color: 'var(--sev-high-text)' }}>
+            <ActionError message={live} onRetry={() => { void a.execute(); }} onDismiss={a.dismiss} />
+          </div>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -335,7 +360,7 @@ function FeedCardV3({
   const errorPct = total > 0 ? Math.round((feed.errors / total) * 100) : 0;
 
   const variant: 'elevated' | 'critical' =
-    pattern?.severity === 'critical' || decom ? 'critical' : 'elevated';
+    pattern?.severity === 'critical' || (decom && !isDecisionPause(feed.paused_reason)) ? 'critical' : 'elevated';
 
   return (
     <Card
@@ -433,7 +458,7 @@ function FeedCardV3({
       </div>
 
       {pattern && (
-        <div className="font-mono text-[10px]" style={{ color: 'var(--text-tertiary)' }}>
+        <div className="font-mono text-[11px]" style={{ color: 'var(--text-secondary)' }}>
           {pattern.reason}
         </div>
       )}
@@ -444,8 +469,8 @@ function FeedCardV3({
           click doesn't bubble to the card's expand/collapse handler. */}
       <div className="flex items-center gap-1 flex-wrap pt-1 border-t" style={{ borderColor: 'var(--border-base)' }}>
         {isDecisionPause(feed.paused_reason) ? (
-          <span className="font-mono text-[11px] py-2" style={{ color: 'var(--text-tertiary)' }}>
-            Retired by decision, cannot be resumed or run from here.
+          <span className="font-mono text-[11px] py-2" style={{ color: 'var(--text-secondary)' }}>
+            Retired by a recorded decision. To re-enable, use the feeds API with force=1 (see docs/THREAT_FEEDS.md).
           </span>
         ) : (
           <>

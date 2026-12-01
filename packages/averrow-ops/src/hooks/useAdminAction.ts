@@ -13,6 +13,8 @@ export interface AdminActionOutcome {
 
 export interface AdminActionOptions<T> {
   onSuccess?: (data: T | undefined) => void;
+  /** Runs after every attempt, success or failure (e.g. refetch state the server may have changed even when the call failed). */
+  onSettled?: () => void;
   interpret?: (data: T | undefined) => AdminActionOutcome;
   /** Success indicator lifetime in ms. Errors are never auto-cleared: they
    *  stay until dismissed or the next attempt (touch devices have no hover). */
@@ -60,6 +62,8 @@ export function useAdminAction<T = unknown>(
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setState('error');
+    } finally {
+      optsRef.current.onSettled?.();
     }
   }, [endpoint]);
 

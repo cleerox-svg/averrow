@@ -26,11 +26,13 @@ import { Link } from 'react-router-dom';
 import {
   useAgents, useAgentDetail, useAgentHealth, useAgentTokenUsage, useAgentRuns,
   useTriggerAgent, useToggleAgent, useResetAgentCircuit, agentTriggerOutcome,
+  type AgentActionResult,
 } from '@/hooks/useAgents';
 import type { Agent, AgentOutput } from '@/hooks/useAgents';
 import { usePendingApprovals } from '@/hooks/useAgentApprovals';
 import { useAuth } from '@/lib/auth';
 import { Banner, Card, KitButton, StatTile, StatGrid, PageHeader, Badge, PageState } from '@/design-system/components';
+import { ActionError } from '@/components/ui/ActionError';
 import { LiveIndicator } from '@/components/ui/LiveIndicator';
 import { CardGridLoader } from '@/components/ui/ListLoaders';
 import { AgentIcon } from '@/components/brand/AgentIcon';
@@ -661,47 +663,55 @@ function OutputRow({ output }: { output: AgentOutput }) {
 
 // Admin control plane (GA1) — the trigger/toggle/reset-circuit endpoints
 // already exist (requireAdmin); this surfaces them where operators look.
-function AgentControlBar({ agent }: { agent: Agent }) {
+export function AgentControlBar({ agent }: { agent: Agent }) {
   const trigger = useTriggerAgent();
   const toggle = useToggleAgent();
   const resetCircuit = useResetAgentCircuit();
   const isPaused = agent.circuit_state === 'manual_pause';
   const isTripped = agent.circuit_state === 'tripped';
   const busy = trigger.isPending || toggle.isPending || resetCircuit.isPending;
-  const failedMutation = [trigger, toggle, resetCircuit].find(m => m.isError);
-  const triggerOutcome = trigger.isSuccess ? agentTriggerOutcome(trigger.data) : null;
-  const errorText = failedMutation
-    ? (failedMutation.error instanceof Error ? failedMutation.error.message : 'Action failed')
-    : triggerOutcome && !triggerOutcome.ok ? triggerOutcome.message : null;
-  const okText = !errorText && triggerOutcome?.ok ? triggerOutcome.message : null;
+  // Only the LATEST action's outcome is shown: starting any action clears the
+  // previous one, so a stale error or trigger result never outlives a newer
+  // action and no fixed priority between mutations decides what is displayed.
+  const [last, setLast] = useState<{ ok: boolean; message: string } | null>(null);
+
+  const run = <V,>(
+    m: { mutate: (v: V, o: { onSuccess: (d: unknown) => void; onError: (e: unknown) => void }) => void },
+    v: V,
+    okMessage: (d: unknown) => { ok: boolean; message: string },
+  ) => {
+    setLast(null);
+    m.mutate(v, {
+      onSuccess: (d) => setLast(okMessage(d)),
+      onError: (e) => setLast({ ok: false, message: e instanceof Error ? e.message : 'Action failed' }),
+    });
+  };
 
   const btn = (label: string, color: string, onClick: () => void) => (
-    <button
-      onClick={onClick}
-      disabled={busy}
-      className="font-mono text-[10px] font-semibold uppercase tracking-wide px-2.5 py-1 min-h-9 rounded-md transition-all disabled:opacity-40"
-      style={{ border: '1px solid var(--border-base)', background: 'transparent', color }}
-    >
+    <KitButton type="button" variant="ghost" size="sm" disabled={busy} onClick={onClick} style={{ color }}>
       {label}
-    </button>
+    </KitButton>
   );
 
   return (
     <div className="mb-4 pb-4 border-b flex flex-wrap items-center gap-2" style={{ borderColor: 'var(--border-base)' }}>
       <span className="font-mono text-[9px] tracking-[0.18em] uppercase mr-1" style={{ color: 'var(--text-tertiary)' }}>Controls</span>
-      {btn(trigger.isPending ? 'Triggering…' : 'Trigger now', 'var(--primary-as-text)', () => trigger.mutate(agent.name))}
+      {btn(trigger.isPending ? 'Triggering…' : 'Trigger now', 'var(--primary-as-text)',
+        () => run(trigger, agent.name, (d) => agentTriggerOutcome(d as AgentActionResult | null)))}
       {isPaused
-        ? btn(toggle.isPending ? 'Resuming…' : 'Resume', 'var(--green)', () => toggle.mutate({ agentId: agent.name, enabled: true }))
-        : btn(toggle.isPending ? 'Pausing…' : 'Pause', 'var(--text-secondary)', () => toggle.mutate({ agentId: agent.name, enabled: false }))}
-      {isTripped && btn(resetCircuit.isPending ? 'Resetting…' : 'Reset circuit', 'var(--sev-high)', () => resetCircuit.mutate(agent.name))}
-      {errorText && (
-        <span role="alert" className="basis-full font-mono text-[11px] break-words line-clamp-3" style={{ color: 'var(--sev-critical-text)' }} title={errorText}>
-          Action failed: {errorText}
-        </span>
-      )}
-      {okText && (
-        <span role="status" className="font-mono text-[11px]" style={{ color: 'var(--green-text)' }}>{okText}</span>
-      )}
+        ? btn(toggle.isPending ? 'Resuming…' : 'Resume', 'var(--green-text)',
+            () => run(toggle, { agentId: agent.name, enabled: true }, () => ({ ok: true, message: 'Resumed' })))
+        : btn(toggle.isPending ? 'Pausing…' : 'Pause', 'var(--text-secondary)',
+            () => run(toggle, { agentId: agent.name, enabled: false }, () => ({ ok: true, message: 'Paused' })))}
+      {isTripped && btn(resetCircuit.isPending ? 'Resetting…' : 'Reset circuit', 'var(--sev-high-text)',
+        () => run(resetCircuit, agent.name, () => ({ ok: true, message: 'Circuit reset' })))}
+      <div role="status" aria-live="polite" className={last ? 'basis-full' : 'hidden'}>
+        {last && (last.ok ? (
+          <span className="font-mono text-[11px]" style={{ color: 'var(--green-text)' }}>{last.message}</span>
+        ) : (
+          <ActionError message={`Action failed: ${last.message}`} onDismiss={() => setLast(null)} />
+        ))}
+      </div>
     </div>
   );
 }

@@ -641,3 +641,25 @@ describe('AdminDashboard', () => {
     });
   });
 });
+
+describe('OperationCard failure is recoverable', () => {
+  it('shows Retry and Dismiss after an error and Retry re-sends', async () => {
+    const { OperationCard, OPERATIONS } = await import('./AdminDashboard');
+    const { api } = await import('@/lib/api');
+    const { renderWithProviders } = await import('@/test/utils');
+    const { screen } = await import('@testing-library/react');
+    const userEvent = (await import('@testing-library/user-event')).default;
+    const post = vi.spyOn(api, 'post')
+      .mockResolvedValueOnce({ success: false, error: 'nope' })
+      .mockResolvedValueOnce({ success: true });
+    renderWithProviders(<OperationCard op={OPERATIONS[0]!} />);
+    await userEvent.click(screen.getByRole('button', { name: /run/i }));
+    await userEvent.click(screen.getByRole('button', { name: /confirm/i }));
+    expect(await screen.findByText('nope')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Dismiss' })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('Done')).toBeInTheDocument();
+    expect(post).toHaveBeenCalledTimes(2);
+    post.mockRestore();
+  });
+});

@@ -15,6 +15,7 @@ import { useBudgetConfigMutation } from '@/hooks/useBudget';
 import type { BudgetStatus } from '@/hooks/useBudget';
 import { useDashboardSnapshot } from '@/hooks/useDashboardSnapshot';
 import { useAdminAction } from '@/hooks/useAdminAction';
+import { ActionError } from '@/components/ui/ActionError';
 import { usePushConfig } from '@/hooks/usePushAdmin';
 import { useAgents } from '@/hooks/useAgents';
 import { api } from '@/lib/api';
@@ -376,7 +377,7 @@ function EmailSecuritySection() {
               </span>
             )}
             {scanAction.state === 'error' && (
-              <span style={{ ...mono, fontSize: 11, color: 'var(--red-text)' }}>{scanAction.error}</span>
+              <ActionError message={scanAction.error || 'Failed'} onRetry={() => void scanAction.execute()} onDismiss={scanAction.dismiss} />
             )}
           </>
         }
@@ -456,7 +457,7 @@ function Metric({ value, label }: { value: string; label: string }) {
 
 /* ─── Maintenance Operations (collapsible) ─────────────────────────────── */
 
-interface OperationConfig {
+export interface OperationConfig {
   label: string;
   icon: LucideIcon;
   badge: string;
@@ -464,7 +465,7 @@ interface OperationConfig {
   endpoint: string;
 }
 
-const OPERATIONS: OperationConfig[] = [
+export const OPERATIONS: OperationConfig[] = [
   {
     label: 'Force Feed Pull',
     icon: Rss,
@@ -488,7 +489,7 @@ const OPERATIONS: OperationConfig[] = [
   },
 ];
 
-function OperationCard({ op }: { op: OperationConfig }) {
+export function OperationCard({ op }: { op: OperationConfig }) {
   const action = useAdminAction(op.endpoint);
   const Icon = op.icon;
   return (
@@ -530,9 +531,7 @@ function OperationCard({ op }: { op: OperationConfig }) {
         </div>
       )}
       {action.state === 'error' && (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, ...mono, fontSize: 11, color: 'var(--red-text)' }}>
-          <X size={12} /> {action.error || 'Failed'}
-        </div>
+        <ActionError message={action.error || 'Failed'} onRetry={() => void action.execute()} onDismiss={action.dismiss} />
       )}
     </Card>
   );

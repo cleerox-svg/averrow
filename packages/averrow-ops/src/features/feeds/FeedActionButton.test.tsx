@@ -38,7 +38,7 @@ describe('FeedActionButton', () => {
     post.mockResolvedValue({ success: true, data: { itemsFetched: 5, itemsNew: 3, itemsDuplicate: 2, itemsError: 0 } });
     const { invalidate } = setup('trigger');
     await userEvent.click(screen.getByRole('button', { name: /go/i }));
-    await userEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+    await userEvent.click(screen.getByRole('button', { name: /^confirm/i }));
     expect(post).toHaveBeenCalledWith('/api/feeds/google_safe_browsing/trigger');
     expect(await screen.findByText('3 new')).toBeInTheDocument();
     const keys = invalidate.mock.calls.map(c => (c[0] as { queryKey: unknown[] }).queryKey[0]);
@@ -46,26 +46,50 @@ describe('FeedActionButton', () => {
     expect(keys).toContain('feeds-aggregate-stats');
   });
 
-  it('shows the error text inline and keeps it until dismissed', async () => {
+  it('shows the full error text inline, keeps it until dismissed, and still refetches', async () => {
     post.mockResolvedValue({ success: false, error: 'Feed module not implemented', status: 501 });
     const { invalidate } = setup('trigger');
     await userEvent.click(screen.getByRole('button', { name: /go/i }));
-    await userEvent.click(screen.getByRole('button', { name: 'Confirm' }));
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('Run now failed: Feed module not implemented');
-    expect(invalidate).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', { name: /^confirm run now for/i }));
+    const region = await screen.findByRole('status');
+    expect(region).toHaveTextContent('Run now failed: Feed module not implemented');
+    expect(region.querySelector('.line-clamp-3')).toBeNull();
+    // A failed trigger can still have changed feed_status server-side.
+    const keys = invalidate.mock.calls.map(c => (c[0] as { queryKey: unknown[] }).queryKey[0]);
+    expect(keys).toContain('feeds-overview');
     await new Promise(r => setTimeout(r, 300));
-    expect(screen.getByRole('alert')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('failed');
     await userEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
-    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    await waitFor(() => expect(screen.getByRole('status')).not.toHaveTextContent('failed'));
+    expect(screen.getByRole('button', { name: /go/i })).toHaveFocus();
+  });
+
+  it('error offers Retry that re-sends the request', async () => {
+    post.mockResolvedValueOnce({ success: false, error: 'boom' }).mockResolvedValueOnce({ success: true, data: { itemsNew: 1 } });
+    setup('trigger');
+    await userEvent.click(screen.getByRole('button', { name: /go/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^confirm/i }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('1 new')).toBeInTheDocument();
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  it('focuses Confirm on open, Escape cancels, focus returns to the trigger button', async () => {
+    setup('unpause');
+    await userEvent.click(screen.getByRole('button', { name: /go/i }));
+    expect(screen.getByRole('group', { name: 'Confirm resume for google_safe_browsing' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^confirm resume/i })).toHaveFocus();
+    await userEvent.keyboard('{Escape}');
+    expect(post).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: /go/i })).toHaveFocus();
   });
 
   it('a pull that ran but only produced errors is an error, not a green check', async () => {
     post.mockResolvedValue({ success: true, data: { itemsFetched: 4, itemsNew: 0, itemsDuplicate: 0, itemsError: 4 } });
     setup('trigger');
     await userEvent.click(screen.getByRole('button', { name: /go/i }));
-    await userEvent.click(screen.getByRole('button', { name: 'Confirm' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent('Pull ran but 4 items failed');
+    await userEvent.click(screen.getByRole('button', { name: /^confirm/i }));
+    expect(await screen.findByRole('status')).toHaveTextContent('Pull ran but 4 items failed');
   });
 
   it('pause and resume name their own action in the confirm label', async () => {
