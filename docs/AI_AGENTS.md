@@ -590,6 +590,48 @@ and the event write retries with a fixed id (`INSERT OR IGNORE`).
 
 ---
 
+### Brand Scores (`brand_scores`) — handler, not an `AgentModule`
+
+| Property | Value |
+|----------|-------|
+| **File** | `packages/averrow-worker/src/handlers/brandScores.ts` (`runBrandScores`) + `src/lib/brand-scoring.ts` (`computeBrandScoresBatch`) |
+| **Trigger** | Scheduled — dedicated cron `16 0 * * *` (`cron/orchestrator.ts`, exact `event.cron` match). Manual: `POST /api/admin/brand-scores/recompute-all` (same wrapper, trigger `manual`) |
+| **Purpose** | Daily Brand Health + Brand Exposure scores (`brands` columns) and one `brand_score_snapshots` row per brand per day |
+
+Handler-dispatched writer following the `daily_snapshots` pattern: an
+`agent_runs` row (`agent_id='brand_scores'`) at start, a `records_processed`
+heartbeat every 25 waves, a finalize in a `finally` with 3 s / 6 s / 12 s
+backoff (`success`; `partial` with `completed_at` + `error_message` when the
+budget ran out before the last target or any brand failed; `failed` only when
+the batch threw), then a telemetry `agent_events` row
+(`brand_scores_computed`, `target_agent=NULL`, payload = trigger, status and
+the summary: `scanned`, `scored`, `skipped`, `errors`, `overloads`,
+`budget_hit`, `duration_ms`). `records_processed` = brands scored.
+
+Scope (2026-12-01, owner decision): `tier IN ('monitored','customer')`
+(`MONITORED_BRAND_PREDICATE_SQL`, `lib/monitored-brands.ts`), deleted/merged
+excluded, ordered customer first, then least recently scored
+(`brand_health_updated_at`, NULL first), then id — so a run cut short by the
+budget leaves the stalest brands at the head of the next day's list.
+Concurrency 4 (`BRAND_SCORES_CONCURRENCY`); no wave starts after the 10-min
+budget (`BRAND_SCORES_BUDGET_MS`). A brand rejected with a D1 overload error
+is retried as a unit (every statement is re-runnable) with `withD1Retry`
+overload backoff (`D1_OVERLOAD_RETRY_BASE_MS`, 3 retries), never starting a
+retry that would end after the budget; the wave waits for it, so the whole
+batch pauses past the 10 s window. Non-overload errors are counted and the
+batch moves on. Pure SQL — no AI call.
+
+Why: the previous whole-catalog batch (~140K brands, 20 concurrent, 12 min)
+sent ~182K queries in one run, drew 3,660 of the core DB's 4,380 overload
+rejections in 24h, failed the 00:10 strategist run 6 of 8 midnights, and
+still scored only ~5K brands (718 monitored and 1 customer brand never).
+
+**Inputs:** `brands`, `threats`, `social_profiles`, `lookalike_domains`, `app_store_listings`, `dark_web_mentions`
+**Outputs:** `brands` score columns, `brand_score_snapshots`; `agent_runs` + `agent_events` (`brand_scores_computed`)
+**Consumer:** Brands page Improving / Declining (`lib/brand-aggregates.ts`), `/api/brands/:id/score-history`, posture aggregate
+
+---
+
 ### DB Inventory (`db_inventory`) — handler, not an `AgentModule`
 
 | Property | Value |
