@@ -377,7 +377,7 @@ function EmailSecuritySection() {
               </span>
             )}
             {scanAction.state === 'error' && (
-              <ActionError message={scanAction.error || 'Failed'} onRetry={() => void scanAction.execute()} onDismiss={scanAction.dismiss} />
+              <ActionError message={scanAction.error || 'Failed'} onRetry={scanAction.confirm} onDismiss={scanAction.dismiss} />
             )}
           </>
         }
@@ -531,7 +531,7 @@ export function OperationCard({ op }: { op: OperationConfig }) {
         </div>
       )}
       {action.state === 'error' && (
-        <ActionError message={action.error || 'Failed'} onRetry={() => void action.execute()} onDismiss={action.dismiss} />
+        <ActionError message={action.error || 'Failed'} onRetry={action.confirm} onDismiss={action.dismiss} />
       )}
     </Card>
   );

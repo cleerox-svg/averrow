@@ -18,7 +18,6 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useFeeds, useFeedStats, useFeedHistory } from '@/hooks/useFeeds';
 import type { FeedOverview, FeedPullRecord } from '@/hooks/useFeeds';
 import { useAdminAction } from '@/hooks/useAdminAction';
-import { ActionError } from '@/components/ui/ActionError';
 import { Button as KitButton } from '@averrow/shared/ui';
 import {
   Card,
@@ -226,6 +225,12 @@ export function interpretFeedPull(data: FeedPullResult | undefined): { ok: boole
   return { ok: true, message: parts.join(' · ') };
 }
 
+const SUCCESS_DEFAULT: Record<'trigger' | 'pause' | 'unpause', string> = {
+  trigger: 'Done',
+  pause:   'Paused',
+  unpause: 'Resumed',
+};
+
 const ACTION_VERB: Record<'trigger' | 'pause' | 'unpause', string> = {
   trigger: 'Run now',
   pause:   'Pause',
@@ -239,17 +244,21 @@ const ACTION_VERB: Record<'trigger' | 'pause' | 'unpause', string> = {
 // a key React reuses one instance, so a finished Resume's green check shows
 // up on the Pause button that replaces it.
 export function FeedActionButton({
-  feedName, action, label, icon, tone,
+  feedName, action, label, icon, tone, onSuccess,
 }: {
   feedName: string;
   action:   'trigger' | 'pause' | 'unpause';
   label:    string;
   icon:     React.ReactNode;
   tone:     'primary' | 'green' | 'sev-high';
+  /** Success text goes to the CARD's live region (it survives the
+   *  Pause/Resume swap that unmounts this button). */
+  onSuccess?: (message: string, action: 'trigger' | 'pause' | 'unpause') => void;
 }) {
   const queryClient = useQueryClient();
   const a = useAdminAction<FeedPullResult>(`/api/feeds/${feedName}/${action}`, {
     interpret: action === 'trigger' ? interpretFeedPull : undefined,
+    onSuccess: (_d, message) => onSuccess?.(message || SUCCESS_DEFAULT[action], action),
     // Also after a failure: the backend writes feed_status / pull history
     // when a pull fails or times out, so the card must refetch either way.
     onSettled: () => {
@@ -280,10 +289,7 @@ export function FeedActionButton({
   }, [a.state]);
 
   const busy = a.state === 'loading';
-  const live =
-    busy ? `${verb}…` :
-    a.state === 'success' ? (a.message || 'Done') :
-    a.state === 'error' ? `${verb} failed: ${a.error}` : '';
+  const errorText = a.state === 'error' ? `${verb} failed: ${a.error}` : '';
 
   return (
     <div className="flex flex-wrap items-center gap-1" onClick={stop}>
@@ -314,6 +320,7 @@ export function FeedActionButton({
       ) : (
         <KitButton
           ref={idleRef}
+          data-feed-action={action}
           type="button"
           variant="ghost"
           size="sm"
@@ -325,22 +332,101 @@ export function FeedActionButton({
           {busy ? `${verb}…` : label}
         </KitButton>
       )}
-      {/* Persistent live region: always mounted so assistive tech announces
-          result text inserted into it. */}
-      <div
-        role="status"
-        aria-live="polite"
-        className={live ? 'basis-full' : 'hidden'}
-      >
-        {a.state === 'success' && (
+      {/* Only the message sits in the live region (always mounted), so
+          assistive tech reads the failure without the button labels. */}
+      <div aria-live="polite" className={errorText ? 'basis-full' : 'basis-full -mt-1'}>
+        <span className="flex-1 min-w-0 break-words font-mono text-[11px]" style={{ color: 'var(--sev-high-text)' }}>
+          {errorText}
+        </span>
+      </div>
+      {a.state === 'error' && (
+        <div className="basis-full flex items-center gap-1">
+          <KitButton type="button" variant="ghost" size="sm" onClick={() => a.confirm()}>Retry</KitButton>
+          <KitButton type="button" variant="ghost" size="sm" onClick={a.dismiss}>Dismiss</KitButton>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** The card's action row. Owns the success live region so it survives the
+ *  Pause/Resume swap (the acting button unmounts when the refetch flips the
+ *  card), and moves focus to the counterpart button after a pause/resume. */
+export function FeedActions({ feed }: { feed: FeedOverview }) {
+  const [announce, setAnnounce] = useState('');
+  const rowRef = useRef<HTMLDivElement>(null);
+  const focusCounterpart = useRef(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
+
+  const running = Boolean(feed.enabled) && !feed.paused_reason;
+  const decision = isDecisionPause(feed.paused_reason);
+
+  // After a successful pause/resume the card flips: the other button mounts
+  // and the acting one is gone, so hand focus to the newcomer.
+  useEffect(() => {
+    if (!focusCounterpart.current) return;
+    const target = rowRef.current?.querySelector<HTMLButtonElement>(
+      `[data-feed-action="${running ? 'pause' : 'unpause'}"]`,
+    );
+    if (target) {
+      target.focus();
+      focusCounterpart.current = false;
+    }
+  }, [running, decision]);
+
+  const onSuccess = (message: string, action: 'trigger' | 'pause' | 'unpause') => {
+    if (action !== 'trigger') focusCounterpart.current = true;
+    setAnnounce(message);
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(() => { setAnnounce(''); focusCounterpart.current = false; }, 4000);
+  };
+
+  return (
+    <div ref={rowRef} className="flex items-center gap-1 flex-wrap pt-1 border-t" style={{ borderColor: 'var(--border-base)' }}>
+      {decision ? (
+        <span className="font-mono text-[11px] py-2" style={{ color: 'var(--text-secondary)' }}>
+          Retired by a recorded decision. To re-enable, use the feeds API with force=1 (see docs/THREAT_FEEDS.md).
+        </span>
+      ) : (
+        <>
+          <FeedActionButton
+            key="trigger"
+            feedName={feed.feed_name}
+            action="trigger"
+            label="Trigger"
+            icon={<RotateCw size={12} />}
+            tone="primary"
+            onSuccess={onSuccess}
+          />
+          {running ? (
+            <FeedActionButton
+              key="pause"
+              feedName={feed.feed_name}
+              action="pause"
+              label="Pause"
+              icon={<Pause size={12} />}
+              tone="sev-high"
+              onSuccess={onSuccess}
+            />
+          ) : (
+            <FeedActionButton
+              key="unpause"
+              feedName={feed.feed_name}
+              action="unpause"
+              label="Resume"
+              icon={<Play size={12} />}
+              tone="green"
+              onSuccess={onSuccess}
+            />
+          )}
+        </>
+      )}
+      <div aria-live="polite" role="status" className={announce ? 'basis-full' : 'basis-full -mt-1'}>
+        {announce && (
           <span className="flex items-center gap-1 font-mono text-[11px]" style={{ color: 'var(--green-text)' }}>
-            <Check size={12} aria-hidden="true" /> {live}
+            <Check size={12} aria-hidden="true" /> {announce}
           </span>
-        )}
-        {a.state === 'error' && (
-          <div style={{ color: 'var(--sev-high-text)' }}>
-            <ActionError message={live} onRetry={() => { void a.execute(); }} onDismiss={a.dismiss} />
-          </div>
         )}
       </div>
     </div>
@@ -467,43 +553,7 @@ function FeedCardV3({
           the feed is currently running; Resume shows when paused
           (auto- or manual-paused). All buttons stopPropagation so a
           click doesn't bubble to the card's expand/collapse handler. */}
-      <div className="flex items-center gap-1 flex-wrap pt-1 border-t" style={{ borderColor: 'var(--border-base)' }}>
-        {isDecisionPause(feed.paused_reason) ? (
-          <span className="font-mono text-[11px] py-2" style={{ color: 'var(--text-secondary)' }}>
-            Retired by a recorded decision. To re-enable, use the feeds API with force=1 (see docs/THREAT_FEEDS.md).
-          </span>
-        ) : (
-          <>
-            <FeedActionButton
-              key="trigger"
-              feedName={feed.feed_name}
-              action="trigger"
-              label="Trigger"
-              icon={<RotateCw size={12} />}
-              tone="primary"
-            />
-            {Boolean(feed.enabled) && !feed.paused_reason ? (
-              <FeedActionButton
-                key="pause"
-                feedName={feed.feed_name}
-                action="pause"
-                label="Pause"
-                icon={<Pause size={12} />}
-                tone="sev-high"
-              />
-            ) : (
-              <FeedActionButton
-                key="unpause"
-                feedName={feed.feed_name}
-                action="unpause"
-                label="Resume"
-                icon={<Play size={12} />}
-                tone="green"
-              />
-            )}
-          </>
-        )}
-      </div>
+      <FeedActions feed={feed} />
     </Card>
   );
 }

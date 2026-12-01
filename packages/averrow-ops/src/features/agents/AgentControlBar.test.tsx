@@ -33,4 +33,14 @@ describe('AgentControlBar shows only the latest outcome', () => {
     expect(await screen.findByText(/D1 overloaded/)).toBeInTheDocument();
     expect(screen.queryByText('Run finished')).toBeNull();
   });
+
+  it('the error live region holds only the message, Dismiss sits outside it', async () => {
+    post.mockResolvedValueOnce({ success: false, error: 'nope', status: 500 });
+    renderWithProviders(<AgentControlBar agent={agent} />);
+    await userEvent.click(screen.getByRole('button', { name: 'Trigger now' }));
+    const region = (await screen.findByText(/Action failed: nope/)).closest('[aria-live]') as HTMLElement;
+    expect(region.querySelectorAll('button')).toHaveLength(0);
+    await userEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByText(/nope/)).toBeNull();
+  });
 });

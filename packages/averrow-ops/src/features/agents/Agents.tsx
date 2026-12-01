@@ -32,7 +32,6 @@ import type { Agent, AgentOutput } from '@/hooks/useAgents';
 import { usePendingApprovals } from '@/hooks/useAgentApprovals';
 import { useAuth } from '@/lib/auth';
 import { Banner, Card, KitButton, StatTile, StatGrid, PageHeader, Badge, PageState } from '@/design-system/components';
-import { ActionError } from '@/components/ui/ActionError';
 import { LiveIndicator } from '@/components/ui/LiveIndicator';
 import { CardGridLoader } from '@/components/ui/ListLoaders';
 import { AgentIcon } from '@/components/brand/AgentIcon';
@@ -705,13 +704,19 @@ export function AgentControlBar({ agent }: { agent: Agent }) {
             () => run(toggle, { agentId: agent.name, enabled: false }, () => ({ ok: true, message: 'Paused' })))}
       {isTripped && btn(resetCircuit.isPending ? 'Resetting…' : 'Reset circuit', 'var(--sev-high-text)',
         () => run(resetCircuit, agent.name, () => ({ ok: true, message: 'Circuit reset' })))}
-      <div role="status" aria-live="polite" className={last ? 'basis-full' : 'hidden'}>
-        {last && (last.ok ? (
-          <span className="font-mono text-[11px]" style={{ color: 'var(--green-text)' }}>{last.message}</span>
-        ) : (
-          <ActionError message={`Action failed: ${last.message}`} onDismiss={() => setLast(null)} />
-        ))}
+      <div aria-live="polite" role="status" className={last ? 'basis-full' : 'basis-full -mt-2'}>
+        {last && (
+          <span
+            className="font-mono text-[11px] break-words"
+            style={{ color: last.ok ? 'var(--green-text)' : 'var(--red-text)' }}
+          >
+            {last.ok ? last.message : `Action failed: ${last.message}`}
+          </span>
+        )}
       </div>
+      {last && !last.ok && (
+        <KitButton type="button" variant="ghost" size="sm" onClick={() => setLast(null)}>Dismiss</KitButton>
+      )}
     </div>
   );
 }

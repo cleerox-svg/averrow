@@ -658,6 +658,10 @@ describe('OperationCard failure is recoverable', () => {
     expect(await screen.findByText('nope')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Dismiss' })).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    // Retry re-shows the confirm step (and its warning) instead of re-running.
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(OPERATIONS[0]!.confirmText)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /confirm/i }));
     expect(await screen.findByText('Done')).toBeInTheDocument();
     expect(post).toHaveBeenCalledTimes(2);
     post.mockRestore();

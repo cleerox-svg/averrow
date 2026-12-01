@@ -12,7 +12,7 @@ export interface AdminActionOutcome {
 }
 
 export interface AdminActionOptions<T> {
-  onSuccess?: (data: T | undefined) => void;
+  onSuccess?: (data: T | undefined, message: string) => void;
   /** Runs after every attempt, success or failure (e.g. refetch state the server may have changed even when the call failed). */
   onSettled?: () => void;
   interpret?: (data: T | undefined) => AdminActionOutcome;
@@ -57,7 +57,7 @@ export function useAdminAction<T = unknown>(
       if (!outcome.ok) throw new Error(outcome.message || 'Action did not complete');
       setMessage(outcome.message ?? '');
       setState('success');
-      optsRef.current.onSuccess?.(res.data);
+      optsRef.current.onSuccess?.(res.data, outcome.message ?? '');
       timer.current = setTimeout(() => setState('idle'), optsRef.current.successMs ?? 4000);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
