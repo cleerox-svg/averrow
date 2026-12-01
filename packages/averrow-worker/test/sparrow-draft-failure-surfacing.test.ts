@@ -33,6 +33,13 @@ vi.mock("../src/lib/provider-resolver", () => ({
   preferredDomainReportingProvider: vi.fn(async () => null),
 }));
 vi.mock("../src/lib/domain-checker", () => ({ checkDomain: vi.fn(async () => ({ registered: false, hasWeb: false })) }));
+// The app-store hold (owner decision 2026-12-01) makes Phase C2 a no-op; the
+// atomicity pins below exercise the creator as it will run once the hold is
+// lifted. The hold itself is pinned in test/sparrow-app-store-hold.test.ts.
+vi.mock("../src/lib/app-store-takedown-hold", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/lib/app-store-takedown-hold")>()),
+  APP_STORE_TAKEDOWNS_HELD: false,
+}));
 
 import {
   sparrowAgent,

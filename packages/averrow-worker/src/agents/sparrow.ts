@@ -11,6 +11,11 @@
 
 import type { AgentModule, AgentResult, AgentContext, AgentOutputEntry } from "../lib/agentRunner";
 import { scanUnprocessedCaptures } from "../lib/url-scanner";
+import {
+  APP_STORE_TAKEDOWNS_HELD,
+  APP_STORE_HOLD_EXCLUDE_SQL,
+  isAppStoreTakedown,
+} from "../lib/app-store-takedown-hold";
 
 export const sparrowAgent: AgentModule = {
   name: "sparrow",
@@ -89,6 +94,8 @@ export const sparrowAgent: AgentModule = {
     const socialTakedowns = socialTally.created;
 
     // ── Phase C2: Auto-create takedowns from app-store impersonations ──
+    // Held (owner decision 2026-12-01, lib/app-store-takedown-hold.ts): the
+    // creator returns an empty tally without touching D1.
     const appStoreTally = await createTakedownsFromAppStoreImpersonations(env);
     const appStoreTakedowns = appStoreTally.created;
 
@@ -114,6 +121,17 @@ export const sparrowAgent: AgentModule = {
       lookalike: lookalikeTally,
       abuse_report: abuseTally,
     };
+    if (APP_STORE_TAKEDOWNS_HELD) {
+      // Visible on every run while the hold stands (agent_outputs persists
+      // `details`; the run's `output` object is not stored for cron runs).
+      outputs.push({
+        type: "diagnostic",
+        summary: "App-store takedowns held (owner decision 2026-12-01): no app-store drafts, auto-submits or follow-ups",
+        severity: "info",
+        details: { app_store: { held: true, created: 0 } },
+      });
+    }
+
     const draftFailures = Object.values(draftTallies).reduce((n, t) => n + t.failed, 0);
     const draftsCreated = Object.values(draftTallies).reduce((n, t) => n + t.created, 0);
     const firstDraftError = Object.values(draftTallies).find((t) => t.firstError !== null)?.firstError ?? null;
@@ -123,7 +141,10 @@ export const sparrowAgent: AgentModule = {
         summary: `${draftFailures} takedown draft candidate(s) failed to write and were skipped${firstDraftError ? ` (first: ${firstDraftError})` : ""}`,
         severity: "high",
         details: Object.fromEntries(
-          Object.entries(draftTallies).map(([k, t]) => [k, { created: t.created, failed: t.failed, first_error: t.firstError }]),
+          Object.entries(draftTallies).map(([k, t]) => [k, {
+            created: t.created, failed: t.failed, first_error: t.firstError,
+            ...(k === "app_store" && APP_STORE_TAKEDOWNS_HELD ? { held: true } : {}),
+          }]),
         ),
       });
     }
@@ -138,6 +159,7 @@ export const sparrowAgent: AgentModule = {
           url_takedowns: urlTakedowns,
           social_takedowns: socialTakedowns,
           app_store_takedowns: appStoreTakedowns,
+          ...(APP_STORE_TAKEDOWNS_HELD ? { app_store_held: true } : {}),
           dark_web_takedowns: darkWebTakedowns,
           lookalike_takedowns: lookalikeTakedowns,
           abuse_report_takedowns: abuseTakedowns,
@@ -468,6 +490,9 @@ export const sparrowAgent: AgentModule = {
         url_takedowns: urlTakedowns,
         social_takedowns: socialTakedowns,
         app_store_takedowns: appStoreTakedowns,
+        // Owner decision 2026-12-01: no app-store drafting, submission or
+        // follow-up while held (lib/app-store-takedown-hold.ts).
+        app_store_takedowns_held: APP_STORE_TAKEDOWNS_HELD,
         dark_web_takedowns: darkWebTakedowns,
         lookalike_takedowns: lookalikeTakedowns,
         abuse_report_takedowns: abuseTakedowns,
@@ -1006,6 +1031,11 @@ export async function createTakedownsFromImpersonations(env: Env): Promise<Draft
 // ─── Phase C2: App-Store Impersonations → Takedown ────────────────
 
 export async function createTakedownsFromAppStoreImpersonations(env: Env): Promise<DraftTally> {
+  // Owner decision 2026-12-01: app-store classification is not yet reliable
+  // (mostly false positives on the first live run). While held, draft
+  // nothing and read nothing. See lib/app-store-takedown-hold.ts.
+  if (APP_STORE_TAKEDOWNS_HELD) return newDraftTally();
+
   let impersonations: { results: Record<string, unknown>[] };
   try {
     impersonations = await env.DB.prepare(`
@@ -1339,6 +1369,7 @@ interface PhaseGRow {
   requested_at:           string | null;
   requested_by:           string | null;
   staff_severity_set_at:  string | null;
+  source_type:            string | null;
   /** 1 while org_brands(org_id, brand_id) still exists, else 0. */
   brand_owned:            number;
 }
@@ -1363,7 +1394,7 @@ export async function runPhaseGAutoSubmit(
             tr.evidence_summary, tr.evidence_detail,
             tr.provider_name, tr.provider_abuse_contact, tr.provider_method,
             tr.severity, tr.status, tr.requested_at, tr.requested_by,
-            tr.staff_severity_set_at,
+            tr.staff_severity_set_at, tr.source_type,
             EXISTS (SELECT 1 FROM org_brands ob
                      WHERE ob.org_id = tr.org_id AND ob.brand_id = tr.brand_id) AS brand_owned
      FROM takedown_requests tr
@@ -1377,6 +1408,9 @@ export async function runPhaseGAutoSubmit(
        AND tr.module_key IS NOT NULL
        AND tr.provider_name IS NOT NULL
        AND tr.provider_name NOT IN (SELECT value FROM json_each(?))
+       -- Owner decision 2026-12-01: app-store takedowns are held (never
+       -- claimed) — constant predicate, lib/app-store-takedown-hold.ts.
+       ${APP_STORE_TAKEDOWNS_HELD ? APP_STORE_HOLD_EXCLUDE_SQL : ""}
      ORDER BY tr.priority_score DESC, tr.created_at ASC
      LIMIT ?`,
   ).bind(JSON.stringify(quotaBlocked), PHASE_G_BATCH).all<PhaseGRow>();
@@ -1413,6 +1447,10 @@ export async function runPhaseGAutoSubmit(
       const orgId   = row.org_id;
       const modKey  = row.module_key as ModuleKey | null;
       if (orgId === null || modKey === null) { skipped++; continue; }
+
+      // Backstop to the candidate SQL: an app-store takedown is never
+      // auto-submitted while the hold stands (owner decision 2026-12-01).
+      if (APP_STORE_TAKEDOWNS_HELD && isAppStoreTakedown(row)) { skipped++; continue; }
 
       // Brand re-check: consent (takedown_authorizations) is per org/module,
       // not per brand, so a takedown is only submitted in the org's name
@@ -1670,6 +1708,7 @@ interface PhaseHRow {
   provider_method:        string | null;
   severity:               string;
   submitted_at:           string;
+  source_type:            string | null;
   scope_json:             string;
   prior_ticket_id:        string | null;
 }
@@ -1691,7 +1730,7 @@ export async function runPhaseHAutoFollowup(env: Env): Promise<{ followups: numb
        tr.target_type, tr.target_value, tr.target_url,
        tr.evidence_summary, tr.evidence_detail,
        tr.provider_name, tr.provider_abuse_contact, tr.provider_method,
-       tr.severity, tr.submitted_at,
+       tr.severity, tr.submitted_at, tr.source_type,
        ta.scope_json,
        (SELECT ts.ticket_id FROM takedown_submissions ts
          WHERE ts.takedown_id = tr.id AND ts.ticket_id IS NOT NULL
@@ -1716,6 +1755,9 @@ export async function runPhaseHAutoFollowup(env: Env): Promise<{ followups: numb
            AND ts.submitter_kind LIKE 'followup_%'
            AND ts.attempted_at > tr.submitted_at
        )
+       -- Owner decision 2026-12-01: no follow-ups on held app-store
+       -- takedowns — constant predicate, lib/app-store-takedown-hold.ts.
+       ${APP_STORE_TAKEDOWNS_HELD ? APP_STORE_HOLD_EXCLUDE_SQL : ""}
      ORDER BY tr.submitted_at ASC
      LIMIT ?`,
   ).bind(PHASE_H_BATCH).all<PhaseHRow>();
@@ -1731,6 +1773,9 @@ export async function runPhaseHAutoFollowup(env: Env): Promise<{ followups: numb
   for (const row of candidates.results ?? []) {
     try {
       const modKey = row.module_key as ModuleKey;
+
+      // Backstop to the candidate SQL (owner decision 2026-12-01).
+      if (APP_STORE_TAKEDOWNS_HELD && isAppStoreTakedown(row)) { skipped++; continue; }
 
       // Defensive re-check: the org may have revoked authorization since
       // the original submit. Don't pile on follow-ups for a takedown the
