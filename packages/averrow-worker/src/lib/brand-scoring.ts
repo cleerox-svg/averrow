@@ -20,13 +20,16 @@
  * unchanged signature; existing 5 callers (analyst, brands handler,
  * dark-web/social/app-store scanners) trigger this on signal changes.
  *
- * Daily batch: `computeBrandScoresBatch(env)` — efficient at scale
- * via one aggregate query per signal category, grouped by brand_id.
+ * Daily batch: `computeBrandScoresBatch(env)` — the monitored +
+ * customer tier brands, 4 at a time, with a batch-wide D1-overload pause.
  * Writes columns + a brand_score_snapshots row per brand per day.
+ * Run tracking: handlers/brandScores.ts (agent_id 'brand_scores').
  */
 
 import type { Env } from "../types";
 import { countExposureLookalikes } from "./lookalike-exposure";
+import { isD1OverloadError } from "./d1-retry";
+import { MONITORED_BRAND_PREDICATE_SQL } from "./monitored-brands";
 
 const WEIGHTS = {
   threat_activity: 0.24,       // active threats targeting this brand
@@ -248,125 +251,248 @@ function countJsonEntries(json: string | null | undefined): number {
 
 // ─── Daily batch + snapshot ────────────────────────────────────────
 //
-// Recomputes scores for ALL brands and writes a row per brand per
-// day to brand_score_snapshots. The Risk tab + Intel tab + "improving
-// brands" mover list all read this table.
+// Recomputes scores for the MONITORED brand set (tier monitored +
+// customer, ~1,867 brands) and writes a row per brand per day to
+// brand_score_snapshots. The Risk tab + Intel tab + "improving brands"
+// mover list all read this table. Tracked-tier (catalog) brands are
+// scored on demand by the per-brand recompute callers above.
 //
-// Scope decision: the original implementation scored only 'monitored'
-// and 'customer' tier brands, on the rationale that tracked brands
-// have no signal worth snapshotting. The product requirement evolved
-// — scores are used to evaluate the entire brand catalog (current
-// customers, prospects, and the long tail alike), so the tier filter
-// has been removed. Brands with no signal land at zeroed-out scores,
-// which is itself a valid display state (flat-zero sparkline =
-// "no risk detected").
+// History: PR-T scored the whole catalog (~140K brands) in concurrent
+// waves of 20 for up to 12 minutes. Prod 2026-11-30/12-01: one run sent
+// ~182K queries, drew 3,660 of the core DB's 4,380 overload rejections
+// in 24h, kept D1 in its 10-second overload window for minutes (the
+// 00:10 strategist run failed "D1 DB is overloaded" 6 of 8 midnights),
+// and still scored only ~5K brands — 718 monitored and 1 customer brand
+// never got a score. Owner decision 2026-12-01:
+//   1. scope = MONITORED_BRAND_PREDICATE_SQL (lib/monitored-brands.ts),
+//      customer brands first, then by last SNAPSHOT day (never
+//      snapshotted first), then id. Not `brand_health_updated_at`: the
+//      per-brand recompute callers (analyst hourly, the scanners, the
+//      brand page) stamp it without writing a snapshot, so ordering by it
+//      put the most active brands last on a budget-hit day;
+//   2. concurrency 20 → 4;
+//   3. a D1 overload rejection pauses the WHOLE batch once past D1's
+//      10-second window (BRAND_SCORES_OVERLOAD_PAUSE_MS), then retries only
+//      the overloaded brands of that wave, at most
+//      BRAND_SCORES_OVERLOAD_RETRIES times each. No pause or retry starts
+//      past the wall-clock budget;
+//   4. run tracking lives in handlers/brandScores.ts (agent_id
+//      'brand_scores').
 //
-// At ~78K brands the prior serial loop would run ~3 hours and exceed
-// the Workers wall-clock cap. Replaced with concurrent waves of 20
-// and a 12-min budget; counters are race-free because JS is
-// single-threaded between awaits (same pattern as the AbuseIPDB,
-// sentinel, and curator refactors).
-//
-// When the budget is hit, the loop exits cleanly and reports
-// `budget_hit: true` so the orchestrator log surfaces deferred work.
-// Snapshots are upserted, so a partial run on day N just leaves
-// fewer-than-78K rows for that day — harmless to the sparkline /
-// mover-list queries which gracefully handle gaps.
+// When the budget is hit the loop exits cleanly and reports
+// `budget_hit: true`. The brands it did not reach keep an older (or no)
+// snapshot day, so they sort ahead of every brand this run scored and the
+// next run starts with them (customer brands always first).
 
-const BATCH_CONCURRENCY = 20;
-const BATCH_WALLTIME_MS = 12 * 60_000;
+export const BRAND_SCORES_CONCURRENCY = 4;
+
+/**
+ * Wall-clock budget for starting a wave, a pause or a retry, from batch
+ * start. 10 min leaves the 15-min scheduled invocation room for the run
+ * finalize + event (≤ ~45 s with overload backoff) and the BIMI logo
+ * refresh (90 s budget) that follows in the same cron branch.
+ */
+export const BRAND_SCORES_BUDGET_MS = 10 * 60_000;
+
+/**
+ * Batch-wide pause after a wave saw a D1 overload rejection: past the
+ * rolling 10-second window D1 rejects every statement in, plus margin
+ * (same value as the diagnostics overload retrier).
+ */
+export const BRAND_SCORES_OVERLOAD_PAUSE_MS = 10_500;
+
+/** Retries per overloaded brand (each after one shared pause). */
+export const BRAND_SCORES_OVERLOAD_RETRIES = 2;
+
+/**
+ * Target list: monitored + customer tier, trash bin excluded, customer
+ * brands first so the budget can never starve them, then by the brand's
+ * last snapshot day (NULL = never snapshotted, first), then id.
+ * `last_day` is one PK-prefix seek per brand on brand_score_snapshots
+ * (brand_id, snapshot_day). Bind 1 = a YYYY-MM-DD day to skip brands that
+ * already have a snapshot for it, or NULL to score every target.
+ * Exported for tests.
+ */
+export const BRAND_SCORES_TARGETS_SQL = `
+  SELECT id FROM (
+    SELECT b.id AS id,
+           b.tier AS tier,
+           (SELECT MAX(s.snapshot_day) FROM brand_score_snapshots s WHERE s.brand_id = b.id) AS last_day
+    FROM brands b
+    WHERE ${MONITORED_BRAND_PREDICATE_SQL}
+      AND COALESCE(b.monitoring_status, '') NOT IN ('deleted', 'merged')
+  )
+  WHERE ?1 IS NULL OR last_day IS NULL OR last_day < ?1
+  ORDER BY CASE WHEN tier = 'customer' THEN 0 ELSE 1 END,
+           last_day ASC,
+           id ASC`;
 
 export interface BatchScoreSummary {
   scanned: number;
   scored: number;
   skipped: number;
+  /** Brands whose scoring ultimately failed (any error, overload included). */
   errors: number;
+  /** D1 overload rejections seen, retried ones included. */
+  overloads: number;
   duration_ms: number;
   budget_hit: boolean;
 }
 
-export async function computeBrandScoresBatch(env: Env): Promise<BatchScoreSummary> {
-  const start = Date.now();
+export interface BrandScoresBatchOptions {
+  /** Override BRAND_SCORES_BUDGET_MS (tests). */
+  budgetMs?: number;
+  /** Override BRAND_SCORES_CONCURRENCY (tests). */
+  concurrency?: number;
+  /** Override BRAND_SCORES_OVERLOAD_PAUSE_MS (tests). */
+  overloadPauseMs?: number;
+  /**
+   * Skip brands that already have today's snapshot (the cron, so a re-run
+   * the same day is near-free). The manual recompute leaves it off so a
+   * weight change can be re-applied to every brand.
+   */
+  skipScoredToday?: boolean;
+  /** Clock (tests). */
+  now?: () => number;
+  /** Sleep used for the overload pause (tests). */
+  sleep?: (ms: number) => Promise<void>;
+  /** Progress callback after each wave (run heartbeat). */
+  onProgress?: (scored: number) => Promise<void>;
+}
+
+const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+const realSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+type Attempt = "ok" | "overload" | "error";
+
+export async function computeBrandScoresBatch(
+  env: Env,
+  opts: BrandScoresBatchOptions = {},
+): Promise<BatchScoreSummary> {
+  const now = opts.now ?? Date.now;
+  const sleep = opts.sleep ?? realSleep;
+  const start = now();
+  const deadline = start + (opts.budgetMs ?? BRAND_SCORES_BUDGET_MS);
+  const concurrency = Math.max(1, opts.concurrency ?? BRAND_SCORES_CONCURRENCY);
+  const pauseMs = opts.overloadPauseMs ?? BRAND_SCORES_OVERLOAD_PAUSE_MS;
+  const db = env.DB;
+  const today = new Date().toISOString().slice(0, 10);
   const summary: BatchScoreSummary = {
-    scanned: 0, scored: 0, skipped: 0, errors: 0,
+    scanned: 0, scored: 0, skipped: 0, errors: 0, overloads: 0,
     duration_ms: 0, budget_hit: false,
   };
 
-  // Score the full brand catalog. Exclude only the trash bin
-  // (deleted/merged rows). canonical_domain IS NULL brands stay
-  // included — their email_score path returns the default and the
-  // signal-side queries still run cleanly.
-  const targets = await env.DB.prepare(`
-    SELECT id FROM brands
-    WHERE COALESCE(monitoring_status, '') NOT IN ('deleted', 'merged')
-  `).all<{ id: string }>();
-  summary.scanned = targets.results.length;
+  /** One batch-wide pause past the overload window; false = it would end past the budget. */
+  const pause = async (): Promise<boolean> => {
+    if (now() + pauseMs > deadline) return false;
+    await sleep(pauseMs);
+    return true;
+  };
 
-  const today = new Date().toISOString().slice(0, 10);
-
-  // Counters incremented inside the wave closures; race-free because
-  // JS is single-threaded between awaits.
-  let scored = 0;
-  let errors = 0;
+  // Target read: same shared pause on overload, same per-statement bound.
+  let targets: { id: string }[] | null = null;
+  for (let attempt = 0; targets === null; attempt++) {
+    try {
+      const r = await db.prepare(BRAND_SCORES_TARGETS_SQL)
+        .bind(opts.skipScoredToday ? today : null)
+        .all<{ id: string }>();
+      targets = r.results;
+    } catch (err) {
+      if (!isD1OverloadError(errText(err))) throw err;
+      summary.overloads++;
+      if (attempt >= BRAND_SCORES_OVERLOAD_RETRIES || !(await pause())) throw err;
+    }
+  }
+  summary.scanned = targets.length;
 
   const scoreOne = async (id: string): Promise<void> => {
+    const result = await computeBrandExposureScore(env, id);
+
+    // Snapshot — single UPSERT per brand per day. Inputs JSON
+    // captures the breakdown so weight tuning is replayable.
+    await db.prepare(`
+      INSERT INTO brand_score_snapshots
+        (brand_id, snapshot_day, brand_health_score, brand_exposure_score, brand_health_grade,
+         health_inputs_json, exposure_inputs_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(brand_id, snapshot_day) DO UPDATE SET
+        brand_health_score = excluded.brand_health_score,
+        brand_exposure_score = excluded.brand_exposure_score,
+        brand_health_grade = excluded.brand_health_grade,
+        health_inputs_json = excluded.health_inputs_json,
+        exposure_inputs_json = excluded.exposure_inputs_json
+      WHERE brand_score_snapshots.brand_health_score   IS NOT excluded.brand_health_score
+         OR brand_score_snapshots.brand_exposure_score IS NOT excluded.brand_exposure_score
+         OR brand_score_snapshots.brand_health_grade   IS NOT excluded.brand_health_grade
+         OR brand_score_snapshots.health_inputs_json   IS NOT excluded.health_inputs_json
+         OR brand_score_snapshots.exposure_inputs_json IS NOT excluded.exposure_inputs_json
+    `).bind(
+      id, today,
+      result.brand_health_score ?? null,
+      result.brand_exposure_score ?? null,
+      result.brand_health_grade ?? null,
+      JSON.stringify({
+        email: result.email_score,
+      }),
+      JSON.stringify({
+        threats:    result.threat_score,
+        social:     result.social_risk_score,
+        domain:     result.domain_risk_score,
+        campaigns:  result.campaign_score,
+        app_store:  result.app_store_score,
+        dark_web:   result.dark_web_score,
+      }),
+    ).run();
+  };
+
+  // Every statement in scoreOne is safe to re-run (reads, an idempotent
+  // UPDATE of the brand's score columns, an ON CONFLICT upsert), so an
+  // overloaded brand is retried as a unit.
+  const attemptOne = async (id: string): Promise<Attempt> => {
     try {
-      const result = await computeBrandExposureScore(env, id);
-
-      // Snapshot — single UPSERT per brand per day. Inputs JSON
-      // captures the breakdown so weight tuning is replayable.
-      await env.DB.prepare(`
-        INSERT INTO brand_score_snapshots
-          (brand_id, snapshot_day, brand_health_score, brand_exposure_score, brand_health_grade,
-           health_inputs_json, exposure_inputs_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(brand_id, snapshot_day) DO UPDATE SET
-          brand_health_score = excluded.brand_health_score,
-          brand_exposure_score = excluded.brand_exposure_score,
-          brand_health_grade = excluded.brand_health_grade,
-          health_inputs_json = excluded.health_inputs_json,
-          exposure_inputs_json = excluded.exposure_inputs_json
-        WHERE brand_score_snapshots.brand_health_score   IS NOT excluded.brand_health_score
-           OR brand_score_snapshots.brand_exposure_score IS NOT excluded.brand_exposure_score
-           OR brand_score_snapshots.brand_health_grade   IS NOT excluded.brand_health_grade
-           OR brand_score_snapshots.health_inputs_json   IS NOT excluded.health_inputs_json
-           OR brand_score_snapshots.exposure_inputs_json IS NOT excluded.exposure_inputs_json
-      `).bind(
-        id, today,
-        result.brand_health_score ?? null,
-        result.brand_exposure_score ?? null,
-        result.brand_health_grade ?? null,
-        JSON.stringify({
-          email: result.email_score,
-        }),
-        JSON.stringify({
-          threats:    result.threat_score,
-          social:     result.social_risk_score,
-          domain:     result.domain_risk_score,
-          campaigns:  result.campaign_score,
-          app_store:  result.app_store_score,
-          dark_web:   result.dark_web_score,
-        }),
-      ).run();
-
-      scored++;
-    } catch {
-      errors++;
+      await scoreOne(id);
+      return "ok";
+    } catch (err) {
+      return isD1OverloadError(errText(err)) ? "overload" : "error";
     }
   };
 
-  for (let i = 0; i < targets.results.length; i += BATCH_CONCURRENCY) {
-    if (Date.now() - start > BATCH_WALLTIME_MS) {
+  // Counters are race-free: JS is single-threaded between awaits.
+  outer: for (let i = 0; i < targets.length; i += concurrency) {
+    if (now() >= deadline) {
       summary.budget_hit = true;
       break;
     }
-    const wave = targets.results.slice(i, i + BATCH_CONCURRENCY);
-    await Promise.all(wave.map(({ id }) => scoreOne(id)));
+    let pending = targets.slice(i, i + concurrency).map((t) => t.id);
+    for (let attempt = 0; pending.length > 0; attempt++) {
+      const outcomes = await Promise.all(pending.map((id) => attemptOne(id)));
+      const overloaded: string[] = [];
+      outcomes.forEach((o, k) => {
+        if (o === "ok") summary.scored++;
+        else if (o === "error") summary.errors++;
+        else overloaded.push(pending[k]!);
+      });
+      if (overloaded.length === 0) break;
+      summary.overloads += overloaded.length;
+      const outOfRetries = attempt >= BRAND_SCORES_OVERLOAD_RETRIES;
+      if (outOfRetries) summary.errors += overloaded.length;
+      // Last wave and nothing left to retry: no one to pause for.
+      if (outOfRetries && i + concurrency >= targets.length) break;
+      // One shared pause for the whole wave — before retrying its
+      // overloaded brands, or before the next wave once they are out of
+      // retries — so nothing re-fires into the same 10 s window.
+      if (!(await pause())) {
+        if (!outOfRetries) summary.errors += overloaded.length;
+        summary.budget_hit = true;
+        break outer;
+      }
+      if (outOfRetries) break;
+      pending = overloaded;
+    }
+    if (opts.onProgress) await opts.onProgress(summary.scored);
   }
 
-  summary.scored = scored;
-  summary.errors = errors;
   summary.skipped = summary.scanned - summary.scored - summary.errors;
-  summary.duration_ms = Date.now() - start;
+  summary.duration_ms = now() - start;
   return summary;
 }

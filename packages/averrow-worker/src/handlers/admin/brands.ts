@@ -40,18 +40,25 @@ import {
 // (c) for spot-fixing if the daily job failed silently.
 //
 // Scores monitored+customer tier brands only; tracked tier is
-// scored on-demand via per-brand recompute.
+// scored on-demand via per-brand recompute. Writes an agent_runs row
+// (agent_id 'brand_scores') like the cron; trigger 'manual' is recorded
+// only in the brand_scores_computed agent_events payload. Unlike the cron
+// it re-scores brands that already have today's snapshot.
 
 export async function handleRecomputeBrandScores(request: Request, env: Env): Promise<Response> {
   const origin = request.headers.get("Origin");
   try {
-    const { computeBrandScoresBatch } = await import('../../lib/brand-scoring');
-    const summary = await computeBrandScoresBatch(env);
+    const { runBrandScores } = await import('../brandScores');
+    const { status, summary, error } = await runBrandScores(env, 'manual');
+    if (status === 'failed') {
+      return json({ success: false, error: error ?? "Recompute failed" }, 500, origin);
+    }
     return json({
       success: true,
       data: {
         ...summary,
-        message: `Scored ${summary.scored} of ${summary.scanned} brands in ${summary.duration_ms}ms (${summary.errors} errors)`,
+        status,
+        message: `Scored ${summary.scored} of ${summary.scanned} brands in ${summary.duration_ms}ms (${summary.errors} errors, ${summary.overloads} D1 overload rejections)`,
       },
     }, 200, origin);
   } catch (err) {

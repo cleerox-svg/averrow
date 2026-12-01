@@ -759,12 +759,44 @@ dark_web:     14 */6 * * * (every 6h at :14 — dedicated cron PR-Q)
 social:       15 */6 * * * (every 6h at :15 — dispatches social_discovery + social_monitor
                              paired, discovery-first — dedicated cron PR-Q)
 brand_scores: 16 0 * * *   (daily at 00:16 UTC — computeBrandScoresBatch over the
-                             full brand catalog; writes one brand_score_snapshots
-                             row per brand. Was gated on `hour === 0` inside the
-                             orchestrator but starved by analyst inline-await, so
-                             brand_score_snapshots sat at 0 rows and the Brands
-                             page Improving/Declining cards were permanently
-                             empty. Dedicated cron PR-T — same pattern as PR-E/F/Q.)
+                             monitored + customer tier brands only
+                             (`MONITORED_BRAND_PREDICATE_SQL`, ~1,867; deleted/merged
+                             excluded; customer first, then by last snapshot day —
+                             `MAX(brand_score_snapshots.snapshot_day)`, PK seek, never
+                             snapshotted first — then id; NOT `brand_health_updated_at`,
+                             which the analyst / scanners stamp without a snapshot); the
+                             cron skips brands already snapshotted today, the manual
+                             route does not; writes one brand_score_snapshots row per
+                             brand. Tracked-tier brands are scored only by the
+                             per-brand recompute callers. Concurrency 4
+                             (`BRAND_SCORES_CONCURRENCY`), 10-min budget for starting a
+                             wave, pause or retry (`BRAND_SCORES_BUDGET_MS`). A wave
+                             with any D1 overload rejection pauses the WHOLE batch once
+                             (`BRAND_SCORES_OVERLOAD_PAUSE_MS` 10.5 s, past D1's 10 s
+                             window), then retries only its overloaded brands (≤ 2
+                             retries each; one more pause before the next wave if they
+                             ran out); a pause that would end past the budget is not
+                             started — the batch stops `budget_hit`. Other errors are
+                             counted once, never retried. 2026-12-01: the old
+                             whole-catalog scope (~140K brands, concurrency 20, 12 min)
+                             sent ~182K queries per run, drew 3,660 of the day's 4,380
+                             core overload rejections, failed the 00:10 strategist run
+                             and still left 718 monitored brands unscored.
+                             Handler-dispatched writer (`handlers/brandScores.ts`
+                             `runBrandScores`, also used by `POST
+                             /api/admin/brand-scores/recompute-all` as trigger
+                             'manual', recorded only in the event payload): `agent_runs`
+                             agent_id 'brand_scores' (success;
+                             `partial` with completed_at when the budget ran out or a
+                             brand failed; `failed` only if the batch threw;
+                             records_processed = brands scored; heartbeat every 25
+                             waves; finalize in a `finally`, 3 s / 6 s / 12 s backoff)
+                             + telemetry `agent_events` `brand_scores_computed`
+                             (target_agent NULL, payload = summary incl. `overloads`).
+                             The BIMI logo refresh in the same branch is unchanged.
+                             Was gated on `hour === 0` inside the orchestrator but
+                             starved by analyst inline-await, so brand_score_snapshots
+                             sat at 0 rows. Dedicated cron PR-T — same pattern as PR-E/F/Q.)
 daily_briefing: 13 13 * * * (once daily at 13:13 UTC — generates the 12-section
                              Platform Operations Briefing (`fetchComprehensiveBriefing`
                              + `sendBriefingEmail`, pure SQL, no AI call) and writes

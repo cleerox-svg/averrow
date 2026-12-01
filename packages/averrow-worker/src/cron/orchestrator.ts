@@ -509,8 +509,11 @@ async function runScheduled(event: ScheduledEvent, env: Env, ctx: ExecutionConte
 
   // ─── Daily brand-score batch (PR-T) ───
   //
-  // Scores the entire brand catalog (~78K brands) and writes a
-  // brand_score_snapshots row per scored brand. Pre-PR-T this was
+  // Scores the monitored + customer tier brands (~1,867; whole-catalog
+  // scope dropped 2026-12-01 after it flooded D1's overload window) and
+  // writes a brand_score_snapshots row per scored brand. Handler-dispatched
+  // writer (handlers/brandScores.ts, agent_id 'brand_scores'): agent_runs +
+  // telemetry agent_events, concurrency 4, D1-overload back-off. Pre-PR-T this was
   // gated on `hour === 0` inside runThreatFeedScan — same starvation
   // pattern as nexus/strategist/sparrow before PR-D/Q. The orchestrator's
   // analyst inline-await routinely exhausted the worker before reaching
@@ -525,9 +528,9 @@ async function runScheduled(event: ScheduledEvent, env: Env, ctx: ExecutionConte
   // light up as soon as ≥1 day of history exists.
   if (event.cron === '16 0 * * *') {
     try {
-      const { computeBrandScoresBatch } = await import('../lib/brand-scoring');
-      const summary = await computeBrandScoresBatch(env);
-      logger.info('brand_scores_daily_batch', summary);
+      const { runBrandScores } = await import('../handlers/brandScores');
+      const result = await runBrandScores(env, 'cron');
+      logger.info('brand_scores_daily_batch', { status: result.status, ...result.summary });
     } catch (err) {
       logger.error('brand_scores_daily_batch_error', { error: err instanceof Error ? err.message : String(err) });
     }
