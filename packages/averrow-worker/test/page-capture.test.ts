@@ -328,7 +328,11 @@ describe.skipIf(!hasSqlite())("page capture pipeline (real SQLite)", () => {
       seed("stale", "t4", "2026-10-01 00:00:00");
       seed("recent", "t5", fresh);
       const r = await reapStuckCaptures(db, NOW);
-      expect(r).toEqual({ requeued: 1, failed: 1, stale: 1 });
+      // stuck3 (worker killed, base 20 min ago) gets its +6h re-capture; the
+      // week-stale row's offsets are all past, so none is scheduled for it.
+      expect(r).toEqual({ requeued: 1, failed: 1, stale: 1, recaptures_scheduled: 1 });
+      expect(capRow("stuck3")["next_recapture_at"]).toBe(d1Ts(new Date(NOW.getTime() - 20 * 60_000 + 6 * 3_600_000)));
+      expect(capRow("stale")["next_recapture_at"]).toBeNull();
       expect(capRow("stuck1")).toMatchObject({ status: "queued", claimed_at: null });
       expect(capRow("stuck3")).toMatchObject({ status: "failed" });
       expect(String(capRow("stuck3")["error"])).toMatch(/attempt cap/);
@@ -341,9 +345,12 @@ describe.skipIf(!hasSqlite())("page capture pipeline (real SQLite)", () => {
       seed("a", "t1", d1Ts(NOW), null, "capturing", 1, d1Ts(NOW));
       seed("b", "t2", d1Ts(NOW), null, "capturing", CAPTURE_MAX_ATTEMPTS, d1Ts(NOW));
       seed("c", "t3", d1Ts(NOW), null, "capturing", 1, d1Ts(NOW));
-      expect(await failCapture(db, { id: "a", attempts: 1 }, "net::ERR", true)).toBe("queued");
-      expect(await failCapture(db, { id: "b", attempts: CAPTURE_MAX_ATTEMPTS }, "net::ERR", true)).toBe("failed");
-      expect(await failCapture(db, { id: "c", attempts: 1 }, "refused", false)).toBe("failed");
+      expect(await failCapture(db, { id: "a", attempts: 1 }, "net::ERR", true)).toMatchObject({ status: "queued", changed: true, pageState: null });
+      expect(await failCapture(db, { id: "b", attempts: CAPTURE_MAX_ATTEMPTS }, "net::ERR_CONNECTION_RESET", true))
+        .toEqual({ status: "failed", changed: true, pageState: "unreachable", pageStateReason: "dead_target" });
+      expect(await failCapture(db, { id: "c", attempts: 1 }, "refused", false)).toMatchObject({ status: "failed", pageState: null });
+      // A row no longer `capturing` (reaped meanwhile) is not touched.
+      expect(await failCapture(db, { id: "c", attempts: 1 }, "refused", false)).toMatchObject({ changed: false });
       expect(capRow("a")).toMatchObject({ status: "queued", error: "net::ERR" });
     });
   });

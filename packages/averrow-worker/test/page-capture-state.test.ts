@@ -4,8 +4,10 @@
 import { describe, it, expect } from "vitest";
 import {
   DEFINITIVE_TAKEDOWN_REASONS,
+  RECAPTURE_MIN_GAP_HOURS,
   RECAPTURE_OFFSETS_HOURS,
   endsRecaptureChain,
+  isNonEvidence,
   classifyCaptureFailure,
   classifyCapturePage,
   nextRecaptureAt,
@@ -46,11 +48,14 @@ describe("classifyCapturePage", () => {
     expect(classifyCapturePage(input({ kitMatched: true }))).toEqual({ state: "live_login", reason: "kit_match" });
   });
 
-  it("live_login needs a 2xx/3xx (or unknown) final status and no wall", () => {
-    expect(classifyCapturePage(input({ passwordFields: 1, httpStatus: 302 })).state).toBe("live_login");
-    expect(classifyCapturePage(input({ passwordFields: 1, httpStatus: null })).state).toBe("live_login");
-    expect(classifyCapturePage(input({ passwordFields: 1, httpStatus: 500 })).state).toBe("other");
+  it("a password field with no wall is live_login at ANY HTTP status (kits serve the login with 403 / 404)", () => {
+    for (const s of [200, 302, null, 403, 404, 500]) {
+      expect(classifyCapturePage(input({ passwordFields: 1, httpStatus: s })).state).toBe("live_login");
+    }
     expect(classifyCapturePage(input({ passwordFields: 1, antiBotWall: "cf_challenge" })).state).toBe("blocked");
+    // Identity-only and kit-only signals still need a 2xx/3xx render.
+    expect(classifyCapturePage(input({ identityInputs: 1, identityNearForm: true, httpStatus: 500 })).state).toBe("other");
+    expect(classifyCapturePage(input({ kitMatched: true, httpStatus: 500 })).state).toBe("other");
   });
 
   it("Cloudflare's phishing interstitial (HTTP 403) → takedown, never blocked", () => {
@@ -65,6 +70,53 @@ describe("classifyCapturePage", () => {
     expect(detectAntiBotWall({ title: cf.title, bodyText: cf.bodyText, formActions: cf.formActions })).toBeNull();
     // Even if a wall were detected, the interstitial still reads as a takedown.
     expect(classifyCapturePage({ ...cf, antiBotWall: "cf_challenge" }).state).toBe("takedown");
+  });
+
+  it("H1: a lure TITLED like a phishing warning but asking for a password is the kit, not a takedown", () => {
+    expect(classifyCapturePage(input({
+      title: "Suspected phishing attempt detected – verify your account",
+      bodyText: "We detected suspected phishing activity. Sign in to verify your account.",
+      passwordFields: 1, identityInputs: 1, identityNearForm: true,
+    }))).toEqual({ state: "live_login", reason: "password_field" });
+    // Same title, no Cloudflare shape (no "| Cloudflare" suffix, not 403, no CF body sentence) → not a takedown.
+    expect(classifyCapturePage(input({ title: "Suspected phishing attempt detected", bodyText: "Please review this notice for details." })).state).toBe("other");
+    // The title phrase counts with Cloudflare's suffix, or with HTTP 403.
+    expect(classifyCapturePage(input({ title: "Suspected Phishing | Cloudflare", bodyText: "x".repeat(60) })).reason).toBe("cf_phishing_interstitial");
+    expect(classifyCapturePage(input({ httpStatus: 403, title: "Suspected Phishing", bodyText: "x".repeat(60) })).reason).toBe("cf_phishing_interstitial");
+    // Even Cloudflare's own body sentence is ignored on a page with a credential input.
+    expect(classifyCapturePage(input({ bodyText: "This link has been flagged as phishing.", identityInputs: 1, identityNearForm: true })).state).toBe("live_login");
+  });
+
+  it("H2: a sale lander's 'make an offer' email box is parked, not live_login", () => {
+    expect(classifyCapturePage(input({
+      title: "acme-sso-login.com is for sale",
+      bodyText: "This domain may be for sale! Make an offer: enter your email below.",
+      identityInputs: 1, identityNearForm: true, formActions: ["/offer"],
+    }))).toEqual({ state: "parked_or_empty", reason: "parking_page" });
+    // A suspension notice wins over an identity-only box too.
+    expect(classifyCapturePage(input({ title: "Account Suspended", bodyText: "This account has been suspended.", identityInputs: 1, identityNearForm: true })).state).toBe("takedown");
+    // …but never over a password field.
+    expect(classifyCapturePage(input({ title: "Domain for sale", bodyText: "This domain may be for sale", passwordFields: 1 })).state).toBe("live_login");
+  });
+
+  it("H2: a footer newsletter box (own form with a submit) is identity_field — display only, it does not end the chain", () => {
+    const v = classifyCapturePage(input({ title: "Acme blog", bodyText: "Latest posts and news from Acme. Subscribe to our newsletter.", identityInputs: 1, identityNearForm: true }));
+    expect(v).toEqual({ state: "live_login", reason: "identity_field" });
+    expect(endsRecaptureChain(v.state, v.reason)).toBe(false);
+  });
+
+  it("M1: a near-empty page with a large iframe (login in a frame) is not empty; empty_page is evidence-neutral", () => {
+    expect(classifyCapturePage(input({ title: "", bodyText: "", formActions: [], largeIframes: 1 })))
+      .toEqual({ state: "other", reason: "iframe_content" });
+    expect(classifyCapturePage(input({ title: "Home", bodyText: " ", formActions: [] })).reason).toBe("empty_page");
+    expect(isNonEvidence("parked_or_empty", "empty_page")).toBe(false);
+    expect(isNonEvidence("parked_or_empty", "parking_page")).toBe(true);
+    expect(isNonEvidence("parked_or_empty", "lander_path")).toBe(true);
+    expect(isNonEvidence("takedown", "http_404")).toBe(true);
+    expect(isNonEvidence("takedown", "suspension_notice")).toBe(true);
+    expect(isNonEvidence("unreachable", "dead_target")).toBe(true);
+    expect(isNonEvidence("other", "rendered")).toBe(false);
+    expect(isNonEvidence(null, null)).toBe(false);
   });
 
   it("registrar / host suspension pages → takedown", () => {
@@ -90,8 +142,8 @@ describe("classifyCapturePage", () => {
     }
     // A 404 blank page is a takedown, not a blank_page wall.
     expect(classifyCapturePage(input({ httpStatus: 404, title: "", bodyText: "", formActions: [], antiBotWall: "blank_page" })).state).toBe("takedown");
-    // A 404 that still carries a login field is not a takedown.
-    expect(classifyCapturePage(input({ httpStatus: 404, passwordFields: 1 })).state).toBe("other");
+    // A 404 that still carries a password field is the kit (served with 404).
+    expect(classifyCapturePage(input({ httpStatus: 404, passwordFields: 1 })).state).toBe("live_login");
   });
 
   it("anti-bot walls and decoy redirects → blocked", () => {
@@ -175,7 +227,22 @@ describe("nextRecaptureAt", () => {
     expect(DEFINITIVE_TAKEDOWN_REASONS).toEqual(["cf_phishing_interstitial", "suspension_notice"]);
   });
 
-  it("a due time already past is clamped to now", () => {
-    expect(nextRecaptureAt({ requestedBy: null, seq: 1, state: "other", reason: null, baseAt: base, now: at(30) })).toEqual(at(30));
+  it("a late capture skips offsets already past (no back-to-back re-captures) and keeps a >= 3h gap", () => {
+    expect(RECAPTURE_MIN_GAP_HOURS).toBe(3);
+    // First capture finished 7h after it was queued: +6h is past -> +24h.
+    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "other", reason: null, baseAt: base, now: at(7) })).toEqual(at(24));
+    // Re-capture 1 finished at +30h: +24h is past -> +72h.
+    expect(nextRecaptureAt({ requestedBy: null, seq: 1, state: "other", reason: null, baseAt: base, now: at(30) })).toEqual(at(72));
+    // Everything past -> the chain ends.
+    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "other", reason: null, baseAt: base, now: at(80) })).toBeNull();
+    // Due in < 3h -> pushed to now + 3h.
+    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "other", reason: null, baseAt: base, now: at(4) })).toEqual(at(7));
+  });
+
+  it("identity_field alone does NOT end the chain; password_field / kit_match do", () => {
+    expect(endsRecaptureChain("live_login", "identity_field")).toBe(false);
+    expect(endsRecaptureChain("live_login", "password_field")).toBe(true);
+    expect(endsRecaptureChain("live_login", "kit_match")).toBe(true);
+    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "live_login", reason: "identity_field", baseAt: base, now: at(0.1) })).toEqual(at(6));
   });
 });

@@ -24,26 +24,54 @@ export type PageState = (typeof PAGE_STATES)[number];
  */
 export const DEFINITIVE_TAKEDOWN_REASONS: readonly string[] = ["cf_phishing_interstitial", "suspension_notice"];
 
-/** True when a capture ends its threat's re-capture chain: `live_login` (we
- *  have the kit) or a definitive takedown. */
+/**
+ * live_login reasons that are STRONG proof of a credential-harvesting page: a
+ * visible password field or an IOK kit match. `identity_field` (an email /
+ * username box near a form) is still live_login for display and can be the
+ * primary evidence when nothing better exists, but it is not strong enough to
+ * end a re-capture chain (a newsletter box or a lander's "make an offer"
+ * field looks the same).
+ */
+export const STRONG_LIVE_REASONS: readonly string[] = ["password_field", "kit_match"];
+
+const sqlList = (xs: readonly string[]): string => xs.map((x) => `'${x}'`).join(", ");
+
+/** True when a capture ends its threat's re-capture chain: a STRONG
+ *  live_login (we have the kit) or a definitive takedown. */
 export function endsRecaptureChain(state: PageState | null, reason: string | null): boolean {
-  if (state === "live_login") return true;
-  return state === "takedown" && reason !== null && DEFINITIVE_TAKEDOWN_REASONS.includes(reason);
+  if (reason === null) return false;
+  if (state === "live_login") return STRONG_LIVE_REASONS.includes(reason);
+  return state === "takedown" && DEFINITIVE_TAKEDOWN_REASONS.includes(reason);
 }
 
 /** SQL twin of endsRecaptureChain over a page_captures alias (`o.`). */
 export function chainTerminalSql(alias: string): string {
-  const reasons = DEFINITIVE_TAKEDOWN_REASONS.map((r) => `'${r}'`).join(", ");
-  return `(${alias}page_state = 'live_login' OR (${alias}page_state = 'takedown' AND ${alias}page_state_reason IN (${reasons})))`;
+  return `((${alias}page_state = 'live_login' AND ${alias}page_state_reason IN (${sqlList(STRONG_LIVE_REASONS)}))` +
+    ` OR (${alias}page_state = 'takedown' AND ${alias}page_state_reason IN (${sqlList(DEFINITIVE_TAKEDOWN_REASONS)})))`;
 }
 
-/** States whose screenshot is never linked as takedown evidence (they show
- *  no kit: a takedown notice, a lander, or nothing). */
-export const NON_EVIDENCE_STATES: readonly PageState[] = ["takedown", "parked_or_empty", "unreachable"];
+/**
+ * True when a capture's screenshot must never be linked as takedown evidence:
+ * a takedown notice, a dead target, or a parking / lander page. An
+ * `empty_page` is evidence-NEUTRAL (a kit whose login lives in an iframe or
+ * renders late can read as near-empty), so it may still be linked.
+ */
+export function isNonEvidence(state: string | null | undefined, reason: string | null | undefined): boolean {
+  if (state === "takedown" || state === "unreachable") return true;
+  return state === "parked_or_empty" && reason !== "empty_page";
+}
+
+/** SQL twin of isNonEvidence over an alias: true when the row MAY be evidence. */
+export function evidenceEligibleSql(alias: string): string {
+  return `(IFNULL(${alias}page_state, '') NOT IN ('takedown', 'unreachable', 'parked_or_empty')` +
+    ` OR (${alias}page_state = 'parked_or_empty' AND IFNULL(${alias}page_state_reason, '') = 'empty_page'))`;
+}
 
 /** Hours after the FIRST capture of a threat at which automatic re-captures
  *  1, 2 and 3 are due. */
 export const RECAPTURE_OFFSETS_HOURS: readonly number[] = [6, 24, 72];
+/** Minimum gap between a capture finishing and its re-capture being due. */
+export const RECAPTURE_MIN_GAP_HOURS = 3;
 
 /** Must equal page-capture.ts OFFSITE_REDIRECT_WALL (kept here so this module
  *  has no import cycle). */
@@ -60,12 +88,17 @@ const EMPTY_TEXT_MAX = 40;
  * hostname Cloudflare flagged): title "Suspected Phishing | Cloudflare",
  * heading "Warning: Suspected Phishing Site Ahead!", and the line that the
  * link "has been flagged as phishing". Proof the provider acted — a takedown,
- * never an anti-bot wall.
+ * never an anti-bot wall. Matched ONLY on a page with no credential input (a
+ * lure titled "Suspected phishing attempt detected – verify your account"
+ * with a password box is a kit), and only on Cloudflare's own shape: the
+ * title phrase together with a "| Cloudflare" title suffix or HTTP 403, or
+ * one of Cloudflare's body sentences.
  */
 export const CF_PHISHING_TITLE_PHRASES: readonly string[] = ["suspected phishing"];
+export const CF_TITLE_SUFFIX = "| cloudflare";
 export const CF_PHISHING_BODY_PHRASES: readonly string[] = [
   "suspected phishing site ahead",
-  "has been flagged as phishing",
+  "this link has been flagged as phishing",
   "this website has been reported for potential phishing",
 ];
 
@@ -148,8 +181,12 @@ export interface PageStateInput {
   passwordFields: number | null;
   /** Visible email / username-like inputs (null = not reported). */
   identityInputs: number | null;
-  /** An identity input sits inside a <form> or beside a submit control. */
+  /** An identity input sits inside a <form> that has its own submit control,
+   *  or the page also shows a password field (two-step sign-in). */
   identityNearForm: boolean;
+  /** Visible iframes of at least ~200×150 px (null = not reported). A page
+   *  whose login lives in an iframe is never read as empty. */
+  largeIframes?: number | null;
   /** An IOK phishing-kit rule matched the capture. */
   kitMatched: boolean;
 }
@@ -180,16 +217,30 @@ function renderedOk(status: number | null): boolean {
   return status === null || (status >= 200 && status < 400);
 }
 
+/** Cloudflare's phishing interstitial shape (see CF_PHISHING_* above). The
+ *  caller has already checked that the page has no credential input. */
+function isCfInterstitial(title: string, body: string, status: number | null): boolean {
+  if (includesAny(body, CF_PHISHING_BODY_PHRASES)) return true;
+  return includesAny(title, CF_PHISHING_TITLE_PHRASES) && (title.trimEnd().endsWith(CF_TITLE_SUFFIX) || status === 403);
+}
+
 /**
  * Classify one stored capture. Precedence (first match wins):
- *   1. off-site decoy redirect                     → blocked
- *   2. Cloudflare phishing interstitial            → takedown
- *   3. rendered OK, no wall, credential field / kit → live_login
- *   4. suspension / removal notice                 → takedown
- *   5. HTTP 404/410/451 with no credential field   → takedown
- *   6. anti-bot wall (cf_challenge / blank_page)   → blocked
- *   7. parking phrase / lander path / empty page   → parked_or_empty
- *   8. anything else                               → other
+ *   1. off-site decoy redirect                               → blocked
+ *   2. no credential input + Cloudflare phishing interstitial → takedown
+ *   3. no wall + visible password field (ANY HTTP status —
+ *      kits serve the login with 403 / 404 too)               → live_login (password_field)
+ *   4. no wall + rendered OK + IOK kit match                  → live_login (kit_match)
+ *   5. suspension / removal notice                            → takedown
+ *   6. HTTP 404/410/451 with no credential field              → takedown (http_<status>, not definitive)
+ *   7. anti-bot wall (cf_challenge / blank_page)              → blocked
+ *   8. parking phrase / lander path                           → parked_or_empty
+ *   9. no wall + rendered OK + email/username input in a form
+ *      with its own submit (or beside a password step)        → live_login (identity_field)
+ *  10. near-empty page with no form, input or large iframe    → parked_or_empty (empty_page)
+ *  11. anything else                                          → other
+ * Parking / suspension text wins over an identity-only signal (a lander's
+ * "make an offer" email box), never over a password field or a kit match.
  */
 export function classifyCapturePage(input: PageStateInput): PageStateVerdict {
   const title = input.title.toLowerCase().slice(0, MAX_TITLE_CHARS);
@@ -197,18 +248,16 @@ export function classifyCapturePage(input: PageStateInput): PageStateVerdict {
   const wall = input.antiBotWall;
   const pw = Math.max(0, input.passwordFields ?? 0);
   const ident = Math.max(0, input.identityInputs ?? 0);
+  const frames = Math.max(0, input.largeIframes ?? 0);
 
   if (wall === OFFSITE_WALL) return { state: "blocked", reason: OFFSITE_WALL };
 
-  if (includesAny(title, CF_PHISHING_TITLE_PHRASES) || includesAny(body, CF_PHISHING_BODY_PHRASES)) {
+  if (pw === 0 && ident === 0 && isCfInterstitial(title, body, input.httpStatus)) {
     return { state: "takedown", reason: "cf_phishing_interstitial" };
   }
 
-  if (renderedOk(input.httpStatus) && wall === null) {
-    if (pw > 0) return { state: "live_login", reason: "password_field" };
-    if (ident > 0 && input.identityNearForm) return { state: "live_login", reason: "identity_field" };
-    if (input.kitMatched) return { state: "live_login", reason: "kit_match" };
-  }
+  if (wall === null && pw > 0) return { state: "live_login", reason: "password_field" };
+  if (wall === null && renderedOk(input.httpStatus) && input.kitMatched) return { state: "live_login", reason: "kit_match" };
 
   if (includesAny(title, SUSPENSION_PHRASES) || includesAny(body, SUSPENSION_PHRASES) || includesAny(title, SUSPENSION_TITLE_PHRASES)) {
     return { state: "takedown", reason: "suspension_notice" };
@@ -227,11 +276,16 @@ export function classifyCapturePage(input: PageStateInput): PageStateVerdict {
   if (PARKED_PATHS.some((p) => path === p || path.endsWith(p))) {
     return { state: "parked_or_empty", reason: "lander_path" };
   }
+
+  if (renderedOk(input.httpStatus) && ident > 0 && input.identityNearForm) {
+    return { state: "live_login", reason: "identity_field" };
+  }
+
   const visible = body.replace(/\s+/g, "").length;
-  if (visible <= EMPTY_TEXT_MAX && input.formActions.length === 0 && pw === 0 && ident === 0) {
+  if (visible <= EMPTY_TEXT_MAX && input.formActions.length === 0 && pw === 0 && ident === 0 && frames === 0) {
     return { state: "parked_or_empty", reason: "empty_page" };
   }
-  return { state: "other", reason: "rendered" };
+  return { state: "other", reason: frames > 0 ? "iframe_content" : "rendered" };
 }
 
 /**
@@ -279,14 +333,19 @@ export interface RecaptureInput {
  * When the next automatic re-capture is due, or null when the chain stops:
  * manual capture, live_login or a DEFINITIVE takedown (endsRecaptureChain —
  * an http_404/410/451 takedown keeps the schedule), or all three re-captures
- * spent. A due time already in the past is clamped to `now`.
+ * spent. Offsets already in the past are SKIPPED (a late first capture does
+ * not fire its +6h and +24h re-captures back to back), and a due time is
+ * never sooner than RECAPTURE_MIN_GAP_HOURS after `now` (the finish time).
+ * The chain still holds at most three re-captures: offset index ≥ seq.
  */
 export function nextRecaptureAt(input: RecaptureInput): Date | null {
   if (input.requestedBy !== null) return null;
   if (endsRecaptureChain(input.state, input.reason)) return null;
-  const seq = Math.max(0, Math.floor(input.seq));
-  const hours = RECAPTURE_OFFSETS_HOURS[seq];
-  if (hours === undefined) return null;
-  const due = input.baseAt.getTime() + hours * 3_600_000;
-  return new Date(Math.max(due, input.now.getTime()));
+  const now = input.now.getTime();
+  for (let i = Math.max(0, Math.floor(input.seq)); i < RECAPTURE_OFFSETS_HOURS.length; i++) {
+    const due = input.baseAt.getTime() + RECAPTURE_OFFSETS_HOURS[i]! * 3_600_000;
+    if (due <= now) continue;
+    return new Date(Math.max(due, now + RECAPTURE_MIN_GAP_HOURS * 3_600_000));
+  }
+  return null;
 }

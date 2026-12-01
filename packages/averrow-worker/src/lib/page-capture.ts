@@ -46,8 +46,10 @@ import {
 import { deleteKitMatchesStmt, recordKitMatches, toKitMatchingView, type KitMatchView, type KitMatchingView } from "./iok-kit-matches";
 import { telemetryStore } from "./db-route";
 import {
-  NON_EVIDENCE_STATES,
+  STRONG_LIVE_REASONS,
   chainTerminalSql,
+  evidenceEligibleSql,
+  isNonEvidence,
   endsRecaptureChain,
   classifyCaptureFailure,
   classifyCapturePage,
@@ -338,10 +340,22 @@ export interface ReapResult {
   requeued: number;
   failed: number;
   stale: number;
+  /** Re-captures scheduled for rows the reaper failed (worker killed / never
+   *  claimed) — the chain must not end because a worker died. */
+  recaptures_scheduled?: number;
 }
 
+/** Reaped rows given a re-capture per run (the rest are simply failed). */
+const REAP_RECAPTURE_MAX = 50;
+
+type ReapedRow = Pick<ClaimedCapture, "id" | "threat_id" | "requested_by" | "queued_at" | "recapture_seq" | "recapture_base_at" | "created_at">;
+const REAPED_RETURNING = `RETURNING id, threat_id, requested_by, queued_at, recapture_seq, recapture_base_at, created_at`;
+
 /** Orphaned `capturing` rows → queued (or failed at the attempt cap);
- *  never-claimed `queued` rows older than CAPTURE_STALE_QUEUE_DAYS → failed. */
+ *  never-claimed `queued` rows older than CAPTURE_STALE_QUEUE_DAYS → failed.
+ *  Every row failed here gets its next automatic re-capture scheduled by the
+ *  same rule as any other failure (nextRecaptureAt; offsets already past are
+ *  skipped, so a week-stale row usually has none left). */
 export async function reapStuckCaptures(db: D1Database, now: Date = new Date()): Promise<ReapResult> {
   const stuckBefore = d1Ts(new Date(now.getTime() - CAPTURE_STUCK_MINUTES * 60_000));
   const staleBefore = d1Ts(addDays(now, -CAPTURE_STALE_QUEUE_DAYS));
@@ -350,7 +364,8 @@ export async function reapStuckCaptures(db: D1Database, now: Date = new Date()):
       `UPDATE page_captures
           SET status = 'failed', claimed_at = NULL,
               error = 'capture did not finish (attempt cap reached)'
-        WHERE status = 'capturing' AND claimed_at < ? AND attempts >= ?`,
+        WHERE status = 'capturing' AND claimed_at < ? AND attempts >= ?
+        ${REAPED_RETURNING}`,
     ).bind(stuckBefore, CAPTURE_MAX_ATTEMPTS),
     db.prepare(
       `UPDATE page_captures
@@ -361,13 +376,31 @@ export async function reapStuckCaptures(db: D1Database, now: Date = new Date()):
     db.prepare(
       `UPDATE page_captures
           SET status = 'failed', error = ?
-        WHERE status = 'queued' AND queued_at < ?`,
+        WHERE status = 'queued' AND queued_at < ?
+        ${REAPED_RETURNING}`,
     ).bind(`not captured within ${CAPTURE_STALE_QUEUE_DAYS} days of queueing`, staleBefore),
   ]);
+  const failedRows = [
+    ...((capped?.results ?? []) as ReapedRow[]),
+    ...((stale?.results ?? []) as ReapedRow[]),
+  ];
+  let scheduled = 0;
+  const stmts: D1PreparedStatement[] = [];
+  for (const r of failedRows.slice(0, REAP_RECAPTURE_MAX)) {
+    if (!r.threat_id) continue;
+    const baseAt = parseD1Ts(r.recapture_base_at) ?? parseD1Ts(r.created_at) ?? parseD1Ts(r.queued_at) ?? now;
+    const due = nextRecaptureAt({ requestedBy: r.requested_by, seq: r.recapture_seq ?? 0, state: null, reason: null, baseAt, now });
+    if (due) stmts.push(scheduleRecaptureStmt(db, r.id, due));
+  }
+  if (stmts.length > 0) {
+    const out = await db.batch(stmts);
+    for (const o of out) scheduled += o?.meta?.changes ?? 0;
+  }
   return {
-    failed: capped?.meta?.changes ?? 0,
+    failed: (capped?.results ?? []).length,
     requeued: requeued?.meta?.changes ?? 0,
-    stale: stale?.meta?.changes ?? 0,
+    stale: (stale?.results ?? []).length,
+    recaptures_scheduled: scheduled,
   };
 }
 
@@ -385,20 +418,29 @@ export async function releaseCaptures(db: D1Database, ids: string[]): Promise<vo
 /** A capture attempt failed. Retryable errors go back to the queue until the
  *  attempt cap; policy refusals (SSRF guard) fail immediately. A final
  *  failure of a dead target (DNS gone, connection reset / refused) is stamped
- *  page_state `unreachable` (classifyCaptureFailure); anything else stays NULL. */
+ *  page_state `unreachable` (classifyCaptureFailure); anything else stays NULL.
+ *  Returns the status written, the classification, and whether the row was
+ *  actually updated (false = it was reaped meanwhile — no follow-up). */
+export interface FailCaptureResult {
+  status: CaptureStatus;
+  pageState: PageState | null;
+  pageStateReason: string | null;
+  changed: boolean;
+}
 export async function failCapture(
   db: D1Database,
   row: Pick<ClaimedCapture, "id" | "attempts">,
   error: string,
   retryable: boolean,
-): Promise<CaptureStatus> {
+): Promise<FailCaptureResult> {
   const next: CaptureStatus = retryable && row.attempts < CAPTURE_MAX_ATTEMPTS ? "queued" : "failed";
   const pageState = next === "failed" ? classifyCaptureFailure(error, !retryable) : null;
-  await db.prepare(
+  const pageStateReason = pageState ? "dead_target" : null;
+  const res = await db.prepare(
     `UPDATE page_captures SET status = ?, error = ?, claimed_at = NULL, page_state = ?, page_state_reason = ?
       WHERE id = ? AND status = 'capturing'`,
-  ).bind(next, clip(error, MAX_ERROR), pageState, pageState ? "dead_target" : null, row.id).run();
-  return next;
+  ).bind(next, clip(error, MAX_ERROR), pageState, pageStateReason, row.id).run();
+  return { status: next, pageState, pageStateReason, changed: (res.meta?.changes ?? 0) > 0 };
 }
 
 // ─── Capture driver (injectable — puppeteer in prod, fake in tests) ──
@@ -454,6 +496,8 @@ export interface RawCapture {
   identityInputs?: number;
   /** An identity input sits inside a <form> or beside a submit control. */
   identityNearForm?: boolean;
+  /** Visible iframes of at least ~200×150 px on the desktop render. */
+  largeIframes?: number;
 }
 
 export interface CaptureSession {
@@ -845,6 +889,7 @@ function pageStateInputOf(raw: RawCapture, antiBotWall: string | null): PageStat
     passwordFields: raw.passwordFields ?? null,
     identityInputs: raw.identityInputs ?? null,
     identityNearForm: raw.identityNearForm === true,
+    largeIframes: raw.largeIframes ?? null,
     kitMatched: false,
   };
 }
@@ -859,7 +904,10 @@ export async function storeCapture(
   const prefix = captureKeyPrefix(row.id, now);
   const finalUrl = clip(raw.finalUrl, MAX_TARGET_URL_LENGTH);
   const formHosts = formActionHosts(raw.formActions, raw.finalUrl ?? row.target_url);
-  const detectedWall = detectAntiBotWall({ ...raw, targetUrl: row.target_url, finalUrl: raw.finalUrl });
+  const textWall = detectAntiBotWall({ ...raw, targetUrl: row.target_url, finalUrl: raw.finalUrl });
+  // A page with no text of its own but a sizeable iframe is not blank — the
+  // kit's login form often lives in that frame.
+  const detectedWall = textWall === "blank_page" && (raw.largeIframes ?? 0) > 0 ? null : textWall;
   // Page state (lib/page-capture-state.ts). Kit matching runs after the row
   // is stored, so this verdict is kit-less; runPageCapture upgrades it to
   // live_login when a kit rule matched (upgradeStateOnKitMatch).
@@ -950,8 +998,9 @@ export async function storeCapture(
     page_title: title,
     anti_bot_wall: antiBotWall,
     status,
-    page_state: verdict.state,
-    page_state_reason: verdict.reason,
+    // page_state is deliberately NOT here: it is a derived verdict that a
+    // later kit match can upgrade in D1, and this hashed file must never
+    // disagree with the row. It holds only what the browser observed.
     html_truncated: html.truncated,
     objects: {
       ...Object.fromEntries(objects.map((o) => [o.name, { key: o.key, sha256: hashes[o.name], bytes: o.bytes.byteLength }])),
@@ -1039,23 +1088,18 @@ export async function storeCapture(
 // ─── Evidence linking ────────────────────────────────────────────────
 
 type EvidenceSource = Pick<StoredCapture, "status" | "desktopKey" | "mobileKey" | "desktopSha" | "mobileSha" | "finalUrl" | "antiBotWall" | "htmlSha">
-  & { pageState?: string | null };
-
-/** True when a capture's page_state disqualifies it as takedown evidence
- *  (a takedown notice, a parking lander / empty page, a dead target). */
-export function isNonEvidenceState(pageState: string | null | undefined): boolean {
-  return !!pageState && (NON_EVIDENCE_STATES as readonly string[]).includes(pageState);
-}
+  & { pageState?: string | null; pageStateReason?: string | null };
 
 /** The takedown_evidence payload for a stored capture (null when no
  *  screenshot was stored, when the capture is an off-site decoy — that
  *  screenshot shows a benign third-party site, not the kit — or when its
- *  page_state shows no kit: takedown / parked_or_empty / unreachable).
+ *  page_state shows no kit: takedown / unreachable / a parking or lander page
+ *  (isNonEvidence; an `empty_page` stays eligible).
  *  Shared by the success-time linker and catch-up. */
 function evidencePayload(captureId: string, stored: EvidenceSource):
   { apiPath: string; storageKey: string | null; metaJson: string; title: string } | null {
   if (stored.antiBotWall === OFFSITE_REDIRECT_WALL) return null;
-  if (isNonEvidenceState(stored.pageState)) return null;
+  if (isNonEvidence(stored.pageState, stored.pageStateReason)) return null;
   const variant: "desktop" | "mobile" | null = stored.desktopKey ? "desktop" : stored.mobileKey ? "mobile" : null;
   if (!variant) return null;
   return {
@@ -1080,8 +1124,13 @@ function evidencePayload(captureId: string, stored: EvidenceSource):
  * MAX_LINKED_THREATS) — `source_type='threat'`, partial index
  * idx_takedown_requests_threat_source:
  * one `takedown_evidence` row each (deterministic id → re-runs are no-ops)
- * and `takedown_requests.screenshot_url` when still NULL. The URL is the
- * staff API path, never a public URL. Returns evidence rows inserted.
+ * and `takedown_requests.screenshot_url` when still NULL — or, when THIS
+ * capture is live_login, also when the current screenshot is another
+ * capture's that is not live_login (a wall / other screenshot linked first is
+ * upgraded to the live fake login page; the current capture is found by the
+ * id inside its API path, a PK lookup; a non-capture URL is never touched).
+ * The URL is the staff API path, never a public URL. Returns evidence rows
+ * inserted.
  *
  * Takedowns drafted LATER (Sparrow), and threats deduped onto the target
  * after the capture finished, are linked by `catchUpCaptureEvidence`, which
@@ -1114,11 +1163,24 @@ export async function linkCaptureEvidence(
     ).bind(captureId, title, storageKey, apiPath, metaJson, d1Ts(now), threatId, targetKey, MAX_LINKED_THREATS),
     db.prepare(
       `UPDATE takedown_requests SET screenshot_url = ?
-        WHERE source_type = 'threat' AND source_id IN (${threatSet}) AND screenshot_url IS NULL`,
-    ).bind(apiPath, threatId, targetKey, MAX_LINKED_THREATS),
+        WHERE source_type = 'threat' AND source_id IN (${threatSet})
+          AND (screenshot_url IS NULL
+               OR (? = 1 AND ${UPGRADABLE_SCREENSHOT_SQL}))`,
+    ).bind(apiPath, threatId, targetKey, MAX_LINKED_THREATS, stored.pageState === "live_login" ? 1 : 0),
   ]);
   return ins?.meta?.changes ?? 0;
 }
+
+const CAPTURE_PATH_PREFIX = "/api/intel/captures/";
+/** `takedown_requests.screenshot_url` points at a capture (its staff API
+ *  path) that is NOT live_login — upgradable to a live one. The capture id is
+ *  the path segment after the prefix (PK lookup). */
+const UPGRADABLE_SCREENSHOT_SQL =
+  `substr(takedown_requests.screenshot_url, 1, ${CAPTURE_PATH_PREFIX.length}) = '${CAPTURE_PATH_PREFIX}'
+   AND NOT EXISTS (SELECT 1 FROM page_captures c
+                    WHERE c.id = substr(takedown_requests.screenshot_url, ${CAPTURE_PATH_PREFIX.length + 1},
+                                        instr(substr(takedown_requests.screenshot_url, ${CAPTURE_PATH_PREFIX.length + 1}), '/') - 1)
+                      AND c.page_state = 'live_login')`;
 
 // ─── Evidence catch-up ───────────────────────────────────────────────
 
@@ -1135,8 +1197,10 @@ export const CATCHUP_CURSOR_KEY = "page_capture:catchup:cursor";
  * window, keyset-walked newest → oldest from a KV cursor (wraps when the
  * window is exhausted) so every candidate is revisited without rescanning
  * the whole window each run. Range on the partial index
- * idx_takedown_requests_catchup (migration 0290). Per candidate, the newest
- * stored (captured|blocked — expired never) capture of its threat, directly
+ * idx_takedown_requests_catchup (migration 0290). Per candidate, the EARLIEST
+ * live_login capture, else the newest evidence-eligible one
+ * (CATCHUP_ORDER_SQL; a threat holds a handful of captures, so the sort is
+ * over the index walk's few rows), stored (captured|blocked — expired never), of its threat, directly
  * (idx_page_captures_threat_created) or via a target alias
  * (idx_page_capture_targets_threat → idx_page_captures_target_created).
  * `CROSS JOIN` pins the alias → capture join order and `+pc.status` keeps
@@ -1149,19 +1213,24 @@ export const CATCHUP_CURSOR_KEY = "page_capture:catchup:cursor";
  * the same index walk (anti_bot_wall is unindexed), so the plan is unchanged.
  */
 const NOT_DECOY_SQL = `IFNULL(pc.anti_bot_wall, '') <> '${OFFSITE_REDIRECT_WALL}'
-                AND IFNULL(pc.page_state, '') NOT IN (${NON_EVIDENCE_STATES.map((s) => `'${s}'`).join(", ")})`;
+                AND ${evidenceEligibleSql("pc.")}`;
+/** Live fake login screens first (earliest), then the newest eligible one. */
+const CATCHUP_ORDER_SQL =
+  `(IFNULL(pc.page_state, '') = 'live_login') DESC,
+   CASE WHEN pc.page_state = 'live_login' THEN pc.created_at END ASC,
+   pc.created_at DESC`;
 export const CATCHUP_SQL =
   `SELECT tr.id AS takedown_id, tr.created_at,
           COALESCE(
             (SELECT pc.id FROM page_captures pc
               WHERE pc.threat_id = tr.source_id AND +pc.status IN ('captured', 'blocked')
                 AND ${NOT_DECOY_SQL}
-              ORDER BY pc.created_at DESC LIMIT 1),
+              ORDER BY ${CATCHUP_ORDER_SQL} LIMIT 1),
             (SELECT pc.id FROM page_capture_targets pt
                CROSS JOIN page_captures pc ON pc.target_key = pt.target_key
               WHERE pt.threat_id = tr.source_id AND +pc.status IN ('captured', 'blocked')
                 AND ${NOT_DECOY_SQL}
-              ORDER BY pc.created_at DESC LIMIT 1)
+              ORDER BY ${CATCHUP_ORDER_SQL} LIMIT 1)
           ) AS capture_id
      FROM takedown_requests tr
     WHERE tr.source_type = 'threat' AND tr.screenshot_url IS NULL
@@ -1208,12 +1277,13 @@ export async function catchUpCaptureEvidence(
 
   const captureIds = [...new Set(matches.map((m) => m.capture_id))];
   const caps = await db.prepare(
-    `SELECT id, status, desktop_key, mobile_key, desktop_sha256, mobile_sha256, html_sha256, final_url, anti_bot_wall, page_state
+    `SELECT id, status, desktop_key, mobile_key, desktop_sha256, mobile_sha256, html_sha256, final_url, anti_bot_wall, page_state, page_state_reason
        FROM page_captures WHERE id IN (${captureIds.map(() => "?").join(", ")})`,
   ).bind(...captureIds).all<{
     id: string; status: "captured" | "blocked"; desktop_key: string | null; mobile_key: string | null;
     desktop_sha256: string | null; mobile_sha256: string | null; html_sha256: string | null;
     final_url: string | null; anti_bot_wall: string | null; page_state: string | null;
+    page_state_reason: string | null;
   }>();
   const byId = new Map((caps.results ?? []).map((c) => [c.id, c]));
 
@@ -1225,6 +1295,7 @@ export async function catchUpCaptureEvidence(
       status: c.status, desktopKey: c.desktop_key, mobileKey: c.mobile_key,
       desktopSha: c.desktop_sha256, mobileSha: c.mobile_sha256, htmlSha: c.html_sha256,
       finalUrl: c.final_url, antiBotWall: c.anti_bot_wall, pageState: c.page_state,
+      pageStateReason: c.page_state_reason,
     }) : null;
     if (!c || !ev) continue;
     stmts.push(
@@ -1652,7 +1723,7 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
     released: 0, evidence_linked: 0,
     kit_evaluated: 0, kit_matches: 0, kit_budget_exhausted: 0, kit_truncated: 0, kit_errors: 0, kit_work_max: 0,
     recaptures_queued: 0, recaptures_claimed: 0, recaptures_scheduled: 0, page_states: {},
-    reaped: { requeued: 0, failed: 0, stale: 0 },
+    reaped: { requeued: 0, failed: 0, stale: 0, recaptures_scheduled: 0 },
     sweep: { expired: 0, objectsDeleted: 0, ran: false },
   };
 
@@ -1762,15 +1833,16 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
         }
         const msg = err instanceof Error ? err.message : String(err);
         const refused = isRefusal(err);
-        const next = await failCapture(env.DB, row, msg, !refused);
-        if (next === "queued") stats.requeued++;
+        const fail = await failCapture(env.DB, row, msg, !refused);
+        if (fail.status === "queued") stats.requeued++;
         else {
           stats.failed++;
           // A policy refusal (SSRF guard) is never retried, so it never
           // re-captures either; any other final failure may go live later.
-          if (!refused) {
-            const failState = classifyCaptureFailure(msg, false);
-            await afterCapture(env.DB, row, failState, failState ? "dead_target" : null, clock(), stats);
+          // Skipped when the row was reaped meanwhile (finalize changed 0
+          // rows) — the reaper owns its follow-up.
+          if (!refused && fail.changed) {
+            await afterCapture(env.DB, row, fail.pageState, fail.pageStateReason, clock(), stats);
           }
         }
       }
@@ -1912,6 +1984,10 @@ export interface CaptureView {
  */
 const LIVE_WITH_SCREENSHOT_SQL = (alias: string): string =>
   `${alias}page_state = 'live_login' AND (${alias}desktop_key IS NOT NULL OR ${alias}mobile_key IS NOT NULL)`;
+/** 0 for a STRONG live_login (password field / kit match), 1 for an
+ *  identity-only one — strong live captures win the primary slot. */
+const STRONG_LIVE_LAST_SQL = (alias: string): string =>
+  `(IFNULL(${alias}page_state_reason, '') NOT IN (${STRONG_LIVE_REASONS.map((r) => `'${r}'`).join(", ")}))`;
 export const CAPTURE_DETAIL_SQL =
   `SELECT id, status, queued_at, captured_at, expires_at, final_url, http_status, page_title,
           redirect_chain_json, form_action_hosts_json, anti_bot_wall, error,
@@ -1932,12 +2008,12 @@ export const CAPTURE_DETAIL_SQL =
              UNION
             SELECT id FROM (SELECT id FROM page_captures
                              WHERE threat_id = ? AND ${LIVE_WITH_SCREENSHOT_SQL("")}
-                             ORDER BY created_at ASC, id ASC LIMIT 1)
+                             ORDER BY ${STRONG_LIVE_LAST_SQL("")}, created_at ASC, id ASC LIMIT 1)
              UNION
             SELECT id FROM (SELECT pc.id FROM page_capture_targets pt
                               CROSS JOIN page_captures pc ON pc.target_key = pt.target_key
                              WHERE pt.threat_id = ? AND ${LIVE_WITH_SCREENSHOT_SQL("pc.")}
-                             ORDER BY pc.created_at ASC, pc.id ASC LIMIT 1)
+                             ORDER BY ${STRONG_LIVE_LAST_SQL("pc.")}, pc.created_at ASC, pc.id ASC LIMIT 1)
           )
     ORDER BY created_at DESC, id DESC`;
 
@@ -1961,20 +2037,25 @@ function newerFirst(a: Pick<CaptureRow, "created_at" | "id">, b: Pick<CaptureRow
 /**
  * The capture the UI shows as the main evidence, in order of preference:
  *   1. the EARLIEST live_login capture with a stored screenshot (the initial
- *      fake login screen — later visits may get a decoy or a takedown);
+ *      fake login screen — later visits may get a decoy or a takedown); a
+ *      STRONG one (password field / kit match) wins over an identity-only
+ *      one, which is used only when no strong live capture exists;
  *   2. else the newest stored screenshot that is not blocked / parked /
- *      takedown (unclassified pre-0342 captures and `other` count here);
+ *      takedown / unreachable (unclassified pre-0342 captures and `other`
+ *      count here);
  *   3. else the newest stored screenshot of any kind (a wall, a lander or the
  *      takedown notice — still better than nothing);
  *   4. else null.
  */
 export function selectPrimaryCapture(rows: CaptureRow[]): CaptureRow | null {
   const shots = rows.filter(hasScreenshot);
+  const strong = (r: CaptureRow): number => (STRONG_LIVE_REASONS.includes(r.page_state_reason ?? "") ? 0 : 1);
   const live = shots.filter((r) => r.page_state === "live_login")
-    .sort((a, b) => -newerFirst(a, b));
+    .sort((a, b) => strong(a) - strong(b) || -newerFirst(a, b));
   if (live[0]) return live[0];
   const sorted = [...shots].sort(newerFirst);
-  const neutral = sorted.find((r) => r.status === "captured" && !isNonEvidenceState(r.page_state) && r.page_state !== "blocked");
+  const neutral = sorted.find((r) => r.status === "captured" && !isNonEvidence(r.page_state, r.page_state_reason)
+    && r.page_state !== "blocked" && r.page_state !== "parked_or_empty");
   return neutral ?? sorted[0] ?? null;
 }
 

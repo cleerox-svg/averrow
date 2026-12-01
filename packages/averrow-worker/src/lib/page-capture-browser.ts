@@ -65,14 +65,20 @@ const MAX_FORMS = 50;
 // 256-char slice of the input's own attributes — no attacker-supplied regex.
 // "Visible" = not type=hidden, a box of at least 2×2 px, not display:none /
 // visibility:hidden / near-zero opacity. Inputs inside iframes or shadow
-// roots are not counted (an IOK kit match still classifies those pages).
+// roots are not counted (an IOK kit match still classifies those pages), but
+// visible iframes of at least 200×150 px are counted so such a page is never
+// read as empty. `identForm` is per input: the identity box's OWN <form> has
+// a submit control, or the page also shows a password field — a page-wide
+// "any button exists" check would make every newsletter box a login.
 const MAX_INPUTS = 200;
+/** Iframes inspected for the "large iframe" count (≥ 200×150 px, visible). */
+const MAX_IFRAMES = 50;
 const EXTRACT_SCRIPT = `(() => {
   const forms = Array.from(document.forms).slice(0, ${MAX_FORMS}).map((f) => f.getAttribute('action') || '');
   const text = document.body ? String(document.body.innerText || '') : '';
   const root = document.documentElement;
   const html = root ? String(root.outerHTML || '') : '';
-  let pw = 0, ident = 0, identForm = false;
+  let pw = 0, ident = 0, identForm = false, frames = 0;
   try {
     const visible = (el) => {
       try {
@@ -83,7 +89,10 @@ const EXTRACT_SCRIPT = `(() => {
       } catch (e) { return false; }
     };
     const hint = /(user|e-?mail|login|logon|sign-?in|account|identifier|upn|phone|mobile)/i;
-    const submit = !!document.querySelector('button, input[type=submit], input[type=button], [role=button]');
+    const formSubmits = (f) => {
+      try { return !!(f && f.querySelector('button, input[type=submit], input[type=image], [role=button]')); }
+      catch (e) { return false; }
+    };
     const inputs = Array.from(document.querySelectorAll('input')).slice(0, ${MAX_INPUTS});
     for (const el of inputs) {
       const t = String(el.getAttribute('type') || 'text').toLowerCase();
@@ -93,8 +102,17 @@ const EXTRACT_SCRIPT = `(() => {
         .map((a) => String(el.getAttribute(a) || '')).join(' ').slice(0, 256);
       if (t === 'email' || ((t === 'text' || t === 'tel' || t === '') && hint.test(attrs))) {
         ident++;
-        if (el.closest('form') || submit) identForm = true;
+        // Proximity per input: its OWN form must carry a submit control.
+        if (formSubmits(el.closest('form'))) identForm = true;
       }
+    }
+    // A password step beside the identity box (two-step sign-in) counts too.
+    if (pw > 0 && ident > 0) identForm = true;
+    for (const fr of Array.from(document.querySelectorAll('iframe')).slice(0, ${MAX_IFRAMES})) {
+      try {
+        const r = fr.getBoundingClientRect();
+        if (r && r.width >= 200 && r.height >= 150 && visible(fr)) frames++;
+      } catch (e) { /* skip */ }
     }
   } catch (e) { /* counts stay as far as they got */ }
   return {
@@ -105,6 +123,7 @@ const EXTRACT_SCRIPT = `(() => {
     pw,
     ident,
     identForm,
+    frames,
   };
 })()`;
 
@@ -116,6 +135,7 @@ interface Extracted {
   passwordFields: number;
   identityInputs: number;
   identityNearForm: boolean;
+  largeIframes: number;
 }
 
 function boundedCount(v: unknown): number {
@@ -133,6 +153,7 @@ export function asExtracted(v: unknown): Extracted {
     passwordFields: boundedCount(o["pw"]),
     identityInputs: boundedCount(o["ident"]),
     identityNearForm: o["identForm"] === true,
+    largeIframes: boundedCount(o["frames"]),
   };
 }
 
@@ -313,6 +334,7 @@ export async function captureOnPage(browser: Browser, req: CaptureRequest): Prom
       passwordFields: extracted.passwordFields,
       identityInputs: extracted.identityInputs,
       identityNearForm: extracted.identityNearForm,
+      largeIframes: extracted.largeIframes,
     };
   } finally {
     req.signal.removeEventListener("abort", onAbort);

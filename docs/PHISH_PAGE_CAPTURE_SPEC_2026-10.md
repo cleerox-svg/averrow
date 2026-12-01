@@ -119,58 +119,86 @@ that one-shot kits answered with a decoy.
   time; rows captured before 0342 stay NULL — there is no backfill). First
   match wins:
   1. off-site decoy redirect → `blocked`;
-  2. Cloudflare phishing interstitial (title "Suspected Phishing", body
-     "suspected phishing site ahead" / "has been flagged as phishing") →
-     `takedown`;
-  3. rendered OK (final 2xx/3xx, or no status), no anti-bot wall, AND a
-     visible password field, OR a visible email/username input inside a
-     `<form>` or beside a submit control, OR an IOK kit match → `live_login`;
-  4. registrar / host suspension notice (curated phrase list; short generic
+  2. NO credential input on the page AND Cloudflare's interstitial shape —
+     the title phrase "suspected phishing" with a "| Cloudflare" title suffix
+     or HTTP 403, or one of Cloudflare's body sentences ("suspected phishing
+     site ahead", "this link has been flagged as phishing") → `takedown`
+     (`cf_phishing_interstitial`). A lure titled "Suspected phishing attempt
+     detected – verify your account" with a password box is the kit;
+  3. no anti-bot wall AND a visible password field → `live_login`
+     (`password_field`) at ANY HTTP status — kits serve the login with 403 /
+     404 too;
+  4. no wall, rendered OK (final 2xx/3xx, or no status) AND an IOK kit
+     match → `live_login` (`kit_match`);
+  5. registrar / host suspension notice (curated phrase list; short generic
      phrases such as "account suspended" count only in the title, because
-     lures say it in body text) → `takedown`;
-  5. final HTTP 404 / 410 / 451 with no credential field → `takedown`
+     lures say it in body text) → `takedown` (`suspension_notice`);
+  6. final HTTP 404 / 410 / 451 with no credential field → `takedown`
      with reason `http_404` / `http_410` / `http_451` — shown as a takedown,
      but NOT definitive (cloaking kits answer scanners with a 404), so it
      never ends the re-capture chain;
-  6. anti-bot wall (`cf_challenge`, `blank_page`) → `blocked`;
-  7. parking phrase, a `/lander`-style path, or an empty page → `parked_or_empty`;
-  8. anything else → `other`.
+  7. anti-bot wall (`cf_challenge`, `blank_page`) → `blocked`. A text-less
+     page with a visible iframe of at least 200×150 px is not `blank_page`;
+  8. parking phrase or a `/lander`-style path → `parked_or_empty`
+     (`parking_page` / `lander_path`) — this wins over an identity-only box
+     (a sale lander's "make an offer" email field);
+  9. rendered OK AND a visible email / username input whose OWN `<form>` has
+     a submit control, or that sits beside a visible password field →
+     `live_login` (`identity_field`);
+  10. near-empty text with no form, no input and no large iframe →
+     `parked_or_empty` (`empty_page`);
+  11. anything else → `other` (`iframe_content` when a large iframe is
+     present, else `rendered`).
   A `takedown` capture is stored `captured` with `anti_bot_wall` NULL (never
   `blocked`). A `failed` capture is `unreachable` only for a dead target
   (DNS gone, connection reset / refused / closed, our DNS pre-check miss);
   timeouts, crashes and SSRF refusals stay NULL. Phrase checks are bounded
-  `.includes` over lowercased text — no regex over page text.
+  `.includes` over lowercased text — no regex over page text. `page_state`
+  is NOT written to the hashed `meta.json` (a later kit match can upgrade the
+  D1 row; the evidence file holds only what the browser observed).
 - **Credential fields:** the driver's in-page evaluation counts visible
   `input[type=password]` and email / username-like inputs (type `email`, or
   text/tel whose name / id / autocomplete / placeholder / aria-label matches
-  our fixed hint pattern, over a 256-char slice) across at most 200 inputs;
-  stored as `has_password_field` (0/1) and `credential_inputs`. Inputs inside
-  iframes / shadow roots are not counted — the IOK kit match covers those.
-  Kit matching now runs before evidence linking so a match can upgrade the
-  capture to `live_login` (`page_state_reason = kit_match`).
+  our fixed hint pattern, over a 256-char slice) across at most 200 inputs,
+  and visible iframes of at least 200×150 px (≤ 50 inspected). Form
+  proximity is per input (its own `<form>` with a submit control, or a
+  password step beside it) — a page-wide "any button exists" check would make
+  every newsletter box a login. Stored as `has_password_field` (0/1) and
+  `credential_inputs`; the iframe count is not stored. Inputs inside iframes
+  / shadow roots are not counted — the IOK kit match covers those. Kit
+  matching runs before evidence linking so a match can upgrade the capture
+  to `live_login` (`page_state_reason = kit_match`).
 - **Scheduled re-captures (automatic captures only):** a capture that does
   not end the chain — `blocked`, `parked_or_empty`, `other`, `unreachable`,
-  an `http_<status>` takedown, or a final non-refusal failure —
-  gets `next_recapture_at` = first capture's `created_at` + 6 h, + 24 h, then
-  + 72 h (`recapture_seq` 1..3, then stop). At the start of every run a
+  an identity-only `live_login`, an `http_<status>` takedown, or a final
+  non-refusal failure (incl. rows the reaper fails: attempt cap after a
+  killed worker, or the 7-day stale queue) — gets `next_recapture_at` = the
+  first capture's `created_at` + 6 h, + 24 h, then + 72 h (`recapture_seq`
+  1..3, then stop). Offsets already in the past are skipped (a first capture
+  that finished late does not fire +6 h and +24 h back to back), and a due
+  time is never sooner than 3 h after the capture finished
+  (`RECAPTURE_MIN_GAP_HOURS`). At the start of every run a
   bounded sweep (`promoteDueRecaptures`, ≤ 5 rows,
   `idx_page_captures_recapture_due` partial index) turns each due row into a
   new `queued` row (`recapture_of`, `recapture_seq + 1`, `recapture_base_at`
   carried, `requested_by` NULL) and clears the marker in ONE batch — the
   insert re-checks the marker, so concurrent runs queue one row. The chain
-  stops as soon as ANY capture of the threat (incl. a manual one) is
-  `live_login` or a DEFINITIVE takedown — reason `cf_phishing_interstitial`
-  or `suspension_notice` (`DEFINITIVE_TAKEDOWN_REASONS` /
+  stops as soon as ANY capture of the threat (incl. a manual one) is a
+  STRONG `live_login` (`password_field` / `kit_match` —
+  `STRONG_LIVE_REASONS`) or a DEFINITIVE takedown (`cf_phishing_interstitial`
+  / `suspension_notice` — `DEFINITIVE_TAKEDOWN_REASONS`); one predicate,
   `endsRecaptureChain`, with the SQL twin `chainTerminalSql` used by the
-  schedule and due-sweep statements); an open manual capture in flight defers the
-  re-capture to a later run. Manual captures never start a chain; SSRF
-  refusals never re-capture. The "never captured" auto-enqueue guard and the
-  7-day `target_key` dedup are unchanged — the sweep is the only new insert
-  path and does not consult the dedup. Claim order: manual, then first
-  captures, then re-captures (newest first within each). Re-captures go
-  through the same SSRF guard and stale-queue rule. Run stats / the
-  `pages_captured` event carry `recaptures_queued`, `recaptures_claimed`,
-  `recaptures_scheduled` and `page_states`.
+  schedule and due-sweep statements. An open manual capture in flight defers
+  the re-capture to a later run. Manual captures never start a chain; SSRF
+  refusals never re-capture; a failure whose finalize changed no row (reaped
+  meanwhile) schedules nothing — the reaper owns it. The "never captured"
+  auto-enqueue guard and the 7-day `target_key` dedup are unchanged — the
+  sweep is the only new insert path and does not consult the dedup. Claim
+  order: manual, then first captures, then re-captures (newest first within
+  each). Re-captures go through the same SSRF guard and stale-queue rule. Run
+  stats / the `pages_captured` event carry `recaptures_queued`,
+  `recaptures_claimed`, `recaptures_scheduled`, `page_states` and
+  `reaped.recaptures_scheduled`.
 - **Mobile screenshot without reload:** the mobile view is a fresh page —
   its own incognito context (`browser.createBrowserContext()`, time-boxed to
   1.5 s; else a plain new page with the cookie jar cleared) — that navigates
@@ -178,14 +206,21 @@ that one-shot kits answered with a decoy.
   stays first; with < 4 s of the 20 s page budget left, or on any mobile
   error, the capture is stored desktop-only. Its requests are not evidence
   (the collector is frozen).
-- **Evidence selection:** the detail returns the earliest `live_login`
-  capture with a screenshot first (always included, even when older than the
-  newest five) and a top-level `primary_capture_id` (earliest live_login,
-  else newest neutral screenshot, else newest screenshot). `takedown`,
-  `parked_or_empty` and `unreachable` captures are never linked as takedown
-  evidence, at success time or in the catch-up probe (which falls back to an
-  older real capture); a later `live_login` capture links as before (it does
-  not replace an existing `screenshot_url`).
+- **Evidence selection:** the detail returns the earliest STRONG `live_login`
+  capture with a screenshot first (else the earliest identity-only one),
+  always included even when older than the newest five, and a top-level
+  `primary_capture_id` (that live capture, else the newest neutral
+  screenshot, else the newest screenshot). Never linked as takedown evidence
+  (`isNonEvidence` / `evidenceEligibleSql`): `takedown` (any reason),
+  `unreachable`, and `parked_or_empty` with a parking / lander reason. An
+  `empty_page` capture is evidence-neutral (a kit whose login is in an iframe
+  or renders late can read near-empty). When a `live_login` capture is
+  stored, `takedown_requests.screenshot_url` is set when NULL OR when it
+  points at another capture (its staff API path; PK lookup by the id in the
+  path) that is not `live_login` — a wall / other screenshot linked first is
+  upgraded; a live screenshot is never displaced, and a non-capture URL is
+  never touched. The catch-up probe picks the earliest `live_login` capture
+  first, then the newest eligible one.
 - **Unverified against the real service:** that Browser Rendering supports
   `createBrowserContext()` (fallback covered), the in-page field counts on
   real kits, and the real wording of current suspension pages beyond the

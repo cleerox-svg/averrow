@@ -393,6 +393,22 @@ describe.skipIf(!hasSqlite())("IdP detections drill-down (real SQLite)", () => {
     expect(log.every((l) => !l.error)).toBe(true);
   });
 
+  it("detail: a STRONG live capture (password field) beats an earlier identity-only one; identity-only is primary when nothing better exists", async () => {
+    const ins = raw.prepare(
+      `INSERT INTO page_captures (id, threat_id, target_url, status, queued_at, created_at, desktop_key, page_state, page_state_reason)
+       VALUES (?, 't01', 'https://acme-sso.okta.com/', 'captured', ?, ?, 'k', ?, ?)`,
+    );
+    ins.run("pc_ident", "2026-10-01 00:00:00", "2026-10-01 00:00:00", "live_login", "identity_field");
+    ins.run("pc_other", "2026-10-02 00:00:00", "2026-10-02 00:00:00", "other", "rendered");
+    let d = await getIdentityDetection(env, req(), "t01", NOW);
+    expect(d!.primary_capture_id).toBe("pc_ident");
+    ins.run("pc_pw", "2026-10-03 00:00:00", "2026-10-03 00:00:00", "live_login", "password_field");
+    d = await getIdentityDetection(env, req(), "t01", NOW);
+    expect(d!.primary_capture_id).toBe("pc_pw");
+    expect(d!.captures[0]!.id).toBe("pc_pw");
+    expect(log.every((l) => !l.error)).toBe(true);
+  });
+
   it("detail: a live_login reached only via a target alias is the primary too", async () => {
     raw.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, queued_at, created_at, desktop_key, page_state)
       VALUES ('pc_alias_live', 't09', 'https://globex-okta.com/login', 'globex-okta.com/login', 'captured',
