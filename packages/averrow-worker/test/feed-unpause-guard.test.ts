@@ -339,7 +339,7 @@ describe.skipIf(!hasSqlite())("trigger / trigger-all / pause / PATCH audit + mas
     expect(countOf(db, "SELECT COUNT(*) AS n FROM feed_pull_history")).toBe(0);
     expect(audits).toEqual([{
       userId: "usr_admin", action: "feed_trigger_refused", resourceType: "feed", resourceId: "zz_manual", outcome: "denied",
-      details: { feed_name: "zz_manual", prior_enabled: 0, prior_paused_reason: SPAMHAUS_REASON, force: false, reason: "manual_pause_needs_force" },
+      details: { feed_name: "zz_manual", feed_kind: "ingest", prior_enabled: 0, prior_paused_reason: SPAMHAUS_REASON, force: false, reason: "manual_pause_needs_force" },
     }]);
   });
 

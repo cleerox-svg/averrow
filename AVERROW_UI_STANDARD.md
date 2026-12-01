@@ -1063,6 +1063,35 @@ NEVER use:          text-white/20 or below on readable content
 
 ---
 
+## No inline scripts (CSP, 2026-12)
+
+`script-src` is `'self' https://static.cloudflareinsights.com` (+ Turnstile: on `/`, `/scan`, `/assess` for Worker
+responses; every static marketing page via `_headers` `/*`; never `/ops/*` or `/tenant/*`) on every page we serve: no `'unsafe-inline'`, no
+`'unsafe-eval'`, no `on*=` attributes, no `javascript:` URLs. (`style-src`
+still has `'unsafe-inline'` for `style=""` attributes; out of scope here.)
+JSON-LD / `application/json` data blocks are not executed and stay inline.
+
+- **ops / tenant**: the no-flash appearance bootstrap stays inline in
+  `index.html` source (dev + tests), but the `appearanceHtml()` Vite plugin
+  writes it to `assets/appearance-boot-<hash>.js` at build and swaps in a
+  blocking `<script src>` (still before first paint). The build fails if any
+  inline script or handler is left.
+- **marketing (Astro)**: write `<script>` / `is:inline` normally.
+  `scripts/externalize-inline-scripts.mjs` (part of `build` and `build:ci`)
+  moves every inline script to `/_astro/inline-<hash>.js` and fails the build on
+  any remaining inline script, `on*=` handler or `javascript:` URL. Use
+  `addEventListener`, never `onclick=`.
+- **Worker-rendered pages** (`templates/*.ts`: privacy, terms, status, incidents,
+  404, magic-link): put the code in `packages/averrow-worker/public/js/<name>.js`
+  and load it with `<script src="/js/<name>.js">`. No `${}` interpolation into
+  scripts; pass data via a JSON data block (see `status-labels` in
+  `templates/status.ts`) and bind events with `data-action` + a delegated listener.
+- `test/csp-no-inline-script.test.ts` pins all of the above. If a script truly
+  cannot be external, add its `'sha256-…'` (`cspHash()` in
+  `packages/shared/scripts/inline-scripts.mjs`) to `buildContentSecurityPolicy`
+  AND `public/_headers`, with a test that recomputes the hash from the source,
+  rather than re-adding `'unsafe-inline'`.
+
 ## Appearance & theme model (facelift 2026-11)
 
 **Status: LIVE DEFAULT since v4.8.0 (P3-6, 2026-11-07).** Every ops and tenant user gets indigo on graphite, Geist, the R3 logo, the motion kit and Settings → Appearance. Decisions: `docs/brand/BRAND_BRIEF.md` §8–§11. Palettes: `docs/brand/palettes/` (`indigo.css`, `violet.css`, `mono.css`, `lime.css`). Logo: `docs/brand/logo/`.

@@ -67,7 +67,7 @@ export function registerFeedRoutes(router: RouterType<IRequest>): void {
   router.post("/api/feeds/:id/reset", async (request: Request & { params: Record<string, string> }, env: Env) => {
     const ctx = await requireAdmin(request, env);
     if (!isAuthContext(ctx)) return ctx;
-    return handleResetCircuit(request, env, request.params["id"] ?? "");
+    return handleResetCircuit(request, env, request.params["id"] ?? "", ctx.userId);
   });
   router.post("/api/feeds/:id/unpause", async (request: Request & { params: Record<string, string> }, env: Env) => {
     const ctx = await requireAdmin(request, env);

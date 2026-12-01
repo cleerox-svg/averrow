@@ -13,17 +13,18 @@
 //     + recent-pulls history (last 20)
 //   - Inline Trigger / Pause / Resume buttons
 
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useFeeds, useFeedStats, useFeedHistory } from '@/hooks/useFeeds';
 import type { FeedOverview, FeedPullRecord } from '@/hooks/useFeeds';
 import { useAdminAction } from '@/hooks/useAdminAction';
+import { Button as KitButton } from '@averrow/shared/ui';
+import { ConfirmAction } from '@/components/ui/ConfirmAction';
 import {
   Card,
   StatTile,
   StatGrid,
   PageHeader,
-  Button,
   Badge,
   FilterBar,
   PageState,
@@ -67,6 +68,13 @@ function failurePatternFor(f: FeedOverview): FailurePattern {
       severity: 'critical',
       label:    'Auto-paused',
       reason:   `${f.consecutive_failures ?? 0} consecutive failures`,
+    };
+  }
+  if (isDecisionPause(f.paused_reason)) {
+    return {
+      severity: 'medium',
+      label:    'Retired / decision pause',
+      reason:   `Reason: ${(f.paused_reason ?? '').slice('manual:'.length).trim() || 'recorded decision'}`,
     };
   }
   if (f.paused_reason === 'manual') {
@@ -187,74 +195,277 @@ function isDecommissionCandidate(f: FeedOverview): boolean {
   return ageMs > fourteenDays;
 }
 
-// Compact action button — idle / confirming (✓ / ✕) / loading /
-// success / error states. Mirrors v2's RetryButton + UnpauseButton
-// UX (tap → confirm → tap to fire). e.stopPropagation everywhere
-// so clicks don't bubble to the card's onSelect (which would
-// expand/collapse the card).
-function FeedActionButton({
-  feedName, action, label, icon, tone, queryKey,
+/** A `manual:<reason>` pause is a recorded decision (retired feed). The
+ *  backend refuses Resume / Trigger for it without ?force=1, and the UI
+ *  deliberately has no force path — show the reason instead. */
+export function isDecisionPause(reason: string | null | undefined): boolean {
+  return typeof reason === 'string' && reason.startsWith('manual:');
+}
+
+interface FeedPullResult {
+  itemsFetched?: number;
+  itemsNew?: number;
+  itemsDuplicate?: number;
+  itemsError?: number;
+  warning?: string;
+}
+
+/** A trigger that returned HTTP 200 can still be a pull that only produced
+ *  errors; that is not a green check. */
+export function interpretFeedPull(data: FeedPullResult | undefined): { ok: boolean; message?: string } {
+  if (!data || typeof data !== 'object') return { ok: true };
+  const created = data.itemsNew ?? 0;
+  const dupes = data.itemsDuplicate ?? 0;
+  const errs = data.itemsError ?? 0;
+  if (errs > 0 && created + dupes === 0) {
+    return { ok: false, message: `Pull ran but ${errs} item${errs === 1 ? '' : 's'} failed` };
+  }
+  const parts = [`${created} new`];
+  if (errs > 0) parts.push(`${errs} errors`);
+  if (data.warning) parts.push(data.warning);
+  return { ok: true, message: parts.join(' · ') };
+}
+
+const SUCCESS_DEFAULT: Record<'trigger' | 'pause' | 'unpause', string> = {
+  trigger: 'Done',
+  pause:   'Paused',
+  unpause: 'Resumed',
+};
+
+const ACTION_VERB: Record<'trigger' | 'pause' | 'unpause', string> = {
+  trigger: 'Run now',
+  pause:   'Pause',
+  unpause: 'Resume',
+};
+
+// Action button: idle -> confirming ("<Verb>?" + labelled Confirm / Cancel)
+// -> loading -> success | error. The error text stays visible (inline, not a
+// tooltip) until dismissed or the next attempt. Callers MUST key each
+// instance by action: Pause and Resume share a slot in the card, and without
+// a key React reuses one instance, so a finished Resume's green check shows
+// up on the Pause button that replaces it.
+export function FeedActionButton({
+  feedName, action, label, icon, tone, onSuccess, onPhase, onError, onStale, disabled,
 }: {
   feedName: string;
   action:   'trigger' | 'pause' | 'unpause';
   label:    string;
   icon:     React.ReactNode;
   tone:     'primary' | 'green' | 'sev-high';
-  queryKey: string;
+  /** Success text goes to the CARD's live region (it survives the
+   *  Pause/Resume swap that unmounts this button). */
+  onSuccess?: (message: string, action: 'trigger' | 'pause' | 'unpause') => void;
+  /** Open/running phase, so the card can make the sibling actions inert. */
+  onPhase?: (action: 'trigger' | 'pause' | 'unpause', active: boolean) => void;
+  /** This button unmounted while its confirm was open (the card flipped). */
+  onStale?: () => void;
+  /** Failure (text + how to retry / dismiss), rendered by the card BELOW the
+   *  action row so a failure never moves the buttons; null when cleared. */
+  onError?: (action: 'trigger' | 'pause' | 'unpause', info: FeedActionError | null) => void;
+  /** Another action in this card is open or running. */
+  disabled?: boolean;
 }) {
   const queryClient = useQueryClient();
-  const a = useAdminAction(`/api/feeds/${feedName}/${action}`, () => {
-    setTimeout(() => queryClient.invalidateQueries({ queryKey: [queryKey] }), 500);
+  const a = useAdminAction<FeedPullResult>(`/api/feeds/${feedName}/${action}`, {
+    interpret: action === 'trigger' ? interpretFeedPull : undefined,
+    onSuccess: (_d, message) => onSuccess?.(message || SUCCESS_DEFAULT[action], action),
+    // Also after a failure: the backend writes feed_status / pull history
+    // when a pull fails or times out, so the card must refetch either way.
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: ['feeds-overview'] });
+      void queryClient.invalidateQueries({ queryKey: ['feeds-aggregate-stats'] });
+      void queryClient.invalidateQueries({ queryKey: ['feed-history', feedName] });
+    },
   });
   const color =
     tone === 'primary'  ? 'var(--primary-as-text)' :
-    tone === 'green'    ? 'var(--green)' :
-                          'var(--sev-high)';
+    tone === 'green'    ? 'var(--green-text)' :
+                          'var(--sev-high-text)';
+  const stop = (e: React.SyntheticEvent) => e.stopPropagation();
+  const verb = ACTION_VERB[action];
 
-  if (a.state === 'idle') {
-    return (
-      <Button
-        type="button"
-        variant="ghost"
-        size="sm"
-        onClick={(e) => { e.stopPropagation(); a.confirm(); }}
-        icon={icon}
-        style={{ color }}
-      >
-        {label}
-      </Button>
-    );
-  }
-  if (a.state === 'confirming') {
-    return (
-      <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-        <Button type="button" variant="ghost" size="sm" onClick={a.execute} icon={<Check size={12} />} style={{ color: 'var(--green-text)' }}>
-          {''}
-        </Button>
-        <Button type="button" variant="ghost" size="sm" onClick={a.cancel} icon={<X size={12} />}>
-          {''}
-        </Button>
-      </div>
-    );
-  }
-  if (a.state === 'loading') {
-    return (
-      <span className="flex items-center gap-1 font-mono text-[10px]" style={{ color }} onClick={(e) => e.stopPropagation()}>
-        <Loader2 size={12} className="animate-spin" />
-      </span>
-    );
-  }
-  if (a.state === 'success') {
-    return (
-      <span className="flex items-center gap-1 font-mono text-[10px]" style={{ color: 'var(--green-text)' }} onClick={(e) => e.stopPropagation()}>
-        <Check size={12} />
-      </span>
-    );
-  }
+  // Dismissing an error returns focus to the idle button (ConfirmAction
+  // handles the confirm-group transitions itself).
+  const idleRef = useRef<HTMLButtonElement>(null);
+  const prevState = useRef(a.state);
+  useEffect(() => {
+    if (prevState.current === 'error' && a.state === 'idle') idleRef.current?.focus();
+    prevState.current = a.state;
+  }, [a.state]);
+
+  const busy = a.state === 'loading';
+  const errorText = a.state === 'error' ? `${verb} failed: ${a.error}` : '';
+
+  const { confirm, dismiss } = a;
+  useEffect(() => {
+    onPhase?.(action, a.state === 'confirming' || a.state === 'loading');
+    // Always release the siblings when this button goes away (the card flips
+    // Pause <-> Resume on a refetch), or they would stay disabled.
+    return () => onPhase?.(action, false);
+  }, [a.state, action, onPhase]);
+
+  // A confirm that is open when the button unmounts never acts: tell the card
+  // so it can say why the question vanished.
+  const stateRef = useRef(a.state);
+  stateRef.current = a.state;
+  useEffect(() => () => { if (stateRef.current === 'confirming') onStale?.(); }, [onStale]);
+
+  // No cleanup on purpose: a failure outlives its button (Pause returning 409
+  // because someone else paused it swaps the button before the text is read).
+  // It clears when this action leaves the error state, or the card clears it.
+  useEffect(() => {
+    if (errorText) onError?.(action, { text: errorText, retry: confirm, dismiss });
+    else onError?.(action, null);
+  }, [errorText, action, confirm, dismiss, onError]);
+
   return (
-    <span className="font-mono text-[10px]" style={{ color: 'var(--sev-high-text)' }} onClick={(e) => e.stopPropagation()} title={a.error}>
-      <X size={12} className="inline" />
-    </span>
+    <div onClick={stop}>
+      <ConfirmAction
+        label={label}
+        icon={icon}
+        color={color}
+        question={`${verb}?`}
+        groupLabel={`Confirm ${verb.toLowerCase()} for ${feedName}`}
+        confirmLabel={`Confirm ${verb.toLowerCase()} for ${feedName}`}
+        confirming={a.state === 'confirming'}
+        pending={busy}
+        pendingLabel={`${verb}…`}
+        disabled={disabled}
+        onStart={a.confirm}
+        onConfirm={() => { void a.execute(); }}
+        onCancel={a.cancel}
+        idleRef={idleRef}
+        idleProps={{ 'data-feed-action': action }}
+      />
+    </div>
+  );
+}
+
+interface FeedActionError { text: string; retry: () => void; dismiss: () => void }
+
+/** The card's action row. Owns the success live region so it survives the
+ *  Pause/Resume swap (the acting button unmounts when the refetch flips the
+ *  card), and moves focus to the counterpart button after a pause/resume. */
+type FeedActionName = 'trigger' | 'pause' | 'unpause';
+
+export function FeedActions({ feed }: { feed: FeedOverview }) {
+  const [announce, setAnnounce] = useState('');
+  const [note, setNote] = useState('');
+  const [active, setActive] = useState<Partial<Record<FeedActionName, boolean>>>({});
+  const [errors, setErrors] = useState<Partial<Record<FeedActionName, FeedActionError>>>({});
+  const rowRef = useRef<HTMLDivElement>(null);
+  const focusCounterpart = useRef(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
+
+  const running = Boolean(feed.enabled) && !feed.paused_reason;
+  const decision = isDecisionPause(feed.paused_reason);
+
+  // After a successful pause/resume the card flips: the other button mounts
+  // and the acting one is gone, so hand focus to the newcomer.
+  useEffect(() => {
+    if (!focusCounterpart.current) return;
+    const target = rowRef.current?.querySelector<HTMLButtonElement>(
+      `[data-feed-action="${running ? 'pause' : 'unpause'}"]`,
+    );
+    if (target) {
+      target.focus();
+      focusCounterpart.current = false;
+    }
+  }, [running, decision]);
+
+  const onSuccess = (message: string, action: FeedActionName) => {
+    if (action !== 'trigger') focusCounterpart.current = true;
+    setAnnounce(message);
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(() => { setAnnounce(''); focusCounterpart.current = false; }, 4000);
+  };
+  const onPhase = useCallback((action: FeedActionName, on: boolean) => {
+    setActive(prev => (!!prev[action] === on ? prev : { ...prev, [action]: on }));
+    if (on) {
+      // A new action started: a pending focus hand-off must not steal focus,
+      // and earlier failures / notes are superseded.
+      focusCounterpart.current = false;
+      setNote('');
+      setErrors(prev => (Object.keys(prev).length ? {} : prev));
+    }
+  }, []);
+  const onError = useCallback((action: FeedActionName, info: FeedActionError | null) => {
+    setErrors(prev => {
+      if (!info && !prev[action]) return prev;
+      const next = { ...prev };
+      if (info) next[action] = info; else delete next[action];
+      return next;
+    });
+  }, []);
+  const onStale = useCallback(() => setNote('Feed state changed, reopen to act'), []);
+
+  // While one action is open (confirm) or running, its siblings are inert.
+  const othersBusy = (me: FeedActionName) =>
+    (Object.keys(active) as FeedActionName[]).some(k => k !== me && active[k]);
+  const failures = (Object.keys(errors) as FeedActionName[]).map(k => ({ k, e: errors[k]! }));
+
+  const common = { feedName: feed.feed_name, onSuccess, onPhase, onError, onStale } as const;
+  // Retry needs the originating button; an orphaned failure can only be dismissed.
+  const rendered = (k: FeedActionName) =>
+    !decision && (k === 'trigger' || (k === 'pause' ? running : !running));
+
+  return (
+    <div className="pt-1 border-t" style={{ borderColor: 'var(--border-base)' }}>
+      {/* Buttons stay in their own row; results and failures render BELOW it,
+          so the control about to be tapped never moves. */}
+      <div ref={rowRef} className="flex items-center gap-1 flex-wrap">
+        {decision ? (
+          <span className="font-mono text-[11px] py-2" style={{ color: 'var(--text-secondary)' }}>
+            Retired by a recorded decision. To re-enable, use the feeds API with force=1 (see docs/THREAT_FEEDS.md).
+          </span>
+        ) : (
+          <>
+            <FeedActionButton
+              key="trigger" {...common} action="trigger" label="Trigger"
+              icon={<RotateCw size={12} />} tone="primary" disabled={othersBusy('trigger')}
+            />
+            {running ? (
+              <FeedActionButton
+                key="pause" {...common} action="pause" label="Pause"
+                icon={<Pause size={12} />} tone="sev-high" disabled={othersBusy('pause')}
+              />
+            ) : (
+              <FeedActionButton
+                key="unpause" {...common} action="unpause" label="Resume"
+                icon={<Play size={12} />} tone="green" disabled={othersBusy('unpause')}
+              />
+            )}
+          </>
+        )}
+      </div>
+      {/* Persistent live regions, message text only (buttons are outside). */}
+      <div aria-live="polite" className="font-mono text-[11px] break-words" style={{ color: 'var(--sev-high-text)' }}>
+        {failures.map(({ k, e }) => <div key={k}>{e.text}</div>)}
+      </div>
+      {failures.length > 0 && (
+        <div className="flex items-center gap-1" onClick={(ev) => ev.stopPropagation()}>
+          {failures.map(({ k, e }) => (
+            <Fragment key={k}>
+              {rendered(k) && (
+                <KitButton type="button" variant="ghost" size="sm" onClick={e.retry}>Retry</KitButton>
+              )}
+              <KitButton type="button" variant="ghost" size="sm" onClick={() => { e.dismiss(); onError(k, null); }}>Dismiss</KitButton>
+            </Fragment>
+          ))}
+        </div>
+      )}
+      <div aria-live="polite" role="status">
+        {announce && (
+          <span className="flex items-center gap-1 font-mono text-[11px]" style={{ color: 'var(--green-text)' }}>
+            <Check size={12} aria-hidden="true" /> {announce}
+          </span>
+        )}
+        {!announce && note && (
+          <span className="font-mono text-[11px]" style={{ color: 'var(--text-secondary)' }}>{note}</span>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -271,7 +482,7 @@ function FeedCardV3({
   const errorPct = total > 0 ? Math.round((feed.errors / total) * 100) : 0;
 
   const variant: 'elevated' | 'critical' =
-    pattern?.severity === 'critical' || decom ? 'critical' : 'elevated';
+    pattern?.severity === 'critical' || (decom && !isDecisionPause(feed.paused_reason)) ? 'critical' : 'elevated';
 
   return (
     <Card
@@ -369,7 +580,7 @@ function FeedCardV3({
       </div>
 
       {pattern && (
-        <div className="font-mono text-[10px]" style={{ color: 'var(--text-tertiary)' }}>
+        <div className="font-mono text-[11px]" style={{ color: 'var(--text-secondary)' }}>
           {pattern.reason}
         </div>
       )}
@@ -378,35 +589,7 @@ function FeedCardV3({
           the feed is currently running; Resume shows when paused
           (auto- or manual-paused). All buttons stopPropagation so a
           click doesn't bubble to the card's expand/collapse handler. */}
-      <div className="flex items-center gap-1 pt-1 border-t" style={{ borderColor: 'var(--border-base)' }}>
-        <FeedActionButton
-          feedName={feed.feed_name}
-          action="trigger"
-          label="Trigger"
-          icon={<RotateCw size={12} />}
-          tone="primary"
-          queryKey="feeds-overview"
-        />
-        {Boolean(feed.enabled) && !feed.paused_reason ? (
-          <FeedActionButton
-            feedName={feed.feed_name}
-            action="pause"
-            label="Pause"
-            icon={<Pause size={12} />}
-            tone="sev-high"
-            queryKey="feeds-overview"
-          />
-        ) : (
-          <FeedActionButton
-            feedName={feed.feed_name}
-            action="unpause"
-            label="Resume"
-            icon={<Play size={12} />}
-            tone="green"
-            queryKey="feeds-overview"
-          />
-        )}
-      </div>
+      <FeedActions feed={feed} />
     </Card>
   );
 }

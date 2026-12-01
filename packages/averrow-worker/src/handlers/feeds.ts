@@ -6,9 +6,9 @@
 // (lib/telemetry-read.ts). With the feeds flag unset each read is one core
 // statement, exactly the pre-cut-over query.
 import { json } from "../lib/cors";
-import { runAllFeeds, runFeed } from "../lib/feedRunner";
+import { FeedTimeoutError, runAllFeeds, runFeedOnDemand } from "../lib/feedRunner";
 import type { FeedConfigRow } from "../lib/feedRunner";
-import { feedModules } from "../feeds";
+import { feedModules, findFeedModule } from "../feeds";
 import type { Env, UpdateFeedBody } from "../types";
 import { familyStore, resolveFamily } from "../lib/db-route";
 import { audit } from "../lib/audit";
@@ -110,9 +110,12 @@ export async function handleGetFeed(request: Request, env: Env, feedName: string
       binds: [feedName, p.limit],
     }), { key: byId, sort: byDesc("started_at"), limit: 20 });
 
-    const result = maskFeedCredentials(feed as Record<string, unknown>);
+    const result = withSanitizedError(maskFeedCredentials(feed as Record<string, unknown>), "last_error");
 
-    return json({ success: true, data: { feed: result, pulls } }, 200, origin);
+    return json({
+      success: true,
+      data: { feed: result, pulls: pulls.map((r) => withSanitizedError(r as Record<string, unknown>, "error_message")) },
+    }, 200, origin);
   } catch (err) {
     return json({ success: false, error: "An internal error occurred" }, 500, origin);
   }
@@ -126,6 +129,105 @@ function redactUrlForAudit(url: string): string {
   } catch {
     return "[unparseable url]";
   }
+}
+
+/** Longest feed error text returned to a client (the stored row keeps the full text). */
+export const FEED_ERROR_RESPONSE_MAX_CHARS = 300;
+
+/** Any `scheme://…` URL inside free text. */
+const URL_IN_TEXT_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>()]+/gi;
+/** A path segment that looks like a credential: a long opaque token, or a Telegram `bot<id>:<token>`. */
+const TOKEN_PATH_SEGMENT_RE = /^(?:[A-Za-z0-9_-]{32,}|bot\d+:[A-Za-z0-9_-]+)$/i;
+/** `Authorization`-style scheme + credential (masks the credential, keeps the scheme). */
+const AUTH_SCHEME_RE = /\b(Bearer|Basic|Token|ApiKey|Digest)\s+[A-Za-z0-9._~+/=:-]+/gi;
+/**
+ * `name<sep>value` where the name ENDS in a credential word, incl. snake /
+ * kebab / camel prefixes (auth_token, client_secret, refresh-token, apiKey)
+ * and quoted JSON / dict keys ({"api_key":"S"}, {'apiKey': 'S'}). The
+ * separator must be `=` or `:` — plain prose ("auth probe failed (HTTP
+ * 401)") never matches.
+ */
+const CREDENTIAL_PAIR_RE =
+  /(?<![A-Za-z0-9])([A-Za-z0-9_-]*?(?:api[_-]?key|access[_-]?key|token|secret|password|passwd|auth|authorization|key|credentials?|session|sig|signature))(["']?\s*[=:]\s*)("[^"]*"|'[^']*'|"[^"]*$|'[^']*$|[^\s"'&,;)}\]]+)/gi;
+// The `"[^"]*$` / `'[^']*$` alternatives mask a quoted value whose closing
+// quote was cut off (the 2,000-char input bound, or a feed that truncated
+// its own error), e.g. `{"password":"correct horse … [truncated]`.
+
+/**
+ * A URL cut to scheme + host + path for a response: userinfo dropped (any
+ * scheme — ftp://u:p@h too), query / fragment replaced by `[query
+ * redacted]`. Path segments are kept (they say which endpoint failed), so a
+ * token embedded in an ordinary path segment is NOT masked — except a
+ * segment of 32+ [A-Za-z0-9_-] chars or a Telegram `bot<id>:<token>`, which
+ * become `[redacted]`.
+ */
+function redactUrlForResponse(raw: string): string {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return "[unparseable url]";
+  }
+  const path = u.pathname
+    .split("/")
+    .map((seg) => {
+      let decoded = seg;
+      try { decoded = decodeURIComponent(seg); } catch { /* keep raw */ }
+      return TOKEN_PATH_SEGMENT_RE.test(decoded) ? "[redacted]" : seg;
+    })
+    .join("/");
+  const base = `${u.protocol}//${u.host}${path}`;
+  return u.search || u.hash ? `${base} [query redacted]` : base;
+}
+
+/**
+ * A feed error text (feed_pull_history.error_message, feed_status.last_error,
+ * a trigger's thrown error) made safe to return in an HTTP response: URLs
+ * through redactUrlForResponse, auth-scheme credentials (`Basic X`, `Bearer
+ * X`, …) and credential-named `key=value` / `"key":"value"` pairs masked,
+ * then truncated to FEED_ERROR_RESPONSE_MAX_CHARS. Feed errors can carry
+ * request URLs (dataplane, digitalside_osint, phishdestroy) and upstream
+ * bodies (cloudflare_scanner). The stored text is never rewritten.
+ */
+export function sanitizeFeedErrorForResponse(message: string): string {
+  const redacted = boundFeedErrorInput(message)
+    .replace(URL_IN_TEXT_RE, (u) => redactUrlForResponse(u))
+    .replace(AUTH_SCHEME_RE, (_m, scheme: string) => `${scheme} [redacted]`)
+    .replace(CREDENTIAL_PAIR_RE, (_m, name: string, sep: string) => `${name}${sep}[redacted]`);
+  return redacted.length > FEED_ERROR_RESPONSE_MAX_CHARS
+    ? `${redacted.slice(0, FEED_ERROR_RESPONSE_MAX_CHARS)}… [truncated]`
+    : redacted;
+}
+
+/**
+ * Longest input the sanitizer's regexes ever see. They are linear per match
+ * but quadratic on adversarial text (50,000 × '_' took ~3 s), and stored
+ * error texts are unbounded upstream bodies; the output is capped at 300
+ * chars anyway.
+ */
+export const FEED_ERROR_SANITIZE_INPUT_MAX_CHARS = 2_000;
+
+/**
+ * `message` cut to FEED_ERROR_SANITIZE_INPUT_MAX_CHARS BEFORE any regex.
+ * When it is cut, the partial last word is dropped (cut back to the last
+ * whitespace), so a URL, long path token or credential value split at the
+ * boundary is never returned half-unredacted; no whitespace at all → only
+ * the marker. A plain backwards scan, no regex.
+ */
+function boundFeedErrorInput(message: string): string {
+  if (message.length <= FEED_ERROR_SANITIZE_INPUT_MAX_CHARS) return message;
+  let end = FEED_ERROR_SANITIZE_INPUT_MAX_CHARS;
+  // If the char right after the cut is whitespace, the last word is whole.
+  if (!/\s/.test(message.charAt(end))) {
+    while (end > 0 && !/\s/.test(message.charAt(end - 1))) end--;
+  }
+  return `${message.slice(0, end).trimEnd()} … [truncated]`;
+}
+
+/** Sanitize one nullable error column of a response row (sanitizeFeedErrorForResponse). */
+function withSanitizedError<T extends Record<string, unknown>>(row: T, col: string): T {
+  const v = row[col];
+  return typeof v === "string" ? { ...row, [col]: sanitizeFeedErrorForResponse(v) } : row;
 }
 
 async function readMaskedFeedConfig(feedsDb: D1Database, feedName: string): Promise<Record<string, unknown> | null> {
@@ -218,6 +320,7 @@ export async function handleUpdateFeed(request: Request, env: Env, feedName: str
         action: "feed_update", userId, resourceType: "feed", resourceId: feedName,
         details: { feed_name: feedName, fields: Object.keys(changed), changed }, request,
       });
+      await bustFeedsCache(env);
       return json({ success: true, data: await readMaskedFeedConfig(feedsDb, feedName) }, 200, origin);
     }
 
@@ -260,6 +363,7 @@ export async function handleUpdateFeed(request: Request, env: Env, feedName: str
       return json({ success: false, error: "Feed state changed while updating — reload and retry" }, 409, origin);
     }
     await audit(env, { action, userId, resourceType: "feed", resourceId: feedName, details, request });
+    await bustFeedsCache(env);
 
     return json({ success: true, data: await readMaskedFeedConfig(feedsDb, feedName) }, 200, origin);
   } catch (err) {
@@ -269,17 +373,25 @@ export async function handleUpdateFeed(request: Request, env: Env, feedName: str
 
 // ─── Manually trigger a single feed ─────────────────────────────
 //
+// Any registered feed: ingest (feedModules), enrichment (enrichmentModules)
+// or social (socialModules), resolved by findFeedModule. Before 2026-12-01
+// only feedModules was read, so every enrichment / social feed answered 501
+// "Feed module not implemented" before its audit row. 501 now means the
+// name is in no registry.
+//
 // A `manual:<reason>` pause (licence, removed feed …) is refused 409
 // unless `?force=1` — a one-off pull of spamhaus_dbl would breach its
 // licence just like re-enabling it. The audit row is written BEFORE the
 // pull starts (`feed_trigger`, or `feed_trigger_refused`), so a pull whose
-// request dies mid-run still leaves a trace.
+// request dies mid-run still leaves a trace. The pull runs the way its
+// scheduled path does (runFeedOnDemand: own timeout, unclipped; the
+// dedicated-cron enrichment feeds without the wrapper) and is awaited.
 export async function handleTriggerFeed(request: Request, env: Env, feedName: string, userId: string): Promise<Response> {
   const origin = request.headers.get("Origin");
   const force = new URL(request.url).searchParams.get("force") === "1";
   try {
-    const mod = feedModules[feedName];
-    if (!mod) {
+    const found = findFeedModule(feedName);
+    if (!found) {
       return json({ success: false, error: "Feed module not implemented" }, 501, origin);
     }
 
@@ -289,7 +401,10 @@ export async function handleTriggerFeed(request: Request, env: Env, feedName: st
     if (!config) return json({ success: false, error: "Feed not found" }, 404, origin);
 
     const pausedReason = config.paused_reason ?? null;
-    const details = { feed_name: feedName, prior_enabled: config.enabled, prior_paused_reason: pausedReason, force };
+    const details = {
+      feed_name: feedName, feed_kind: found.kind,
+      prior_enabled: config.enabled, prior_paused_reason: pausedReason, force,
+    };
     if (isManualDecisionPause(pausedReason) && !force) {
       await audit(env, {
         action: "feed_trigger_refused", userId, resourceType: "feed", resourceId: feedName,
@@ -302,22 +417,44 @@ export async function handleTriggerFeed(request: Request, env: Env, feedName: st
     }
     await audit(env, { action: "feed_trigger", userId, resourceType: "feed", resourceId: feedName, details, request });
 
-    // Use runFeed() so feed_status and feed_pull_history are properly updated.
-    // Awaited inside this request, so its finalize keeps the short D1 retry
-    // backoff instead of waiting out an overload window (RunFeedOptions).
-    const result = await runFeed(env, config, mod, { overloadBackoff: false, feeds });
+    // runFeed (inside runFeedOnDemand) updates feed_status and
+    // feed_pull_history like a scheduled pull.
+    let result;
+    try {
+      result = await runFeedOnDemand(env, config, found.mod, feeds);
+    } catch (err) {
+      // Either way runFeed / the timeout path has already finalized the pull
+      // row `failed` and penalized the breaker (or left it to the reaper), so
+      // the page caches are stale — drop them before answering.
+      await bustFeedsCache(env);
+      if (err instanceof FeedTimeoutError) {
+        return json({ success: false, error: `Feed "${feedName}" timed out after ${Math.round(err.timeoutMs / 1000)}s — pull abandoned` }, 504, origin);
+      }
+      // The pull itself failed (`Feed <name> failed: <ingest error>`): 502
+      // with that message, sanitized — feed errors can carry upstream bodies
+      // and request URLs whose query strings may hold a key.
+      console.error(`[triggerFeed] "${feedName}" pull failed:`, err);
+      return json({ success: false, error: sanitizeFeedErrorForResponse(err instanceof Error ? err.message : String(err)) }, 502, origin);
+    }
 
     // Bust the feeds_overview cache so the UI sees the new pull
     // immediately (was stale up to 5 min after PR #1178 added KV).
-    try {
-      await env.CACHE.delete('feeds_overview:v2');
-      await env.CACHE.delete('feeds_aggregate_stats:v1');
-    } catch { /* ignore */ }
+    await bustFeedsCache(env);
 
     return json({ success: true, data: result }, 200, origin);
   } catch (err) {
     console.error(`[triggerFeed] "${feedName}" threw:`, err);
     return json({ success: false, error: "An internal error occurred" }, 500, origin);
+  }
+}
+
+/** The page-load KV keys every feed state change / pull must drop:
+ *  /api/feeds/overview, /api/feeds/aggregate-stats, /api/feeds/stats. */
+export const FEEDS_CACHE_KEYS = ["feeds_overview:v2", "feeds_aggregate_stats:v1", "feed_configs_status"] as const;
+
+async function bustFeedsCache(env: Env): Promise<void> {
+  for (const key of FEEDS_CACHE_KEYS) {
+    try { await env.CACHE.delete(key); } catch { /* best-effort */ }
   }
 }
 
@@ -333,10 +470,7 @@ export async function handleTriggerAll(request: Request, env: Env, userId: strin
   try {
     await audit(env, { action: "feed_trigger_all", userId, resourceType: "feed", resourceId: "*", details: {}, request });
     const result = await runAllFeeds(env, feedModules);
-    try {
-      await env.CACHE.delete('feeds_overview:v2');
-      await env.CACHE.delete('feeds_aggregate_stats:v1');
-    } catch { /* ignore */ }
+    await bustFeedsCache(env);
     return json({ success: true, data: result }, 200, origin);
   } catch (err) {
     return json({ success: false, error: "An internal error occurred" }, 500, origin);
@@ -405,20 +539,29 @@ export async function handleIngestionJobs(request: Request, env: Env): Promise<R
       sql: "SELECT * FROM feed_pull_history WHERE 1 = 1/*split*/ ORDER BY started_at DESC LIMIT ?",
       binds: [p.limit],
     }), { key: byId, sort: byDesc("started_at"), limit });
-    return json({ success: true, data: rows }, 200, origin);
+    return json({ success: true, data: rows.map((r) => withSanitizedError(r as Record<string, unknown>, "error_message")) }, 200, origin);
   } catch (err) {
     return json({ success: false, error: "An internal error occurred" }, 500, origin);
   }
 }
 
 // ─── Reset feed health (replaces circuit breaker reset) ─────────
-export async function handleResetCircuit(request: Request, env: Env, feedName: string): Promise<Response> {
+//
+// Clears the health badge only (not enabled / paused_reason / the breaker's
+// consecutive_failures or next_retry_at — unpause owns those). Audited as
+// `feed_reset_health` and drops the feeds page caches.
+export async function handleResetCircuit(request: Request, env: Env, feedName: string, userId: string): Promise<Response> {
   const origin = request.headers.get("Origin");
   try {
     const feedsDb = await familyStore(env, "feeds");
-    await feedsDb.prepare(
+    const res = await feedsDb.prepare(
       `UPDATE feed_status SET health_status = 'healthy', last_failure = NULL WHERE feed_name = ?`
     ).bind(feedName).run();
+    await audit(env, {
+      action: "feed_reset_health", userId, resourceType: "feed", resourceId: feedName,
+      details: { feed_name: feedName, rows: res.meta?.changes ?? 0 }, request,
+    });
+    await bustFeedsCache(env);
     return json({ success: true }, 200, origin);
   } catch (err) {
     return json({ success: false, error: "An internal error occurred" }, 500, origin);
@@ -548,7 +691,7 @@ export async function handleFeedsOverview(request: Request, env: Env): Promise<R
     }
 
     const data = (rows as Record<string, unknown>[]).map(r => ({
-      ...r,
+      ...withSanitizedError(r, "last_error"),
       pulls_per_hour:    pullsMap.get(r.feed_name as string)    ?? new Array(24).fill(0),
       ingested_per_hour: ingestedMap.get(r.feed_name as string) ?? new Array(24).fill(0),
       errors_per_hour:   errorsMap.get(r.feed_name as string)   ?? new Array(24).fill(0),
@@ -672,10 +815,7 @@ export async function handleUnpauseFeed(request: Request, env: Env, feedName: st
       request,
     });
 
-    try {
-      await env.CACHE.delete('feeds_overview:v2');
-      await env.CACHE.delete('feeds_aggregate_stats:v1');
-    } catch { /* ignore */ }
+    await bustFeedsCache(env);
 
     return json({ success: true, data: { feed_name: feedName } }, 200, origin);
   } catch (err) {
@@ -723,10 +863,7 @@ export async function handlePauseFeed(request: Request, env: Env, feedName: stri
 
     // Bust the feeds_overview cache so the UI reflects the new state
     // without a stale-cache window.
-    try {
-      await env.CACHE.delete('feeds_overview:v2');
-      await env.CACHE.delete('feeds_aggregate_stats:v1');
-    } catch { /* ignore */ }
+    await bustFeedsCache(env);
 
     return json({ success: true, data: { feed_name: feedName } }, 200, origin);
   } catch (err) {
@@ -755,7 +892,7 @@ export async function handleFeedPullHistory(request: Request, env: Env, feedName
       binds: [feedName, p.limit],
     }), { key: byId, sort: byDesc("started_at"), limit });
 
-    return json({ success: true, data: rows }, 200, origin);
+    return json({ success: true, data: rows.map((r) => withSanitizedError(r as Record<string, unknown>, "error_message")) }, 200, origin);
   } catch (err) {
     return json({ success: false, error: "An internal error occurred" }, 500, origin);
   }

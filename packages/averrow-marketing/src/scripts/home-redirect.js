@@ -9,7 +9,10 @@
 // back to "/?home=1" (which this script never redirects), so there is no loop.
 //
 // Inlined into the home page's <head> by layouts/Layout.astro (`homeRedirect`
-// prop, set only by pages/index.astro; the CSP allows inline scripts). Keep it
+// prop, set only by pages/index.astro) and moved to an external /_astro/inline-<hash>.js
+// file by scripts/externalize-inline-scripts.mjs after the build: the CSP has no
+// 'unsafe-inline' in script-src, and a blocking external script in <head> still runs
+// before first paint. Keep it
 // plain ES5 with no imports. The key and values mirror appHint.ts and are
 // pinned by packages/averrow-ops/src/test/shared-ui/homeRedirect.test.ts.
 (function () {

@@ -25,12 +25,14 @@ import { Fragment, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   useAgents, useAgentDetail, useAgentHealth, useAgentTokenUsage, useAgentRuns,
-  useTriggerAgent, useToggleAgent, useResetAgentCircuit,
+  useTriggerAgent, useToggleAgent, useResetAgentCircuit, agentTriggerOutcome,
+  type AgentActionResult,
 } from '@/hooks/useAgents';
 import type { Agent, AgentOutput } from '@/hooks/useAgents';
 import { usePendingApprovals } from '@/hooks/useAgentApprovals';
 import { useAuth } from '@/lib/auth';
 import { Banner, Card, KitButton, StatTile, StatGrid, PageHeader, Badge, PageState } from '@/design-system/components';
+import { ConfirmAction } from '@/components/ui/ConfirmAction';
 import { LiveIndicator } from '@/components/ui/LiveIndicator';
 import { CardGridLoader } from '@/components/ui/ListLoaders';
 import { AgentIcon } from '@/components/brand/AgentIcon';
@@ -661,35 +663,118 @@ function OutputRow({ output }: { output: AgentOutput }) {
 
 // Admin control plane (GA1) — the trigger/toggle/reset-circuit endpoints
 // already exist (requireAdmin); this surfaces them where operators look.
-function AgentControlBar({ agent }: { agent: Agent }) {
+type AgentActionKey = 'trigger' | 'toggle' | 'reset';
+type ToggleIntent = 'pause' | 'resume';
+interface OpenConfirm { key: AgentActionKey; intent?: ToggleIntent }
+const STATE_CHANGED = 'Agent state changed, reopen to act';
+
+export function AgentControlBar({ agent }: { agent: Agent }) {
   const trigger = useTriggerAgent();
   const toggle = useToggleAgent();
   const resetCircuit = useResetAgentCircuit();
   const isPaused = agent.circuit_state === 'manual_pause';
   const isTripped = agent.circuit_state === 'tripped';
   const busy = trigger.isPending || toggle.isPending || resetCircuit.isPending;
-  const failed = trigger.isError || toggle.isError || resetCircuit.isError;
 
-  const btn = (label: string, color: string, onClick: () => void) => (
-    <button
-      onClick={onClick}
-      disabled={busy}
-      className="font-mono text-[10px] font-semibold uppercase tracking-wide px-2.5 py-1 rounded-md transition-all disabled:opacity-40"
-      style={{ border: '1px solid var(--border-base)', background: 'transparent', color }}
-    >
-      {label}
-    </button>
+  // What the operator was asked is captured when the confirm opens: a poll
+  // that flips the agent's state while it is open must not change what
+  // Confirm sends. If the action no longer applies, the confirm closes.
+  const rendered = (k: AgentActionKey) => k !== 'reset' || isTripped;
+  const applies = (c: OpenConfirm) =>
+    rendered(c.key) && (c.intent === 'pause' ? !isPaused : c.intent === 'resume' ? isPaused : true);
+  const [confirmState, setConfirmState] = useState<OpenConfirm | null>(null);
+  // Derived so a stale confirm never renders even for one frame.
+  const confirming = confirmState && applies(confirmState) ? confirmState.key : null;
+
+  // Only the LATEST action's outcome is shown: starting any action clears the
+  // previous one, so a stale error or trigger result never outlives a newer
+  // action and no fixed priority between mutations decides what is displayed.
+  const [last, setLast] = useState<{ tone: 'ok' | 'error' | 'note'; message: string; retry?: OpenConfirm } | null>(null);
+
+  useEffect(() => {
+    if (confirmState && !applies(confirmState)) {
+      setConfirmState(null);
+      setLast({ tone: 'note', message: STATE_CHANGED });
+    }
+  });
+
+  const open = (c: OpenConfirm) => {
+    if (!applies(c)) { setLast({ tone: 'note', message: STATE_CHANGED }); return; }
+    setLast(null);
+    setConfirmState(c);
+  };
+
+  const run = <V,>(
+    c: OpenConfirm,
+    m: { mutate: (v: V, o: { onSuccess: (d: unknown) => void; onError: (e: unknown) => void }) => void },
+    v: V,
+    okMessage: (d: unknown) => { ok: boolean; message: string },
+  ) => {
+    setConfirmState(null);
+    setLast(null);
+    m.mutate(v, {
+      onSuccess: (d) => { const r = okMessage(d); setLast({ tone: r.ok ? 'ok' : 'error', message: r.message, retry: r.ok ? undefined : c }); },
+      onError: (e) => setLast({ tone: 'error', message: e instanceof Error ? e.message : 'Action failed', retry: c }),
+    });
+  };
+
+  const actions: Record<AgentActionKey, () => void> = {
+    trigger: () => run({ key: 'trigger' }, trigger, agent.name, (d) => agentTriggerOutcome(d as AgentActionResult | null)),
+    toggle: () => {
+      const c = confirmState;
+      if (!c || c.key !== 'toggle' || !applies(c)) { setConfirmState(null); setLast({ tone: 'note', message: STATE_CHANGED }); return; }
+      const resume = c.intent === 'resume';
+      run(c, toggle, { agentId: agent.name, enabled: resume }, () => ({ ok: true, message: resume ? 'Resumed' : 'Paused' }));
+    },
+    reset: () => run({ key: 'reset' }, resetCircuit, agent.name, () => ({ ok: true, message: 'Circuit reset' })),
+  };
+
+  const item = (
+    key: AgentActionKey, label: string, pendingLabel: string, question: string, color: string,
+    pending: boolean, intent?: ToggleIntent,
+  ) => (
+    <ConfirmAction
+      label={label}
+      color={color}
+      question={question}
+      groupLabel={`Confirm ${question.replace(/\?$/, '').toLowerCase()} for ${agent.name}`}
+      confirmLabel={`Confirm ${question.replace(/\?$/, '').toLowerCase()} for ${agent.name}`}
+      confirming={confirming === key}
+      pending={pending}
+      pendingLabel={pendingLabel}
+      disabled={(confirming !== null && confirming !== key) || (busy && !pending)}
+      onStart={() => open({ key, intent })}
+      onConfirm={actions[key]}
+      onCancel={() => setConfirmState(null)}
+    />
   );
 
   return (
     <div className="mb-4 pb-4 border-b flex flex-wrap items-center gap-2" style={{ borderColor: 'var(--border-base)' }}>
       <span className="font-mono text-[9px] tracking-[0.18em] uppercase mr-1" style={{ color: 'var(--text-tertiary)' }}>Controls</span>
-      {btn(trigger.isPending ? 'Triggering…' : 'Trigger now', 'var(--primary-as-text)', () => trigger.mutate(agent.name))}
+      {item('trigger', 'Trigger now', 'Triggering…', 'Run now?', 'var(--primary-as-text)', trigger.isPending)}
       {isPaused
-        ? btn(toggle.isPending ? 'Resuming…' : 'Resume', 'var(--green)', () => toggle.mutate({ agentId: agent.name, enabled: true }))
-        : btn(toggle.isPending ? 'Pausing…' : 'Pause', 'var(--text-secondary)', () => toggle.mutate({ agentId: agent.name, enabled: false }))}
-      {isTripped && btn(resetCircuit.isPending ? 'Resetting…' : 'Reset circuit', 'var(--sev-high)', () => resetCircuit.mutate(agent.name))}
-      {failed && <span className="font-mono text-[10px]" style={{ color: 'var(--sev-critical-text)' }}>Action failed — retry</span>}
+        ? item('toggle', 'Resume', 'Resuming…', 'Resume agent?', 'var(--green-text)', toggle.isPending, 'resume')
+        : item('toggle', 'Pause', 'Pausing…', 'Pause agent?', 'var(--text-secondary)', toggle.isPending, 'pause')}
+      {isTripped && item('reset', 'Reset circuit', 'Resetting…', 'Reset circuit?', 'var(--sev-high-text)', resetCircuit.isPending)}
+      <div aria-live="polite" role="status" className={last ? 'basis-full' : 'basis-full -mt-2'}>
+        {last && (
+          <span
+            className="font-mono text-[11px] break-words"
+            style={{ color: last.tone === 'ok' ? 'var(--green-text)' : last.tone === 'error' ? 'var(--red-text)' : 'var(--text-secondary)' }}
+          >
+            {last.tone === 'error' ? `Action failed: ${last.message}` : last.message}
+          </span>
+        )}
+      </div>
+      {last && last.tone === 'error' && (
+        <>
+          {last.retry && rendered(last.retry.key) && (
+            <KitButton type="button" variant="ghost" size="sm" onClick={() => open(last.retry!)}>Retry</KitButton>
+          )}
+          <KitButton type="button" variant="ghost" size="sm" onClick={() => setLast(null)}>Dismiss</KitButton>
+        </>
+      )}
     </div>
   );
 }

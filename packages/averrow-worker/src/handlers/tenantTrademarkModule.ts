@@ -19,6 +19,7 @@
 
 import { maskedClassifiedBySql } from "./tenantUserMasking";
 import { json, corsHeaders } from "../lib/cors";
+import { BRAND_LOGO_CSP } from "../middleware/security";
 import type { Env } from "../types";
 import { verifyOrgAccess, ORG_ROLE_HIERARCHY } from "../middleware/auth";
 import type { AuthContext } from "../middleware/auth";
@@ -208,6 +209,14 @@ export async function handleServeTrademarkAssetImage(
   const headers = new Headers();
   obj.writeHttpMetadata(headers);
   headers.set("Cache-Control", "private, max-age=300");
+  headers.set("X-Content-Type-Options", "nosniff");
+  // Customer-uploaded SVG can carry script: serve it as an inert, sandboxed
+  // download (applySecurityHeaders keeps an exact BRAND_LOGO_CSP). <img> use
+  // is unaffected by either header.
+  if ((headers.get("Content-Type") ?? "").toLowerCase().includes("svg")) {
+    headers.set("Content-Security-Policy", BRAND_LOGO_CSP);
+    headers.set("Content-Disposition", "attachment");
+  }
   // Audit L4: never echo arbitrary Origins — use the central allow-list
   // (falls back to https://averrow.com for non-allowed origins).
   for (const [k, v] of Object.entries(corsHeaders(origin, env))) headers.set(k, v);

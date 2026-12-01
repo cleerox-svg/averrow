@@ -125,13 +125,17 @@ describe("server-rendered pages", () => {
     const html = renderNotFoundPage();
     expect(html).toContain('<html lang="en" data-theme="dark">');
     const head = html.slice(0, html.indexOf("</head>"));
-    expect(head).toContain("localStorage.getItem('averrow-theme')");
-    expect(head.indexOf("averrow-theme")).toBeLessThan(head.indexOf("<style>"));
+    // The pre-paint script is an external, blocking file (the CSP has no
+    // 'unsafe-inline'): in <head>, before the first <style>, no defer/async.
+    expect(head).toContain('<script src="/js/theme-prepaint.js"></script>');
+    expect(head.indexOf("theme-prepaint.js")).toBeLessThan(head.indexOf("<style>"));
+    const file = readFileSync(resolve(__dirname, "../public/js/theme-prepaint.js"), "utf8");
+    expect(file).toContain("localStorage.getItem('averrow-theme')");
+    expect(file).toContain("setAttribute('data-theme'");
     expect(html).not.toContain("av-theme'");
-    // Same script as the wrapPage pages.
+    // Same script tag as the wrapPage pages.
     const shared = wrapPage("T", "d", "");
-    const script = (h: string) => h.slice(h.indexOf("<script>"), h.indexOf("</script>"));
-    expect(script(head)).toBe(script(shared));
+    expect(shared.slice(0, shared.indexOf("</head>"))).toContain('<script src="/js/theme-prepaint.js"></script>');
   });
 
   it("shared chrome links the R3 apple-touch icon and has one footer mark", () => {

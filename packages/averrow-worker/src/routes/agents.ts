@@ -86,17 +86,17 @@ export function registerAgentRoutes(router: RouterType<IRequest>): void {
   router.post("/api/agents/:name/reset-circuit", async (request: Request & { params: Record<string, string> }, env: Env) => {
     const ctx = await requireAdmin(request, env);
     if (!isAuthContext(ctx)) return ctx;
-    return handleResetAgentCircuit(request, env, request.params["name"] ?? "");
+    return handleResetAgentCircuit(request, env, request.params["name"] ?? "", ctx.userId);
   });
   router.put("/api/agents/:name/threshold", async (request: Request & { params: Record<string, string> }, env: Env) => {
     const ctx = await requireAdmin(request, env);
     if (!isAuthContext(ctx)) return ctx;
-    return handleUpdateAgentThreshold(request, env, request.params["name"] ?? "");
+    return handleUpdateAgentThreshold(request, env, request.params["name"] ?? "", ctx.userId);
   });
   router.post("/api/agents/:name/toggle", async (request: Request & { params: Record<string, string> }, env: Env) => {
     const ctx = await requireAdmin(request, env);
     if (!isAuthContext(ctx)) return ctx;
-    return handleToggleAgent(request, env, request.params["name"] ?? "");
+    return handleToggleAgent(request, env, request.params["name"] ?? "", ctx.userId);
   });
   router.post("/api/agents/approvals/:id/resolve", async (request: Request & { params: Record<string, string> }, env: Env) => {
     const ctx = await requireAdmin(request, env);

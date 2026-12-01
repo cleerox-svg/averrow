@@ -211,3 +211,29 @@ export const enrichmentModules: Record<string, FeedModule> = {
   seclookup,
   pulsedive,
 };
+
+/** Which registry a feed module lives in — decides how it is run. */
+export type FeedModuleKind = "ingest" | "enrichment" | "social";
+
+/**
+ * One lookup across the three registries (ingest, enrichment, social), in
+ * that order. The single place a caller resolves a feed_name to its module
+ * when it may be any kind (the manual trigger, POST /api/feeds/:id/trigger);
+ * before 2026-12-01 that route read `feedModules` only and answered 501 for
+ * every enrichment / social feed. Own-property lookups, so a feed_name such
+ * as "constructor" never resolves to an Object.prototype member.
+ */
+export function findFeedModule(feedName: string): { kind: FeedModuleKind; mod: FeedModule } | null {
+  const registries: Array<[FeedModuleKind, Record<string, FeedModule>]> = [
+    ["ingest", feedModules],
+    ["enrichment", enrichmentModules],
+    ["social", socialModules],
+  ];
+  for (const [kind, registry] of registries) {
+    if (Object.prototype.hasOwnProperty.call(registry, feedName)) {
+      const mod = registry[feedName];
+      if (mod) return { kind, mod };
+    }
+  }
+  return null;
+}

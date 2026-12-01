@@ -284,6 +284,16 @@ async function handleFetch(request: Request, env: Env, ctx: ExecutionContext): P
           feedConfigRows = [];
         }
 
+        // The only other request path that starts enrichment / social pulls
+        // (POST /api/feeds/:id/trigger is the per-feed one). Internal-secret
+        // caller, so no user id; audited before the run like the feed
+        // triggers. Disabled feeds (every manual: pause) are skipped by the
+        // loops themselves.
+        const { audit } = await import('./lib/audit');
+        await audit(env, {
+          action: 'feed_debug_run_enrichment', userId: null, resourceType: 'feed', resourceId: '*',
+          details: { caller: 'internal_secret' }, request,
+        });
         const enrichResult = await runAllEnrichmentFeeds(env, eMods);
         const socialResult = await runAllSocialFeeds(env, sMods);
         return Response.json({

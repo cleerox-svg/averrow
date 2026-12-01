@@ -314,11 +314,29 @@ export function usePipelineDetail(pipelineId: string | null) {
   });
 }
 
+/** Body of a manual agent trigger: HTTP 200 even when the run itself failed. */
+export interface AgentActionResult {
+  status?: string;
+  error?: string;
+  reason?: string;
+}
+
+/** Human line for a finished trigger. A run that came back failed or
+ *  circuit_open is reported as a failure, not a success. */
+export function agentTriggerOutcome(r: AgentActionResult | null | undefined): { ok: boolean; message: string } {
+  if (!r || !r.status) return { ok: true, message: 'Triggered' };
+  if (r.status === 'failed') return { ok: false, message: r.error || 'Run failed' };
+  if (r.status === 'circuit_open') return { ok: false, message: r.reason || 'Circuit open, run skipped' };
+  if (r.status === 'partial') return { ok: true, message: 'Run finished with warnings' };
+  return { ok: true, message: 'Run finished' };
+}
+
 export function useTriggerAgent() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (agentId: string) => {
-      const res = await api.post(`/api/agents/${agentId}/trigger`);
+      const res = await api.post<AgentActionResult>(`/api/agents/${agentId}/trigger`);
+      if (res.error || res.success === false) throw new Error(res.error || 'Request failed');
       return res.data ?? null;
     },
     onSuccess: () => {
@@ -331,7 +349,8 @@ export function useResetAgentCircuit() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (agentId: string) => {
-      const res = await api.post(`/api/agents/${agentId}/reset-circuit`);
+      const res = await api.post<AgentActionResult>(`/api/agents/${agentId}/reset-circuit`);
+      if (res.error || res.success === false) throw new Error(res.error || 'Request failed');
       return res.data ?? null;
     },
     onSuccess: () => {
@@ -344,7 +363,8 @@ export function useToggleAgent() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async ({ agentId, enabled }: { agentId: string; enabled: boolean }) => {
-      const res = await api.post(`/api/agents/${agentId}/toggle`, { enabled });
+      const res = await api.post<AgentActionResult>(`/api/agents/${agentId}/toggle`, { enabled });
+      if (res.error || res.success === false) throw new Error(res.error || 'Request failed');
       return res.data ?? null;
     },
     onSuccess: () => {
