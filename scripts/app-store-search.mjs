@@ -253,12 +253,44 @@ export function makeTokenProvider({ env = process.env, fetchImpl = fetch, now = 
   };
 }
 
+/**
+ * Read a Worker response once: the parsed JSON (null when the body isn't
+ * JSON) plus the raw text, so a refusal that never reached the Worker
+ * (a Cloudflare edge block answers with an HTML page) can be described.
+ */
 async function workerJson(res) {
+  let raw = "";
   try {
-    return await res.json();
+    raw = await res.text();
   } catch {
-    return null;
+    return { body: null, raw: "" };
   }
+  try {
+    return { body: JSON.parse(raw), raw };
+  } catch {
+    return { body: null, raw };
+  }
+}
+
+/** Response headers that say who refused a request (Cloudflare edge vs the Worker). */
+const DIAG_HEADERS = ["cf-mitigated", "cf-ray", "server", "content-type", "cf-cache-status"];
+
+/**
+ * One-line description of a refused Worker response: the Worker's own error
+ * when it answered in JSON, otherwise the identifying headers and the start
+ * of the body. Never includes request headers, so the OIDC token is never logged.
+ */
+export function describeRefusal(res, { body, raw }) {
+  if (body && typeof body.error === "string") return body.error;
+  const headers = DIAG_HEADERS
+    .map((h) => {
+      const v = res.headers?.get?.(h);
+      return v ? `${h}=${v}` : null;
+    })
+    .filter(Boolean)
+    .join(" ");
+  const snippet = raw.replace(/\s+/g, " ").trim().slice(0, 300);
+  return `not a Worker reply [${headers || "no diagnostic headers"}] body: ${snippet || "(empty)"}`;
 }
 
 export async function main({ env = process.env, fetchImpl = fetch, sleep = sleepReal, now = Date.now, log = console.log } = {}) {
@@ -272,9 +304,10 @@ export async function main({ env = process.env, fetchImpl = fetch, sleep = sleep
   const dueRes = await fetchImpl(`${base}/api/internal/app-store/due?limit=${limit}`, {
     headers: { Authorization: `Bearer ${await getToken()}`, Accept: "application/json" },
   });
-  const dueBody = await workerJson(dueRes);
+  const dueRead = await workerJson(dueRes);
+  const dueBody = dueRead.body;
   if (!dueRes.ok || !dueBody?.success || !Array.isArray(dueBody?.data?.brands)) {
-    log(`due request refused: HTTP ${dueRes.status} ${dueBody?.error ?? ""}`);
+    log(`due request refused: HTTP ${dueRes.status} ${describeRefusal(dueRes, dueRead)}`);
     return 1;
   }
   const due = dueBody.data.brands;
@@ -298,9 +331,10 @@ export async function main({ env = process.env, fetchImpl = fetch, sleep = sleep
         rejections.push(`ingest network error: ${err instanceof Error ? err.message : String(err)}`);
         continue;
       }
-      const body = await workerJson(res);
+      const read = await workerJson(res);
+      const body = read.body;
       if (!res.ok || !body?.success) {
-        rejections.push(`ingest HTTP ${res.status}: ${body?.error ?? "no body"}`);
+        rejections.push(`ingest HTTP ${res.status}: ${describeRefusal(res, read)}`);
         continue;
       }
       const d = body.data ?? {};
