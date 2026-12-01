@@ -84,9 +84,9 @@ const GENERIC_SECOND_LEVELS: ReadonlySet<string> = new Set([
  */
 export const DIRECT_SECOND_LEVEL_CCTLDS: ReadonlySet<string> = new Set([
   "ac", "ad", "ag", "ai", "am", "as", "at", "au", "be", "bg", "by", "bz", "ca", "cc", "cd", "ch", "cl", "co", "cx", "cz",
-  "de", "dk", "ee", "es", "eu", "fi", "fm", "fr", "ge", "gg", "gl", "gs", "gy", "hk", "hn", "hr", "ie", "im", "in", "io",
+  "de", "dk", "ee", "es", "eu", "fi", "fm", "fr", "ge", "gg", "gl", "gr", "gs", "gy", "hk", "hn", "hr", "ie", "im", "in", "io",
   "is", "it", "je", "kz", "la", "li", "lt", "lu", "lv", "ly", "ma", "md", "me", "mk", "mn", "ms", "mu", "mx", "nl", "no",
-  "nu", "nz", "pl", "pm", "pt", "pw", "re", "ro", "rs", "ru", "sc", "se", "sg", "sh", "si", "sk", "sm", "so", "st", "su",
+  "nu", "nz", "ph", "pl", "pm", "pt", "pw", "re", "ro", "rs", "ru", "sc", "se", "sg", "sh", "si", "sk", "sm", "so", "st", "su",
   "sx", "tc", "tf", "tk", "tl", "to", "tv", "uk", "us", "vc", "vg", "wf", "ws", "yt",
 ]);
 

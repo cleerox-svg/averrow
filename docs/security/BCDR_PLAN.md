@@ -27,7 +27,7 @@
 | Audit D1 | `trust-radar-v2-audit`, binding `AUDIT_DB` | 1b | No: system of record |
 | R2 | `trust-radar-trademark-assets`, binding `TRADEMARK_ASSETS` (customer logos/wordmarks) | 1c | No: single copy |
 | Workflows (6) | `cartographer-backfill`, `cartographer-main`, `nexus-run`, `campaign-hunter`, `geoip-refresh`, `abuse-mailbox-triage` | 2 | Yes: defined in code; in-flight instance state is lost |
-| Durable Objects | `ThreatPushHub`, `CertStreamMonitor` | 2 | Yes: reconnect on restart |
+| Durable Objects | `ThreatPushHub`, `CertStreamMonitor` | 2 | Yes: CertStream's per-log CT cursors live in DO storage; on restart it resumes from them (a log too far behind skips forward, counted) |
 | KV | `CACHE`: caches, rate limits, cron stamps, `forced_logout:<user_id>` session-revocation markers, AI call cap | 2 | Caches yes; revocation and rate-limit state no |
 | R2 | `averrow-nrd-archive`, binding `NRD_ARCHIVE` (cold tier of `nrd_domains`; sole copy of NRD history older than 30 days) | 2 | No: single copy |
 | Analytics Engine | dataset `trust_radar_d1_reads`, binding `AE` | 3 | Diagnostic only |
