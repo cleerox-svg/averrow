@@ -91,10 +91,10 @@ describe("applySecurityHeaders", () => {
     // Positive allowlist: any new script source must be added here on
     // purpose, not slipped into the policy.
     expect(directive(buildContentSecurityPolicy("/ops/"), "script-src")).toBe(
-      "script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com",
+      "script-src 'self' https://static.cloudflareinsights.com",
     );
     expect(directive(buildContentSecurityPolicy("/scan/"), "script-src")).toBe(
-      "script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com https://challenges.cloudflare.com",
+      "script-src 'self' https://static.cloudflareinsights.com https://challenges.cloudflare.com",
     );
   });
 

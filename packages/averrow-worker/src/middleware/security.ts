@@ -29,7 +29,11 @@ export function buildContentSecurityPolicy(pathname?: string): string {
     // from it (third-party JS supply-chain hardening, 2026-11-16).
     // static.cloudflareinsights.com stays: Cloudflare Web Analytics can be
     // injected at the zone level, outside the repo.
-    `script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com${t}`,
+    // No 'unsafe-inline' (2026-12): every page we serve loads its scripts from
+    // 'self' files (ops/tenant appearance bootstrap, Astro inline scripts
+    // externalized post-build, Worker pages' public/js/*.js). style-src keeps
+    // 'unsafe-inline' (style="" attributes), which is a separate, lower-risk gap.
+    `script-src 'self' https://static.cloudflareinsights.com${t}`,
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "font-src 'self' https://fonts.gstatic.com",
     "img-src 'self' data: blob: https://*.basemaps.cartocdn.com https://*.tile.openstreetmap.org https://www.google.com https://*.google.com https://t3.gstatic.com https://*.gstatic.com https://*.mzstatic.com https://*.googleusercontent.com",

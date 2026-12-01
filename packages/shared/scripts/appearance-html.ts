@@ -36,6 +36,16 @@
 // preload URL that differs from the one the CSS requests would download the
 // font twice).
 //
+// External bootstrap (BUILD ONLY, CSP): script-src has no 'unsafe-inline', so in
+// the built index.html the bootstrap is NOT inline. The `transformAppearanceHtml`
+// output above stays the single source (dev serves it inline: there is no CSP
+// on the Vite dev server, and the tests execute it); at build the plugin writes
+// the same bytes to `assets/appearance-boot-<hash>.js` (content-hashed, so the
+// immutable /ops|/tenant/assets/* cache rule is safe) and swaps the inline tag
+// for a `<script src>` at the same spot in <head>. A blocking classic external
+// script in <head> still runs before first paint, so there is no theme flash.
+// The build fails if the built page still has any inline script / handler.
+//
 // PWA manifest (writeBundle, FACELIFT on): the copied public/manifest.json's
 // theme_color / background_color are rewritten to the facelift page colour
 // (both keys must exist, or the build fails). Apps without a manifest.json in
@@ -44,6 +54,7 @@
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { ACCENTS, BASES, FACELIFT, appearanceFlags } from '../src/theme/appearanceDefaults';
+import { externalizeInlineScripts, findInlineScriptViolations } from './inline-scripts.mjs';
 
 /** The Geist files preloaded when the facelift is on (upright only: the
  *  italics are rare and load on demand). */
@@ -170,15 +181,63 @@ interface AppearancePlugin {
     handler: (html: string, ctx: HtmlCtx) => string | { html: string; tags: HtmlTag[] };
   };
   writeBundle?: (options: { dir?: string }) => void;
+  generateBundle?: (this: { emitFile: (f: { type: 'asset'; fileName: string; source: string }) => string }) => void;
+}
+
+/** Swap the inline bootstrap for an external file reference (pure). `emit` is
+ *  called once with the file name and its exact source. Throws unless the page
+ *  has exactly one inline executable script (the bootstrap) and no other
+ *  CSP violation. */
+export function externalizeBootstrap(
+  html: string, base: string, emit: (fileName: string, source: string) => void,
+): string {
+  let count = 0;
+  const prefix = base.endsWith('/') ? base : `${base}/`;
+  const out = externalizeInlineScripts(html, {
+    prefix: 'appearance-boot',
+    urlBase: `${prefix}assets/`,
+    emit: (name, source) => { count++; emit(`assets/${name}`, source); },
+  });
+  if (count !== 1) throw new Error(`appearance-html: expected exactly one inline bootstrap script in index.html, found ${count}`);
+  const left = findInlineScriptViolations(out);
+  if (left.length) throw new Error(`appearance-html: built index.html still violates the CSP: ${left.join('; ')}`);
+  return out;
 }
 
 export function appearanceHtml(): AppearancePlugin[] {
   let base = '/';
+  let isBuild = false;
+  const emitted = new Map<string, string>();
   return [
     {
       name: 'averrow-appearance-html',
-      configResolved(config) { base = config.base; },
-      transformIndexHtml: { order: 'pre', handler: (html) => transformAppearanceHtml(html) },
+      configResolved(config) { base = config.base; isBuild = config.command === 'build'; },
+      transformIndexHtml: {
+        order: 'pre',
+        handler: (html) => {
+          const filled = transformAppearanceHtml(html);
+          // Build: record the bootstrap's file now. Vite's own html plugin
+          // (which runs the 'post' handler below) generates its bundle AFTER
+          // this plugin's generateBundle, so the file has to be known by then.
+          if (isBuild) externalizeBootstrap(filled, base, (n, src) => emitted.set(n, src));
+          return filled;
+        },
+      },
+    },
+    {
+      name: 'averrow-appearance-boot-external',
+      transformIndexHtml: {
+        order: 'post',
+        handler: (html, ctx) => {
+          if (!ctx.bundle || !isBuild) return html;
+          return externalizeBootstrap(html, base, (n, src) => {
+            if (emitted.get(n) !== src) throw new Error(`appearance-html: the bootstrap changed between transform and bundle (${n})`);
+          });
+        },
+      },
+      generateBundle() {
+        for (const [fileName, source] of emitted) this.emitFile({ type: 'asset', fileName, source });
+      },
     },
     {
       name: 'averrow-appearance-font-preload',

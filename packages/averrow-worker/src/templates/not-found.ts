@@ -419,6 +419,9 @@ img { max-width: 100%; }
 }
 
 /* ── MOBILE MENU ── */
+.footer-email { color: var(--text-tertiary); transition: color 0.2s; }
+.footer-email:hover { color: var(--primary-text); }
+
 .nav-hamburger {
   display: none;
   width: 36px;
@@ -489,10 +492,10 @@ img { max-width: 100%; }
       <li><a href="/contact">Contact</a></li>
     </ul>
     <div class="nav-right">
-      <button class="nav-hamburger" onclick="toggleMobileMenu()" aria-label="Toggle menu">
+      <button class="nav-hamburger" data-action="toggle-mobile-menu" aria-label="Toggle menu">
         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
       </button>
-      <button class="theme-toggle" onclick="toggleTheme()" aria-label="Toggle theme">
+      <button class="theme-toggle" data-action="toggle-theme" aria-label="Toggle theme">
         <span id="theme-icon">\u263E</span>
       </button>
       <a href="/login" class="btn btn-outline" style="font-size:0.82rem;padding:0.45rem 1rem;">Login</a>
@@ -535,7 +538,7 @@ img { max-width: 100%; }
         </a>
         <p>AI-powered threat intelligence platform by LRX Enterprises Inc. Continuous monitoring for brand impersonation, phishing, and domain abuse.</p>
         <p style="margin-top:1rem;font-size:0.82rem;color:var(--text-tertiary)">
-          <a href="mailto:hello@averrow.com" style="color:var(--text-tertiary);transition:color 0.2s;" onmouseover="this.style.color='var(--primary-text)'" onmouseout="this.style.color='var(--text-tertiary)'">hello@averrow.com</a>
+          <a href="mailto:hello@averrow.com" class="footer-email">hello@averrow.com</a>
         </p>
       </div>
       <div class="footer-col">
@@ -578,28 +581,7 @@ img { max-width: 100%; }
   </div>
 </footer>
 
-<script>
-// Theme: same 'averrow-theme' key as the other Worker pages (the pre-paint
-// script in <head> resolves it before first paint, dark by default).
-function paintThemeIcon() {
-  var icon = document.getElementById('theme-icon');
-  if (icon) icon.textContent = document.documentElement.getAttribute('data-theme') === 'light' ? '\\u2600' : '\\u263E';
-}
-function toggleTheme() {
-  var html = document.documentElement;
-  var next = html.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
-  html.setAttribute('data-theme', next);
-  try { localStorage.setItem('averrow-theme', next); } catch (e) {}
-  paintThemeIcon();
-}
-paintThemeIcon();
-
-// Mobile menu
-function toggleMobileMenu() {
-  const menu = document.getElementById('mobileMenu');
-  if (menu) menu.classList.toggle('open');
-}
-</script>
+<script src="/js/not-found.js"></script>
 
 </body>
 </html>`;

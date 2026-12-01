@@ -13,7 +13,7 @@ import { join, resolve } from 'node:path';
 import { useAppearance, ACCENTS, BASES, DEFAULT_ACCENT, DEFAULT_BASE, FACELIFT, appearanceFlags } from '@averrow/shared/theme';
 import { FACELIFT_THEME_COLOR, LEGACY_THEME_COLOR } from '../../../shared/src/theme/appearanceDefaults';
 import {
-  transformAppearanceHtml, fontPreloadTags, transformManifest, GOOGLE_FONTS_LINES, PRELOADED_FONTS, BODY_SWAPS,
+  transformAppearanceHtml, fontPreloadTags, transformManifest, externalizeBootstrap, GOOGLE_FONTS_LINES, PRELOADED_FONTS, BODY_SWAPS,
 } from '../../../shared/scripts/appearance-html';
 
 const REPO = resolve(__dirname, '../../../..');
@@ -195,6 +195,33 @@ describe('generated index.html, FACELIFT=false is today\'s page', () => {
 describe('inline bootstrap drift', () => {
   it.each([false, true])('ops and tenant inline scripts are byte-identical (FACELIFT=%s)', (facelift) => {
     expect(inlineScript('averrow-tenant', facelift)).toBe(inlineScript('averrow-ops', facelift));
+  });
+});
+
+describe('external bootstrap (CSP: no unsafe-inline in script-src)', () => {
+  it.each(PKGS)('%s: the built page has no inline script; the file holds the exact bootstrap', (pkg) => {
+    const filled = generatedHtml(pkg, true);
+    const inline = inlineScript(pkg, true);
+    const files = new Map<string, string>();
+    const out = externalizeBootstrap(filled, `/${pkg === 'averrow-ops' ? 'ops' : 'tenant'}/`, (n, src) => files.set(n, src));
+    expect(files.size).toBe(1);
+    const [[name, src]] = [...files];
+    expect(src).toBe(inline);
+    expect(name).toMatch(/^assets\/appearance-boot-[0-9a-f]{12}\.js$/);
+    expect(out).not.toMatch(/<script>/);
+    expect(out).toContain(`<script src="/${pkg === 'averrow-ops' ? 'ops' : 'tenant'}/${name}"></script>`);
+    // Same position: still before the module entry and the viewport meta (blocking, pre-paint).
+    expect(out.indexOf(`${name}"`)).toBeLessThan(out.indexOf('<meta name="viewport"'));
+  });
+  it('ops and tenant share one file (same bytes, same hash)', () => {
+    const names = PKGS.map((pkg) => { let n = ''; externalizeBootstrap(generatedHtml(pkg, true), '/x/', (f) => { n = f; }); return n; });
+    expect(names[0]).toBe(names[1]);
+  });
+  it('fails the build on a second inline script, an inline handler or no bootstrap at all', () => {
+    const filled = generatedHtml('averrow-ops', true);
+    expect(() => externalizeBootstrap(filled.replace('</head>', '<script>x()</script></head>'), '/ops/', () => {})).toThrow(/exactly one/);
+    expect(() => externalizeBootstrap(filled.replace('<div id="root">', '<div id="root" onclick="x()">'), '/ops/', () => {})).toThrow(/CSP/);
+    expect(() => externalizeBootstrap('<html><head></head></html>', '/ops/', () => {})).toThrow(/exactly one/);
   });
 });
 

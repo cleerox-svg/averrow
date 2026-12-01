@@ -163,7 +163,7 @@ export function registerPublicRoutes(router: RouterType<IRequest>): void {
   // binding.
 
   // ─── Public platform status page ──────────────────────────────────
-  // Server-renders the 30-day uptime rollup and a small inline script
+  // Server-renders the 30-day uptime rollup and a small external script (public/js/status-page.js)
   // re-fetches /api/v1/public/platform-status every 60s. No auth.
   // Cache headers shorter than the marketing pages — operators want
   // fresh data here, and the worker-side 60s KV cache absorbs the
