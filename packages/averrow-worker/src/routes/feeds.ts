@@ -57,7 +57,7 @@ export function registerFeedRoutes(router: RouterType<IRequest>): void {
   router.patch("/api/feeds/:id", async (request: Request & { params: Record<string, string> }, env: Env) => {
     const ctx = await requireAdmin(request, env);
     if (!isAuthContext(ctx)) return ctx;
-    return handleUpdateFeed(request, env, request.params["id"] ?? "");
+    return handleUpdateFeed(request, env, request.params["id"] ?? "", ctx.userId);
   });
   router.post("/api/feeds/:id/trigger", async (request: Request & { params: Record<string, string> }, env: Env) => {
     const ctx = await requireAdmin(request, env);
@@ -72,7 +72,7 @@ export function registerFeedRoutes(router: RouterType<IRequest>): void {
   router.post("/api/feeds/:id/unpause", async (request: Request & { params: Record<string, string> }, env: Env) => {
     const ctx = await requireAdmin(request, env);
     if (!isAuthContext(ctx)) return ctx;
-    return handleUnpauseFeed(request, env, request.params["id"] ?? "");
+    return handleUnpauseFeed(request, env, request.params["id"] ?? "", ctx.userId);
   });
   router.post("/api/feeds/:id/pause", async (request: Request & { params: Record<string, string> }, env: Env) => {
     const ctx = await requireAdmin(request, env);

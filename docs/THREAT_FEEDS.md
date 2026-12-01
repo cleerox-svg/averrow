@@ -95,9 +95,10 @@ to *enrich* existing threats (bulk insert would lose that, and both pull
 ≤100 rows so there's no reap risk); `otx_alienvault` also writes
 `threat_actors` / `threat_attributions`; `typosquat_scanner` is an internal generator, not
 a list fetch; `certstream` carries CT cert columns + a paired Durable
-Object. Disabled/dead feeds (`urlscanio`, `digitalside_osint`) are
+Object. Disabled/dead feeds (`digitalside_osint`) are
 skipped; `phishtank`, `phishstats`, `cryptoscamdb` and `talos_ips` were
-retired 2026-10-30 (see "Retired feeds" below).
+retired 2026-10-30 and `urlscanio` was deleted 2026-12-01 (see "Retired
+feeds" below).
 
 > **Cross-feed note:** the KV dedup key (`dedup:{iocType}:{iocValue}`) is
 > NOT feed-scoped, so the old per-row path let one feed's `markSeen`
@@ -139,7 +140,6 @@ All feeds are registered in `packages/averrow-worker/src/feeds/index.ts` into on
 |------|------|--------|-------------|
 | **OpenPhish** | `openphish.ts` | Automated detection | Machine-detected phishing URLs |
 | **PhishDestroy** | `phishdestroy.ts` | phishdestroy/destroylist (`raw.githubusercontent.com/.../main/list.json`) | Curated phishing/scam domain list: a JSON array (~218K entries), sorted alphabetically, no timestamps. **Diff ingestion:** each run compares the list against the previous run's snapshot (sorted 64-bit domain hashes in KV `feed:phishdestroy:snapshot:v1`) and inserts only domains that are new and not already in `threats`, at most 1,000 per run; the remainder carries to the next run. The first run records a baseline and inserts nothing, so the back-catalog is never bulk-ingested. If `feed_configs.source_url` returns 404, the feed falls back to the canonical URL and writes a WARNING to that pull's `feed_pull_history.error_message`. Rows are IdP-tagged at ingest |
-| **urlscan.io** | `urlscanio.ts` | Public URL scanner | Recently-flagged-malicious public submissions (no auth, ~1/hr) |
 | **Phishing.Database** | `phishing_database.ts` | Phishing-Database/Phishing.Database | PyFunceble-validated phishing DOMAINS — the NEW-today (freshly-added) list; domain-level signal complementing the URL feeds (migration 0248) |
 | **Scam-Blocklist** | `scam_blocklist.ts` | jarelllama/Scam-Blocklist | Newly-created scam/fraud domains (fake stores, crypto drainers, brand-impersonation shops) (migration 0248) |
 | **phishunt.io** | `phishunt.ts` | phishunt.io (`https://phishunt.io/feed.json`) | Brand-labelled phishing URLs currently active (~700-record rolling window, ~0.85 MB, regenerated hourly; polled hourly, migration 0330). Each record carries the URL, targeted-brand slug, hosting IP/ASN and phishunt's verdict band: `critical`/`high` → severity high (confidence 85/80), `medium` → medium/70, `low` → low/55, `noise` skipped. IPv4 and `AS<digits>` are stored; country (a full name) and the brand slug are not (brand match runs downstream). Dedup is a per-feed SHA-256 id (`threatId64`) + `INSERT OR IGNORE`, so the repeated window costs no writes and `itemsNew` counts only new URLs (~25-60/day). Body capped at 8 MB, ≤ 2,000 rows/pull. HTTP error, non-JSON, non-array, empty array, or no record with a usable `url` fails the pull. An unknown verdict (not one of the five bands, or missing) is counted apart from `noise`: the pull fails when it produced no rows and any verdict was unknown, or when more than half the records carry one (upstream renamed the bands); fewer unknowns are skipped with a pull warning. An all-`noise` window is an empty success |
@@ -329,6 +329,10 @@ Owner decision 2026-10-30. All five had been disabled since migration 0252 (2026
 
 **Historical rows are kept and still handled.** Existing `threats` rows keep their `source_feed` values, and everything that labels, scores or classifies by those names is unchanged: Sentinel's feed-confidence tiers, `threatScoring.ts` feed trust, `admin-classify` high-confidence feeds, the abuse-mailbox domain-feed list, and `c2_intel_feeds`' dedup against existing `c2_tracker` rows. Flight Control's daily `c2_overlap` check (c2_tracker IPs seen in other feeds) was removed with the feed, since its corpus is frozen. The PhishTank-via-CIRCL lookup in `threat-feeds.ts` (below) is a separate path into `threat_signals` and is not part of this retirement.
 
+### Deleted feed — urlscanio (2026-12-01)
+
+Owner decision 2026-12-01. `feeds/urlscanio.ts` and its `feedModules` registration were removed: our urlscan.io plan refuses searching every verdict field the feed relied on (`verdicts.overall.malicious`, then `verdicts.urlscan.score`, HTTP 403 "Your current plan does not allow you to search field …"), so it never had a successful pull. Migration 0341 (mirrored on `TELEMETRY_DB` by `migrations-telemetry/0004`) keeps the `feed_configs` / `feed_status` rows (`feed_pull_history` has a foreign key to `feed_configs`) with `enabled = 0`, `paused_reason = 'manual:removed — …'`, `health_status = 'disabled'`. `runAllFeeds` skips a config row with no registered module, `POST /api/feeds/:id/trigger` answers 501, and `POST /api/feeds/:id/unpause` refuses the `manual:` pause without `?force=1`. Prod held 0 `threats` rows with `source_feed = 'urlscanio'`, so its Sentinel feed-confidence tier entry was removed too (unlike the 2026-10-30 retirements, whose historical rows keep their tiers). The `URLSCAN_API_KEY` Worker secret (read only by the deleted module) can be deleted.
+
 ## Circuit Breaker Pattern
 
 The feed runner implements a circuit breaker to handle feed failures gracefully. Circuit state is tracked in the `feed_status` table:
@@ -362,10 +366,10 @@ See `docs/API_REFERENCE.md` for the full feeds API. The operationally important 
 | GET | `/api/feeds/quota` | User | Feed quota usage |
 | GET | `/api/feeds/:id` | User | Get single feed detail |
 | GET | `/api/feeds/:id/history` | User | Per-feed run / pull history |
-| PATCH | `/api/feeds/:id` | Admin | Update feed configuration |
+| PATCH | `/api/feeds/:id[?force=1]` | Admin | Update feed configuration. Re-enabling a `manual:<reason>` pause is refused 409 unless `force=1`; every enabled-state change and refusal writes `audit_log` (`feed_update_enable` / `feed_update_disable` / `feed_update_refused`) |
 | POST | `/api/feeds/:id/trigger` | Admin | Manually trigger feed ingestion |
 | POST | `/api/feeds/:id/reset` | Admin | Reset circuit breaker |
-| POST | `/api/feeds/:id/unpause` | Admin | Clear auto-pause (reset enabled=1, paused_reason=NULL, consecutive_failures=0, health_status='healthy') |
+| POST | `/api/feeds/:id/unpause[?force=1]` | Admin | Clear a pause (enabled=1, paused_reason=NULL, consecutive_failures=0, health_status='healthy'). A `manual:<reason>` pause (a recorded decision, e.g. migration 0326's licence pauses) is refused 409 unless `force=1`; the bare `manual` reason from the Pause button is not. Every unpause and refusal writes `audit_log` (`feed_unpause` / `feed_unpause_refused`) |
 | POST | `/api/feeds/trigger-all` | Admin | Trigger all feeds |
 | POST | `/api/feeds/trigger-tier/:tier` | Admin | Trigger feeds by tier |
 

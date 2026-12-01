@@ -1293,14 +1293,6 @@ export const REPO_MANIFEST: RepoInventory = {
       "last_modified": "2026-11-24T06:04:11.743Z"
     },
     {
-      "name": "urlscanio",
-      "path": "packages/averrow-worker/src/feeds/urlscanio.ts",
-      "source_type": "api",
-      "schedule": null,
-      "loc": 169,
-      "last_modified": "2026-11-24T06:04:11.743Z"
-    },
-    {
       "name": "virustotal",
       "path": "packages/averrow-worker/src/feeds/virustotal.ts",
       "source_type": "api",
@@ -2142,7 +2134,7 @@ export const REPO_MANIFEST: RepoInventory = {
   ],
   "totals": {
     "agents": 45,
-    "feeds": 56,
+    "feeds": 55,
     "crons": 25,
     "workers": 1
   }

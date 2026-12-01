@@ -64,7 +64,7 @@ describe.skipIf(!hasSqlite())("idx_threats_malicious_url (migration 0278)", () =
        VALUES (?, ?, 'phishing', ?, ?, ?)`,
     );
     t.run("taxii1", "taxii", "https://a.example/x", null, "2026-10-01 00:00:00"); // NULL domain
-    t.run("us1", "urlscanio", "https://short.example/r", "landing.example", "2026-10-01 00:00:00"); // divergent
+    t.run("us1", "openphish", "https://short.example/r", "landing.example", "2026-10-01 00:00:00"); // divergent
     t.run("d1", "phishtank", "https://b.example/other", "b.example", "2026-10-02 00:00:00");
     const env = { DB: d1FromSqlite(raw) } as unknown as Env;
     const out = await correlateUrls(env, [

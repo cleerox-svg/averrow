@@ -13,7 +13,7 @@ describe("ruleBasedClassify — confidence by source_feed", () => {
   it.each([
     ["phishtank", 90], ["threatfox", 90], ["feodo", 90], ["sslbl", 90], ["malwarebazaar", 90], ["cisa_iran_iocs", 90],
     ["urlhaus", 80], ["openphish", 80], ["phishing_database", 80], ["phishstats", 80],
-    ["tweetfeed", 70], ["mastodon_ioc", 70], ["otx_alienvault", 70], ["digitalside_osint", 70], ["circl_osint", 70], ["urlscanio", 70],
+    ["tweetfeed", 70], ["mastodon_ioc", 70], ["otx_alienvault", 70], ["digitalside_osint", 70], ["circl_osint", 70],
     ["ct_logs", 50], ["typosquat_scanner", 50], ["nrd_hagezi", 50],
     ["dshield", 60], ["blocklist_de", 60], ["some_new_feed", 60],
   ])("%s with a known type → %i", (feed, expected) => {
