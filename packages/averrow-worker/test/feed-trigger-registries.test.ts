@@ -445,6 +445,21 @@ describe("sanitizeFeedErrorForResponse", () => {
     expect(out.endsWith("[truncated]")).toBe(true);
   });
 
+  it("a quoted multi-word secret whose closing quote is cut off is still masked", () => {
+    // A long redacted query pulls the tail into the 300-char output; the
+    // quoted password straddles the 2,000-char bound, so the cut drops the
+    // closing quote and leaves `"correct horse` unterminated.
+    const pad = `https://h.test/p?${"q".repeat(1960)} `;
+    const msg = `${pad}{"password":"correct horse battery staple"}`;
+    expect(msg.indexOf("correct")).toBeLessThan(2_000);
+    expect(msg.indexOf("staple")).toBeGreaterThan(2_000);
+    const out = sanitizeFeedErrorForResponse(msg);
+    expect(out).toContain('"password":[redacted]');
+    expect(out).not.toMatch(/correct|horse|battery|staple/);
+    // A self-truncated error (no input bound involved) is masked the same way.
+    expect(sanitizeFeedErrorForResponse(`upstream said {"api_key":"ab cd ef`)).not.toMatch(/ab cd|cd ef/);
+  });
+
   it("caps after redaction", () => {
     const out = sanitizeFeedErrorForResponse(`token=${"x".repeat(50)} ` + "y".repeat(1000));
     expect(out.startsWith("token=[redacted] ")).toBe(true);

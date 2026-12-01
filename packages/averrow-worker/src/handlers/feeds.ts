@@ -148,7 +148,10 @@ const AUTH_SCHEME_RE = /\b(Bearer|Basic|Token|ApiKey|Digest)\s+[A-Za-z0-9._~+/=:
  * 401)") never matches.
  */
 const CREDENTIAL_PAIR_RE =
-  /(?<![A-Za-z0-9])([A-Za-z0-9_-]*?(?:api[_-]?key|access[_-]?key|token|secret|password|passwd|auth|authorization|key|credentials?|session|sig|signature))(["']?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s"'&,;)}\]]+)/gi;
+  /(?<![A-Za-z0-9])([A-Za-z0-9_-]*?(?:api[_-]?key|access[_-]?key|token|secret|password|passwd|auth|authorization|key|credentials?|session|sig|signature))(["']?\s*[=:]\s*)("[^"]*"|'[^']*'|"[^"]*$|'[^']*$|[^\s"'&,;)}\]]+)/gi;
+// The `"[^"]*$` / `'[^']*$` alternatives mask a quoted value whose closing
+// quote was cut off (the 2,000-char input bound, or a feed that truncated
+// its own error), e.g. `{"password":"correct horse … [truncated]`.
 
 /**
  * A URL cut to scheme + host + path for a response: userinfo dropped (any
