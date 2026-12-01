@@ -25,7 +25,7 @@ import { Fragment, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   useAgents, useAgentDetail, useAgentHealth, useAgentTokenUsage, useAgentRuns,
-  useTriggerAgent, useToggleAgent, useResetAgentCircuit,
+  useTriggerAgent, useToggleAgent, useResetAgentCircuit, agentTriggerOutcome,
 } from '@/hooks/useAgents';
 import type { Agent, AgentOutput } from '@/hooks/useAgents';
 import { usePendingApprovals } from '@/hooks/useAgentApprovals';
@@ -668,13 +668,18 @@ function AgentControlBar({ agent }: { agent: Agent }) {
   const isPaused = agent.circuit_state === 'manual_pause';
   const isTripped = agent.circuit_state === 'tripped';
   const busy = trigger.isPending || toggle.isPending || resetCircuit.isPending;
-  const failed = trigger.isError || toggle.isError || resetCircuit.isError;
+  const failedMutation = [trigger, toggle, resetCircuit].find(m => m.isError);
+  const triggerOutcome = trigger.isSuccess ? agentTriggerOutcome(trigger.data) : null;
+  const errorText = failedMutation
+    ? (failedMutation.error instanceof Error ? failedMutation.error.message : 'Action failed')
+    : triggerOutcome && !triggerOutcome.ok ? triggerOutcome.message : null;
+  const okText = !errorText && triggerOutcome?.ok ? triggerOutcome.message : null;
 
   const btn = (label: string, color: string, onClick: () => void) => (
     <button
       onClick={onClick}
       disabled={busy}
-      className="font-mono text-[10px] font-semibold uppercase tracking-wide px-2.5 py-1 rounded-md transition-all disabled:opacity-40"
+      className="font-mono text-[10px] font-semibold uppercase tracking-wide px-2.5 py-1 min-h-9 rounded-md transition-all disabled:opacity-40"
       style={{ border: '1px solid var(--border-base)', background: 'transparent', color }}
     >
       {label}
@@ -689,7 +694,14 @@ function AgentControlBar({ agent }: { agent: Agent }) {
         ? btn(toggle.isPending ? 'Resuming…' : 'Resume', 'var(--green)', () => toggle.mutate({ agentId: agent.name, enabled: true }))
         : btn(toggle.isPending ? 'Pausing…' : 'Pause', 'var(--text-secondary)', () => toggle.mutate({ agentId: agent.name, enabled: false }))}
       {isTripped && btn(resetCircuit.isPending ? 'Resetting…' : 'Reset circuit', 'var(--sev-high)', () => resetCircuit.mutate(agent.name))}
-      {failed && <span className="font-mono text-[10px]" style={{ color: 'var(--sev-critical-text)' }}>Action failed — retry</span>}
+      {errorText && (
+        <span role="alert" className="basis-full font-mono text-[11px] break-words line-clamp-3" style={{ color: 'var(--sev-critical-text)' }} title={errorText}>
+          Action failed: {errorText}
+        </span>
+      )}
+      {okText && (
+        <span role="status" className="font-mono text-[11px]" style={{ color: 'var(--green-text)' }}>{okText}</span>
+      )}
     </div>
   );
 }
