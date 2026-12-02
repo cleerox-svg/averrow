@@ -34,6 +34,11 @@ const STATUS_VARIANT: Record<CandidateStatus, 'success' | 'critical' | 'default'
   pending: 'info', approved: 'success', rejected: 'critical', auto_filled: 'default',
 };
 
+// The kit's inline Select sizes to its longest option; on a phone it must fill the
+// card instead (stacked under the search) and truncate long labels.
+const SELECT_WRAP = 'min-w-0 max-w-full sm:w-auto [&>.ds-select-wrap]:block [&>.ds-select-wrap]:w-full [&>.ds-select-wrap]:min-w-0 sm:[&>.ds-select-wrap]:inline-block sm:[&>.ds-select-wrap]:w-auto';
+const SELECT_CLS = 'w-full min-w-0 max-w-full truncate sm:w-auto sm:min-w-[148px] sm:max-w-[16rem]';
+
 interface Decision { candidate: OfficialCandidate; decision: 'approve' | 'reject' }
 
 /** The name shown for an app everywhere (row, buttons, dialog). */
@@ -119,7 +124,7 @@ function CandidateRow({ c, canDecide, onDecide }: {
 export function OfficialAppsReview() {
   const { user } = useAuth();
   const { showToast } = useToast();
-  const canDecide = canDecideOfficialCandidates(user?.role);
+  const roleCanDecide = canDecideOfficialCandidates(user?.role);
   const [params] = useSearchParams();
   const [status, setStatus] = useState<StatusFilter>('pending');
   const [brandId, setBrandId] = useState(params.get('brand_id') ?? '');
@@ -132,19 +137,28 @@ export function OfficialAppsReview() {
   // Brand names seen so far, so a brand with no rows in this status keeps its label.
   const knownBrands = useRef(new Map<string, string>());
 
-  const query = useOfficialCandidates(status);
+  // `query` is the list shown (server-filtered by brand); `all` is the same status
+  // across every brand, used for the brand options and the stat tiles. With no
+  // brand chosen they are the same cached query.
+  const query = useOfficialCandidates(status, brandId);
+  const all = useOfficialCandidates(status, '');
   const decide = useDecideOfficialCandidate();
 
   const rows = useMemo(() => query.data?.rows ?? [], [query.data]);
+  const allRows = useMemo(() => all.data?.rows ?? [], [all.data]);
+  for (const r of allRows) knownBrands.current.set(r.brand_id, r.brand_name ?? r.brand_id);
   for (const r of rows) knownBrands.current.set(r.brand_id, r.brand_name ?? r.brand_id);
+
+  // Brands that have rows in this status (the Brands tile counts these only).
+  const brandsWithRows = useMemo(() => new Set(allRows.map((r) => r.brand_id)).size, [allRows]);
 
   const brandOptions = useMemo(() => {
     const m = new Map<string, string>();
-    for (const r of rows) m.set(r.brand_id, r.brand_name ?? r.brand_id);
+    for (const r of allRows) m.set(r.brand_id, r.brand_name ?? r.brand_id);
     // A ?brand_id= deep link to a brand with no rows in this status stays selectable.
     if (brandId && !m.has(brandId)) m.set(brandId, knownBrands.current.get(brandId) ?? brandId);
     return [...m.entries()].sort((a, b) => a[1].localeCompare(b[1]));
-  }, [rows, brandId]);
+  }, [allRows, brandId]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -224,6 +238,10 @@ export function OfficialAppsReview() {
       );
     } catch (err) {
       const code = err instanceof CandidateDecisionError ? err.status : 0;
+      if (code === 409 && err instanceof CandidateDecisionError && err.code === 'merge_conflict') {
+        // Nothing was saved and the candidate is still pending: keep the dialog open.
+        throw new Error('Couldn\u2019t save \u2014 the brand\u2019s official list changed at the same time. Try again.');
+      }
       if (code === 409) {
         // Already decided elsewhere: nothing to retry, the list has been refreshed.
         focusAfterClose.current = plan ?? {};
@@ -237,6 +255,8 @@ export function OfficialAppsReview() {
     }
   }
 
+  // Rows from a previous query (brand just changed) must not carry live buttons.
+  const canDecide = roleCanDecide && !query.isPlaceholderData;
   const approving = target?.decision === 'approve';
   const dev = target?.candidate.developer_name;
   const targetName = target ? appLabel(target.candidate) : 'this app';
@@ -244,11 +264,11 @@ export function OfficialAppsReview() {
 
   return (
     <div ref={rootRef} tabIndex={-1} className="space-y-4 outline-none">
-      {query.data && status === 'pending' && (
+      {all.data && status === 'pending' && (
         <StatGrid>
-          <StatTile label="Pending review" value={query.data.total.toLocaleString()} accent="var(--blue)" />
-          {!query.data.truncated && (
-            <StatTile label="Brands" value={brandOptions.length.toLocaleString()} accent="var(--blue)" />
+          <StatTile label="Pending review" value={all.data.total.toLocaleString()} accent="var(--blue)" />
+          {!all.data.truncated && (
+            <StatTile label="Brands" value={brandsWithRows.toLocaleString()} accent="var(--blue)" />
           )}
         </StatGrid>
       )}
@@ -261,12 +281,14 @@ export function OfficialAppsReview() {
           { value: '' as StatusFilter, label: 'All' },
         ]}
         active={status}
-        onChange={(v) => { setStatus(v); setBrandId(''); }}
+        onChange={setStatus}
         search={{ value: search, onChange: setSearch, placeholder: 'Search brand, app or developer', label: 'Search candidates' }}
-        searchAccessory={
-          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+      >
+        <div className="grid min-w-0 max-w-full grid-cols-1 gap-2 sm:flex sm:flex-wrap sm:items-center">
+          <div className={SELECT_WRAP}>
             <Select
               variant="inline"
+              className={SELECT_CLS}
               aria-label="Filter by brand"
               value={brandId}
               onChange={(e) => setBrandId(e.target.value)}
@@ -274,8 +296,11 @@ export function OfficialAppsReview() {
               <option value="">All brands</option>
               {brandOptions.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
             </Select>
+          </div>
+          <div className={SELECT_WRAP}>
             <Select
               variant="inline"
+              className={SELECT_CLS}
               aria-label="Sort brands"
               value={sort}
               onChange={(e) => setSort(e.target.value as SortMode)}
@@ -284,10 +309,10 @@ export function OfficialAppsReview() {
               <option value="count">Most candidates</option>
             </Select>
           </div>
-        }
-      />
+        </div>
+      </FilterBar>
 
-      {!canDecide && (
+      {!roleCanDecide && (
         <PageState kind="locked" layout="inline" title="Read-only access" description="Your role can review candidates but not approve or reject them." />
       )}
       {query.isError && query.data && (
@@ -295,7 +320,7 @@ export function OfficialAppsReview() {
       )}
       {query.data?.truncated && (
         <p role="status" className="m-0 text-type-small text-[var(--text-secondary)]">
-          Showing the first {query.data.rows.length.toLocaleString()} of {query.data.total.toLocaleString()} candidates. Narrow by status or search to see the rest.
+          Showing the first {query.data.rows.length.toLocaleString()} of {query.data.total.toLocaleString()} candidates. Filter by status or brand to see the rest.
         </p>
       )}
 
