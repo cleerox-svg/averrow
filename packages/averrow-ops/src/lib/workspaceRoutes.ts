@@ -12,7 +12,7 @@
 export type WorkspaceTabKey =
   | 'alerts' | 'threats' | 'incidents' | 'takedowns'
   | 'brands' | 'actors' | 'campaigns' | 'providers'
-  | 'apps' | 'dark-web' | 'trademarks' | 'trends' | 'bot-traffic'
+  | 'apps' | 'official-apps' | 'dark-web' | 'trademarks' | 'trends' | 'bot-traffic'
   | 'agents' | 'feeds' | 'databases' | 'takedown-integrations' | 'attribution'
   | 'audit' | 'users' | 'pricing' | 'notifications';
 
@@ -33,6 +33,7 @@ export const WORKSPACE_TABS: Readonly<Record<WorkspaceTabKey, WorkspaceTarget>> 
   campaigns: { path: '/explore', tab: 'campaigns' },
   providers: { path: '/explore', tab: 'providers' },
   apps: { path: '/coverage', tab: 'apps' },
+  'official-apps': { path: '/coverage', tab: 'official-apps' },
   'dark-web': { path: '/coverage', tab: 'dark-web' },
   trademarks: { path: '/coverage', tab: 'trademarks' },
   trends: { path: '/coverage', tab: 'trends' },
