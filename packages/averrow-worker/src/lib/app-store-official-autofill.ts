@@ -971,7 +971,7 @@ export async function rememberRemovedOfficialApps(
     if (!bundle) { unremembered++; continue; }
     const found = ((await retryD1(() => db.prepare(`
       SELECT DISTINCT app_id, developer_id FROM app_store_listings
-      WHERE brand_id = ? AND store = ? AND LOWER(bundle_id) = LOWER(?) AND app_id IS NOT NULL
+      WHERE brand_id = ? AND LOWER(store) = ? AND LOWER(bundle_id) = LOWER(?) AND app_id IS NOT NULL
       ORDER BY app_id LIMIT ${BUNDLE_RESOLVE_LIMIT}
     `).bind(brandId, platform, bundle).all<{ app_id: string; developer_id: string | null }>(), "official_candidates.removed_resolve")).results ?? [])
       .filter((l) => !isOnOfficialApps(keep, { platform, app_id: l.app_id }));
@@ -994,6 +994,8 @@ export async function rememberRemovedOfficialApps(
   // the developer-level memory (`developer_rejected`) works for an entry
   // automation wrote with ids only; an existing row's developer_id is kept.
   // SET expressions read the OLD row, so `prior` is the state before this call.
+  // The old evidence is stored as JSON (not an escaped string) WITHOUT its own
+  // `prior`, so repeated add / remove cycles never nest priors (bounded size).
   const stmts = [...rows.values()].map((r) => db.prepare(`
     INSERT INTO app_store_official_candidates
       (id, brand_id, platform, app_id, bundle_id, developer_id, reason, evidence, status, decided_by, decided_at)
@@ -1006,7 +1008,9 @@ export async function rememberRemovedOfficialApps(
       evidence = json_set(excluded.evidence, '$.prior', json_object(
         'status', app_store_official_candidates.status,
         'reason', app_store_official_candidates.reason,
-        'evidence', app_store_official_candidates.evidence,
+        'evidence', CASE WHEN json_valid(app_store_official_candidates.evidence)
+                         THEN json(json_remove(app_store_official_candidates.evidence, '$.prior'))
+                         ELSE app_store_official_candidates.evidence END,
         'decided_by', app_store_official_candidates.decided_by,
         'decided_at', app_store_official_candidates.decided_at,
         'developer_id', app_store_official_candidates.developer_id))
@@ -1022,18 +1026,55 @@ export async function rememberRemovedOfficialApps(
   return { written, callId, unremembered };
 }
 
+/** A row an undo could not put back cleanly (audited by the caller). */
+export interface UnrevertedRemovalRow {
+  id: string;
+  platform: string;
+  app_id: string;
+  /**
+   * `prior_from_other_call`: the state restored was itself another removal
+   * call's memory (its own prior was not kept), so the row is left `rejected`
+   * with `evidence.prior_lost`; `prior_lost`: this call's row was restored
+   * that way by a later call's undo, so it cannot tell whether it inserted
+   * the row and leaves it `rejected`.
+   */
+  issue: "prior_from_other_call" | "prior_lost";
+  other_call_id: string | null;
+}
+
+export interface RemovalUndoResult {
+  reverted: number;
+  unreverted: UnrevertedRemovalRow[];
+}
+
 /**
  * Undo one `rememberRemovedOfficialApps` call (its list write lost the
  * compare-and-set): rows it inserted are deleted, rows it changed get their
  * `evidence.prior` state back. Only rows still carrying the call's marker
- * (and still `rejected`) are touched. Idempotent. Returns rows reverted.
+ * (and still `rejected`) are touched. Idempotent.
+ *
+ * Three concurrent writers can leave a prior that is another call's memory
+ * (A writes, B overwrites with prior = A's row, B undoes): that restore
+ * yields A's row with `evidence.prior_lost = true`, which A's own undo never
+ * deletes (it cannot know whether A inserted it). Both cases are returned in
+ * `unreverted` for the caller to audit; the row stays `rejected` (the
+ * conservative state: auto-fill never re-adds it).
  */
-export async function undoRemovedOfficialApps(db: StoreDb, brandId: string, callId: string): Promise<number> {
+export async function undoRemovedOfficialApps(db: StoreDb, brandId: string, callId: string): Promise<RemovalUndoResult> {
+  type Row = { id: string; platform: string; app_id: string; other: string | null; lost: number | null };
+  const rows = (await retryD1(() => db.prepare(`
+    SELECT id, platform, app_id,
+           json_extract(evidence, '$.prior.evidence.removal_call_id') AS other,
+           json_extract(evidence, '$.prior_lost') AS lost
+    FROM app_store_official_candidates
+    WHERE brand_id = ? AND status = 'rejected' AND json_extract(evidence, '$.removal_call_id') = ?
+  `).bind(brandId, callId).all<Row>(), "official_candidates.removed_undo_read")).results ?? [];
   const res = await retryD1(() => db.batch([
     db.prepare(`
       DELETE FROM app_store_official_candidates
       WHERE brand_id = ? AND status = 'rejected'
         AND json_extract(evidence, '$.removal_call_id') = ? AND json_type(evidence, '$.prior') IS NULL
+        AND json_extract(evidence, '$.prior_lost') IS NULL
     `).bind(brandId, callId),
     db.prepare(`
       UPDATE app_store_official_candidates SET
@@ -1042,10 +1083,21 @@ export async function undoRemovedOfficialApps(db: StoreDb, brandId: string, call
         decided_by = json_extract(evidence, '$.prior.decided_by'),
         decided_at = json_extract(evidence, '$.prior.decided_at'),
         developer_id = json_extract(evidence, '$.prior.developer_id'),
-        evidence = json_extract(evidence, '$.prior.evidence')
+        evidence = CASE WHEN json_extract(evidence, '$.prior.evidence.removal_call_id') IS NOT NULL
+                        THEN json_set(json_extract(evidence, '$.prior.evidence'), '$.prior_lost', json('true'))
+                        ELSE json_extract(evidence, '$.prior.evidence') END
       WHERE brand_id = ? AND status = 'rejected'
         AND json_extract(evidence, '$.removal_call_id') = ? AND json_type(evidence, '$.prior') = 'object'
     `).bind(brandId, callId),
   ]), "official_candidates.removed_undo");
-  return res.reduce((n, r) => n + Number((r as D1Result).meta?.changes ?? 0), 0);
+  const reverted = res.reduce((n, r) => n + Number((r as D1Result).meta?.changes ?? 0), 0);
+  const unreverted: UnrevertedRemovalRow[] = [];
+  for (const r of rows) {
+    if (r.other && r.other !== callId) {
+      unreverted.push({ id: r.id, platform: r.platform, app_id: r.app_id, issue: "prior_from_other_call", other_call_id: r.other });
+    } else if (Number(r.lost) === 1) {
+      unreverted.push({ id: r.id, platform: r.platform, app_id: r.app_id, issue: "prior_lost", other_call_id: null });
+    }
+  }
+  return { reverted, unreverted };
 }

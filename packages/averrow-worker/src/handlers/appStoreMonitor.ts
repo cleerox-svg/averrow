@@ -429,6 +429,58 @@ export function removedOfficialAppEntries(
   return [...out.values()];
 }
 
+/**
+ * The official_apps write did not land (lost CAS or a thrown UPDATE): take
+ * back this call's removal memory. A thrown UPDATE is read back first — if
+ * the stored list is the one this call wrote, it committed and the memory
+ * stays. Anything left behind (undo failed, outcome unknown, or a restored
+ * prior that is another call's memory) is written to audit_log as
+ * `official_apps_removal_memory_unreverted` with the affected rows. Returns
+ * true when the memory was fully reverted (or rightly kept). Never throws.
+ */
+async function settleRemovalMemory(
+  env: Env,
+  request: Request,
+  brandId: string,
+  userId: string,
+  callId: string,
+  nextJson: string,
+): Promise<boolean> {
+  const db = store(env, "core");
+  const report = async (reason: string, rows: unknown[], error: string | null = null) => {
+    try {
+      await audit(env, {
+        action: "official_apps_removal_memory_unreverted",
+        userId,
+        resourceType: "brand",
+        resourceId: brandId,
+        details: { removal_call_id: callId, reason, error, rows: rows.slice(0, 50), rows_count: rows.length },
+        request,
+      });
+    } catch { /* best effort: the 409 / 500 still goes out */ }
+  };
+  let stored: string | null | undefined;
+  try {
+    stored = (await db.prepare("SELECT official_apps FROM brands WHERE id = ?").bind(brandId)
+      .first<{ official_apps: string | null }>())?.official_apps;
+  } catch (err) {
+    await report("cas_outcome_unknown", [], err instanceof Error ? err.message : String(err));
+    return false;
+  }
+  if (stored === nextJson) return true; // the write committed: the memory is right
+  try {
+    const undo = await undoRemovedOfficialApps(db, brandId, callId);
+    if (undo.unreverted.length > 0) {
+      await report("prior_from_other_call", undo.unreverted);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    await report("undo_failed", [], err instanceof Error ? err.message : String(err));
+    return false;
+  }
+}
+
 interface OfficialAppInput {
   platform: string;
   app_id?: string;
@@ -494,20 +546,23 @@ export async function handleUpdateOfficialApps(
     // staff PATCH, an auto-fill merge) makes this 409 instead of being lost.
     // `brands` has no `updated_at` column (prod + migrations) — naming it
     // made every call throw "no such column" and return 500 (2026-11-30).
-    const write = await env.DB.prepare(
-      "UPDATE brands SET official_apps = ? WHERE id = ? AND COALESCE(official_apps, '') = ?",
-    ).bind(JSON.stringify(cleaned), brandId, before.official_apps ?? "").run();
-    if ((write.meta?.changes ?? 0) === 0) {
-      // The list did not change: take back the rejections this call wrote
-      // (rows it inserted are deleted, rows it changed restored).
-      let memoryReverted = true;
-      if (memory && memory.written > 0) {
-        try {
-          await undoRemovedOfficialApps(store(env, "core"), brandId, memory.callId);
-        } catch {
-          memoryReverted = false;
-        }
+    // The finally takes back the removal memory whenever the list did not
+    // change — a lost CAS or a thrown UPDATE (read back first: a thrown
+    // UPDATE may have committed).
+    const nextJson = JSON.stringify(cleaned);
+    let listWritten = false;
+    let memoryReverted = true;
+    try {
+      const write = await env.DB.prepare(
+        "UPDATE brands SET official_apps = ? WHERE id = ? AND COALESCE(official_apps, '') = ?",
+      ).bind(nextJson, brandId, before.official_apps ?? "").run();
+      listWritten = (write.meta?.changes ?? 0) > 0;
+    } finally {
+      if (!listWritten && memory && memory.written > 0) {
+        memoryReverted = await settleRemovalMemory(env, request, brandId, userId, memory.callId, nextJson);
       }
+    }
+    if (!listWritten) {
       return json({
         success: false,
         error: memoryReverted

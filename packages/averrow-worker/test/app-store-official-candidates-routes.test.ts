@@ -14,6 +14,7 @@ import type { RouterType, IRequest } from "itty-router";
 import { registerBrandRoutes } from "../src/routes/brands";
 import { handleOfficialAutofill } from "../src/handlers/appStoreOfficialCandidates";
 import { removedOfficialAppEntries } from "../src/handlers/appStoreMonitor";
+import { rememberRemovedOfficialApps, undoRemovedOfficialApps } from "../src/lib/app-store-official-autofill";
 import { signJWT } from "../src/lib/jwt";
 import type { Env, UserRole } from "../src/types";
 import { d1FromSqlite, fakeKv, hasSqlite, openDerivedDb, type SqliteDb } from "./sqlite-d1-harness";
@@ -140,7 +141,32 @@ describe.skipIf(!hasSqlite())("official-candidate review routes", () => {
     expect(row).toEqual({ status: "approved", decided_by: "u_admin" });
     expect(auditRaw.prepare("SELECT action, resource_id, user_id FROM audit_log").all())
       .toEqual([{ action: "app_store_official_candidate_approve", resource_id: "c1", user_id: "u_admin" }]);
-    expect((await call(env, "POST", "/api/admin/app-store/official-candidates/c1/reject", "u_admin", "admin")).status).toBe(409);
+    const again = await call(env, "POST", "/api/admin/app-store/official-candidates/c1/reject", "u_admin", "admin");
+    expect(again.status).toBe(409);
+    expect(await again.json()).toMatchObject({ success: false, code: "already_decided" });
+  });
+
+  it("approve: a lost official_apps compare-and-set is 409 code merge_conflict and the candidate is pending again", async () => {
+    const { raw, env } = setup();
+    let n = 0;
+    const inner = env.DB;
+    // Another writer changes official_apps before every merge UPDATE (both CAS attempts lose).
+    (env as unknown as { DB: D1Database }).DB = new Proxy(inner, {
+      get(t, p, r) {
+        if (p === "prepare") return (sql: string) => {
+          if (/^\s*UPDATE brands SET official_apps/.test(sql)) {
+            n++;
+            raw.prepare("UPDATE brands SET official_apps = ? WHERE id = 'b1'").run(JSON.stringify([{ platform: "ios", app_id: `9${n}` }]));
+          }
+          return t.prepare(sql);
+        };
+        return Reflect.get(t, p, r) as unknown;
+      },
+    });
+    const res = await call(env, "POST", "/api/admin/app-store/official-candidates/c1/approve", "u_admin", "admin");
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ success: false, code: "merge_conflict" });
+    expect(status(raw, "c1")).toBe("pending");
   });
 
   it("reject leaves official_apps untouched; unknown id is 404", async () => {
@@ -322,6 +348,92 @@ describe.skipIf(!hasSqlite())("official-apps review fixes", () => {
     expect(written).toBe(2); // 900 inserted, c1 (101) changed
     expect(raw.prepare("SELECT * FROM app_store_official_candidates ORDER BY id").all()).toEqual(before);
     expect(apps(raw, "b1")).toEqual([{ platform: "ios", app_id: "999" }]);
+  });
+
+  it("removal memory stays small over ~20 add/remove cycles (prior stored as JSON, its own prior stripped)", async () => {
+    const { raw, env } = setup();
+    for (let i = 0; i < 20; i++) {
+      raw.exec(`UPDATE brands SET official_apps = '[{"platform":"ios","app_id":"101"}]' WHERE id = 'b1'`);
+      expect((await call(env, "PATCH", "/api/brands/b1/official-apps", "u_admin", "admin", { official_apps: [] })).status).toBe(200);
+    }
+    const ev = (raw.prepare("SELECT evidence FROM app_store_official_candidates WHERE id = 'c1'").all()[0] as { evidence: string }).evidence;
+    expect(ev.length).toBeLessThan(600);
+    const parsed = JSON.parse(ev) as { prior: { evidence: Record<string, unknown> } };
+    expect(typeof parsed.prior.evidence).toBe("object"); // JSON, not an escaped string
+    expect(parsed.prior.evidence.prior).toBeUndefined();
+    expect(parsed.prior.evidence.removed_from_official_apps).toBe(true);
+  });
+
+  it("three writers: an undo that restores another call's memory leaves it rejected and audits it", async () => {
+    const { raw, auditRaw, env } = setup();
+    raw.exec(`UPDATE brands SET official_apps = '[{"platform":"ios","app_id":"101"}]' WHERE id = 'b1'`);
+    // Call A writes its memory for 101 (c1, pending) and has not finished its CAS yet.
+    const a = await rememberRemovedOfficialApps(d1FromSqlite(raw), "b1", [{ platform: "ios", app_id: "101", bundle_id: null, developer_id: null }], "u_a");
+    // Call B (this PATCH) overwrites it, then loses its CAS.
+    const inner = env.DB;
+    (env as unknown as { DB: D1Database }).DB = new Proxy(inner, {
+      get(t, p, r) {
+        if (p === "prepare") return (sql: string) => {
+          if (/^\s*UPDATE brands SET official_apps/.test(sql)) raw.exec(`UPDATE brands SET official_apps = '[{"platform":"ios","app_id":"999"}]' WHERE id = 'b1'`);
+          return t.prepare(sql);
+        };
+        return Reflect.get(t, p, r) as unknown;
+      },
+    });
+    const res = await call(env, "PATCH", "/api/brands/b1/official-apps", "u_admin", "admin", { official_apps: [] });
+    expect(res.status).toBe(409);
+    const row = raw.prepare("SELECT status, evidence FROM app_store_official_candidates WHERE id = 'c1'").all()[0] as { status: string; evidence: string };
+    expect(row.status).toBe("rejected");
+    expect(JSON.parse(row.evidence)).toMatchObject({ removal_call_id: a.callId, prior_lost: true });
+    const audits = auditRaw.prepare("SELECT details FROM audit_log WHERE action = 'official_apps_removal_memory_unreverted'").all() as Array<{ details: string }>;
+    expect(audits).toHaveLength(1);
+    expect(JSON.parse(audits[0]!.details)).toMatchObject({
+      reason: "prior_from_other_call", rows: [{ id: "c1", app_id: "101", issue: "prior_from_other_call", other_call_id: a.callId }],
+    });
+    // A's own undo can no longer tell whether it inserted the row: it keeps it and reports it.
+    const undoA = await undoRemovedOfficialApps(d1FromSqlite(raw), "b1", a.callId);
+    expect(undoA.unreverted).toEqual([{ id: "c1", platform: "ios", app_id: "101", issue: "prior_lost", other_call_id: null }]);
+    expect(status(raw, "c1")).toBe("rejected");
+  });
+
+  it("a bundle-only removal resolves its listing whatever the stored store's case", async () => {
+    const { raw } = setup();
+    raw.prepare(`INSERT INTO app_store_listings (id, brand_id, store, app_id, bundle_id, app_name)
+      VALUES ('l_case', 'b1', 'iOS', '333', 'com.acme.case', 'Acme Case')`).run();
+    await rememberRemovedOfficialApps(d1FromSqlite(raw), "b1", [{ platform: "ios", app_id: null, bundle_id: "com.acme.case", developer_id: null }], "u_admin");
+    expect(raw.prepare("SELECT app_id, status FROM app_store_official_candidates WHERE app_id = '333'").all())
+      .toEqual([{ app_id: "333", status: "rejected" }]);
+  });
+
+  it("a thrown CAS UPDATE: memory is taken back when the write did not land, kept when it did", async () => {
+    for (const committed of [false, true]) {
+      const { raw, env } = setup();
+      raw.exec(`UPDATE brands SET official_apps = '[{"platform":"ios","app_id":"900"},{"platform":"ios","app_id":"101"}]' WHERE id = 'b1'`);
+      const before = raw.prepare("SELECT * FROM app_store_official_candidates ORDER BY id").all();
+      const inner = env.DB;
+      (env as unknown as { DB: D1Database }).DB = new Proxy(inner, {
+        get(t, p, r) {
+          if (p === "prepare") return (sql: string) => {
+            const stmt = t.prepare(sql);
+            if (!/^\s*UPDATE brands SET official_apps/.test(sql)) return stmt;
+            return { bind: (...args: unknown[]) => ({ run: async () => {
+              if (committed) await stmt.bind(...args).run();
+              throw new Error("Network connection lost");
+            } }) } as unknown as D1PreparedStatement;
+          };
+          return Reflect.get(t, p, r) as unknown;
+        },
+      });
+      const res = await call(env, "PATCH", "/api/brands/b1/official-apps", "u_admin", "admin", { official_apps: [] });
+      expect(res.status).toBe(500);
+      if (committed) {
+        expect(apps(raw, "b1")).toEqual([]);
+        expect(raw.prepare("SELECT app_id, status FROM app_store_official_candidates WHERE status = 'rejected' ORDER BY app_id").all())
+          .toEqual([{ app_id: "101", status: "rejected" }, { app_id: "900", status: "rejected" }]);
+      } else {
+        expect(raw.prepare("SELECT * FROM app_store_official_candidates ORDER BY id").all()).toEqual(before);
+      }
+    }
   });
 
   it("PATCH remembers bundle-only removals: by the listing's app id, else developer-level by developer_id", async () => {
