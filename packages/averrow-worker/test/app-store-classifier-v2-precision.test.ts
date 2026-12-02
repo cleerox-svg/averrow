@@ -71,24 +71,21 @@ describe("the analyst's 146 labelled alert-tier rows (prod 2026-12-02)", () => {
     expect(ALERT_LABELLED_ROWS.every((r) => /HIGH|CRITICAL/.test(r.prod_v2))).toBe(true);
   });
 
-  it("alerts on 3 rows (2 fakes) with the watchlist hygiene S0; Statista's fake is the S0 cost", () => {
+  it("alerts on 4 rows, all 3 fakes; the hygiene S0 never hides the exact-name Statista fake", () => {
     const alerts = ALERT_LABELLED_ROWS.filter((r) => alertTier.has(classifyLabelled(r).classification));
     expect(alerts.map((r) => `${r.label} ${r.app_name} / ${r.developer_name}`)).toEqual([
       "F Aave Pro / Aave Autoteenindus OU",
       "P Deutsche Bank Institute / Eventogy Ltd", // vendor-built, new + unrated: S2d needs a corroborated publisher
       "F new balance store / Ahmed kouza",
+      "F Statista / IMPERIOPAY LTD",
     ]);
     const statista = ALERT_LABELLED_ROWS.find((r) => r.label === "F" && r.app_name === "Statista")!;
     const v = classifyLabelled(statista);
-    expect([v.classification, v.rule, v.evidence.ineligible_reason]).toEqual(["suppressed", "S0", "tranco_unprofiled"]);
-  });
-
-  it("without the S0 hygiene label: 4 alerts, all 3 fakes (precision 3/4)", () => {
-    const alerts = ALERT_LABELLED_ROWS.filter((r) => alertTier.has(classifyLabelled(r, { withoutWatchlistHygiene: true }).classification));
-    expect(alerts.map((r) => r.label).sort()).toEqual(["F", "F", "F", "P"]);
-    const statista = ALERT_LABELLED_ROWS.find((r) => r.app_name === "Statista")!;
-    const v = classifyLabelled(statista, { withoutWatchlistHygiene: true });
     expect([v.classification, v.severity, v.rule]).toEqual(["impersonation", "CRITICAL", "S3c"]);
+    expect(v.evidence).toMatchObject({ ineligible_reason: "tranco_unprofiled", hygiene_override: true });
+    // The same alerts with or without the hygiene label.
+    const without = ALERT_LABELLED_ROWS.filter((r) => alertTier.has(classifyLabelled(r, { withoutWatchlistHygiene: true }).classification));
+    expect(without.map((r) => r.id8)).toEqual(alerts.map((r) => r.id8));
   });
 
   it("confusion matrix (label × bucket)", () => {
@@ -98,7 +95,7 @@ describe("the analyst's 146 labelled alert-tier rows (prod 2026-12-02)", () => {
       cm[k] = (cm[k] ?? 0) + 1;
     }
     expect(cm).toEqual({
-      "F ALERT": 2, "F SUPPRESSED": 1,
+      "F ALERT": 3,
       "O CLEAR": 1, "O REVIEW": 1, "O SUPPRESSED": 1,
       "U CLEAR": 24, "U REVIEW": 48, "U SUPPRESSED": 13,
       "N CLEAR": 16, "N REVIEW": 18, "N SUPPRESSED": 2,
@@ -317,6 +314,21 @@ describe("S0 watchlist hygiene (shadow label only)", () => {
     expect(isAppStoreEligibleBrand(pangle, { ...EMPTY_LISTING_STATS, ownedListing: true }).eligible).toBe(true);
     expect(isAppStoreEligibleBrand({ ...pangle, source: "curated" }).eligible).toBe(true);
     expect(isAppStoreEligibleBrand({ ...pangle, source: null }).eligible).toBe(true);
+  });
+
+  it("never suppresses an exact-name S3c or a CRITICAL; suppresses everything else", () => {
+    const pangle = B("Pangle", "pangle.io", { source: "tranco", sector: null });
+    const r = (app: string, dev: string, over: Partial<AppListingV2> = {}) => classifyAppV2(pangle, L(app, dev, over), ctx());
+    expect([r("Pangle", "Jane Doe").classification, r("Pangle", "Jane Doe").severity, r("Pangle", "Jane Doe").rule]).toEqual(["impersonation", "CRITICAL", "S3c"]);
+    expect(r("Pangle", "Jane Doe").evidence).toMatchObject({ ineligible_reason: "tranco_unprofiled", hygiene_override: true });
+    expect(r("Pangle Login", "Jane Doe").severity).toBe("CRITICAL"); // exact-name form + name lure → CRITICAL S2c
+    expect(r("Pangle", "Jane Doe", { seller_url: "https://pangle.cn/" }).rule).toBe("S3c"); // regional cap: S3c kept at review
+    for (const [app, dev] of [["Pangle - A Snail Pedometer", "SEUNGYONG HONG"], ["Pangle Promo Codes", "Jane Doe"], ["Pangle Pangle", "Chanhee Kang"]]) {
+      const v = r(app!, dev!, { release_date: new Date(NOW - 200 * DAY).toISOString() });
+      expect([v.classification, v.rule], app).toEqual(["suppressed", "S0"]);
+    }
+    // Hard ineligibility (curated / infrastructure) is never overridden.
+    expect(classifyAppV2(B("Static", "static.microsoft"), L("Static", "Jane Doe"), ctx()).rule).toBe("S0");
   });
 });
 

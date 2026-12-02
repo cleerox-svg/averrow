@@ -25,7 +25,9 @@
  *
  *   S0   brand not eligible for app-store monitoring (incl. a Tranco-
  *        sourced brand with no sector, no official_apps and no owned
- *        listing — a shadow label only, schedules are untouched) → suppressed
+ *        listing — a shadow label only, schedules are untouched; that
+ *        hygiene label never suppresses an exact-name S3c or CRITICAL
+ *        verdict, which is returned with ineligible_reason set) → suppressed
  *   S1o  bundle id / app id / developer_id on the brand's official_apps
  *        (staff / customer-entered, trusted whatever the names say) → official
  *   S1a  verified publisher: >= 3 listings older than 7 days, ANCHORED
@@ -260,6 +262,8 @@ export interface AppEvidenceV2 {
   ineligible_reason?: string;
   /** The safety floor raised an unrelated / third_party verdict to suspicious. */
   safety_floor?: boolean;
+  /** S0 watchlist hygiene applied, but the listing reached the exact-name tier / a CRITICAL, so it was kept. */
+  hygiene_override?: boolean;
   /** The brand was matched only as two adjacent words ("Pay Pal"). */
   split_name?: boolean;
 }
@@ -1099,8 +1103,11 @@ export function classifyAppV2(
   const nominative = (rule: AppRuleV2): AppClassificationV2Result =>
     descriptionCredential ? result("suspicious", rule, "MEDIUM") : result("third_party", rule);
 
-  // S0 — brand not eligible.
-  if (!p.eligibility.eligible) {
+  // S0 — brand not eligible. The watchlist-hygiene reason (a Tranco brand
+  // with no profile) is the only soft one: it is decided after the rules
+  // below, so it never hides an exact-name impostor (see the end).
+  const hygieneOnly = !p.eligibility.eligible && p.eligibility.reason === "tranco_unprofiled";
+  if (!p.eligibility.eligible && !hygieneOnly) {
     evidence.ineligible_reason = p.eligibility.reason ?? undefined;
     return result("suppressed", "S0");
   }
@@ -1203,7 +1210,22 @@ export function classifyAppV2(
     return result("third_party", "S3t");
   };
 
-  const verdict = decide();
+  const final = applyFloors(decide());
+  // Watchlist hygiene (S0 "tranco_unprofiled") suppresses everything EXCEPT
+  // a listing that reaches the exact-name tier (S3c, alerting or capped) or
+  // any CRITICAL: an unprofiled brand can still be impersonated outright
+  // ("Statista" by IMPERIOPAY LTD).
+  if (hygieneOnly) {
+    evidence.ineligible_reason = p.eligibility.reason ?? undefined;
+    if (final.rule === "S3c" || final.severity === "CRITICAL") {
+      evidence.hygiene_override = true;
+      return final;
+    }
+    return result("suppressed", "S0");
+  }
+  return final;
+
+  function applyFloors(verdict: AppClassificationV2Result): AppClassificationV2Result {
   // Safety floor, for every eligible brand (generic or not, whatever the
   // data signal said): a name-lure listing led by the brand, or an
   // exact-name listing that is new and low-rated from an unanchored
@@ -1223,6 +1245,7 @@ export function classifyAppV2(
     return result("suspicious", verdict.rule, "MEDIUM");
   }
   return verdict;
+  }
 }
 
 /**

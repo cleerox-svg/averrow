@@ -111,7 +111,8 @@ function classifyRow(row: LabelledAppRow) {
  *     S3h context gate (XYZShareFile: no description, no context → review);
  *     and the watchlist-hygiene S0 (a Tranco brand with no sector, no
  *     official apps and no owned listing: Php, Speedtest, Stanford, Mysql,
- *     Steamcommunity — and the Statista fake, see the confusion matrix).
+ *     Steamcommunity). That label never suppresses an exact-name (S3c) or
+ *     CRITICAL verdict, so the Statista fake still alerts.
  * Still: no O or U row reaches an alert tier.
  */
 const REVIEWED_DIVERGENCES: Record<number, [string, string, string]> = {
@@ -160,7 +161,6 @@ const REVIEWED_DIVERGENCES: Record<number, [string, string, string]> = {
   85: ["suppressed", "LOW", "S0"], // O Stanford / Stanford OB Emergency Manual / Stanford University (prototype S1a official) [curated]
   86: ["suppressed", "LOW", "S0"], // U Stanford / Stanford WAYZ / INMAPZ INC. (prototype S3g unrelated) [curated]
   87: ["third_party", "LOW", "S3e"], // O Starbucks / Starbucks UAE / Starbucks Coffee Company (prototype S1a official) [-]
-  88: ["suppressed", "LOW", "S0"], // F Statista / Statista / IMPERIOPAY LTD (prototype S3c impersonation) [-]
   94: ["suppressed", "LOW", "S0"], // U Mysql / Learn MySQL Database / Muhammad Mubeen (prototype S2b third_party) [curated]
   108: ["suppressed", "LOW", "S0"], // U Speedtest / Speed Test - WiFi Analyzer + / HK MobiUnity Technology Limited (prototype S2a unrelated) [curated]
   110: ["suspicious", "MEDIUM", "S2a"], // U Nexo / NEX.O / NEW ENTITY X, INC. (prototype S2a unrelated) [short_dispersion]
@@ -197,30 +197,24 @@ describe("classifyAppV2 — the 148 labelled rows", () => {
     });
   }
 
-  it("confusion matrix: no O and no U alerts; every F alerts except the S0-suppressed Statista", () => {
+  it("confusion matrix: every F alerts, no O and no U alerts", () => {
     const bucket = (r: LabelledAppRow) => {
       const c = classifyRow(r).classification;
       return alertTier.has(c) ? "ALERT" : c === "suspicious" ? "REVIEW" : "CLEAR";
     };
     const cm: Record<string, number> = {};
     for (const r of LABELLED_APP_ROWS) cm[`${r.label} ${bucket(r)}`] = (cm[`${r.label} ${bucket(r)}`] ?? 0) + 1;
-    // The Statista fake (F) is suppressed by the watchlist-hygiene S0:
-    // statista.com came in from Tranco with no sector, no official apps and
-    // no listing of its own. Without that label it is S3c CRITICAL (below).
     expect(cm).toEqual({
-      "F ALERT": 2, "F CLEAR": 1,
+      "F ALERT": 3,
       "O CLEAR": 35, "O REVIEW": 11,
       "U CLEAR": 89, "U REVIEW": 7,
       "Q CLEAR": 1, "Q REVIEW": 2,
     });
-    const statista = LABELLED_APP_ROWS.find((r) => r.brand === "Statista")!;
-    expect(classifyRow(statista).evidence.ineligible_reason).toBe("tranco_unprofiled");
-    const profiled = classifyAppV2(prepareAppStoreBrandV2({ ...brandOf(statista), source: "curated" }), {
-      store: "ios", app_id: "x", bundle_id: null, app_name: statista.app_name, developer_name: statista.developer_name,
-      developer_id: statista.developer_id, seller_url: statista.seller_url, rating_count: statista.rating_count,
-      release_date: statista.release_date,
-    }, ctx());
-    expect([profiled.classification, profiled.severity, profiled.rule]).toEqual(["impersonation", "CRITICAL", "S3c"]);
+    // statista.com is unprofiled (Tranco, no sector / official apps / own
+    // listing), but the hygiene S0 never hides an exact-name CRITICAL.
+    const statista = classifyRow(LABELLED_APP_ROWS.find((r) => r.brand === "Statista")!);
+    expect([statista.classification, statista.severity, statista.rule]).toEqual(["impersonation", "CRITICAL", "S3c"]);
+    expect(statista.evidence).toMatchObject({ ineligible_reason: "tranco_unprofiled", hygiene_override: true });
     // v1 alerted 93 of these rows with 3 genuine fakes (3.2%).
     const v1Alerts = LABELLED_APP_ROWS.filter((r) => r.v1 === "impersonation");
     expect(v1Alerts).toHaveLength(93);
