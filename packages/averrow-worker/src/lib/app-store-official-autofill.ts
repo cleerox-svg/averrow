@@ -46,8 +46,11 @@
  *   8. DOMAIN-CONTROLLED PROOF: the bundle id appears as "<TEAMID>.<bundle>"
  *      in the canonical domain's Apple App Site Association file
  *      (lib/apple-app-site-association.ts; SSRF-guarded https fetch, KV-cached)
- *      — `no_domain_association`. The matched appID is stored in the
- *      candidate's evidence. Fetched only for a candidate that passed 1–7,
+ *      — `no_domain_association`. The matched appID, and the URL that served
+ *      the file (`aasa_source`: canonical, or its one allowed hop to www.),
+ *      are stored in the candidate's evidence. A `pending`
+ *      no_domain_association candidate is upgraded to `auto_filled` by a
+ *      later run once the file names it (claim-then-merge, below). Fetched only for a candidate that passed 1–7,
  *      at most once per brand per run.
  *
  * Automation writes only `platform`, `app_id` and `bundle_id` to
@@ -479,20 +482,30 @@ export async function mergeIntoBrandOfficialApps(
   // `present` = the requested entries the stored list carries after the
   // merge: an UPDATE whose response was lost (committed, then retried) reads
   // back as "nothing added", yet its entries still need the audit and the
-  // allowlist re-classify.
+  // allowlist re-classify. `added` = entries THIS call wrote: when the UPDATE
+  // needed a retry (its first response may have been lost after commit) and
+  // then matched nothing, the entries it tried to add that the next read
+  // shows present are counted as added by this call.
   const presentIn = (list: readonly unknown[]) => additions.filter((a) => isOnOfficialApps(list, a));
+  let maybeCommitted: OfficialAppEntry[] = [];
   for (let attempt = 0; attempt < 2; attempt++) {
     const row = await retryD1(() => db.prepare("SELECT official_apps FROM brands WHERE id = ?")
       .bind(brandId).first<{ official_apps: string | null }>(), "official_apps.read");
     if (!row) return { ok: false, error: "not_found" };
     const existing = parseOfficialApps(row.official_apps);
     if (!existing) return { ok: false, error: "invalid_json" };
+    const ours = maybeCommitted.filter((a) => isOnOfficialApps(existing, a));
     const { merged, added } = mergeOfficialApps(existing, additions);
-    if (added.length === 0) return { ok: true, added, present: presentIn(existing) };
-    const res = await retryD1(() => db.prepare(
-      "UPDATE brands SET official_apps = ? WHERE id = ? AND COALESCE(official_apps, '') = ?",
-    ).bind(JSON.stringify(merged), brandId, row.official_apps ?? "").run(), "official_apps.merge");
-    if ((res.meta?.changes ?? 0) > 0) return { ok: true, added, present: presentIn(merged) };
+    if (added.length === 0) return { ok: true, added: ours, present: presentIn(existing) };
+    let tries = 0;
+    const res = await retryD1(() => {
+      tries++;
+      return db.prepare(
+        "UPDATE brands SET official_apps = ? WHERE id = ? AND COALESCE(official_apps, '') = ?",
+      ).bind(JSON.stringify(merged), brandId, row.official_apps ?? "").run();
+    }, "official_apps.merge");
+    if ((res.meta?.changes ?? 0) > 0) return { ok: true, added: [...ours, ...added], present: presentIn(merged) };
+    maybeCommitted = tries > 1 ? [...ours, ...added] : ours;
   }
   return { ok: false, error: "conflict" };
 }
@@ -512,6 +525,11 @@ export interface AutofillResult {
   by_reason: Record<string, number>;
   /** Applied only: entries added to brands.official_apps / candidate rows written. */
   official_apps_added: number;
+  /**
+   * Applied only: claimed entries brands.official_apps already carried (a
+   * concurrent edit added them first); re-classified, not counted as added.
+   */
+  already_present: number;
   candidates_written: number;
   brands_updated: number;
   /** Applied only: auto candidates a concurrent decision won (their claim changed nothing). */
@@ -529,7 +547,10 @@ export interface AutofillResult {
  * the run throws part-way (handlers/appStoreOfficialCandidates.ts).
  */
 export interface AutofillProgress {
+  /** Entries this run actually added to brands.official_apps (never ones already there). */
   added: Array<{ brand_id: string; platform: string; app_id: string }>;
+  /** Claimed entries official_apps already carried (not in `added`). */
+  alreadyPresent?: number;
   /** Brands whose apply step threw (claims released); the run continues. */
   errors: Array<{ brand_id: string; error: string }>;
 }
@@ -578,6 +599,7 @@ export async function runOfficialAutofill(
     skipped_already_decided: 0,
     by_reason: {},
     official_apps_added: 0,
+    already_present: 0,
     candidates_written: 0,
     brands_updated: 0,
     claims_lost: 0,
@@ -712,6 +734,7 @@ export async function runOfficialAutofill(
     };
     let decision = decideOfficialCandidate(input);
     let domainCheck: string | null = null;
+    let aasaSource: { url: string; redirected_from: string | null } | null = null;
     if (decision.action === "needs_domain_check") {
       // Last gate: domain-controlled proof. The AASA file vouches for iOS
       // bundle ids only, so any other store goes to review.
@@ -719,6 +742,7 @@ export async function runOfficialAutofill(
         const aasa = await brandAasa(brand);
         input.domainAssociation = aasa.ok ? matchAasaAppId(aasa.appIds, listing.bundle_id) : null;
         domainCheck = aasa.ok ? (input.domainAssociation ? "matched" : "no_match") : aasa.reason;
+        if (aasa.ok) aasaSource = { url: aasa.url, redirected_from: aasa.redirectedFrom ?? null };
       } else {
         input.domainAssociation = null;
         domainCheck = "not_ios";
@@ -736,6 +760,8 @@ export async function runOfficialAutofill(
     perBrand.set(listing.brand_id, bucket);
     const evidence = candidateEvidence(input, decision);
     if (domainCheck !== null) evidence.domain_check = domainCheck;
+    // Which URL served the AASA file (canonical, or its one allowed www hop).
+    if (aasaSource) evidence.aasa_source = aasaSource;
     if (decision.action === "auto") {
       result.auto_fill++;
       bucket.auto.push({ listing, evidence });
@@ -810,7 +836,10 @@ export async function runOfficialAutofill(
     }
     result.candidates_written += claimed.length;
     if (merge.present.length > 0) {
-      for (const e of merge.present) progress.added.push({ brand_id: brandId, platform: e.platform, app_id: e.app_id ?? "" });
+      for (const e of merge.added) progress.added.push({ brand_id: brandId, platform: e.platform, app_id: e.app_id ?? "" });
+      const already = merge.present.length - merge.added.length;
+      result.already_present += already;
+      progress.alreadyPresent = (progress.alreadyPresent ?? 0) + already;
       result.official_apps_added += merge.added.length;
       if (merge.added.length > 0) result.brands_updated++;
       await reclassify(brandId, merge.present);

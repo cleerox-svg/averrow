@@ -80,7 +80,11 @@ export async function handleOfficialAutofill(request: Request, env: Env, url: UR
             brands_scanned: result?.brands_scanned ?? null,
             auto_fill: result?.auto_fill ?? null,
             review: result?.review ?? null,
+            // `added` lists only entries this run actually added;
+            // `already_present` counts claimed entries a concurrent edit had
+            // already put on official_apps (re-classified, not added).
             official_apps_added: progress.added.length,
+            already_present: progress.alreadyPresent ?? 0,
             brands_updated: result?.brands_updated ?? null,
             candidates_written: result?.candidates_written ?? null,
             claims_lost: result?.claims_lost ?? null,

@@ -671,6 +671,74 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
       .toEqual([{ id: "c0", status: "auto_filled", decided_by: "system:autofill" }]);
   });
 
+  it("a re-run upgrades a pending no_domain_association candidate once the AASA file names it (via the www hop)", async () => {
+    const raw = openDerivedDb(TABLES);
+    seed(raw);
+    const db = d1FromSqlite(raw);
+    // First run: the canonical domain had no file → both held for review.
+    await runOfficialAutofill(db, { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW, undefined,
+      { aasa: async () => ({ ok: false, reason: "http_404,http_404" }) });
+    expect(raw.prepare("SELECT app_id, status, reason FROM app_store_official_candidates WHERE app_id IN ('101','102') ORDER BY app_id").all())
+      .toEqual([
+        { app_id: "101", status: "pending", reason: "no_domain_association" },
+        { app_id: "102", status: "pending", reason: "no_domain_association" },
+      ]);
+    // Second run: the file is now found through the canonical -> www hop.
+    const progress: AutofillProgress = { added: [], errors: [] };
+    const res = await runOfficialAutofill(db, { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW, progress, {
+      aasa: async () => ({
+        ok: true, appIds: AASA_IDS,
+        url: "https://www.acme.com/.well-known/apple-app-site-association",
+        redirectedFrom: "https://acme.com/.well-known/apple-app-site-association",
+      }),
+    });
+    expect(res.auto_fill).toBe(2);
+    expect(progress.added.map((a) => a.app_id)).toEqual(["101", "102"]);
+    const rows = raw.prepare("SELECT app_id, status, reason, evidence FROM app_store_official_candidates WHERE app_id IN ('101','102') ORDER BY app_id")
+      .all() as Array<{ app_id: string; status: string; reason: string; evidence: string }>;
+    expect(rows.map((r) => [r.app_id, r.status, r.reason])).toEqual([
+      ["101", "auto_filled", "established_strict_developer"],
+      ["102", "auto_filled", "established_strict_developer"],
+    ]);
+    expect(JSON.parse(rows[0]!.evidence).aasa_source).toEqual({
+      url: "https://www.acme.com/.well-known/apple-app-site-association",
+      redirected_from: "https://acme.com/.well-known/apple-app-site-association",
+    });
+  });
+
+  it("audit progress lists only entries actually new on this run; already-present ones are counted apart", async () => {
+    const raw = openDerivedDb(TABLES);
+    seed(raw);
+    const inner = d1FromSqlite(raw);
+    let raced = false;
+    // A concurrent staff edit adds 101 between the run's read and its merge.
+    const db = new Proxy(inner, {
+      get(target, prop, recv) {
+        if (prop === "prepare") {
+          return (sql: string) => {
+            if (!raced && /^\s*SELECT official_apps FROM brands WHERE id = \?/.test(sql)) {
+              raced = true;
+              raw.exec(`UPDATE brands SET official_apps = json_insert(official_apps, '$[#]', json('{"platform":"ios","app_id":"101"}')) WHERE id = 'b_acme'`);
+            }
+            return target.prepare(sql);
+          };
+        }
+        return Reflect.get(target, prop, recv) as unknown;
+      },
+    });
+    const progress: AutofillProgress = { added: [], errors: [] };
+    const reclassified: string[] = [];
+    const res = await runOfficialAutofill(db, { limit: 50, cursor: null, dryRun: false },
+      async (_b, e) => { reclassified.push(...e.map((x) => x.app_id ?? "")); }, NOW, progress, DEPS);
+    expect(raced).toBe(true);
+    expect(progress.added).toEqual([{ brand_id: "b_acme", platform: "ios", app_id: "102" }]);
+    expect(progress.alreadyPresent).toBe(1);
+    expect(res.official_apps_added).toBe(1);
+    expect(res.already_present).toBe(1);
+    expect(reclassified).toEqual(["101", "102"]);
+    expect((officialApps(raw, "b_acme") as Array<Record<string, string>>).map((a) => a.app_id)).toEqual(["900", "101", "102"]);
+  });
+
   it("leaves a brand with non-array official_apps untouched and reports it", async () => {
     const raw = openDerivedDb(TABLES);
     seed(raw);
