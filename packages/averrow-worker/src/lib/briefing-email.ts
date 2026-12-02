@@ -447,8 +447,11 @@ function buildBriefingBody(b: ComprehensiveBriefing): string {
     anomalies.push("GreyNoise: 0 enrichments — API may not be returning data");
   if (b.enrichment.sec_checked === 0)
     anomalies.push("SecLookup: 0 enrichments — API may not be returning data");
+  // All-time certstream threat total (threat_cube_status). Whether the CT
+  // monitor is processing at all is reported by its feed_status row (a
+  // degraded/down `certstream` lands in degradedFeeds below with the reason).
   if (b.newCapabilities.certstream === 0)
-    anomalies.push("CertStream: alive but 0 captures");
+    anomalies.push("CertStream: 0 threats captured from CT logs");
   for (const f of b.feedHealth.degradedFeeds)
     anomalies.push(`${f.feed_name}: degraded — ${f.last_error ?? "unknown"}`);
 

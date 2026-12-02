@@ -58,16 +58,72 @@ const MAX_FORMS = 50;
 // HTML is serialized and CAPPED in the page (never page.content(), which
 // would ship an arbitrarily large DOM over CDP first); capHtml then caps the
 // UTF-8 bytes exactly.
+//
+// Credential fields (lib/page-capture-state.ts page_state): visible
+// `input[type=password]` and visible email / username-like inputs, over at
+// most MAX_INPUTS inputs. The username hint is OUR fixed pattern over a
+// 256-char slice of the input's own attributes — no attacker-supplied regex.
+// "Visible" = not type=hidden, a box of at least 2×2 px, not display:none /
+// visibility:hidden / near-zero opacity. Inputs inside iframes or shadow
+// roots are not counted (an IOK kit match still classifies those pages), but
+// visible iframes of at least 200×150 px are counted so such a page is never
+// read as empty. `identForm` is per input: the identity box's OWN <form> has
+// a submit control, or the page also shows a password field — a page-wide
+// "any button exists" check would make every newsletter box a login.
+const MAX_INPUTS = 200;
+/** Iframes inspected for the "large iframe" count (≥ 200×150 px, visible). */
+const MAX_IFRAMES = 50;
 const EXTRACT_SCRIPT = `(() => {
   const forms = Array.from(document.forms).slice(0, ${MAX_FORMS}).map((f) => f.getAttribute('action') || '');
   const text = document.body ? String(document.body.innerText || '') : '';
   const root = document.documentElement;
   const html = root ? String(root.outerHTML || '') : '';
+  let pw = 0, ident = 0, identForm = false, frames = 0;
+  try {
+    const visible = (el) => {
+      try {
+        const r = el.getBoundingClientRect();
+        if (!r || r.width < 2 || r.height < 2) return false;
+        const s = window.getComputedStyle(el);
+        return s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity || '1') > 0.05;
+      } catch (e) { return false; }
+    };
+    const hint = /(user|e-?mail|login|logon|sign-?in|account|identifier|upn|phone|mobile)/i;
+    const formSubmits = (f) => {
+      try { return !!(f && f.querySelector('button, input[type=submit], input[type=image], [role=button]')); }
+      catch (e) { return false; }
+    };
+    const inputs = Array.from(document.querySelectorAll('input')).slice(0, ${MAX_INPUTS});
+    for (const el of inputs) {
+      const t = String(el.getAttribute('type') || 'text').toLowerCase();
+      if (t === 'hidden' || !visible(el)) continue;
+      if (t === 'password') { pw++; continue; }
+      const attrs = ['name', 'id', 'autocomplete', 'placeholder', 'aria-label']
+        .map((a) => String(el.getAttribute(a) || '')).join(' ').slice(0, 256);
+      if (t === 'email' || ((t === 'text' || t === 'tel' || t === '') && hint.test(attrs))) {
+        ident++;
+        // Proximity per input: its OWN form must carry a submit control.
+        if (formSubmits(el.closest('form'))) identForm = true;
+      }
+    }
+    // A password step beside the identity box (two-step sign-in) counts too.
+    if (pw > 0 && ident > 0) identForm = true;
+    for (const fr of Array.from(document.querySelectorAll('iframe')).slice(0, ${MAX_IFRAMES})) {
+      try {
+        const r = fr.getBoundingClientRect();
+        if (r && r.width >= 200 && r.height >= 150 && visible(fr)) frames++;
+      } catch (e) { /* skip */ }
+    }
+  } catch (e) { /* counts stay as far as they got */ }
   return {
     title: String(document.title || ''),
     forms,
     text: text.slice(0, ${MAX_BODY_TEXT}),
     html: html.slice(0, ${CAPTURE_HTML_MAX_BYTES}),
+    pw,
+    ident,
+    identForm,
+    frames,
   };
 })()`;
 
@@ -76,9 +132,17 @@ interface Extracted {
   forms: string[];
   text: string;
   html: string;
+  passwordFields: number;
+  identityInputs: number;
+  identityNearForm: boolean;
+  largeIframes: number;
 }
 
-function asExtracted(v: unknown): Extracted {
+function boundedCount(v: unknown): number {
+  return typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.min(MAX_INPUTS, Math.floor(v))) : 0;
+}
+
+export function asExtracted(v: unknown): Extracted {
   const o = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
   const forms = Array.isArray(o["forms"]) ? o["forms"].filter((x): x is string => typeof x === "string") : [];
   return {
@@ -86,6 +150,10 @@ function asExtracted(v: unknown): Extracted {
     forms: forms.slice(0, MAX_FORMS),
     text: typeof o["text"] === "string" ? o["text"].slice(0, MAX_BODY_TEXT) : "",
     html: typeof o["html"] === "string" ? o["html"].slice(0, CAPTURE_HTML_MAX_BYTES) : "",
+    passwordFields: boundedCount(o["pw"]),
+    identityInputs: boundedCount(o["ident"]),
+    identityNearForm: o["identForm"] === true,
+    largeIframes: boundedCount(o["frames"]),
   };
 }
 
@@ -185,9 +253,14 @@ export async function captureOnPage(browser: Browser, req: CaptureRequest): Prom
   const blocked: { reason: string | null; retryable: boolean } = { reason: null, retryable: false };
   const budget = makePageHostBudget();
   const net = new NetworkCollector();
-  // Hard timeout from the caller → close the page NOW so in-flight work
-  // dies with it instead of running into the next capture.
-  const onAbort = (): void => { page.close().catch(() => undefined); };
+  // Hard timeout from the caller → close the page(s) NOW so in-flight work
+  // dies with it instead of running into the next capture. The mobile view
+  // registers its own page / context here once it opens.
+  const extraClosers: Array<() => void> = [];
+  const onAbort = (): void => {
+    page.close().catch(() => undefined);
+    for (const c of extraClosers) c();
+  };
   if (req.signal.aborted) onAbort();
   else req.signal.addEventListener("abort", onAbort, { once: true });
   try {
@@ -225,7 +298,7 @@ export async function captureOnPage(browser: Browser, req: CaptureRequest): Prom
 
     // Read the response body + cookies while the screenshot is taken (both
     // are already in the browser); they must be done before the mobile
-    // reload below replaces the document. finishNetwork never throws.
+    // view below opens (it may clear the cookie jar). finishNetwork never throws.
     const netBudget = Math.max(500, Math.min(NET_FINISH_TIMEOUT_MS, deadline - Date.now() - 6_000));
     const networkP = finishNetwork(net, mainResponse, page, netBudget, sizes, cookiesTrusted);
 
@@ -234,17 +307,14 @@ export async function captureOnPage(browser: Browser, req: CaptureRequest): Prom
     const extracted = asExtracted(await page.evaluate(EXTRACT_SCRIPT));
     const network = await networkP;
 
+    // Mobile view: a FRESH page (own incognito context when available) that
+    // navigates to the target — never page.reload(), which on a one-shot kit
+    // replaces the fake login page the desktop shot just recorded with a
+    // decoy. Desktop stays first; with too little time left mobile is skipped
+    // and the capture is stored desktop-only.
     let mobilePng: Uint8Array | null = null;
-    if (deadline - Date.now() > 3_000) {
-      try {
-        await page.setViewport({ ...MOBILE_VIEWPORT, isMobile: true, hasTouch: true, deviceScaleFactor: 1 });
-        await page.setUserAgent(MOBILE_UA);
-        // The mobile UA only reaches the server on a fresh request.
-        await page.reload({ waitUntil: "load", timeout: remaining(6_000) }).catch(() => null);
-        mobilePng = new Uint8Array(await page.screenshot({ type: "png", fullPage: false }));
-      } catch {
-        mobilePng = null;
-      }
+    if (deadline - Date.now() > MOBILE_MIN_REMAINING_MS) {
+      mobilePng = await captureMobileView(browser, req, net, deadline, extraClosers);
     }
 
     return {
@@ -261,10 +331,84 @@ export async function captureOnPage(browser: Browser, req: CaptureRequest): Prom
       blockedRetryable: blocked.retryable,
       hostCapHit: budget.capped,
       network,
+      passwordFields: extracted.passwordFields,
+      identityInputs: extracted.identityInputs,
+      identityNearForm: extracted.identityNearForm,
+      largeIframes: extracted.largeIframes,
     };
   } finally {
     req.signal.removeEventListener("abort", onAbort);
     await page.close().catch(() => undefined);
+  }
+}
+
+/** Mobile view is attempted only with at least this much of the page's
+ *  deadline left (new context + navigation + screenshot). */
+const MOBILE_MIN_REMAINING_MS = 4_000;
+/** Opening an incognito context is time-boxed; on failure a plain new page
+ *  (cookie jar cleared by openPageCdp) is used instead. */
+const MOBILE_CONTEXT_TIMEOUT_MS = 1_500;
+
+/**
+ * Render the target once more in a fresh page with the mobile viewport + UA
+ * and return its screenshot, or null (no time, navigation never committed,
+ * the guard refused the main frame, any error). Same contract as the desktop
+ * page: hardened, every request through interceptRequest + the SSRF guard,
+ * downloads denied, own host budget. Its requests are NOT evidence: the
+ * shared collector is already frozen, and its chain / refusals are discarded.
+ * Never throws.
+ */
+async function captureMobileView(
+  browser: Browser,
+  req: CaptureRequest,
+  net: NetworkCollector,
+  deadline: number,
+  closers: Array<() => void>,
+): Promise<Uint8Array | null> {
+  const remaining = (cap: number): number => Math.max(1_000, Math.min(cap, deadline - Date.now() - 1_000));
+  let context: Awaited<ReturnType<Browser["createBrowserContext"]>> | null = null;
+  let mpage: Page | null = null;
+  try {
+    try {
+      const pending = browser.createBrowserContext();
+      context = await orTimeout(pending, MOBILE_CONTEXT_TIMEOUT_MS);
+      // A context that opens after the time box is closed, not leaked.
+      if (!context) pending.then((c) => c.close()).catch(() => undefined);
+    } catch { context = null; }
+    if (context) {
+      const ctx = context;
+      closers.push(() => { ctx.close().catch(() => undefined); });
+    }
+    if (req.signal.aborted) return null;
+    mpage = context ? await context.newPage() : await browser.newPage();
+    const p = mpage;
+    closers.push(() => { p.close().catch(() => undefined); });
+    if (req.signal.aborted) return null;
+    hardenPage(p);
+    // Download deny + a cleared jar (desktop cookies were already read).
+    await openPageCdp(p);
+    await p.setRequestInterception(true);
+    const ictx: InterceptContext = {
+      guard: req.guard,
+      chain: [],
+      recording: { on: false },
+      blocked: { reason: null, retryable: false },
+      budget: makePageHostBudget(),
+      net,
+    };
+    p.on("request", (r) => { void interceptRequest(r, p, ictx); });
+    await p.setViewport({ ...MOBILE_VIEWPORT, isMobile: true, hasTouch: true, deviceScaleFactor: 1 });
+    await p.setUserAgent(MOBILE_UA);
+    await p.goto(req.targetUrl, { waitUntil: "load", timeout: remaining(6_000) }).catch(() => null);
+    const committed = p.url() !== "about:blank" && p.url() !== "";
+    if (!committed || ictx.blocked.reason !== null) return null;
+    await sleep(Math.min(SETTLE_MS, Math.max(0, deadline - Date.now() - 2_500)));
+    return new Uint8Array(await p.screenshot({ type: "png", fullPage: false }));
+  } catch {
+    return null;
+  } finally {
+    if (mpage) await mpage.close().catch(() => undefined);
+    if (context) await context.close().catch(() => undefined);
   }
 }
 

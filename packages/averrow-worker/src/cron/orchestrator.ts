@@ -748,21 +748,33 @@ async function runScheduled(event: ScheduledEvent, env: Env, ctx: ExecutionConte
     });
   }
 
-  // ─── CertStream: ensure persistent DO connection is alive ───
+  // ─── CertStream: ensure the CT-log tailing alarm chain is running ───
+  // /start only (re)schedules the DO's 30 s alarm; it never polls inline.
+  // `healthy` / `stats.connected` mean "processed CT tiles in the last 5 min"
+  // (durableObjects/CertStreamMonitor.ts) — not "a socket object exists".
   try {
     const csId = env.CERTSTREAM_MONITOR.idFromName('certstream-primary');
     const csStub = env.CERTSTREAM_MONITOR.get(csId);
     const csResponse = await csStub.fetch(new Request('https://internal/start'));
-    const csStatus = await csResponse.json() as { status: string; stats?: { connected: boolean; certsProcessed: number; certsMatched: number; errors: number } };
-    console.log(`[cron] CertStream pinged — status=${csStatus.status}, connected=${csStatus.stats?.connected}, processed=${csStatus.stats?.certsProcessed}, matched=${csStatus.stats?.certsMatched}, errors=${csStatus.stats?.errors}`);
+    const csStatus = await csResponse.json() as {
+      status: string;
+      healthy?: boolean;
+      reason?: string | null;
+      stats?: { connected: boolean; certsProcessed: number; certsMatched: number; errors: number; fetchErrors?: number; skippedEntries?: number; lastCertAt?: number };
+    };
+    console.log(`[cron] CertStream pinged — status=${csStatus.status}, healthy=${csStatus.healthy}, processed=${csStatus.stats?.certsProcessed}, matched=${csStatus.stats?.certsMatched}, errors=${csStatus.stats?.errors}`);
 
     // Log to agent_activity_log for Flight Control visibility
-    await logFlightControlActivity(env, 'health_check', `CertStream DO: ${csStatus.status}`, {
-      connected: csStatus.stats?.connected,
+    await logFlightControlActivity(env, 'health_check', `CertStream DO: ${csStatus.status}${csStatus.healthy ? '' : ` — ${csStatus.reason ?? 'not processing'}`}`, {
+      healthy: csStatus.healthy === true,
+      reason: csStatus.reason ?? null,
       certsProcessed: csStatus.stats?.certsProcessed,
       certsMatched: csStatus.stats?.certsMatched,
       errors: csStatus.stats?.errors,
-    }, csStatus.stats?.connected ? 'info' : 'warning');
+      fetchErrors: csStatus.stats?.fetchErrors,
+      skippedEntries: csStatus.stats?.skippedEntries,
+      lastCertAt: csStatus.stats?.lastCertAt,
+    }, csStatus.healthy === true ? 'info' : 'warning');
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
     console.error('[cron] CertStream ping failed:', errMsg);

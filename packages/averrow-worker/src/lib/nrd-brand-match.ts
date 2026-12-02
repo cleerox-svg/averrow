@@ -708,6 +708,24 @@ export class BrandMatcher {
     return words !== 0 || this.kwFlatLen[kw]! >= VARIANT_BARE_MIN_LEN;
   }
 
+  /**
+   * Match one domain without producing a row (the CT monitor,
+   * durableObjects/CertStreamMonitor.ts via lib/ct-brand-matcher.ts):
+   * the winning brand id and the keyword text (or, for a generic-word brand,
+   * its name), or null. Counts toward the per-brand demotion like `collect`.
+   */
+  match(domain: string): { brandId: string; keyword: string } | null {
+    const hit = this.best(domain);
+    if (hit) {
+      if (!this.kwGeneric[hit.kw]) this.countDistinctiveRow(hit.bi);
+      return { brandId: this.brands[hit.bi]!.id, keyword: this.kwText[hit.kw]! };
+    }
+    const g = this.generic.credit(domain);
+    if (!g) return null;
+    const via = this.brands.find((b) => b.id === g.via);
+    return { brandId: g.brandId, keyword: (via?.genericName ?? g.brandId).toLowerCase() };
+  }
+
   collect(domains: string[], matched: Set<string>): { rows: ThreatRow[]; inPayloadDuplicates: number } {
     const rows: ThreatRow[] = [];
     let inPayloadDuplicates = 0;

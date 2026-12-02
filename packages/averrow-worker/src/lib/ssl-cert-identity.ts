@@ -3,7 +3,7 @@
  *
  * A single, shared SAN-set hash derivation so a certificate observed via
  * crt.sh (feeds/certstream.ts) and the same certificate observed via the
- * calidog WebSocket (durableObjects/CertStreamMonitor.ts) produce an
+ * CT-log tailing monitor (durableObjects/CertStreamMonitor.ts) produce an
  * IDENTICAL ssl_san_hash. Lane C clusters on that hash, so cross-source
  * consistency is the whole point — both sources MUST call this function.
  */

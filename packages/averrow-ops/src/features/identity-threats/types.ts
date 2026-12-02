@@ -99,6 +99,9 @@ export interface IdentityDetectionList {
 
 export type PageCaptureStatus = 'queued' | 'capturing' | 'captured' | 'failed' | 'blocked' | 'expired';
 
+/** Classification of what a capture actually shows (null = captured before classification existed). */
+export type PageState = 'live_login' | 'takedown' | 'blocked' | 'parked_or_empty' | 'other' | 'unreachable';
+
 export type KitEvalStatus = 'complete' | 'truncated' | 'partial';
 /** Evidence fields a kit rule reads (worker `IOK_FIELDS`); only non-exact ones appear in `approximate_fields`. */
 export type KitField = 'html' | 'dom' | 'title' | 'hostname' | 'js' | 'css' | 'requests' | 'headers' | 'cookies';
@@ -142,6 +145,14 @@ export interface PageCapture {
   html_download_url: string | null;
   sha256: { desktop: string | null; mobile: string | null; html: string | null };
   kit_matching: KitMatching;
+  page_state: PageState | null;
+  /** e.g. password_field, kit_match, cf_phishing_interstitial, suspension_notice, http_404, lander_path, dead_target */
+  page_state_reason: string | null;
+  has_password_field: boolean | null;
+  credential_inputs: number | null;
+  /** 0 = first capture, 1-3 = automatic re-captures */
+  recapture_seq: number;
+  next_recapture_at: string | null;
 }
 
 export interface IdentityDetectionDetail extends IdentityDetectionListItem {
@@ -171,7 +182,10 @@ export interface IdentityDetectionDetail extends IdentityDetectionListItem {
   timeline: { first_seen: string | null; last_seen: string | null; created_at: string; enriched_at: string | null };
   takedown: { id: string; status: string; updated_at: string | null } | null;
   cluster: { id: string; name: string | null } | null;
-  captures: PageCapture[];   // newest first, max 5
+  /** Live fake login first when there is one, else newest first; max 5. */
+  captures: PageCapture[];
+  /** Capture to show as the main evidence (earliest live_login, else best other); always one of `captures`. */
+  primary_capture_id: string | null;
 }
 
 /** Active drill-down filters (mirrored in the URL search params). */

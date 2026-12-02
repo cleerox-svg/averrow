@@ -83,7 +83,7 @@ export const certstream: FeedModule = {
     // auto-pause threshold the HTTP-error path was designed to avoid.
     // Same operational rationale: a transient upstream issue
     // shouldn't pause the whole CT monitoring path; the existing
-    // certstream WebSocket feed continues regardless.
+    // CertStream DO (direct CT log tailing) continues regardless.
     //
     // Genuine request bugs (other 4xx like 400) still throw — those
     // indicate our query is malformed and should be surfaced.
@@ -142,7 +142,7 @@ export const certstream: FeedModule = {
 
         // Cert identity retention (NEXUS Lane C). crt.sh returns the SAN
         // set as a newline-joined string in name_value; hash it with the
-        // same shared helper the calidog source uses so a cert seen via
+        // same shared helper the CertStream DO uses so a cert seen via
         // either path keys identically. serial + issuer stored as-is.
         const sanList = cert.name_value ? cert.name_value.split("\n") : [];
         const sslSanHash = await computeSanHash(sanList);

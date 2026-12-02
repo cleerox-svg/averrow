@@ -390,7 +390,7 @@ export class NetworkCollector {
     }
   }
 
-  /** Stop recording (the mobile reload and later events are not evidence). */
+  /** Stop recording (the mobile view and later events are not evidence). */
   freeze(): void {
     this.frozen = true;
   }

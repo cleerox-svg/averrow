@@ -1932,20 +1932,30 @@ export const flightControlAgent: AgentModule = {
     // day for a wide threats scan. Migration 0311.)
 
     // ── CertStream health check ──────────────────────────────────
+    // The DO tails CT logs from its own 30 s alarm; `healthy` means it
+    // processed CT tiles in the last 5 min (a live socket to a frozen
+    // upstream once read "connected" for 13 months while processing 0).
     try {
       const csId = env.CERTSTREAM_MONITOR.idFromName('certstream-primary');
       const csStub = env.CERTSTREAM_MONITOR.get(csId);
       const statsResp = await csStub.fetch(new Request('https://internal/stats'));
       const csStats = await statsResp.json() as {
         status: string;
-        stats?: { certsProcessed?: number; certsMatched?: number; certsWritten?: number };
+        healthy?: boolean;
+        reason?: string | null;
+        stats?: { certsProcessed?: number; certsMatched?: number; certsWritten?: number; lastCertAt?: number };
       };
 
-      if (!csStats.status || csStats.status !== 'connected') {
-        console.log('[flight-control] CertStream disconnected — attempting restart');
+      if (csStats.healthy !== true) {
+        console.log(`[flight-control] CertStream not processing (${csStats.reason ?? csStats.status}) — attempting restart`);
         await csStub.fetch(new Request('https://internal/start'));
         await logActivity(tdb, 'flight_control', 'warning', 'certstream_reconnect',
-          'CertStream disconnected — triggered restart', { csStats });
+          `CertStream not processing CT logs — triggered restart: ${csStats.reason ?? csStats.status}`, {
+            status: csStats.status,
+            reason: csStats.reason ?? null,
+            lastCertAt: csStats.stats?.lastCertAt ?? null,
+            certsProcessed: csStats.stats?.certsProcessed ?? null,
+          });
       }
 
       console.log(`[flight-control] CertStream: ${csStats.stats?.certsProcessed || 0} processed, ${csStats.stats?.certsMatched || 0} matched, ${csStats.stats?.certsWritten || 0} written`);

@@ -106,6 +106,8 @@ export function useCaptureNow(threatId: string) {
           anti_bot_wall: null, error: null, screenshot_desktop_url: null, screenshot_mobile_url: null,
           html_download_url: null, sha256: { desktop: null, mobile: null, html: null },
           kit_matching: { ruleset_commit: null, evaluated_at: null, status: null, matches: [], attribution: '' },
+          page_state: null, page_state_reason: null, has_password_field: null, credential_inputs: null,
+          recapture_seq: 0, next_recapture_at: null,
         };
         qc.setQueryData<IdentityDetectionDetail>(key, { ...prev, captures: [optimistic, ...prev.captures].slice(0, 5) });
       }
