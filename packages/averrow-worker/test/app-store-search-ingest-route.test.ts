@@ -287,32 +287,49 @@ describe.skipIf(!hasSqlite())("app-store search endpoints (index.ts → real SQL
   });
 
   describe("server-derived terms and same-name groups (2026-12-02)", () => {
-    const watch = (id: string, name: string, domain: string, extra: { tier?: string; tranco?: number | null; sector?: string | null } = {}) => {
-      raw.prepare("INSERT INTO brands (id, name, canonical_domain, tier, tranco_rank, sector) VALUES (?, ?, ?, ?, ?, ?)")
-        .run(id, name, domain, extra.tier ?? "monitored", extra.tranco ?? null, extra.sector ?? null);
+    const watch = (id: string, name: string, domain: string,
+      extra: { tier?: string; tranco?: number | null; sector?: string | null; source?: string | null; enabled?: 0 | 1; schedule?: boolean } = {}) => {
+      raw.prepare("INSERT INTO brands (id, name, canonical_domain, tier, tranco_rank, sector, source) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(id, name, domain, extra.tier ?? "monitored", extra.tranco ?? null, extra.sector ?? null, extra.source ?? "curated");
       raw.prepare("INSERT INTO monitored_brands (brand_id, added_by) VALUES (?, 'u1')").run(id);
+      if (extra.schedule === false) return;
       raw.prepare(`INSERT INTO brand_monitor_schedule (id, brand_id, monitor_type, platform, check_interval_hours, enabled, next_check)
-        VALUES (?, ?, 'appstore', 'ios', 24, 1, '2026-01-01 00:00:00')`).run(`s-${id}`, id);
+        VALUES (?, ?, 'appstore', 'ios', 24, ?, '2026-01-01 00:00:00')`).run(`s-${id}`, id, extra.enabled ?? 1);
+    };
+    /** Aged, unrelated listings by distinct developers across categories: makes a dictionary-word brand generic. */
+    const disperse = (brandId: string, word: string, n = 6) => {
+      const cats = ["Games", "Finance", "Music", "Travel", "Education", "Health & Fitness"];
+      for (let i = 0; i < n; i++) {
+        raw.prepare(`INSERT INTO app_store_listings (id, brand_id, store, app_id, app_name, developer_name, developer_id, categories,
+            rating_count, release_date, classification, classified_by, severity, first_seen)
+          VALUES (?, ?, 'ios', ?, ?, ?, ?, ?, 10, '2020-01-01T00:00:00Z', 'unrelated', 'system', 'LOW', '2026-01-01 00:00:00')`)
+          .run(`${brandId}-d${i}`, brandId, `${brandId}-a${i}`, `${word} ${["Run", "Budget", "Beats", "Trips", "Class", "Fit"][i]}`,
+            `Studio ${i} LLC`, `${brandId}-dev${i}`, JSON.stringify([cats[i % cats.length]]));
+      }
     };
     const due = async (limit = 10) => {
       const res = await call("GET", `/api/internal/app-store/due?limit=${limit}`, await token());
       return (await res.json() as { data: { brands: Array<{ brand_id: string; terms: string[] }>; searches: number } }).data;
     };
+    const quiet = () => raw.exec("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00'");
 
-    it("a generic brand gets sector / domain terms; a distinctive one its name", async () => {
-      raw.exec("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00'");
-      watch("c1", "Compound", "compound.finance", { sector: "crypto" });        // dictionary word, crypto sector
-      watch("c2", "State Street", "statestreet.com", { sector: "banking" });    // all-common phrase, but no dispersion: distinctive
-      watch("c3", "Checkpoint", "checkpoint.com");                             // dictionary word, no sector: probe (name)
-      watch("c4", "Crave", "crave.ca", { sector: "entertainment" });            // no context list, label = name: probe
+    it("every brand keeps its bare name; a generic one adds one context term; ingest allows exactly those", async () => {
+      quiet();
+      watch("c1", "Compound", "compound.finance", { sector: "crypto" });        // dictionary word + dispersion → generic
+      disperse("c1", "Compound");
+      raw.prepare("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00' WHERE brand_id = 'c1'").run();
+      raw.prepare("UPDATE brand_monitor_schedule SET next_check = '2026-01-01 00:00:00' WHERE brand_id = 'c1'").run();
+      watch("c2", "State Street", "statestreet.com", { sector: "banking" });    // common phrase, no dispersion: distinctive
+      watch("c3", "Checkpoint", "checkpoint.com");                             // a dictionary word ALONE is not generic
+      watch("c4", "Crave", "crave.ca", { sector: "entertainment" });
       const d = await due();
       expect(Object.fromEntries(d.brands.map((b) => [b.brand_id, b.terms]))).toEqual({
-        c1: ["Compound crypto"], c2: ["State Street"], c3: ["Checkpoint"], c4: ["Crave"],
+        c1: ["Compound", "Compound crypto"], c2: ["State Street"], c3: ["Checkpoint"], c4: ["Crave"],
       });
-      expect(d.searches).toBe(4);
-      // The ingest recomputes the allowed set: a derived term or the name passes, anything else is refused.
+      expect(d.searches).toBe(5);
       const res = await ingest([
-        { brand_id: "c1", searches: [{ term: "Compound crypto", status: "ok", apps: [] }] },
+        { brand_id: "c1", searches: [{ term: "Compound", status: "ok", apps: [] }, { term: "Compound crypto", status: "ok", apps: [] }] },
+        { brand_id: "c2", searches: [{ term: "State Street", status: "ok", apps: [] }, { term: "State Street bank", status: "ok", apps: [] }] },
         { brand_id: "c3", term: "Checkpoint", status: "ok", apps: [] },
         { brand_id: "c4", searches: [{ term: "Crave", status: "ok", apps: [] }, { term: "crave casino free spins", status: "ok", apps: [] }] },
       ]);
@@ -320,37 +337,122 @@ describe.skipIf(!hasSqlite())("app-store search endpoints (index.ts → real SQL
       const body = await res.json() as { data: Record<string, unknown> };
       expect(body.data).toMatchObject({
         brands_processed: 2,
-        rejected: [{ brand_id: "c4", reason: "term is not one the server derived for this brand" }],
+        rejected: [
+          // A distinctive brand's would-be generic term is not one /due hands out.
+          { brand_id: "c2", reason: "term is not one the server derived for this brand" },
+          { brand_id: "c4", reason: "term is not one the server derived for this brand" },
+        ],
       });
     }, 60_000);
 
     it("limit counts searches: a two-term brand that no longer fits is skipped", async () => {
-      raw.exec("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00'");
-      watch("g1", "Lemonade", "lemonade-insure.com", { sector: "insurance" }); // sector term + a domain label that is not the name
+      quiet();
+      watch("g1", "Lemonade", "lemonade.com", { sector: "insurance" });
+      disperse("g1", "Lemonade");
       watch("g2", "Zentrix", "zentrix.example");
-      const d = await due(2);
-      expect(d.searches).toBeLessThanOrEqual(2);
       const all = await due(10);
-      expect(all.brands.find((b) => b.brand_id === "g1")!.terms).toEqual(["Lemonade insurance", "lemonade-insure"]);
-      expect(d.brands.map((b) => b.brand_id)).toEqual(["g1"]);
+      expect(all.brands.find((b) => b.brand_id === "g1")!.terms).toEqual(["Lemonade", "Lemonade insurance"]);
+      const d = await due(1);
+      expect(d.searches).toBe(1);
+      expect(d.brands.map((b) => b.brand_id)).toEqual(["g2"]);
     });
 
-    it("same-name brands are one search on the primary row; siblings advance with it", async () => {
+    it("same-name TRUSTED, unclaimed brands are one search on the primary row; siblings advance with it", async () => {
+      quiet();
       watch("a2", "Acme", "acme.org", { tier: "tracked", tranco: 50 });
       watch("a3", "ACME ", "acme.net", { tier: "monitored", tranco: 900 });
-      raw.exec("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00' WHERE brand_id IN ('b1', 'b2')");
-      // b1 (monitored, no rank) and a3 (monitored, rank 900): the ranked row wins; a2 is tracked.
+      raw.prepare("UPDATE brand_monitor_schedule SET next_check = '2026-01-01 00:00:00' WHERE brand_id IN ('a2', 'a3')").run();
       const d = await due();
       expect(d.brands.map((b) => b.brand_id)).toEqual(["a3"]);
       const refused = await ingest([{ brand_id: "a2", term: "Acme", status: "ok", apps: [] }]);
       expect(refused.status).toBe(422);
       expect(await refused.json()).toMatchObject({ rejected: [{ brand_id: "a2", reason: "not the primary brand of its name group" }] });
-      // The group is due through a2 even though a3 just ran → a3 is ingestable; every member advances.
       const ok = await ingest([{ brand_id: "a3", term: "ACME ", status: "ok", apps: [rawApp()] }]);
       expect(ok.status).toBe(200);
       expect(raw.prepare("SELECT brand_id FROM app_store_listings").all()).toEqual([{ brand_id: "a3" }]);
-      for (const id of ["a2", "a3", "b1"]) expect(hoursUntil(scheduleRow(id).next_check), id).toBeGreaterThan(23);
+      for (const id of ["a2", "a3"]) expect(hoursUntil(scheduleRow(id).next_check), id).toBeGreaterThan(23);
       expect(await due()).toMatchObject({ brands: [], searches: 0 });
+    }, 60_000);
+
+    it("an untrusted or org-claimed row is never grouped: it is searched (and ingested) on its own", async () => {
+      quiet();
+      watch("brand_mozilla_org", "Mozilla", "mozilla.org", { tranco: 91 });
+      watch("brand_mozilla_com", "Mozilla", "mozilla.com", { tier: "tracked", tranco: 284 });
+      // Created by the anonymous public monitor: sorts first by id, must not become primary.
+      watch("brand_aaa", "Mozilla", "mozllla-login.example", { source: "public_assess" });
+      // An untrusted-by-rank row (no curated source, no rank) and an org-claimed row.
+      watch("brand_zzz", "Mozilla", "mozilla-fan.example", { source: "tranco", tranco: 900_000 });
+      watch("brand_org", "Mozilla", "mozilla-partner.example", { tier: "customer" });
+      raw.exec("INSERT INTO organizations (id, name, slug) VALUES (9001, 'Org', 'org-9001')");
+      raw.prepare("INSERT INTO org_brands (org_id, brand_id) VALUES (9001, 'brand_org')").run();
+      raw.exec(`UPDATE brand_monitor_schedule SET next_check = '2026-01-01 00:00:00'
+        WHERE brand_id IN ('brand_mozilla_org', 'brand_mozilla_com', 'brand_aaa', 'brand_zzz', 'brand_org')`);
+      const d = await due();
+      expect(d.brands.map((b) => b.brand_id).sort()).toEqual(["brand_aaa", "brand_mozilla_org", "brand_org", "brand_zzz"]);
+      const res = await ingest([
+        { brand_id: "brand_aaa", term: "Mozilla", status: "ok", apps: [] },
+        { brand_id: "brand_org", term: "Mozilla", status: "ok", apps: [] },
+        { brand_id: "brand_mozilla_com", term: "Mozilla", status: "ok", apps: [] },
+      ]);
+      expect(await res.json()).toMatchObject({
+        data: { brands_processed: 2, rejected: [{ brand_id: "brand_mozilla_com", reason: "not the primary brand of its name group" }] },
+      });
+    }, 60_000);
+
+    it("groups by a Unicode-aware JS key (ÖBB / öbb, NBSP), never SQLite lower() / trim()", async () => {
+      quiet();
+      watch("o1", "ÖBB", "oebb.at", { tranco: 4000 });
+      watch("o2", "öbb\u00a0", "oebb.example", { tier: "tracked", tranco: 9000 });
+      raw.exec("UPDATE brand_monitor_schedule SET next_check = '2026-01-01 00:00:00' WHERE brand_id IN ('o1', 'o2')");
+      expect((await due()).brands.map((b) => b.brand_id)).toEqual(["o1"]);
+      const res = await ingest([{ brand_id: "o1", term: "ÖBB", status: "ok", apps: [] }]);
+      expect(res.status).toBe(200);
+      expect(hoursUntil(scheduleRow("o2").next_check)).toBeGreaterThan(23);
+    }, 60_000);
+
+    it("a disabled schedule, or none, never receives listings", async () => {
+      quiet();
+      watch("d1", "Disabled Co", "disabled.example", { enabled: 0 });
+      watch("d2", "Unscheduled Co", "unscheduled.example", { schedule: false });
+      raw.exec("UPDATE brand_monitor_schedule SET next_check = '2026-01-01 00:00:00' WHERE brand_id = 'd1'");
+      const res = await ingest([
+        { brand_id: "d1", term: "Disabled Co", status: "ok", apps: [rawApp()] },
+        { brand_id: "d2", term: "Unscheduled Co", status: "ok", apps: [rawApp()] },
+      ]);
+      expect(res.status).toBe(422);
+      expect(raw.prepare("SELECT COUNT(*) AS n FROM app_store_listings").get()).toEqual({ n: 0 });
+    });
+
+    it("one term failing beside one that answered: listings written, failure counter kept, retried at the next run", async () => {
+      quiet();
+      watch("p1", "Compound", "compound.finance", { sector: "crypto" });
+      disperse("p1", "Compound");
+      raw.exec("UPDATE brand_monitor_schedule SET next_check = '2026-01-01 00:00:00' WHERE brand_id = 'p1'");
+      const kvStore = (env.CACHE as unknown as { store: Map<string, string> }).store;
+      kvStore.set("appstore:search_fail:p1", "1");
+      const res = await ingest([{ brand_id: "p1", searches: [
+        { term: "Compound", status: "ok", apps: [rawApp({ trackName: "Compound Wallet" })] },
+        { term: "Compound crypto", status: "failed", http_status: 429, error: "iTunes search failed: 429" },
+      ] }]);
+      expect(res.status).toBe(200);
+      const body = await res.json() as { data: Record<string, unknown> };
+      expect(body.data).toMatchObject({
+        brands_processed: 1, searches_partial: 1, searches_failed: 0,
+        outcomes: [{ brand_id: "p1", outcome: "scanned", partial_failure: "iTunes search failed: 429", retry_hours: 1 }],
+      });
+      expect(kvStore.get("appstore:search_fail:p1")).toBe("1");
+      const h = hoursUntil(scheduleRow("p1").next_check);
+      expect(h).toBeGreaterThan(0.5);
+      expect(h).toBeLessThan(2);
+    }, 60_000);
+
+    it("alerts are capped at 10 per brand per ingest; every listing still upserts", async () => {
+      const apps = Array.from({ length: 14 }, (_, i) => rawApp({ trackId: 1000 + i, bundleId: `com.evil.acme${i}`, trackName: "Acme Wallet" }));
+      const res = await ingest([{ brand_id: "b1", term: "Acme", status: "ok", apps }]);
+      expect(res.status).toBe(200);
+      const body = await res.json() as { data: Record<string, unknown> };
+      expect(body.data).toMatchObject({ rows_upserted: 14, alerts_created: 10, alerts_capped: 4 });
+      expect(raw.prepare("SELECT COUNT(*) AS n FROM app_store_listings WHERE brand_id = 'b1'").get()).toEqual({ n: 14 });
     }, 60_000);
   });
 

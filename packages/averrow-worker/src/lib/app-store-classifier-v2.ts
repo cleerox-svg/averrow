@@ -57,13 +57,15 @@
  *        certification prep, "for <brand>", a companion noun next to the
  *        brand ("Docker Monitor", "Roku TV Remote"), or a description
  *        disclaimer ("not affiliated with", "unofficial")      → third_party
- *        Not for a crypto brand whose description asks about seed /
- *        recovery phrases.
+ *        A companion noun or a disclaimer on a new, low-rated listing needs
+ *        a corroborated publisher. Not for a crypto brand whose description
+ *        asks about seed / recovery phrases.
  *   S2d  event / programme app ("2026", festival, summit, awards …) by an
  *        organisation, no name lure, not the exact name; a new low-rated
  *        one also needs a corroborated publisher             → third_party
  *   S2o  seller on the brand's own label (any TLD) + an organisation, no
- *        name lure: never ownership, never an alert           → suspicious
+ *        name lure, not the exact name and not new + low-rated (unless the
+ *        publisher is corroborated): never ownership, never an alert → suspicious
  *   S3e  brand word in the developer name of an anchored publisher or of
  *        an organisation with an established listing (not strict, so not
  *        ownership; not an impostor pattern either)            → third_party
@@ -108,18 +110,20 @@
  * Ownership (strict developer match) never uses the skeleton.
  *
  * Genericness (v2): a brand core is generic by the curated lists, the
- * developer-name data signal (M3), an English dictionary word (SCOWL <= 50,
- * src/data/app-store-lexicon-en.ts), or data dispersion (>= 8 unrelated
- * developers carry the word in app names across >= 5 primary categories;
- * >= 5 developers for a <= 4-letter core or an all-common-word phrase).
- * A DOMINANT brand (official_apps, or an owned listing >= 24 months old with
- * >= 50K ratings from a strictly matching developer) is never generic.
+ * developer-name data signal (M3), or data dispersion: >= 8 unrelated
+ * developers carry the word in app names across >= 5 primary categories, or
+ * >= 5 across >= 3 for an English dictionary word (SCOWL <= 50,
+ * src/data/app-store-lexicon-en.ts), a <= 4-letter core or an all-common-
+ * word phrase. A dictionary word alone is never generic. A DOMINANT brand
+ * (official_apps, Tranco rank <= 20,000, or an owned listing >= 24 months
+ * old with >= 50K ratings from a strictly matching developer) is never
+ * generic.
  * Genericness only raises the evidence bar; it never suppresses a brand.
  */
 
 import { EN_COMMON_WORDS_PACKED } from "../data/app-store-lexicon-en";
 import { registrableDomain } from "./domain-utils";
-import { isUnderSharedHosting, loadOfficialDomainMatches, resolveOfficialDomain } from "./safeDomains";
+import { TRUSTED_TRANCO_RANK_MAX, isUnderSharedHosting, loadOfficialDomainMatches, resolveOfficialDomain } from "./safeDomains";
 
 // ─── Types ──────────────────────────────────────────────────────
 
@@ -165,6 +169,8 @@ export interface AppStoreBrandV2 {
   sector?: string | null;
   /** brands.source ("tranco", "curated", "manual", …); only S0's watchlist-hygiene check reads it. */
   source?: string | null;
+  /** brands.tranco_rank: <= DOMINANT_TRANCO_RANK_MAX makes the brand dominant (never generic). */
+  tranco_rank?: number | null;
 }
 
 export interface AppListingV2 {
@@ -315,9 +321,18 @@ export const GENERIC_TOKEN_MIN_DEVELOPERS = 12;
  */
 export const DISPERSION_MIN_DEVELOPERS = 8;
 export const DISPERSION_MIN_CATEGORIES = 5;
-/** A short core (<= SHORT_CORE_MAX letters) or an all-common-word phrase needs only this many developers. */
+/**
+ * A dictionary word, a short core (<= SHORT_CORE_MAX letters) or an
+ * all-common-word phrase needs only this many developers across this many
+ * categories. A dictionary word alone is never generic: "Chase", "Target",
+ * "Apple" are words AND brands; only the data can say the word is in
+ * ordinary use on the store.
+ */
 export const DISPERSION_MIN_DEVELOPERS_WEAK = 5;
+export const DISPERSION_MIN_CATEGORIES_WEAK = 3;
 export const SHORT_CORE_MAX = 4;
+/** Dominance: a brand ranked this high on Tranco is a household name, never generic (the safe-domain trust cut-off). */
+export const DOMINANT_TRANCO_RANK_MAX = TRUSTED_TRANCO_RANK_MAX;
 /** Dominance: an owned listing at least this old … */
 export const DOMINANT_MIN_AGE_MONTHS = 24;
 /** … with at least this many ratings, from a strictly matching developer. */
@@ -481,7 +496,10 @@ const COMPANION_NOUNS: ReadonlySet<string> = new Set([
   "wallpapers", "theme", "themes", "skins", "keyboard", "emulator", "deck", "clash", "maps", "notes", "preview",
 ]);
 /** Words that make a name transactional: never a companion downgrade when the name carries one. */
-const NOT_COMPANION = wordRegex("login|log in|sign in|wallet|pay|support|official|account|card|store|rewards?", "u");
+const NOT_COMPANION = wordRegex(
+  "login|log in|sign in|wallet|pay|support|official|account|card|store|rewards?|live|bank|banking|trading|exchange",
+  "u",
+);
 /** How many words either side of the brand a companion noun may sit ("Roku TV Remote"). */
 const COMPANION_WINDOW = 2;
 const DISCLAIMER = wordRegex("not affiliated with|unofficial|independent (?:app|companion|client)", "u");
@@ -764,29 +782,43 @@ export const EMPTY_LISTING_STATS: BrandListingStatsV2 = Object.freeze({
 
 /**
  * Genericness v2 of a brand: the curated lists and the developer-name data
- * signal (brandCoreInfo), then a dictionary word, then data dispersion. A
- * dominant brand (official_apps, or an old 50K-rating owned listing) is
- * never generic. Generic only raises the evidence bar in classifyAppV2.
+ * signal (brandCoreInfo), then data dispersion — a dictionary word, a short
+ * core or a common phrase needs the weak floor (>= 5 developers, >= 3
+ * categories), anything else the strong one (>= 8, >= 5). A dominant brand
+ * is never generic: official_apps or an old 50K-rating owned listing beats
+ * every signal; a Tranco rank <= 20,000 beats the data / dictionary signals
+ * but not the curated generic lists (or a <= 3-character core). Generic only
+ * raises the evidence bar in classifyAppV2.
  */
 export function genericnessV2(
-  brand: Pick<AppStoreBrandV2, "name" | "official_apps">,
+  brand: Pick<AppStoreBrandV2, "name" | "official_apps"> & Partial<Pick<AppStoreBrandV2, "tranco_rank">>,
   dataGenericTokens: ReadonlySet<string> = new Set(),
   stats: BrandListingStatsV2 = EMPTY_LISTING_STATS,
 ): { core: string; generic: boolean; reason: GenericReasonV2 | null; dominant: boolean } {
   const base = brandCoreInfo(brand.name, dataGenericTokens);
   const core = base.core;
-  const dominant = brand.official_apps.length > 0 || stats.dominant;
-  if (dominant) return { core, generic: false, reason: null, dominant };
+  const rank = brand.tranco_rank ?? null;
+  // Owned evidence (an allowlisted app, an old 50K-rating own listing)
+  // overrides every list; a Tranco rank only cancels the data / dictionary
+  // signals below, never the curated generic lists (sentry.io ranks ~95,
+  // but "Sentry Insurance", "Site Sentry" are other companies).
+  const owned = brand.official_apps.length > 0 || stats.dominant;
+  const popular = rank !== null && rank > 0 && rank <= DOMINANT_TRANCO_RANK_MAX;
+  if (owned) return { core, generic: false, reason: null, dominant: true };
   if (base.generic) {
     const reason: GenericReasonV2 = compactText(core).length <= 3 ? "short"
       : dataGenericTokens.has(core) ? "developer_names" : "curated";
-    return { core, generic: true, reason, dominant };
+    if (!(popular && reason === "developer_names")) return { core, generic: true, reason, dominant: false };
   }
+  if (popular) return { core, generic: false, reason: null, dominant: true };
+  const dominant = false;
   const lx = lexicalClass(core);
   const generic = (reason: GenericReasonV2) => ({ core, generic: true, reason, dominant });
-  if (lx === "word") return generic("lexical");
-  if (lx === "short" && stats.dispersionDevelopers >= DISPERSION_MIN_DEVELOPERS_WEAK) return generic("short_dispersion");
-  if (lx === "phrase" && stats.dispersionDevelopers >= DISPERSION_MIN_DEVELOPERS_WEAK) return generic("phrase_dispersion");
+  const weak = stats.dispersionDevelopers >= DISPERSION_MIN_DEVELOPERS_WEAK &&
+    stats.dispersionCategories >= DISPERSION_MIN_CATEGORIES_WEAK;
+  if (lx === "word" && weak) return generic("lexical");
+  if (lx === "short" && weak) return generic("short_dispersion");
+  if (lx === "phrase" && weak) return generic("phrase_dispersion");
   if (stats.dispersionDevelopers >= DISPERSION_MIN_DEVELOPERS && stats.dispersionCategories >= DISPERSION_MIN_CATEGORIES) {
     return generic("dispersion");
   }
@@ -1165,7 +1197,11 @@ export function classifyAppV2(
       if (NOMINATIVE.test(appPlain) && !TRANSACTIONAL.test(appPlain)) return nominative("S2b");
       const cryptoSeed = sectorKey === "crypto" && SEED_PHRASE.test(description);
       if (!exactName && !cryptoSeed) {
-        const kind = nominativeKind(listing.app_name ?? "", appPlain, appName, p.tokens, description);
+        // A companion noun or a disclaimer is self-declared: on a new,
+        // low-rated listing it downgrades only for a corroborated publisher
+        // (as S2d), or "Coinbase Tracker … unofficial" would escape.
+        const kind = nominativeKind(listing.app_name ?? "", appPlain, appName, p.tokens, description,
+          corroborated || !(within18m && lowUs));
         if (kind) {
           evidence.nominative = kind;
           return nominative("S2n");
@@ -1182,7 +1218,13 @@ export function classifyAppV2(
       // A seller on the brand's own label (kroger.com, raymondjames.uk.com)
       // from an organisation: a vendor build or a subsidiary. Never ownership
       // (the seller URL is self-declared), never an alert either.
-      if (sameLabel && !individual && devRaw.length > 0) return result("suspicious", "S2o", "MEDIUM");
+      // Not for the exact name or a new, low-rated listing unless the
+      // publisher is corroborated: "PayPal" by "Pay Holdings Ltd" selling
+      // from paypal.xyz, ten days old, must still reach S3c.
+      if (sameLabel && !individual && devRaw.length > 0 &&
+        (corroborated || (!exactName && !(within18m && lowUs)))) {
+        return result("suspicious", "S2o", "MEDIUM");
+      }
     }
 
     // ── S3 tiers ──
@@ -1259,9 +1301,12 @@ function nominativeKind(
   appSkeleton: string,
   tokens: readonly string[],
   description: string,
+  /** Companion nouns and disclaimers count (an established / corroborated listing). */
+  selfDeclaredOk = true,
 ): AppEvidenceV2["nominative"] | null {
   if (EXAM_CODE.test(foldMarks(rawName).toLowerCase()) || EXAM_WORDS.test(appPlain)) return "exam";
   if (tokens.some((t) => wordIn(`for ${t}`, appSkeleton))) return "for_brand";
+  if (!selfDeclaredOk) return null;
   if (!NOT_COMPANION.test(appPlain)) {
     const words = appSkeleton.split(" ");
     for (const t of tokens) {
@@ -1396,7 +1441,11 @@ export interface BrandListingGroupV2 {
   developer_name: string | null;
   /** Primary store category ("" when unknown). */
   category: string;
-  /** App names of the group's AGED listings (first seen > 7 days ago). */
+  /**
+   * App names of the group's AGED listings (first seen > 7 days ago) that
+   * neither v1 nor v2 classed impersonation / suspicious (a flood of impostor
+   * listings must not make its own brand generic).
+   */
   aged_app_names: string[];
   /** Highest rating count among its listings released >= 24 months ago (0 if none). */
   old_max_ratings: number;
@@ -1462,7 +1511,10 @@ export async function loadBrandListingStatsV2(
     const rows = await db.prepare(`
       SELECT brand_id, NULLIF(developer_id, '') AS developer_id, MAX(developer_name) AS developer_name,
              COALESCE(CASE WHEN json_valid(categories) THEN json_extract(categories, '$[0]') END, '') AS category,
-             GROUP_CONCAT(CASE WHEN first_seen <= ? THEN app_name END, char(30)) AS aged_app_names,
+             GROUP_CONCAT(CASE WHEN first_seen <= ?
+                                AND COALESCE(classification, '') NOT IN ('impersonation', 'suspicious')
+                                AND COALESCE(classification_v2, '') NOT IN ('impersonation', 'suspicious')
+                               THEN app_name END, char(30)) AS aged_app_names,
              MAX(CASE WHEN release_date IS NOT NULL AND release_date <= ? THEN COALESCE(rating_count, 0) ELSE 0 END) AS old_max_ratings
       FROM app_store_listings
       WHERE brand_id IN (${chunk.map(() => "?").join(", ")})
@@ -1592,6 +1644,7 @@ export function toAppStoreBrandV2(row: {
   official_apps: string | null;
   sector?: string | null;
   source?: string | null;
+  tranco_rank?: number | null;
 }): AppStoreBrandV2 {
   return {
     name: row.name,
@@ -1601,5 +1654,6 @@ export function toAppStoreBrandV2(row: {
     official_apps: parseJsonArray<OfficialAppV2>(row.official_apps),
     sector: row.sector ?? null,
     source: row.source ?? null,
+    tranco_rank: row.tranco_rank ?? null,
   };
 }
