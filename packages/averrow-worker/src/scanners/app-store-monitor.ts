@@ -466,6 +466,9 @@ const OPEN_ALERT_SOURCE_CHUNK = 90;
  * alert a manual-classified active listing.
  * One read per 90 ids, served by idx_alerts_source (source_type, source_id).
  */
+/** Alert statuses that let a later live scan alert the same listing again. */
+export const APP_STORE_ALERT_REALERT_STATUSES: readonly string[] = ["resolved"];
+
 export async function handledAppStoreAlertSourceIds(env: Env, listingIds: readonly string[]): Promise<Set<string>> {
   const out = new Set<string>();
   const ids = [...new Set(listingIds)];
@@ -600,9 +603,12 @@ export async function scanAppStoreForBrand(
 
   // Alert on HIGH/CRITICAL impersonation findings: never again for a listing
   // whose alert is open or was closed as handled (false_positive /
-  // dismissed) — createAlert does not dedupe — and at most
+  // dismissed) and at most
   // MAX_APPSTORE_ALERTS_PER_BRAND_SCAN NEW alerts per scan — the rest are
-  // counted and alert on a later scan once earlier ones close.
+  // counted and alert on a later scan once earlier ones close. The pre-read
+  // below is the cheap batch filter; the authoritative check is createAlert's
+  // dedupeBySource (one INSERT … WHERE NOT EXISTS), so two overlapping
+  // ingests for the same listing cannot both create an alert.
   let alertsCreated = 0;
   let alertsCapped = 0;
   let alertsDeduped = 0;
@@ -638,6 +644,7 @@ export async function scanAppStoreForBrand(
         },
         sourceType: "app_store_monitor",
         sourceId: listingId,
+        dedupeBySource: { excludeStatuses: APP_STORE_ALERT_REALERT_STATUSES },
         eventData: {
           store: STORE_IOS,
           app_id: app.app_id,
@@ -649,6 +656,10 @@ export async function scanAppStoreForBrand(
       if (alertId) {
         alertsCreated++;
         results[c.index]!.alert_id = alertId;
+      } else {
+        // A concurrent ingest created it after our pre-read (or the brand is
+        // tracked-tier): nothing inserted, no triage, no fan-out.
+        alertsDeduped++;
       }
     } catch (alertErr) {
       logger.error("app_store_monitor_alert_error", {
@@ -1283,8 +1294,10 @@ const BRAND_ID_CHUNK = 90;
  * once per call with what same-name grouping needs. Grouping itself happens
  * in JS (groupAppStoreSchedules): SQLite's lower() / trim() are ASCII- and
  * space-only. `groupable` = trusted canonical brand (TRUSTED_BRAND_CANONICAL_SQL)
- * that no org has claimed and that the anonymous public monitor did not add
- * (monitored_brands.added_by = 'self_service').
+ * that no org has claimed and that is not watched ONLY because the anonymous
+ * public monitor added it: ungroupable when every monitored_brands row for the
+ * brand has added_by = 'self_service'; one staff-added (any other added_by)
+ * watchlist row wins. The outer EXISTS guarantees at least one row.
  */
 export async function loadAppStoreScheduleMembers(env: Env, nowIso: string): Promise<AppStoreScheduleMember[]> {
   const rows = await store(env, "core").prepare(`
@@ -1292,7 +1305,8 @@ export async function loadAppStoreScheduleMembers(env: Env, nowIso: string): Pro
            MAX(CASE WHEN bms.next_check IS NULL OR bms.next_check <= ? THEN 1 ELSE 0 END) AS due,
            MAX(${TRUSTED_BRAND_CANONICAL_SQL}) AS trusted,
            MAX(CASE WHEN EXISTS (SELECT 1 FROM org_brands ob WHERE ob.brand_id = b.id) THEN 1 ELSE 0 END) AS claimed,
-           MAX(CASE WHEN EXISTS (SELECT 1 FROM monitored_brands sm WHERE sm.brand_id = b.id AND sm.added_by = 'self_service')
+           MAX(CASE WHEN NOT EXISTS (SELECT 1 FROM monitored_brands sm
+                                     WHERE sm.brand_id = b.id AND COALESCE(sm.added_by, '') <> 'self_service')
                     THEN 1 ELSE 0 END) AS self_service
     FROM brand_monitor_schedule bms
     CROSS JOIN brands b

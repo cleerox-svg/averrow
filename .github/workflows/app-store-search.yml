@@ -51,5 +51,5 @@ jobs:
           # cannot be skipped by a WAF rule. averrow.ca serves the same Worker
           # with Bot Fight Mode off. Auth is the OIDC token either way.
           AVERROW_BASE_URL: https://averrow.ca
-          APP_STORE_DUE_LIMIT: "250"
+          APP_STORE_DUE_LIMIT: "250" # counts searches, not brands (a generic brand uses 2)
         run: node scripts/app-store-search.mjs

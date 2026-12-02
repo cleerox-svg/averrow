@@ -67,6 +67,17 @@ export interface CreateAlertParams {
    * Never put internal triage/scoring rules or feed names here.
    */
   eventData?: Record<string, unknown>;
+  /**
+   * Opt-in atomic de-dup by source. When set (and sourceType + sourceId are
+   * given), the INSERT is an `INSERT … SELECT … WHERE NOT EXISTS` over
+   * alerts with the same source_type / source_id / alert_type whose status
+   * is NOT in `excludeStatuses`; if such an alert exists nothing is
+   * inserted and createAlert returns null (no triage, no `alert.created`).
+   * One statement, so two concurrent producers cannot both insert. The
+   * NOT EXISTS seeks idx_alerts_source (source_type, source_id). Used by the
+   * app-store scanner only; every other caller leaves it unset.
+   */
+  dedupeBySource?: { excludeStatuses: readonly string[] };
 }
 
 /**
@@ -164,8 +175,9 @@ export async function emitAlertCreatedEvent(env: Env, input: AlertCreatedEventIn
  * Create a new alert and return its ID, or null if the brand is
  * tier='tracked' (the NX2 tier gate — unclaimed brands don't get alert
  * rows so the table doesn't grow proportional to the 76K tracked-brand
- * universe). Callers that pipe the returned ID into other tables must
- * guard on null.
+ * universe), or — with `dedupeBySource` — when a matching alert already
+ * exists for the same source. Callers that pipe the returned ID into other
+ * tables must guard on null.
  *
  * Defensive: severity is lower-cased before insert so legacy callers
  * passing 'CRITICAL'/'HIGH'/etc. don't fail the lowercase CHECK
@@ -197,10 +209,7 @@ export async function createAlert(
   const recommendationsJson = params.aiRecommendations ? JSON.stringify(params.aiRecommendations) : null;
   const lowerSeverity = (params.severity as string).toLowerCase() as AlertSeverity;
 
-  await db.prepare(
-    `INSERT INTO alerts (id, brand_id, user_id, alert_type, severity, title, summary, details, source_type, source_id, ai_assessment, ai_recommendations, org_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).bind(
+  const insertValues: unknown[] = [
     id,
     params.brandId,
     params.userId,
@@ -217,7 +226,37 @@ export async function createAlert(
     // other alert type leaves this NULL so co-monitoring visibility is
     // unchanged (migration 0247).
     params.orgId ?? null,
-  ).run();
+  ];
+  const insertColumns =
+    'INSERT INTO alerts (id, brand_id, user_id, alert_type, severity, title, summary, details, source_type, source_id, ai_assessment, ai_recommendations, org_id)';
+
+  const dedupe = params.dedupeBySource;
+  if (dedupe && params.sourceType && params.sourceId) {
+    const excluded = dedupe.excludeStatuses;
+    const statusFilter = excluded.length > 0
+      ? ` AND COALESCE(a.status, '') NOT IN (${excluded.map(() => '?').join(', ')})`
+      : '';
+    const res = await db.prepare(
+      `${insertColumns}
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+       WHERE NOT EXISTS (
+         SELECT 1 FROM alerts a
+         WHERE a.source_type = ? AND a.source_id = ? AND a.alert_type = ?${statusFilter}
+       )`
+    ).bind(
+      ...insertValues,
+      params.sourceType,
+      params.sourceId,
+      params.alertType,
+      ...excluded,
+    ).run();
+    if ((res.meta?.changes ?? 0) === 0) return null;
+  } else {
+    await db.prepare(
+      `${insertColumns}
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(...insertValues).run();
+  }
 
   // Tier 1 + Tier 1.5 + lookalike auto-triage: dispatch by alert source/type and
   // immediately mark as `false_positive` when the new alert meets
