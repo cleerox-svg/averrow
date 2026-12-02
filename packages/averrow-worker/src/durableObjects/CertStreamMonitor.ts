@@ -44,14 +44,14 @@ import {
   planCursor,
   type CtTiledLog,
 } from '../lib/ct-tiles';
-import { CtBrandMatcher, ctIdpQualifies, normalizeOwnDomain, scorePhishingPatterns, type CtBrandRow } from '../lib/ct-brand-matcher';
+import { CtBrandMatcher, ctIdpQualifies, normalizeOwnDomain, scorePhishingPatterns, type CtBrandRow, type CtCandidate } from '../lib/ct-brand-matcher';
 import { MONITORED_BRAND_PREDICATE_SQL } from '../lib/monitored-brands';
 import { TRUSTED_BRAND_CANONICAL_SQL, TRUSTED_SAFE_DOMAIN_SQL, TRUSTED_TRANCO_RANK_MAX } from '../lib/safeDomains';
+import { bumpBrandThreatCountStmt } from '../db/brands';
 
-/** KV key (cachedValue namespace) for the CertStream brand match sets. */
-/** KV key (cachedValue namespace) for the CertStream brand sets. `.v2`: the
- *  shape changed with the 2026-12-01 matcher redesign. */
-export const CERTSTREAM_BRAND_SETS_CACHE_KEY = 'certstream.brand_sets.v2';
+/** KV key (cachedValue namespace) for the CertStream brand sets. Versioned:
+ *  `.v3` adds the per-brand `trusted` flag (2026-12-02). */
+export const CERTSTREAM_BRAND_SETS_CACHE_KEY = 'certstream.brand_sets.v3';
 /**
  * 1h. Combined with the DO's own hourly in-memory reload, a brand change
  * can take up to ~2h to reach the matcher (a reload may read a ~1h-old
@@ -77,12 +77,14 @@ export interface CertStreamBrandSets {
  *   read through the Tranco-rank index (the `rank <= 20000` arm; ~38K index
  *   rows instead of a ~140K-row catalog scan — a manual/curated-source
  *   brand outside that rank and the monitored tiers is not exempted, which
- *   can only add matches, never hide one), plus trusted safe domains. Every
- *   monitored brand's own canonical is exempted by the matcher itself.
+ *   can only add matches, never hide one), plus trusted safe domains. A
+ *   monitored brand's canonical is exempted platform-wide only when trusted
+ *   (`trusted`); an untrusted one (e.g. source 'ai_attributed', whose
+ *   canonical may be the phishing domain) only stops that brand matching it.
  */
 export async function loadCertStreamBrandSets(db: D1Database): Promise<CertStreamBrandSets> {
   const brands = await db.prepare(`
-    SELECT b.id, b.name, b.canonical_domain
+    SELECT b.id, b.name, b.canonical_domain, (${TRUSTED_BRAND_CANONICAL_SQL}) AS trusted
     FROM brands b INDEXED BY idx_brands_tier
     WHERE ${MONITORED_BRAND_PREDICATE_SQL}
   `).all<CtBrandRow>();
@@ -122,6 +124,17 @@ export const CT_DATA_TILES_PER_ALARM = 48;
 export const CT_ENRICH_TILES_PER_ALARM = 16;
 /** Max tiles per log per alarm (8,192 entries ≈ 270/s — above the busiest log). */
 export const CT_PER_LOG_TILES_PER_ALARM = 32;
+/** Max NAMES tiles per log per alarm (~6 KB each): 12,288 entries ≈ 400/s, above the busiest log (~250/s). */
+export const CT_PER_LOG_NAMES_TILES_PER_ALARM = 48;
+/** Body size caps (bytes): a hostile / broken endpoint can't exhaust DO memory. */
+export const CT_MAX_CHECKPOINT_BYTES = 8 * 1024;
+export const CT_MAX_NAMES_TILE_BYTES = 64 * 1024;
+export const CT_MAX_DATA_TILE_BYTES = 2 * 1024 * 1024;
+export const CT_MAX_LOG_LIST_BYTES = 2 * 1024 * 1024;
+/** The next alarm is scheduled from the cycle START, but never sooner than this. */
+const CT_MIN_ALARM_GAP_MS = 5_000;
+/** Save cursors despite a pending backlog after this long (bounded loss on eviction). */
+const CT_MAX_UNSAVED_MS = 10 * 60_000;
 /** A log further behind than this skips forward to its head. */
 export const CT_MAX_LAG_TILES = 96;
 export const CT_FETCH_CONCURRENCY = 8;
@@ -161,16 +174,12 @@ interface PendingMatch {
   /** Registrable domain (or `<tenant>.<shared suffix>`): dedupe, threat id, malicious_domain. */
   key: string;
   brandId: string | null;
-  allDomains: string;
   sanDomains: string[];
   serialNumber: string;
   issuer: string;
   source: string;
   brandMatch: string | null;
   phishScore: number;
-  certNotBefore: number;
-  certNotAfter: number;
-  timestamp: number;
 }
 
 /** A certificate normalized from either a data-tile or a names-tile entry. */
@@ -210,6 +219,9 @@ interface MonitorState {
   /** Last time any CT tile was processed (persisted: survives eviction). */
   lastProcessedAt: number;
   stopped: boolean;
+  /** Threat rows inserted on `writtenDay` (UTC): feed_status.records_ingested_today. */
+  writtenDay?: string;
+  writtenToday?: number;
 }
 
 interface StoredLogList {
@@ -223,8 +235,11 @@ interface FetchResult {
   status: number;
   error?: string;
   retryAfterMs?: number;
-  res?: Response;
+  /** The whole body (read inside the timeout, size-capped). */
+  body?: Uint8Array<ArrayBuffer>;
 }
+
+const utf8Decoder = new TextDecoder('utf-8');
 
 class Semaphore {
   private waiters: Array<() => void> = [];
@@ -288,6 +303,9 @@ export class CertStreamMonitor {
   private lastFlushOkAt = 0;
   private lastFlushErrorAt = 0;
   private lastFlushError: string | null = null;
+  private lastSavedAt = 0;
+  /** The last feed_status UPDATE matched no row (the row must be seeded; never created here). */
+  private feedStatusWriteMissing = false;
   /** Counters since this instance started (`startedAt`). */
   private stats = {
     certsProcessed: 0,
@@ -331,6 +349,7 @@ export class CertStreamMonitor {
       state.stopped = true;
       await this.saveState();
       try { await this.ctx.storage.deleteAlarm(); } catch { /* ignore */ }
+      await this.writeFeedStatus();
       return Response.json({ status: 'stopped' });
     }
 
@@ -370,6 +389,13 @@ export class CertStreamMonitor {
     const st = this.state;
     if (st?.stopped) return { status: 'stopped', healthy: false, reason: 'stopped via /stop' };
     const last = st?.lastProcessedAt ?? 0;
+    const processing = last > 0 && now - last <= CT_HEALTHY_WINDOW_MS;
+    if (processing && this.lastAlarmError) {
+      return { status: 'running', healthy: false, reason: `last alarm failed: ${this.lastAlarmError}` };
+    }
+    if (processing && this.matcher.brandCount === 0) {
+      return { status: 'running', healthy: false, reason: 'brand set not loaded' };
+    }
     const writesFailing = this.lastFlushErrorAt > this.lastFlushOkAt && now - this.lastFlushErrorAt <= CT_HEALTHY_WINDOW_MS;
     if (last > 0 && now - last <= CT_HEALTHY_WINDOW_MS) {
       if (writesFailing) return { status: 'running', healthy: false, reason: `threat writes failing: ${this.lastFlushError}` };
@@ -394,8 +420,10 @@ export class CertStreamMonitor {
       status: h.status,
       healthy: h.healthy,
       reason: h.reason,
+      feedStatusWriteMissing: this.feedStatusWriteMissing,
       stats: {
         ...this.stats,
+        writtenToday: state.writtenDay === new Date().toISOString().slice(0, 10) ? (state.writtenToday ?? 0) : 0,
         // `connected` keeps its old key for readers but now means
         // "processed certificates within CT_HEALTHY_WINDOW_MS".
         connected: h.healthy,
@@ -453,6 +481,7 @@ export class CertStreamMonitor {
     if (!this.state) return;
     try {
       await this.ctx.storage.put(STATE_KEY, this.state);
+      this.lastSavedAt = Date.now();
     } catch (err) {
       this.stats.errors++;
       console.error('[certstream] state save failed:', err);
@@ -473,11 +502,11 @@ export class CertStreamMonitor {
     const stale = !stored || now - stored.fetchedAt > CT_LOG_LIST_TTL_MS;
     const mayRetry = !stored || now - (stored.attemptedAt ?? 0) > CT_LOG_LIST_RETRY_MS;
     if (stale && mayRetry) {
-      const r = await this.fetchWithTimeout(CT_LOG_LIST_URL);
+      const r = await this.fetchWithTimeout(CT_LOG_LIST_URL, CT_MAX_LOG_LIST_BYTES);
       let fresh: CtTiledLog[] = [];
-      if (r.ok && r.res) {
+      if (r.ok && r.body) {
         try {
-          fresh = parseTiledLogs(await r.res.json());
+          fresh = parseTiledLogs(JSON.parse(utf8Decoder.decode(r.body)));
         } catch {
           fresh = [];
         }
@@ -505,7 +534,13 @@ export class CertStreamMonitor {
 
   // ─── Fetch ──────────────────────────────────────────────────────
 
-  private async fetchWithTimeout(url: string): Promise<FetchResult> {
+  /**
+   * GET `url` and read the WHOLE body inside the timeout, capped at
+   * `maxBytes` (content-length checked up front, then counted while
+   * streaming). Never throws: a timeout or abort mid-body, an oversize body
+   * or a network error all come back as `ok: false`.
+   */
+  private async fetchWithTimeout(url: string, maxBytes: number): Promise<FetchResult> {
     try {
       const res = await fetch(url, {
         headers: { 'User-Agent': CT_USER_AGENT },
@@ -521,7 +556,14 @@ export class CertStreamMonitor {
           retryAfterMs: Number.isFinite(ra) && ra > 0 ? ra * 1000 : undefined,
         };
       }
-      return { ok: true, status: res.status, res };
+      const declared = Number(res.headers.get('content-length'));
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        try { await res.body?.cancel(); } catch { /* ignore */ }
+        return { ok: false, status: res.status, error: `body too large (${declared} > ${maxBytes} bytes)` };
+      }
+      const body = await readCapped(res, maxBytes);
+      if (!body) return { ok: false, status: res.status, error: `body too large (> ${maxBytes} bytes)` };
+      return { ok: true, status: res.status, body };
     } catch (err) {
       return { ok: false, status: 0, error: err instanceof Error ? `${err.name}: ${err.message}` : String(err) };
     }
@@ -563,23 +605,29 @@ export class CertStreamMonitor {
     const sem = new Semaphore(CT_FETCH_CONCURRENCY);
     const ready = logs.filter((l) => state.logs[l.url]!.backoffUntil <= now);
 
-    // 1. Checkpoints.
+    // 1. Checkpoints. Each task is self-contained (allSettled + its own
+    // catch): one log's failure never aborts the pass.
     const sizes = new Map<string, number>();
-    await Promise.all(ready.map((l) => sem.run(async () => {
+    await Promise.allSettled(ready.map((l) => sem.run(async () => {
       const ls = state.logs[l.url]!;
-      const r = await this.fetchWithTimeout(checkpointUrl(l.url));
-      if (!r.ok || !r.res) return this.recordLogError(ls, r, 'checkpoint', now);
-      const size = parseCheckpointSize(await r.res.text());
-      if (size === null) return this.recordLogError(ls, { ok: false, status: r.status, error: 'unparseable checkpoint' }, 'checkpoint', now);
-      ls.treeSize = size;
-      ls.lastCheckpointAt = now;
-      sizes.set(l.url, size);
+      try {
+        const r = await this.fetchWithTimeout(checkpointUrl(l.url), CT_MAX_CHECKPOINT_BYTES);
+        if (!r.ok || !r.body) return this.recordLogError(ls, r, 'checkpoint', now);
+        const size = parseCheckpointSize(utf8Decoder.decode(r.body));
+        if (size === null) return this.recordLogError(ls, { ok: false, status: r.status, error: 'unparseable checkpoint' }, 'checkpoint', now);
+        ls.treeSize = size;
+        ls.lastCheckpointAt = now;
+        sizes.set(l.url, size);
+      } catch (err) {
+        this.recordLogError(ls, { ok: false, status: 0, error: errText(err) }, 'checkpoint', now);
+      }
     })));
 
     // 2. Plan + split the budgets (names tiles and data tiles separately).
     const plans = ready.filter((l) => sizes.has(l.url)).map((l) => {
       const ls = state.logs[l.url]!;
-      const plan = planCursor(ls.cursor, sizes.get(l.url)!, CT_PER_LOG_TILES_PER_ALARM, CT_MAX_LAG_TILES);
+      const perLog = ls.names === 'yes' ? CT_PER_LOG_NAMES_TILES_PER_ALARM : CT_PER_LOG_TILES_PER_ALARM;
+      const plan = planCursor(ls.cursor, sizes.get(l.url)!, perLog, CT_MAX_LAG_TILES);
       ls.cursor = plan.startTile;
       if (plan.skippedEntries > 0) {
         ls.skippedEntries += plan.skippedEntries;
@@ -599,13 +647,19 @@ export class CertStreamMonitor {
     // contiguous run of processed tiles), parallel across logs.
     let enrichLeft = CT_ENRICH_TILES_PER_ALARM;
     const takeEnrich = () => (enrichLeft > 0 ? (enrichLeft--, true) : false);
-    await Promise.all(plans.map(async (p) => {
+    await Promise.allSettled(plans.map(async (p) => {
       for (let i = 0; i < p.grant; i++) {
         if (Date.now() > deadline) return;
         const tile = p.startTile + i;
-        const done = await sem.run(() => (p.ls.names !== 'no'
-          ? this.processNamesTile(p.log, p.ls, tile, now, takeEnrich)
-          : this.processDataTile(p.log, p.ls, tile, now)));
+        let done: boolean;
+        try {
+          done = await sem.run(() => (p.ls.names !== 'no'
+            ? this.processNamesTile(p.log, p.ls, tile, now, takeEnrich)
+            : this.processDataTile(p.log, p.ls, tile, now)));
+        } catch (err) {
+          this.recordLogError(p.ls, { ok: false, status: 0, error: errText(err) }, `tile ${tile}`, now);
+          done = false;
+        }
         if (!done) return;
         p.ls.cursor = tile + 1;
         p.ls.lastTileAt = Date.now();
@@ -614,17 +668,32 @@ export class CertStreamMonitor {
       }
     }));
 
-    await this.saveState();
+    // Cursors are saved only when no pending match could be lost with them
+    // (the alarm flushes first, then saves — see saveStateAfterFlush).
+    await this.saveStateAfterFlush();
+  }
+
+  /**
+   * Persist cursors only when nothing pending would be lost if the DO were
+   * evicted right after (matches live in memory). With a backlog or a
+   * failing flush the old cursors stay on disk, so an evicted instance
+   * re-reads those tiles and re-derives the matches; past
+   * CT_MAX_UNSAVED_MS the cursors are saved anyway (bounded re-read).
+   */
+  private async saveStateAfterFlush() {
+    if (this.pendingMatches.length === 0 || Date.now() - this.lastSavedAt > CT_MAX_UNSAVED_MS) {
+      await this.saveState();
+    }
   }
 
   /** Fetch + process one data tile. Returns false if it was not processed. */
   private async processDataTile(log: CtTiledLog, ls: LogState, tile: number, now: number): Promise<boolean> {
-    const r = await this.fetchWithTimeout(dataTileUrl(log.url, tile));
-    if (!r.ok || !r.res) {
+    const r = await this.fetchWithTimeout(dataTileUrl(log.url, tile), CT_MAX_DATA_TILE_BYTES);
+    if (!r.ok || !r.body) {
       this.recordLogError(ls, r, `data tile ${tile}`, now);
       return false;
     }
-    const buf = new Uint8Array(await r.res.arrayBuffer());
+    const buf = r.body;
     this.stats.tilesFetched++;
     const parsed = parseDataTile(buf);
     let malformed = parsed.malformed;
@@ -655,17 +724,19 @@ export class CertStreamMonitor {
   private async processNamesTile(
     log: CtTiledLog, ls: LogState, tile: number, now: number, takeEnrich: () => boolean,
   ): Promise<boolean> {
-    const r = await this.fetchWithTimeout(namesTileUrl(log.url, tile));
-    if (r.status === 404) {
+    const r = await this.fetchWithTimeout(namesTileUrl(log.url, tile), CT_MAX_NAMES_TILE_BYTES);
+    if (r.status === 404 && ls.names === 'unknown') {
+      // Probe answer: this log serves no names tiles. A 404 on a log
+      // already known to serve them is an ordinary error, below.
       ls.names = 'no';
       ls.namesCheckedAt = now;
       return false;
     }
-    if (!r.ok || !r.res) {
+    if (!r.ok || !r.body) {
       this.recordLogError(ls, r, `names tile ${tile}`, now);
       return false;
     }
-    const text = await r.res.text();
+    const text = utf8Decoder.decode(r.body);
     if (ls.names === 'unknown') { ls.names = 'yes'; ls.namesCheckedAt = now; }
     this.stats.tilesFetched++;
     const parsed = parseNamesTile(text);
@@ -681,18 +752,16 @@ export class CertStreamMonitor {
     if (matched.length > 0) {
       let enriched = 0;
       if (takeEnrich()) {
-        const dr = await this.fetchWithTimeout(dataTileUrl(log.url, tile));
-        if (dr.ok && dr.res) {
+        const dr = await this.fetchWithTimeout(dataTileUrl(log.url, tile), CT_MAX_DATA_TILE_BYTES);
+        if (dr.ok && dr.body) {
           this.stats.tilesFetched++;
-          const data = parseDataTile(new Uint8Array(await dr.res.arrayBuffer()));
+          const data = parseDataTile(dr.body);
           for (const { position, key, m } of matched) {
             const e = data.entries[position];
             const f = e ? extractCertFields(e.tbsDer) : null;
             if (!e || !f || sanSetKey(f.names) !== key) continue;
             m.serialNumber = f.serialHex;
             m.issuer = f.issuerO || f.issuerCn || 'unknown';
-            m.certNotBefore = f.notBefore ?? 0;
-            m.certNotAfter = f.notAfter ?? 0;
             enriched++;
           }
         }
@@ -720,22 +789,27 @@ export class CertStreamMonitor {
     if (domains.length === 0) return null;
 
     let scoreOnly: { domain: string; score: number } | null = null;
-    let fresh = 0;
+    // Candidates = registrable domain, or the tenant under a shared-hosting
+    // suffix (null for trusted domains and hosting suffixes). EVERY fresh
+    // key of the cert is marked seen before any is evaluated, so another
+    // copy of this cert (precert / final cert / another log) can never match
+    // on a different SAN and double-insert.
+    const fresh: CtCandidate[] = [];
     for (const domain of domains) {
-      // Candidate = registrable domain, or the tenant under a shared-hosting
-      // suffix; null for own / trusted domains and hosting suffixes.
       const cand = this.matcher.candidate(domain);
       if (!cand) continue;
-      // Dedupe on the candidate key across SANs, precert + cert and every
-      // log copy: many subdomains of one domain yield one evaluation.
       if (this.seenCurrent.has(cand.key) || this.seenPrevious.has(cand.key)) continue;
+      if (fresh.some((c) => c.key === cand.key)) continue;
+      fresh.push(cand);
+    }
+    for (const cand of fresh) {
       this.seenCurrent.add(cand.key);
       if (this.seenCurrent.size >= CT_DEDUPE_GENERATION) {
         this.seenPrevious = this.seenCurrent;
         this.seenCurrent = new Set();
       }
-      fresh++;
-
+    }
+    for (const cand of fresh) {
       const brand = this.matcher.match(cand);
       // IdP-family, CT-tightened: tagThreat must say IdP-family AND the
       // label must carry a lure, off the IdP vendors' own platforms
@@ -761,7 +835,6 @@ export class CertStreamMonitor {
         domain: cand.host,
         key: cand.key,
         brandId: brand?.brandId ?? null,
-        allDomains: domains.join(', '),
         // Raw SAN set for the Lane C hash — keep the array so
         // computeSanHash() derives identically to the crt.sh source.
         sanDomains: domains,
@@ -770,14 +843,11 @@ export class CertStreamMonitor {
         source: rec.source,
         brandMatch: brand?.keyword ?? null,
         phishScore,
-        certNotBefore: rec.notBefore,
-        certNotAfter: rec.notAfter,
-        timestamp: Date.now(),
       };
       this.pendingMatches.push(m);
       return m; // one match per certificate is enough
     }
-    if (fresh === 0) this.stats.duplicates++;
+    if (fresh.length === 0) this.stats.duplicates++;
     if (scoreOnly) {
       this.stats.scoreOnlyMatches++;
       this.scoreOnlySample.push(scoreOnly);
@@ -786,38 +856,42 @@ export class CertStreamMonitor {
     return null;
   }
 
-  // Alarm handler — runs every 30 seconds
+  // Alarm handler — one cycle every ~30 s (scheduled from the cycle start)
   async alarm() {
     const started = Date.now();
     this.lastAlarmAt = started;
     let stopped = false;
     try {
       const state = await this.loadState();
-      if (state.stopped) {
-        stopped = true;
-        return;
-      }
-
-      // Reload brand keywords every hour
-      if (Date.now() - this.lastBrandReload > 3600_000) {
-        await this.loadBrandKeywords();
-      }
-
-      await this.pollOnce(started);
-      this.lastAlarmError = null;
-
-      if (this.pendingMatches.length > 0) {
-        await this.flushMatches();
+      stopped = state.stopped;
+      if (!stopped) {
+        try {
+          // Reload brand keywords every hour
+          if (Date.now() - this.lastBrandReload > 3600_000) {
+            await this.loadBrandKeywords();
+          }
+          await this.pollOnce(started);
+          this.lastAlarmError = null;
+        } catch (err) {
+          this.stats.errors++;
+          this.lastAlarmError = errText(err);
+          console.error('[certstream] alarm poll failed:', err);
+        }
+        // Flush whatever was matched — even after a failed poll — THEN save
+        // the cursors (only if nothing pending could be lost with them).
+        if (this.pendingMatches.length > 0) await this.flushMatches();
+        await this.saveStateAfterFlush();
       }
     } catch (err) {
       this.stats.errors++;
-      this.lastAlarmError = err instanceof Error ? err.message : String(err);
+      this.lastAlarmError = errText(err);
       console.error('[certstream] alarm failed:', err);
     } finally {
       this.lastAlarmMs = Date.now() - started;
+      await this.writeFeedStatus();
+      // A stopped monitor is never re-armed here; /start re-arms it.
       if (!stopped) {
-        await this.writeFeedStatus();
-        await this.ctx.storage.setAlarm(Date.now() + CT_ALARM_INTERVAL_MS);
+        await this.ctx.storage.setAlarm(Math.max(started + CT_ALARM_INTERVAL_MS, Date.now() + CT_MIN_ALARM_GAP_MS));
       }
     }
   }
@@ -833,9 +907,14 @@ export class CertStreamMonitor {
     const now = Date.now();
     const h = this.health(now);
     const health = h.healthy ? 'healthy' : 'degraded';
+    const st = this.state;
+    const today = new Date(now).toISOString().slice(0, 10);
+    // records_ingested_today = threat rows this monitor inserted on the
+    // current UTC day (persisted in DO state; resets at UTC midnight).
+    const writtenToday = st?.writtenDay === today ? (st.writtenToday ?? 0) : 0;
     try {
       const feedsDb = await familyStore(this.env, 'feeds');
-      await feedsDb.prepare(`
+      const res = await feedsDb.prepare(`
         UPDATE feed_status
         SET health_status = ?,
             records_ingested_today = ?,
@@ -845,13 +924,16 @@ export class CertStreamMonitor {
         WHERE feed_name = 'certstream'
       `).bind(
         health,
-        this.stats.certsWritten,
+        writtenToday,
         health,
         health,
         h.healthy ? null : h.reason,
       ).run();
+      // The row is seeded by migration (FK to feed_configs) and never
+      // created here; a missing row is surfaced, not hidden.
+      this.feedStatusWriteMissing = (res.meta?.changes ?? 0) === 0;
     } catch {
-      // Non-fatal — feed_status row may not exist yet
+      // Non-fatal — the next alarm retries.
     }
   }
 
@@ -861,7 +943,9 @@ export class CertStreamMonitor {
    * Column set matches PROD's threats table (verified 2026-12-01 via
    * PRAGMA table_info): it has no `title` / `tags` columns and its
    * threat_type CHECK has no 'suspicious_certificate', so the calidog-era
-   * INSERT could never have landed a row. IdP-family hits with no brand are 'phishing'
+   * INSERT could never have landed a row. `ON CONFLICT(id) DO NOTHING` (not
+   * INSERT OR IGNORE) so a CHECK / NOT NULL violation throws and marks the
+   * writes failing instead of vanishing. IdP-family hits with no brand are 'phishing'
    * (as the crt.sh `ct_logs` feed files them). The id is deterministic per
    * key (threatId64), so a domain seen again on a later certificate is a
    * no-op instead of a new threat row; only rows actually inserted are
@@ -892,12 +976,13 @@ export class CertStreamMonitor {
       const threatIds = await Promise.all(matches.map((m) => threatId64('certstream', 'domain', m.key)));
       const stmts = matches.map((m, i) =>
         db.prepare(`
-          INSERT OR IGNORE INTO threats (
+          INSERT INTO threats (
             id, malicious_domain, malicious_url, ioc_value, target_brand_id, threat_type, severity,
             confidence_score, source_feed, first_seen,
             ssl_cert_serial, ssl_cert_issuer, ssl_san_hash,
             technique, impersonated_idp
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'certstream', datetime('now'), ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO NOTHING
         `).bind(
           threatIds[i],
           m.key,
@@ -921,6 +1006,23 @@ export class CertStreamMonitor {
       this.stats.certsWritten += insertedCount;
       this.stats.alreadyKnown += matches.length - insertedCount;
       this.lastFlushOkAt = Date.now();
+      const st = await this.loadState();
+      const today = new Date().toISOString().slice(0, 10);
+      st.writtenToday = (st.writtenDay === today ? (st.writtenToday ?? 0) : 0) + insertedCount;
+      st.writtenDay = today;
+      // brands.threat_count / last_threat_seen move with the link at the
+      // write site (as feedRunner.insertThreat does) — only for rows that
+      // actually landed. Best-effort: the cube_healer reconciler is the
+      // backstop, so a bump failure never fails the flush.
+      const bumps = new Map<string, number>();
+      matches.forEach((m, i) => { if (inserted[i] && m.brandId) bumps.set(m.brandId, (bumps.get(m.brandId) ?? 0) + 1); });
+      if (bumps.size > 0) {
+        try {
+          await db.batch([...bumps].map(([brandId, n]) => bumpBrandThreatCountStmt(this.env, brandId, n)));
+        } catch (err) {
+          console.error('[certstream] brand threat_count bump failed:', err);
+        }
+      }
       // IdP-family certs → page-capture queue (lib/page-capture.ts).
       // Best-effort, never throws, never awaits the browser.
       const captureItems = matches.flatMap((m, i) => (inserted[i] && idpTags[i] && isIdpFamilyTag(idpTags[i])
@@ -1000,4 +1102,30 @@ export class CertStreamMonitor {
       console.error('[certstream] Failed to load brands:', err);
     }
   }
+}
+
+function errText(err: unknown): string {
+  return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+}
+
+/** Read a response body, aborting once it exceeds `maxBytes` (returns null). */
+async function readCapped(res: Response, maxBytes: number): Promise<Uint8Array<ArrayBuffer> | null> {
+  if (!res.body) return new Uint8Array(0);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      try { await reader.cancel(); } catch { /* ignore */ }
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let o = 0;
+  for (const c of chunks) { out.set(c, o); o += c.byteLength; }
+  return out;
 }

@@ -16,11 +16,12 @@ import { seedValue } from "../src/lib/cached-value";
 import { CT_TILE_WIDTH, extractCertFields, parseDataTile } from "../src/lib/ct-tiles";
 import type { Env } from "../src/types";
 import { fullFixtureTile } from "./ct-fixture";
-import { hasSqlite, openDerivedDb, d1FromSqlite, fakeKv } from "./sqlite-d1-harness";
+import { hasSqlite, openDerivedDb, d1FromSqlite, fakeKv, type StatementLogEntry } from "./sqlite-d1-harness";
 
 const LIST_URL = "https://www.gstatic.com/ct/log_list/v3/log_list.json";
 const DATA_LOG = "https://data.example/2027h1/";
 const NAMES_LOG = "https://names.example/2027h1/";
+const BAD_LOG = "https://bad.example/2027h1/";
 
 function logList(urls: string[]) {
   return {
@@ -67,6 +68,8 @@ interface Routes {
   sizes: Record<string, number>;
   namesSupported: Set<string>;
   failData?: Set<string>;
+  /** Data tiles whose body stream errors mid-read (slow / aborted transfer). */
+  bodyErrorData?: Set<string>;
   calls: string[];
 }
 
@@ -77,7 +80,7 @@ function stubFetch(r: Routes, list: unknown) {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     r.calls.push(url);
     if (url === LIST_URL) return Response.json(list);
-    for (const base of [DATA_LOG, NAMES_LOG]) {
+    for (const base of [DATA_LOG, NAMES_LOG, BAD_LOG]) {
       if (!url.startsWith(base)) continue;
       const rest = url.slice(base.length);
       if (rest === "checkpoint") return new Response(`origin\n${r.sizes[base]}\nhash=\n`);
@@ -86,6 +89,12 @@ function stubFetch(r: Routes, list: unknown) {
       }
       if (rest.startsWith("tile/data/")) {
         if (r.failData?.has(base)) return new Response("busy", { status: 503 });
+        if (r.bodyErrorData?.has(base)) {
+          return new Response(new ReadableStream<Uint8Array>({
+            start(c) { c.enqueue(new Uint8Array([1, 2, 3])); },
+            pull(c) { c.error(new Error("TimeoutError: body read aborted")); },
+          }));
+        }
         return new Response(tile);
       }
     }
@@ -107,7 +116,7 @@ async function stats(mon: CertStreamMonitor): Promise<Stats> {
   return (await (await mon.fetch(new Request("https://do/stats"))).json()) as Stats;
 }
 
-type Pending = { domain: string; key: string; serialNumber: string; issuer: string; source: string; certNotBefore: number };
+type Pending = { domain: string; key: string; serialNumber: string; issuer: string; source: string };
 function pending(mon: CertStreamMonitor): Pending[] {
   return (mon as unknown as { pendingMatches: Pending[] }).pendingMatches;
 }
@@ -183,7 +192,6 @@ describe("CertStreamMonitor — static-ct-api tailing", () => {
       issuer: "GoDaddy.com",
       source: `Log ${DATA_LOG}`,
     });
-    expect(m!.certNotBefore).toBe(1796160903);
   });
 
   it("names log: names tiles processed, matches enriched from the data tile", async () => {
@@ -398,5 +406,128 @@ describe.skipIf(!hasSqlite())("CertStreamMonitor page-capture cap", () => {
     mon.handleCert(rec(["okta-secure-login-verify.top"]));
     await flush(mon);
     expect(capStats(mon)).toMatchObject({ capturesQueued: 1, capturesCapped: 0 });
+  });
+});
+
+describe.skipIf(!hasSqlite())("CertStreamMonitor — a failing tile body never takes down the cycle", () => {
+  it("other logs' matches are flushed, cursors saved, the bad log is recorded and backs off", async () => {
+    const raw = openDerivedDb(["threats", "feed_status"]);
+    raw.prepare(`INSERT INTO feed_status (feed_name, health_status) VALUES ('certstream', 'healthy')`).run();
+    const kv = fakeKv();
+    const testEnv = { DB: d1FromSqlite(raw), CACHE: kv } as unknown as Env;
+    await seedValue(testEnv, CERTSTREAM_BRAND_SETS_CACHE_KEY, { brands: BRAND_ROWS, ownDomains: [] }, 3600);
+    const routes: Routes = {
+      sizes: { [DATA_LOG]: CT_TILE_WIDTH * 10, [BAD_LOG]: CT_TILE_WIDTH * 10 },
+      namesSupported: new Set(), bodyErrorData: new Set([BAD_LOG]), calls: [],
+    };
+    stubFetch(routes, logList([DATA_LOG, BAD_LOG]));
+    const fc = fakeCtx();
+    const mon = new CertStreamMonitor(fc.ctx, testEnv);
+    await mon.alarm(); // cursors initialised, brand sets loaded
+    withBrand(mon);
+    routes.sizes[DATA_LOG] = CT_TILE_WIDTH * 11;
+    routes.sizes[BAD_LOG] = CT_TILE_WIDTH * 11;
+    await mon.alarm(); // names probes → 404 → data-only
+    for (let i = 0; i < 3; i++) await mon.alarm(); // good log processes; bad log's body read fails ×3
+
+    const threats = raw.prepare(`SELECT malicious_domain FROM threats`).all() as Array<{ malicious_domain: string }>;
+    expect(threats.map((t) => t.malicious_domain)).toEqual(["poltronieri.net"]);
+    const persisted = fc.store.get("ct:state") as { logs: Record<string, { cursor: number; consecutiveErrors: number; backoffUntil: number; lastError: string }> };
+    expect(persisted.logs[DATA_LOG]!.cursor).toBe(11);
+    expect(persisted.logs[BAD_LOG]!.cursor).toBe(10);
+    expect(persisted.logs[BAD_LOG]!.consecutiveErrors).toBe(3);
+    expect(persisted.logs[BAD_LOG]!.backoffUntil).toBeGreaterThan(Date.now());
+    expect(persisted.logs[BAD_LOG]!.lastError).toContain("body read aborted");
+    expect(fc.alarm).not.toBeNull();
+  });
+
+  it("a poll that throws marks the monitor unhealthy (last alarm error) while still flushing", async () => {
+    const raw = openDerivedDb(["threats", "feed_status"]);
+    raw.prepare(`INSERT INTO feed_status (feed_name, health_status) VALUES ('certstream', 'healthy')`).run();
+    const fc = fakeCtx();
+    const mon = withBrand(new CertStreamMonitor(fc.ctx, { DB: d1FromSqlite(raw), CACHE: fakeKv() } as unknown as Env));
+    (mon as unknown as { lastBrandReload: number }).lastBrandReload = Date.now();
+    (mon as unknown as { state: object }).state = { logs: {}, lastProcessedAt: Date.now(), stopped: false };
+    mon.handleCert({ names: ["poltronieri-login.top"], serialHex: "01", issuer: "X", notBefore: 0, notAfter: 0, source: "x" });
+    mon.pollOnce = async () => { throw new Error("storage exploded"); };
+    await mon.alarm();
+    const s = await stats(mon);
+    expect(s.healthy).toBe(false);
+    expect(s.reason).toContain("storage exploded");
+    expect((raw.prepare(`SELECT COUNT(*) AS n FROM threats`).get() as { n: number }).n).toBe(1);
+    const row = raw.prepare(`SELECT health_status, last_error FROM feed_status`).get() as { health_status: string; last_error: string };
+    expect(row.health_status).toBe("degraded");
+  });
+
+  it("health requires a loaded brand set; /stop writes feed_status 'stopped' and the alarm doesn't re-arm", async () => {
+    const raw = openDerivedDb(["feed_status"]);
+    raw.prepare(`INSERT INTO feed_status (feed_name, health_status) VALUES ('certstream', 'healthy')`).run();
+    const fc = fakeCtx();
+    const mon = new CertStreamMonitor(fc.ctx, { DB: d1FromSqlite(raw), CACHE: fakeKv() } as unknown as Env);
+    (mon as unknown as { state: object }).state = { logs: {}, lastProcessedAt: Date.now(), stopped: false };
+    let s = await stats(mon);
+    expect(s.healthy).toBe(false);
+    expect(s.reason).toBe("brand set not loaded");
+
+    await mon.fetch(new Request("https://do/stop"));
+    let row = raw.prepare(`SELECT health_status, last_error FROM feed_status`).get() as { health_status: string; last_error: string };
+    expect(row).toEqual({ health_status: "degraded", last_error: "stopped via /stop" });
+    await fc.ctx.storage.setAlarm(1); // a stale alarm fires anyway
+    await mon.alarm();
+    expect(fc.alarm).toBe(1); // not re-armed by the stopped alarm (setAlarm not called again)
+    s = await stats(mon);
+    expect(s.status).toBe("stopped");
+    row = raw.prepare(`SELECT health_status, last_error FROM feed_status`).get() as typeof row;
+    expect(row.last_error).toBe("stopped via /stop");
+  });
+
+  it("surfaces a missing feed_status row instead of creating one", async () => {
+    const raw = openDerivedDb(["feed_status"]);
+    const mon = new CertStreamMonitor(fakeCtx().ctx, { DB: d1FromSqlite(raw), CACHE: fakeKv() } as unknown as Env);
+    await mon.fetch(new Request("https://do/stop"));
+    const s = (await stats(mon)) as unknown as { feedStatusWriteMissing: boolean };
+    expect(s.feedStatusWriteMissing).toBe(true);
+    expect((raw.prepare(`SELECT COUNT(*) AS n FROM feed_status`).get() as { n: number }).n).toBe(0);
+  });
+
+  it("all of a cert's keys are marked seen on the first match (no double insert from another copy)", () => {
+    const mon = withBrand(new CertStreamMonitor(fakeCtx().ctx, env), false);
+    const rec = (names: string[]) => ({ names, serialHex: "01", issuer: "X", notBefore: 0, notAfter: 0, source: "x" });
+    expect(mon.handleCert(rec(["poltronieri-login.top", "poltronieri-verify.top"]))?.key).toBe("poltronieri-login.top");
+    // The same cert from another log, SANs in another order: nothing new.
+    expect(mon.handleCert(rec(["poltronieri-verify.top", "poltronieri-login.top"]))).toBeNull();
+    expect(pending(mon)).toHaveLength(1);
+  });
+
+  it("flush uses ON CONFLICT(id) DO NOTHING (constraint violations throw), dedupes by id, and bumps the brand counter", async () => {
+    const raw = openDerivedDb(["threats", "brands"]);
+    raw.prepare(`INSERT INTO brands (id, name, canonical_domain, threat_count) VALUES ('b1', 'Poltronieri', 'poltronieri.it', 5)`).run();
+    const log: StatementLogEntry[] = [];
+    const mon = withBrand(new CertStreamMonitor(fakeCtx().ctx, { DB: d1FromSqlite(raw, { log }), CACHE: fakeKv() } as unknown as Env), false);
+    const rec = (names: string[]) => ({ names, serialHex: "01", issuer: "X", notBefore: 0, notAfter: 0, source: "x" });
+    mon.handleCert(rec(["poltronieri-login.top"]));
+    await (mon as unknown as { flushMatches(): Promise<void> }).flushMatches();
+    const insert = log.find((l) => /INSERT INTO threats/.test(l.sql));
+    expect(insert?.sql).toContain("ON CONFLICT(id) DO NOTHING");
+    expect(insert?.sql).not.toContain("OR IGNORE");
+    expect((raw.prepare(`SELECT threat_count FROM brands WHERE id = 'b1'`).get() as { threat_count: number }).threat_count).toBe(6);
+    // Same key again (window cleared): no new row, no second bump.
+    (mon as unknown as { seenCurrent: Set<string> }).seenCurrent.clear();
+    mon.handleCert(rec(["www.poltronieri-login.top"]));
+    await (mon as unknown as { flushMatches(): Promise<void> }).flushMatches();
+    expect((raw.prepare(`SELECT COUNT(*) AS n FROM threats`).get() as { n: number }).n).toBe(1);
+    expect((raw.prepare(`SELECT threat_count FROM brands WHERE id = 'b1'`).get() as { threat_count: number }).threat_count).toBe(6);
+  });
+
+  it("schedules the next alarm from the cycle start (≈ 30 s cycle), never sooner than 5 s from now", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("down", { status: 500 })));
+    const fc = fakeCtx();
+    const mon = new CertStreamMonitor(fc.ctx, env);
+    const before = Date.now();
+    await mon.alarm();
+    const s = (await stats(mon)) as unknown as { stats: { lastAlarmAt: number; lastAlarmMs: number } };
+    expect(fc.alarm).toBe(Math.max(s.stats.lastAlarmAt + 30_000, fc.alarm!));
+    expect(fc.alarm!).toBeLessThanOrEqual(before + 30_000 + s.stats.lastAlarmMs + 5_000);
+    expect(fc.alarm!).toBeGreaterThanOrEqual(s.stats.lastAlarmAt + 30_000);
   });
 });

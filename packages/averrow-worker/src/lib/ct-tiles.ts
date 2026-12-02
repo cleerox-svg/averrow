@@ -428,11 +428,20 @@ function decodeString(b: Uint8Array, t: Tlv): string {
       for (let i = 0; i + 1 < s.length; i += 2) out += String.fromCharCode((s[i]! << 8) | s[i + 1]!);
       return out;
     }
-    case 0x14: // T61String — treat as latin1
-      return String.fromCharCode(...s);
+    case 0x14: // T61String — treat as latin1 (chunked: no spread of a large array)
+      return latin1(s);
     default: // UTF8String, PrintableString, IA5String, …
       return utf8.decode(s);
   }
+}
+
+/** Latin-1 decode in bounded chunks (`fromCharCode(...bigArray)` throws RangeError). */
+function latin1(s: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < s.length; i += 4096) {
+    out += String.fromCharCode.apply(null, Array.from(s.subarray(i, i + 4096)));
+  }
+  return out;
 }
 
 function ascii(b: Uint8Array, start: number, end: number): string {
@@ -500,6 +509,15 @@ export interface CtCertFields {
  * malformed DER (the caller skips and counts the entry).
  */
 export function extractCertFields(tbsDer: Uint8Array): CtCertFields | null {
+  // Never throws: one hostile / odd certificate must not take out its tile.
+  try {
+    return extractCertFieldsUnchecked(tbsDer);
+  } catch {
+    return null;
+  }
+}
+
+function extractCertFieldsUnchecked(tbsDer: Uint8Array): CtCertFields | null {
   const b = tbsDer;
   const tbs = readTlv(b, 0, b.length);
   if (!tbs || tbs.tag !== 0x30) return null;

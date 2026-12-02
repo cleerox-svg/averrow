@@ -8,6 +8,7 @@
 
 import { describe, it, expect } from "vitest";
 import { CtBrandMatcher, ctIdpQualifies, normalizeOwnDomain, scorePhishingPatterns } from "../src/lib/ct-brand-matcher";
+import { registrableDomain } from "../src/lib/registrable-domain";
 
 /** Deterministic PRNG so the fuzz case is reproducible. */
 function rng(seed: number) {
@@ -19,12 +20,12 @@ function rng(seed: number) {
 }
 
 const BRANDS = [
-  { id: "b1", name: "Microsoft", canonical_domain: "microsoft.com" },
-  { id: "b2", name: "Coinbase", canonical_domain: "coinbase.com" },
-  { id: "b3", name: "Mail", canonical_domain: "mail.ru" },            // generic-word brand
-  { id: "b4", name: "Workers", canonical_domain: "workers.dev" },      // a hosting platform as a "brand"
-  { id: "b5", name: "Pages", canonical_domain: "pages.dev" },
-  { id: "b6", name: "Line", canonical_domain: "line.me" },
+  { id: "b1", name: "Microsoft", canonical_domain: "microsoft.com", trusted: 1 },
+  { id: "b2", name: "Coinbase", canonical_domain: "coinbase.com", trusted: 1 },
+  { id: "b3", name: "Mail", canonical_domain: "mail.ru", trusted: 1 },            // generic-word brand
+  { id: "b4", name: "Workers", canonical_domain: "workers.dev", trusted: 1 },      // a hosting platform as a "brand"
+  { id: "b5", name: "Pages", canonical_domain: "pages.dev", trusted: 1 },
+  { id: "b6", name: "Line", canonical_domain: "line.me", trusted: 1 },
 ];
 const TRUSTED = ["google.com", "*.trusted-example.org", "https://www.official-coinbase-partner.com/"];
 
@@ -59,7 +60,28 @@ describe("CtBrandMatcher — candidates", () => {
     }
   });
 
-  it("own (monitored canonical) and trusted domains are skipped at the host or any parent", () => {
+  it("an untrusted brand's canonical (e.g. ai_attributed = the phishing domain) is not exempted platform-wide", () => {
+    const rows = [
+      { id: "a1", name: "PayPal", canonical_domain: "paypal-login-secure.com", trusted: 0 }, // ai_attributed row
+      { id: "p1", name: "PayPal", canonical_domain: "paypal.com", trusted: 1 },
+    ];
+    const mm = new CtBrandMatcher(rows, []);
+    const c = mm.candidate("www.paypal-login-secure.com");
+    expect(c?.key).toBe("paypal-login-secure.com");          // still a candidate
+    expect(mm.match(c!)?.brandId).toBe("p1");                // credited to the trusted PayPal row
+    expect(mm.candidate("login.paypal.com")).toBeNull();     // the trusted canonical is exempt
+    // Alone, the untrusted brand only skips its OWN canonical for its own keyword.
+    const lone = new CtBrandMatcher([rows[0]!], []);
+    expect(lone.match(lone.candidate("paypal-login-secure.com")!)).toBeNull();
+    expect(lone.match(lone.candidate("paypal-account-verify.com")!)?.brandId).toBe("a1");
+  });
+
+  it("strips a leading www. before keying", () => {
+    expect(m().candidate("www.coinbase-login.com")?.key).toBe("coinbase-login.com");
+    expect(m().candidate("www.pages.dev")).toBeNull();
+  });
+
+  it("own (trusted monitored canonical) and trusted domains are skipped at the host or any parent", () => {
     expect(m().candidate("login.microsoft.com")).toBeNull();
     expect(m().candidate("microsoft.com")).toBeNull();
     expect(m().candidate("accounts.google.com")).toBeNull();
@@ -195,5 +217,20 @@ describe("scorePhishingPatterns (rules unchanged)", () => {
       d += tlds[Math.floor(r() * tlds.length)];
       expect(scorePhishingPatterns(d)).toBe(referenceScore(d));
     }
+  });
+});
+
+describe("registrableDomain — gr / ph second levels (shared helper)", () => {
+  it("direct second-level registrations and category second levels both resolve", () => {
+    expect(registrableDomain("cpanel.webtouch.gr")).toBe("webtouch.gr");
+    expect(registrableDomain("a.gov.gr")).toBe("a.gov.gr");
+    expect(registrableDomain("x.uni.edu.gr")).toBe("uni.edu.gr");
+    expect(registrableDomain("cpanel.grainsandgreens.ph")).toBe("grainsandgreens.ph");
+    expect(registrableDomain("paypal-login.org.ph")).toBe("paypal-login.org.ph");
+    expect(registrableDomain("x.dept.gov.ph")).toBe("dept.gov.ph");
+    expect(registrableDomain("shop.example.com.ph")).toBe("example.com.ph");
+  });
+  it("the CT key for a gr / ph second-level host is unchanged", () => {
+    expect(m().candidate("www.paypal-login.org.ph")?.key).toBe("paypal-login.org.ph");
   });
 });

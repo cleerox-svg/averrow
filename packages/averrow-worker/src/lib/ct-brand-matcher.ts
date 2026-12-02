@@ -20,9 +20,11 @@
  *      shared-hosting / SaaS tenant suffix (SHARED_HOSTING_DOMAINS ∪
  *      TENANT_HOST_SUFFIXES), the tenant label directly under it. The
  *      hosting suffix itself never matches.
- *   3. Own and trusted domains never match: any monitored brand's canonical
- *      domain, a trusted official canonical (TRUSTED_BRAND_CANONICAL_SQL) or a
- *      trusted safe domain, at the host or any parent.
+ *   3. Trusted domains never match: a trusted official canonical
+ *      (TRUSTED_BRAND_CANONICAL_SQL — incl. trusted monitored brands) or a
+ *      trusted safe domain, at the host or any parent. An UNTRUSTED brand's
+ *      canonical is only excluded for that brand's own keyword (the NRD
+ *      matcher's own-domain rule), never globally.
  *   4. The candidate key (registrable domain, or `<tenant>.<suffix>`) is the
  *      dedupe and threat-id key, so a wildcard / multi-SAN cert or many
  *      subdomains of one domain yield one match.
@@ -44,6 +46,14 @@ export interface CtBrandRow {
   id: string;
   name: string | null;
   canonical_domain: string | null;
+  /**
+   * 1 when the brand's canonical is a trusted official domain
+   * (TRUSTED_BRAND_CANONICAL_SQL). Only trusted canonicals are exempted
+   * platform-wide: an untrusted monitored brand's canonical can BE the
+   * phishing domain (source 'ai_attributed' — 78 monitored-tier rows in prod,
+   * 2026-12-02), so it only stops that brand matching its own canonical.
+   */
+  trusted?: number | boolean | null;
 }
 
 export interface CtCandidate {
@@ -83,7 +93,11 @@ export class CtBrandMatcher {
     this.brandCount = entries.length;
     this.own = new Set<string>();
     for (const d of ownDomains) { const n = normalizeOwnDomain(d); if (n) this.own.add(n); }
-    for (const b of brands) { const n = normalizeOwnDomain(b.canonical_domain); if (n) this.own.add(n); }
+    for (const b of brands) {
+      if (!b.trusted) continue;
+      const n = normalizeOwnDomain(b.canonical_domain);
+      if (n) this.own.add(n);
+    }
     this.ownCount = this.own.size;
   }
 
@@ -98,7 +112,7 @@ export class CtBrandMatcher {
    * match: unparseable / IP, a hosting suffix itself, or own / trusted.
    */
   candidate(name: string): CtCandidate | null {
-    const host = name.trim().toLowerCase().replace(/^\*\./, '').replace(/\.+$/, '');
+    const host = name.trim().toLowerCase().replace(/^\*\./, '').replace(/\.+$/, '').replace(/^www\./, '');
     if (!host.includes('.') || /^[\d.]+$/.test(host) || host.includes(':')) return null;
     const shared = findHostSuffix(host, TENANT_SUFFIXES);
     if (shared) {

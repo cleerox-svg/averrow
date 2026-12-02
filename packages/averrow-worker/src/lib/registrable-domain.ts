@@ -66,6 +66,10 @@ export const MULTI_LABEL_SUFFIXES: ReadonlySet<string> = new Set([
   // Europe
   "co.at", "or.at", "com.pl", "net.pl", "org.pl", "com.ua", "co.ua", "com.gr", "com.cy", "com.mt", "co.hu",
   "com.es", "nom.es", "org.es", "gob.es", "edu.es", "com.pt", "org.pt", "gov.pl", "edu.pl", "co.no", "gob.cl", "edu.co", "mil.co", "nom.co", "msk.ru", "spb.ru", "com.ru", "net.ru", "org.ru",
+  // Greece / Philippines: the registries sell names directly at the second
+  // level (DIRECT_SECOND_LEVEL_CCTLDS) AND keep these category second levels.
+  "com.gr", "net.gr", "org.gr", "edu.gr", "gov.gr", "mil.gr",
+  "net.ph", "org.ph", "edu.ph", "gov.ph", "mil.ph", "ngo.ph",
   // CentralNic / private-registry second levels sold as "domains"
   "uk.com", "us.com", "eu.com", "gb.com", "gb.net", "uk.net", "de.com", "jpn.com", "br.com", "cn.com", "za.com",
 ]);
