@@ -12,6 +12,8 @@ import { describe, it, expect } from "vitest";
 import { Router } from "itty-router";
 import type { RouterType, IRequest } from "itty-router";
 import { registerBrandRoutes } from "../src/routes/brands";
+import { handleOfficialAutofill } from "../src/handlers/appStoreOfficialCandidates";
+import { removedOfficialAppEntries } from "../src/handlers/appStoreMonitor";
 import { signJWT } from "../src/lib/jwt";
 import type { Env, UserRole } from "../src/types";
 import { d1FromSqlite, fakeKv, hasSqlite, openDerivedDb, type SqliteDb } from "./sqlite-d1-harness";
@@ -19,7 +21,7 @@ import { d1FromSqlite, fakeKv, hasSqlite, openDerivedDb, type SqliteDb } from ".
 const SECRET = "test-secret-official-candidates";
 
 function setup(): { raw: SqliteDb; auditRaw: SqliteDb; env: Env } {
-  const raw = openDerivedDb(["brands", "users", "monitored_brands", "app_store_listings", "app_store_official_candidates"]);
+  const raw = openDerivedDb(["brands", "users", "monitored_brands", "app_store_listings", "app_store_official_candidates", "alerts", "takedown_requests"]);
   for (const [id, role] of [["u_admin", "admin"], ["u_analyst", "analyst"], ["u_auditor", "analyst"], ["u_client", "client"]] as const) {
     raw.prepare("INSERT INTO users (id, email, name, role, status) VALUES (?, ?, ?, ?, 'active')").run(id, `${id}@x.test`, id, role);
   }
@@ -55,9 +57,13 @@ function router(): RouterType<IRequest> {
   return r;
 }
 
-async function call(env: Env, method: string, path: string, sub: string, role: UserRole): Promise<Response> {
+async function call(env: Env, method: string, path: string, sub: string, role: UserRole, body?: unknown): Promise<Response> {
   const token = await signJWT({ sub, email: `${sub}@x.test`, role }, SECRET, 300);
-  const req = new Request(`https://averrow.com${path}`, { method, headers: { Authorization: `Bearer ${token}` } });
+  const req = new Request(`https://averrow.com${path}`, {
+    method,
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
   return (await router().fetch(req, env)) as Response;
 }
 
@@ -100,7 +106,8 @@ describe.skipIf(!hasSqlite())("official-candidate review routes", () => {
     const res = await call(env, "POST", "/api/admin/app-store/official-candidates/c3/approve", "u_analyst", "analyst");
     expect(res.status).toBe(200);
     expect(status(raw, "c3")).toBe("approved");
-    expect(apps(raw, "b2")).toEqual([{ platform: "ios", app_id: "201", bundle_id: "com.beta", developer_name: "Dev Inc", developer_id: "dev1" }]);
+    // Store-issued ids only: the candidate's developer_name is never written.
+    expect(apps(raw, "b2")).toEqual([{ platform: "ios", app_id: "201", bundle_id: "com.beta", developer_id: "dev1" }]);
   });
 
   it("approve merges without removing entries, re-classifies, audits, and a second decision is 409", async () => {
@@ -131,5 +138,93 @@ describe.skipIf(!hasSqlite())("official-candidate review routes", () => {
     expect((await call(env, "POST", "/api/admin/app-store/official-candidates/c1/approve", "u_admin", "admin")).status).toBe(422);
     expect(status(raw, "c1")).toBe("pending");
     expect(raw.prepare("SELECT official_apps FROM brands WHERE id = 'b1'").all()[0]).toEqual({ official_apps: '{"legacy":1}' });
+  });
+});
+
+describe("removedOfficialAppEntries", () => {
+  it("returns stored entries the new list drops, by platform + app_id", () => {
+    const prev = [
+      { platform: "iOS", app_id: "1", bundle_id: "com.a", developer_name: "A" },
+      { platform: "ios", app_id: "2" },
+      { platform: "ios", bundle_id: "com.only" },
+      { platform: "android", app_id: 7 },
+      "junk",
+    ];
+    expect(removedOfficialAppEntries(prev, [{ platform: "ios", app_id: "2" }])).toEqual([
+      { platform: "ios", app_id: "1", bundle_id: "com.a", developer_id: null },
+      { platform: "android", app_id: "7", bundle_id: null, developer_id: null },
+    ]);
+    expect(removedOfficialAppEntries(prev, [{ platform: "ios", app_id: "1" }, { platform: "ios", app_id: "2" }, { platform: "android", app_id: "7" }]))
+      .toEqual([]);
+  });
+});
+
+describe.skipIf(!hasSqlite())("official-apps removal memory + auto-fill audit", () => {
+  it("PATCH that removes an entry records a rejected candidate, so auto-fill never re-adds it", async () => {
+    const { raw, auditRaw, env } = setup();
+    raw.exec(`UPDATE brands SET official_apps = '[{"platform":"ios","app_id":"900"},{"platform":"ios","app_id":"101","bundle_id":"com.acme.a"}]' WHERE id = 'b1'`);
+    raw.exec("UPDATE app_store_official_candidates SET status = 'auto_filled' WHERE id = 'c1'");
+    const res = await call(env, "PATCH", "/api/brands/b1/official-apps", "u_admin", "admin",
+      { official_apps: [{ platform: "ios", app_id: "900", developer_name: "Acme" }, { platform: "ios", app_id: "555" }] });
+    expect(res.status).toBe(200);
+    // Hand-edited entries keep developer_name.
+    expect(apps(raw, "b1")).toEqual([{ platform: "ios", app_id: "900", developer_name: "Acme" }, { platform: "ios", app_id: "555" }]);
+    expect(raw.prepare("SELECT status, reason, decided_by FROM app_store_official_candidates WHERE brand_id = 'b1' AND app_id = '101'").all())
+      .toEqual([{ status: "rejected", reason: "removed_from_official_apps", decided_by: "u_admin" }]);
+    const details = JSON.parse((auditRaw.prepare("SELECT details FROM audit_log WHERE action = 'official_apps_update'").all()[0] as { details: string }).details);
+    expect(details).toMatchObject({ removed_count: 1, removed: [{ platform: "ios", app_id: "101" }] });
+
+    // A strong candidate listing for the removed app is skipped as already decided.
+    raw.exec(`UPDATE brands SET tranco_rank = 100 WHERE id = 'b1'`);
+    raw.prepare(`INSERT INTO app_store_listings (id, brand_id, store, app_id, bundle_id, app_name, developer_name, developer_id,
+        rating_count, release_date, seller_url, classification, classification_v2, rule_v2, evidence_v2)
+      VALUES ('l101', 'b1', 'ios', '101', 'com.acme.a2', 'Acme A', 'Acme Inc', 'devA', 90000, '2015-01-01', 'https://acme.com',
+        'suspicious', 'legitimate', 'S1a', '{"developer_strict":true,"publisher_anchored":true}')`).run();
+    const url = new URL("https://averrow.com/api/internal/app-store-official-autofill?dry_run=0");
+    const run = await handleOfficialAutofill(new Request(url, { method: "POST" }), env, url);
+    const data = (await run.json<{ data: { by_reason: Record<string, number>; official_apps_added: number } }>()).data;
+    expect(data.by_reason.already_decided).toBe(1);
+    expect(data.official_apps_added).toBe(0);
+    expect(apps(raw, "b1").map((a) => a.app_id)).toEqual(["900", "555"]);
+  });
+
+  it("re-classify on an allowlisted bundle id matches the entry's store only", async () => {
+    const { raw, env } = setup();
+    raw.prepare(`INSERT INTO app_store_listings (id, brand_id, store, app_id, bundle_id, app_name, classification, classified_by)
+      VALUES ('l_and', 'b1', 'android', 'zzz', 'com.acme.a', 'Acme A', 'impersonation', 'system')`).run();
+    await call(env, "PATCH", "/api/brands/b1/official-apps", "u_admin", "admin",
+      { official_apps: [{ platform: "ios", bundle_id: "com.acme.a" }] });
+    expect(raw.prepare("SELECT id, classification FROM app_store_listings ORDER BY id").all()).toEqual([
+      { id: "l1", classification: "official" },
+      { id: "l_and", classification: "impersonation" },
+    ]);
+  });
+
+  it("an applied auto-fill audits the added (brand_id, app_id) pairs; a failed one is still audited", async () => {
+    const { raw, auditRaw, env } = setup();
+    raw.exec(`UPDATE brands SET tranco_rank = 100 WHERE id = 'b1'`);
+    raw.prepare(`INSERT INTO app_store_listings (id, brand_id, store, app_id, bundle_id, app_name, developer_name, developer_id,
+        rating_count, release_date, seller_url, classification, classification_v2, rule_v2, evidence_v2)
+      VALUES ('l300', 'b1', 'ios', '300', 'com.acme.z', 'Acme Z', 'Acme Inc', 'devA', 90000, '2015-01-01', 'https://acme.com',
+        'suspicious', 'legitimate', 'S1a', '{"developer_strict":true,"publisher_anchored":true}')`).run();
+    const url = new URL("https://averrow.com/api/internal/app-store-official-autofill?dry_run=0");
+    expect((await handleOfficialAutofill(new Request(url, { method: "POST" }), env, url)).status).toBe(200);
+    const row = auditRaw.prepare("SELECT details FROM audit_log WHERE action = 'app_store_official_autofill'").all()[0] as { details: string };
+    expect(JSON.parse(row.details)).toMatchObject({ outcome: "success", official_apps_added: 1, added: [{ brand_id: "b1", app_id: "300" }] });
+
+    // Fail part-way: the re-classify UPDATE throws after the merge landed.
+    raw.prepare(`INSERT INTO app_store_listings (id, brand_id, store, app_id, bundle_id, app_name, developer_name, developer_id,
+        rating_count, release_date, seller_url, classification, classification_v2, rule_v2, evidence_v2)
+      VALUES ('l301', 'b1', 'ios', '301', 'com.acme.y', 'Acme Y', 'Acme Inc', 'devA', 90000, '2015-01-01', 'https://acme.com',
+        'suspicious', 'legitimate', 'S1a', '{"developer_strict":true,"publisher_anchored":true}')`).run();
+    raw.exec("UPDATE app_store_listings SET classified_by = 'system' WHERE id = 'l301'");
+    raw.exec(`CREATE TRIGGER no_reclassify BEFORE UPDATE OF classification ON app_store_listings
+      BEGIN SELECT RAISE(ABORT, 'reclassify blocked'); END`);
+    auditRaw.exec("DELETE FROM audit_log");
+    const failed = await handleOfficialAutofill(new Request(url, { method: "POST" }), env, url);
+    expect(failed.status).toBe(500);
+    const frow = auditRaw.prepare("SELECT details FROM audit_log WHERE action = 'app_store_official_autofill'").all()[0] as { details: string };
+    expect(JSON.parse(frow.details)).toMatchObject({ outcome: "failed", official_apps_added: 1, added: [{ brand_id: "b1", app_id: "301" }] });
+    expect(apps(raw, "b1").map((a) => a.app_id)).toEqual(["900", "300", "301"]);
   });
 });

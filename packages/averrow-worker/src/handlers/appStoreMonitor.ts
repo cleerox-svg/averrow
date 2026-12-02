@@ -17,6 +17,7 @@ import type { Env } from "../types";
 import { isPlatformStaff, type AuthContext } from "../middleware/auth";
 import { appStoreV1VisibleSql } from "../lib/app-store-visibility";
 import { store } from "../lib/db-registry";
+import { parseOfficialApps, rememberRemovedOfficialApps } from "../lib/app-store-official-autofill";
 
 const VALID_CLASSIFICATIONS = [
   "official",
@@ -368,8 +369,8 @@ export async function reclassifyAllowlistedListings(
             severity = 'LOW',
             impersonation_score = 0,
             updated_at = datetime('now')
-        WHERE brand_id = ? AND bundle_id = ? AND classified_by != 'manual'
-      `).bind(brandId, entry.bundle_id).run();
+        WHERE brand_id = ? AND store = ? AND bundle_id = ? AND classified_by != 'manual'
+      `).bind(brandId, entry.platform, entry.bundle_id).run();
     }
     if (entry.app_id) {
       await db.prepare(`
@@ -388,6 +389,35 @@ export async function reclassifyAllowlistedListings(
 }
 
 // ─── PATCH /api/brands/:brandId/official-apps ────────────────────
+
+/**
+ * Entries of the stored official_apps that the new list no longer carries,
+ * by (platform, app_id) — the key app_store_official_candidates uses. An
+ * entry without an app_id has no candidate key and is not returned.
+ */
+export function removedOfficialAppEntries(
+  previous: readonly unknown[],
+  next: ReadonlyArray<{ platform: string; app_id?: string }>,
+): Array<{ platform: string; app_id: string; bundle_id: string | null; developer_id: string | null }> {
+  const keep = new Set(next.filter((e) => e.app_id).map((e) => `${e.platform.toLowerCase()}\u0000${e.app_id}`));
+  const out = new Map<string, { platform: string; app_id: string; bundle_id: string | null; developer_id: string | null }>();
+  for (const raw of previous) {
+    if (!raw || typeof raw !== "object") continue;
+    const o = raw as Record<string, unknown>;
+    const platform = typeof o.platform === "string" ? o.platform.trim().toLowerCase() : "";
+    const appId = typeof o.app_id === "string" ? o.app_id.trim() : typeof o.app_id === "number" ? String(o.app_id) : "";
+    if (!platform || !appId) continue;
+    const key = `${platform}\u0000${appId}`;
+    if (keep.has(key) || out.has(key)) continue;
+    out.set(key, {
+      platform,
+      app_id: appId,
+      bundle_id: typeof o.bundle_id === "string" && o.bundle_id.trim() ? o.bundle_id.trim() : null,
+      developer_id: typeof o.developer_id === "string" && o.developer_id.trim() ? o.developer_id.trim() : null,
+    });
+  }
+  return [...out.values()];
+}
 
 interface OfficialAppInput {
   platform: string;
@@ -435,11 +465,21 @@ export async function handleUpdateOfficialApps(
       });
     }
 
+    // Removal memory: entries staff take OFF the list become 'rejected'
+    // candidates so the official-app auto-fill never re-adds them.
+    const before = await store(env, "core").prepare("SELECT official_apps FROM brands WHERE id = ?")
+      .bind(brandId).first<{ official_apps: string | null }>();
+    const removed = removedOfficialAppEntries(parseOfficialApps(before?.official_apps) ?? [], cleaned);
+
     // `brands` has no `updated_at` column (prod + migrations) — naming it
     // made every call throw "no such column" and return 500 (2026-11-30).
     await env.DB.prepare(
       "UPDATE brands SET official_apps = ? WHERE id = ?",
     ).bind(JSON.stringify(cleaned), brandId).run();
+
+    const rejectedWritten = removed.length > 0
+      ? await rememberRemovedOfficialApps(store(env, "core"), brandId, removed, userId)
+      : 0;
 
     await reclassifyAllowlistedListings(env, brandId, cleaned);
 
@@ -452,7 +492,12 @@ export async function handleUpdateOfficialApps(
       userId,
       resourceType: "brand",
       resourceId: brandId,
-      details: { count: cleaned.length },
+      details: {
+        count: cleaned.length,
+        removed: removed.slice(0, 50).map((r) => ({ platform: r.platform, app_id: r.app_id })),
+        removed_count: removed.length,
+        rejected_candidates_written: rejectedWritten,
+      },
       request,
     });
 

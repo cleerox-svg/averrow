@@ -29,19 +29,42 @@
  *      evidence and goes to review);
  *   4. the developer is ESTABLISHED: its oldest listing in app_store_listings
  *      (same store, any brand, by release_date) was released >= 2 years ago
- *      and has >= 1,000 ratings.
+ *      and has >= 1,000 ratings;
+ *   5. the listing's seller URL (http(s) only) is on the brand's canonical
+ *      domain or a subdomain of it, and that canonical domain is not shared
+ *      hosting.
+ * Blocking checks 2b / 2c (review): any of the developer's listings for THIS
+ * brand has an app_store_impersonation alert that is open (new /
+ * acknowledged / investigating) or human-touched (assigned_to,
+ * staff_assigned_to, or resolution_notes not written by automation —
+ * `auto:` prefix), or any takedown_requests row (by listing id, or via such
+ * an alert).
  *
- * A candidate staff already decided (approved / rejected) is never touched
- * again; a `pending` one may be upgraded to `auto_filled` on a later run.
- * Merging never removes or rewrites an existing official_apps entry; new
- * entries are deduped by platform + app_id (and bundle_id on the same
- * platform). The write is a compare-and-set on the JSON read, so a
- * concurrent staff edit is never lost.
+ * Only store-issued ids are written to official_apps (platform, app_id,
+ * bundle_id, developer_id) — never developer_name: v1's scanner and triage
+ * rule B treat a matching developer_name as legitimate, so a display name an
+ * impostor can reuse must never be allowlisted by automation. Entries staff
+ * type into PATCH /api/brands/:id/official-apps are unchanged.
+ *
+ * A candidate staff already decided (approved / rejected — also written
+ * when staff REMOVE an entry from official_apps, so it is never re-added) is
+ * never touched again; a `pending` one may be upgraded to `auto_filled` on a
+ * later run. Apply is claim-then-merge: each auto candidate is first moved
+ * to `auto_filled` with a guarded upsert (new, or still `pending`), and only
+ * rows that upsert actually changed are merged, so a concurrent staff
+ * reject wins. Merging never removes or rewrites an existing official_apps
+ * entry; new entries are deduped by platform + app_id (and bundle_id,
+ * case-insensitively, on the same platform). The write is a compare-and-set
+ * on the JSON read, so a concurrent staff edit is never lost. Writes retry
+ * D1 overload with the overload backoff (lib/d1-retry.ts).
  */
 
 import type { StoreDb } from "./db-registry";
+import { D1_OVERLOAD_RETRY_BASE_MS, withD1Retry } from "./d1-retry";
 import { MONITORED_BRAND_PREDICATE_SQL } from "./monitored-brands";
-import { TRUSTED_BRAND_CANONICAL_SQL } from "./safeDomains";
+import { isUnderSharedHosting, normalizeHost, TRUSTED_BRAND_CANONICAL_SQL } from "./safeDomains";
+import { resolvedListingIdSql } from "./app-store-alert-match";
+import { OPEN_ALERT_STATUSES_SQL } from "./tenant-open-alerts";
 
 // ─── Tunables ───────────────────────────────────────────────────
 
@@ -56,15 +79,19 @@ export const AUTOFILL_BIND_CHUNK = 90;
 export const AUTOFILL_DEFAULT_LIMIT = 50;
 export const AUTOFILL_MAX_LIMIT = 200;
 export const AUTOFILL_MAX_CURSOR = 128;
+/** Cap on the (brand_id, app_id) pairs an audit row lists. */
+export const AUTOFILL_AUDIT_ADDED_CAP = 200;
+/** Candidate reason written when staff remove an entry from official_apps. */
+export const REMOVED_FROM_OFFICIAL_APPS_REASON = "removed_from_official_apps";
 const SAMPLE_SIZE = 25;
 
 // ─── Types ──────────────────────────────────────────────────────
 
+/** An official_apps entry written by automation: store-issued ids only. */
 export interface OfficialAppEntry {
   platform: string;
   app_id?: string;
   bundle_id?: string;
-  developer_name?: string;
   developer_id?: string;
 }
 
@@ -73,8 +100,11 @@ export type CandidateStatus = "pending" | "approved" | "rejected" | "auto_filled
 export type ReviewReason =
   | "untrusted_brand"
   | "impersonation_history"
+  | "impersonation_alert"
+  | "takedown_history"
   | "not_strict_anchored"
-  | "developer_not_established";
+  | "developer_not_established"
+  | "seller_not_canonical";
 
 export type AutofillDecision =
   | { action: "skip"; reason: "already_official" | "already_decided" }
@@ -108,12 +138,21 @@ export interface OldestListing {
 export interface DecisionInput {
   listing: CandidateListing;
   brandTrusted: boolean;
+  /** brands.canonical_domain (null when unset). */
+  brandCanonical: string | null;
   officialApps: readonly unknown[];
   /**
    * The developer has a listing for this brand with a blocking impersonation
    * verdict (v2, or a staff/manual classification — BLOCKING_IMPERSONATION_SQL).
    */
   impersonationHistory: boolean;
+  /**
+   * The developer has a listing for this brand with an app_store_impersonation
+   * alert that is open or a human touched.
+   */
+  impersonationAlert: boolean;
+  /** The developer has a listing for this brand with any takedown_requests row. */
+  takedownHistory: boolean;
   /** Oldest listing of (store, developer_id), any brand; null when unknown. */
   oldest: OldestListing | null;
   /** Existing candidate status for (brand, platform, app_id), if any. */
@@ -141,13 +180,14 @@ export function parseOfficialApps(raw: string | null | undefined): unknown[] | n
 export function isOnOfficialApps(apps: readonly unknown[], entry: { platform: string; app_id?: string | null; bundle_id?: string | null }): boolean {
   const platform = entry.platform.toLowerCase();
   const appId = str(entry.app_id);
-  const bundleId = str(entry.bundle_id);
+  const bundleId = str(entry.bundle_id)?.toLowerCase();
   return apps.some((a) => {
     if (!a || typeof a !== "object") return false;
     const o = a as Record<string, unknown>;
     if ((str(o.platform) ?? "").toLowerCase() !== platform) return false;
     if (appId && str(o.app_id) === appId) return true;
-    if (bundleId && str(o.bundle_id) === bundleId) return true;
+    // Bundle ids are case-insensitive on the stores (com.Acme.App = com.acme.app).
+    if (bundleId && str(o.bundle_id)?.toLowerCase() === bundleId) return true;
     return false;
   });
 }
@@ -170,16 +210,48 @@ export function mergeOfficialApps(
   return { merged, added };
 }
 
-/** Build the official_apps entry for a listing (same shape staff enter). */
-export function entryForListing(l: Pick<CandidateListing, "store" | "app_id" | "bundle_id" | "developer_name" | "developer_id">): OfficialAppEntry {
+/**
+ * The official_apps entry automation writes for a listing (auto-fill and
+ * candidate approval): store-issued ids only — never developer_name (see the
+ * module header).
+ */
+export function entryForListing(l: Pick<CandidateListing, "store" | "app_id" | "bundle_id" | "developer_id">): OfficialAppEntry {
   const e: OfficialAppEntry = { platform: l.store.trim().toLowerCase(), app_id: l.app_id.trim() };
   const bundle = str(l.bundle_id);
   if (bundle) e.bundle_id = bundle;
-  const dn = str(l.developer_name);
-  if (dn) e.developer_name = dn;
   const di = str(l.developer_id);
   if (di) e.developer_id = di;
   return e;
+}
+
+/** The seller URL when it is an absolute http(s) URL with a host, else null. */
+export function safeSellerUrl(raw: string | null | undefined): string | null {
+  const v = str(raw);
+  if (!v) return null;
+  try {
+    const u = new URL(v);
+    if ((u.protocol !== "http:" && u.protocol !== "https:") || !u.hostname) return null;
+    return v;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when the seller URL (http(s)) is on the brand's canonical domain or
+ * a subdomain of it, and the canonical domain is not shared hosting.
+ */
+export function sellerOnCanonical(sellerUrl: string | null | undefined, canonical: string | null | undefined): boolean {
+  const url = safeSellerUrl(sellerUrl);
+  const canon = canonical ? normalizeHost(canonical).replace(/^www\./u, "") : "";
+  if (!url || !canon || !canon.includes(".") || isUnderSharedHosting(canon)) return false;
+  let host: string;
+  try {
+    host = normalizeHost(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+  return host === canon || host.endsWith(`.${canon}`);
 }
 
 /** The cutoff date: `months` calendar months before `nowMs` (UTC). */
@@ -229,12 +301,17 @@ export function decideOfficialCandidate(input: DecisionInput): AutofillDecision 
   }
   if (!input.brandTrusted) return { action: "review", reason: "untrusted_brand" };
   if (input.impersonationHistory) return { action: "review", reason: "impersonation_history" };
+  if (input.impersonationAlert) return { action: "review", reason: "impersonation_alert" };
+  if (input.takedownHistory) return { action: "review", reason: "takedown_history" };
   const sa = strictAnchored(listing.evidence_v2);
   if (!sa.strict || !sa.anchored || !str(listing.developer_id)) {
     return { action: "review", reason: "not_strict_anchored" };
   }
   if (!isEstablishedDeveloper(input.oldest, input.nowMs)) {
     return { action: "review", reason: "developer_not_established" };
+  }
+  if (!sellerOnCanonical(listing.seller_url, input.brandCanonical)) {
+    return { action: "review", reason: "seller_not_canonical" };
   }
   return { action: "auto", reason: "established_strict_developer" };
 }
@@ -250,12 +327,15 @@ export function candidateEvidence(input: DecisionInput, decision: AutofillDecisi
     publisher_anchored: sa.anchored,
     brand_trusted: input.brandTrusted,
     impersonation_history: input.impersonationHistory,
+    impersonation_alert: input.impersonationAlert,
+    takedown_history: input.takedownHistory,
     oldest_listing: input.oldest,
     established: isEstablishedDeveloper(input.oldest, input.nowMs),
+    seller_on_canonical: sellerOnCanonical(input.listing.seller_url, input.brandCanonical),
     app_name: input.listing.app_name,
     rating_count: input.listing.rating_count,
     release_date: input.listing.release_date,
-    seller_url: input.listing.seller_url,
+    seller_url: safeSellerUrl(input.listing.seller_url),
   };
 }
 
@@ -293,6 +373,16 @@ export function parseAutofillParams(
 export const BLOCKING_IMPERSONATION_SQL =
   "(classification_v2 = 'impersonation' OR (classified_by = 'manual' AND classification = 'impersonation'))";
 
+/**
+ * An app_store_impersonation alert (alias `a`) that blocks auto-fill for its
+ * listing's developer: open, or touched by a human — an assignee (customer
+ * or staff) or resolution notes not written by automation (`auto:` prefix).
+ */
+export const BLOCKING_ALERT_SQL = `(a.status IN ${OPEN_ALERT_STATUSES_SQL}
+  OR COALESCE(a.assigned_to, '') <> ''
+  OR COALESCE(a.staff_assigned_to, '') <> ''
+  OR (COALESCE(a.resolution_notes, '') <> '' AND a.resolution_notes NOT LIKE 'auto:%'))`;
+
 const CANDIDATE_FILTER_SQL = `(l.classification = 'official'
   OR (l.classification_v2 = 'legitimate' AND l.rule_v2 IN (${OWNERSHIP_RULES_V2.map((r) => `'${r}'`).join(", ")})))`;
 
@@ -304,9 +394,17 @@ function chunks<T>(xs: readonly T[], size = AUTOFILL_BIND_CHUNK): T[][] {
   return out;
 }
 
+/** Idempotent D1 write / read, riding out D1's overload window (3 s / 6 s / 12 s). */
+export function retryD1<T>(fn: () => Promise<T>, label: string): Promise<T> {
+  return withD1Retry(fn, { retries: 3, overloadBaseMs: D1_OVERLOAD_RETRY_BASE_MS, label });
+}
+
+const devKey = (brandId: string, store: string, developerId: string) => `${brandId}\u0000${store}\u0000${developerId}`;
+
 interface BrandRow {
   id: string;
   name: string;
+  canonical_domain: string | null;
   official_apps: string | null;
   trusted: number;
 }
@@ -322,16 +420,16 @@ export async function mergeIntoBrandOfficialApps(
   additions: readonly OfficialAppEntry[],
 ): Promise<{ ok: true; added: OfficialAppEntry[] } | { ok: false; error: "not_found" | "invalid_json" | "conflict" }> {
   for (let attempt = 0; attempt < 2; attempt++) {
-    const row = await db.prepare("SELECT official_apps FROM brands WHERE id = ?")
-      .bind(brandId).first<{ official_apps: string | null }>();
+    const row = await retryD1(() => db.prepare("SELECT official_apps FROM brands WHERE id = ?")
+      .bind(brandId).first<{ official_apps: string | null }>(), "official_apps.read");
     if (!row) return { ok: false, error: "not_found" };
     const existing = parseOfficialApps(row.official_apps);
     if (!existing) return { ok: false, error: "invalid_json" };
     const { merged, added } = mergeOfficialApps(existing, additions);
     if (added.length === 0) return { ok: true, added };
-    const res = await db.prepare(
+    const res = await retryD1(() => db.prepare(
       "UPDATE brands SET official_apps = ? WHERE id = ? AND COALESCE(official_apps, '') = ?",
-    ).bind(JSON.stringify(merged), brandId, row.official_apps ?? "").run();
+    ).bind(JSON.stringify(merged), brandId, row.official_apps ?? "").run(), "official_apps.merge");
     if ((res.meta?.changes ?? 0) > 0) return { ok: true, added };
   }
   return { ok: false, error: "conflict" };
@@ -354,12 +452,22 @@ export interface AutofillResult {
   official_apps_added: number;
   candidates_written: number;
   brands_updated: number;
+  /** Applied only: auto candidates a concurrent decision won (their claim changed nothing). */
+  claims_lost: number;
   /** Brands whose merge lost a compare-and-set twice or hold non-array JSON (nothing written for them). */
   brand_errors: Array<{ brand_id: string; error: string }>;
   sample: Array<{
     brand_id: string; brand_name: string; app_id: string; app_name: string;
     developer_name: string | null; decision: string; reason: string;
   }>;
+}
+
+/**
+ * Written as the run goes, so a caller can audit what was added even when
+ * the run throws part-way (handlers/appStoreOfficialCandidates.ts).
+ */
+export interface AutofillProgress {
+  added: Array<{ brand_id: string; platform: string; app_id: string }>;
 }
 
 /** New / re-applied official entries need the allowlist re-classify path (handlers/appStoreMonitor.ts). */
@@ -370,6 +478,7 @@ export async function runOfficialAutofill(
   params: AutofillParams,
   reclassify: ReclassifyFn,
   nowMs: number = Date.now(),
+  progress: AutofillProgress = { added: [] },
 ): Promise<AutofillResult> {
   const brandIds = ((await db.prepare(`
     SELECT DISTINCT l.brand_id AS id
@@ -398,6 +507,7 @@ export async function runOfficialAutofill(
     official_apps_added: 0,
     candidates_written: 0,
     brands_updated: 0,
+    claims_lost: 0,
     brand_errors: [],
     sample: [],
   };
@@ -406,11 +516,13 @@ export async function runOfficialAutofill(
   const brands = new Map<string, BrandRow>();
   const listings: CandidateListing[] = [];
   const impersonation = new Set<string>();
+  const blockingAlert = new Set<string>();
+  const takedown = new Set<string>();
   const existing = new Map<string, CandidateStatus>();
   for (const chunk of chunks(brandIds)) {
     const ph = placeholders(chunk.length);
     for (const r of (await db.prepare(`
-      SELECT b.id, b.name, b.official_apps, ${TRUSTED_BRAND_CANONICAL_SQL} AS trusted
+      SELECT b.id, b.name, b.canonical_domain, b.official_apps, ${TRUSTED_BRAND_CANONICAL_SQL} AS trusted
       FROM brands b WHERE b.id IN (${ph})
     `).bind(...chunk).all<BrandRow>()).results ?? []) brands.set(r.id, r);
     listings.push(...((await db.prepare(`
@@ -421,13 +533,39 @@ export async function runOfficialAutofill(
       WHERE l.brand_id IN (${ph}) AND ${CANDIDATE_FILTER_SQL}
       ORDER BY l.brand_id, l.id
     `).bind(...chunk).all<CandidateListing>()).results ?? []));
+    type DevRow = { brand_id: string; store: string; developer_id: string };
     for (const r of (await db.prepare(`
       SELECT DISTINCT brand_id, store, developer_id
       FROM app_store_listings
       WHERE brand_id IN (${ph}) AND developer_id IS NOT NULL
         AND ${BLOCKING_IMPERSONATION_SQL}
-    `).bind(...chunk).all<{ brand_id: string; store: string; developer_id: string }>()).results ?? []) {
-      impersonation.add(`${r.brand_id}\u0000${r.store}\u0000${r.developer_id}`);
+    `).bind(...chunk).all<DevRow>()).results ?? []) {
+      impersonation.add(devKey(r.brand_id, r.store, r.developer_id));
+    }
+    // Open / human-touched app_store_impersonation alerts → their listing's
+    // developer (idx_alerts_brand; the listing by source_id, else details).
+    for (const r of (await db.prepare(`
+      SELECT DISTINCT l.brand_id, l.store, l.developer_id
+      FROM alerts a
+      JOIN app_store_listings l ON l.id = ${resolvedListingIdSql("a")}
+      WHERE a.brand_id IN (${ph}) AND a.alert_type = 'app_store_impersonation'
+        AND l.developer_id IS NOT NULL AND ${BLOCKING_ALERT_SQL}
+    `).bind(...chunk).all<DevRow>()).results ?? []) {
+      blockingAlert.add(devKey(r.brand_id, r.store, r.developer_id));
+    }
+    // Any takedown for a listing: by listing id, or via an
+    // app_store_impersonation alert on it (idx_takedown_brand).
+    for (const r of (await db.prepare(`
+      SELECT DISTINCT l.brand_id, l.store, l.developer_id
+      FROM takedown_requests tr
+      LEFT JOIN alerts a ON tr.source_type = 'alert' AND a.id = tr.source_id
+        AND a.alert_type = 'app_store_impersonation'
+      JOIN app_store_listings l ON l.id = COALESCE(
+        CASE WHEN a.id IS NOT NULL THEN ${resolvedListingIdSql("a")} END,
+        CASE WHEN COALESCE(tr.source_type, '') <> 'alert' THEN tr.source_id END)
+      WHERE tr.brand_id IN (${ph}) AND l.brand_id = tr.brand_id AND l.developer_id IS NOT NULL
+    `).bind(...chunk).all<DevRow>()).results ?? []) {
+      takedown.add(devKey(r.brand_id, r.store, r.developer_id));
     }
     for (const r of (await db.prepare(`
       SELECT brand_id, platform, app_id, status FROM app_store_official_candidates WHERE brand_id IN (${ph})
@@ -453,7 +591,8 @@ export async function runOfficialAutofill(
   }
 
   result.listings_scanned = listings.length;
-  const perBrand = new Map<string, { auto: Array<{ listing: CandidateListing; evidence: Record<string, unknown> }>; review: Array<{ listing: CandidateListing; reason: ReviewReason; evidence: Record<string, unknown> }> }>();
+  type Item = { listing: CandidateListing; evidence: Record<string, unknown> };
+  const perBrand = new Map<string, { auto: Item[]; review: Array<Item & { reason: ReviewReason }> }>();
   const seen = new Set<string>();
   for (const listing of listings) {
     const brand = brands.get(listing.brand_id);
@@ -461,12 +600,15 @@ export async function runOfficialAutofill(
     const key = `${listing.brand_id}\u0000${listing.store.toLowerCase()}\u0000${listing.app_id}`;
     if (seen.has(key)) continue; // one candidate per (brand, platform, app_id)
     seen.add(key);
+    const dk = listing.developer_id ? devKey(listing.brand_id, listing.store, listing.developer_id) : null;
     const input: DecisionInput = {
       listing,
       brandTrusted: Number(brand.trusted) === 1,
+      brandCanonical: brand.canonical_domain,
       officialApps: parseOfficialApps(brand.official_apps) ?? [],
-      impersonationHistory: !!listing.developer_id
-        && impersonation.has(`${listing.brand_id}\u0000${listing.store}\u0000${listing.developer_id}`),
+      impersonationHistory: dk !== null && impersonation.has(dk),
+      impersonationAlert: dk !== null && blockingAlert.has(dk),
+      takedownHistory: dk !== null && takedown.has(dk),
       oldest: listing.developer_id ? oldest.get(`${listing.store}\u0000${listing.developer_id}`) ?? null : null,
       existingStatus: existing.get(key) ?? null,
       nowMs,
@@ -501,30 +643,75 @@ export async function runOfficialAutofill(
   if (params.dryRun) return result;
 
   for (const [brandId, bucket] of perBrand) {
-    const stmts: D1PreparedStatement[] = [];
-    if (bucket.auto.length > 0) {
-      const merge = await mergeIntoBrandOfficialApps(db, brandId, bucket.auto.map((a) => entryForListing(a.listing)));
-      if (!merge.ok) {
-        result.brand_errors.push({ brand_id: brandId, error: merge.error });
-      } else {
-        if (merge.added.length > 0) {
-          result.official_apps_added += merge.added.length;
-          result.brands_updated++;
-          await reclassify(brandId, merge.added);
-        }
-        for (const a of bucket.auto) {
-          stmts.push(candidateInsert(db, a.listing, "auto_filled", "established_strict_developer", a.evidence));
-        }
-      }
-    }
-    for (const r of bucket.review) stmts.push(candidateInsert(db, r.listing, "pending", r.reason, r.evidence));
-    for (const batch of chunks(stmts, 50)) {
-      if (batch.length === 0) continue;
-      const res = await db.batch(batch);
+    // Review rows: new ones only (a staff decision or an auto_filled row is never touched).
+    for (const batch of chunks(bucket.review.map((r) => candidateInsert(db, r.listing, "pending", r.reason, r.evidence)), 50)) {
+      const res = await retryD1(() => db.batch(batch), "official_candidates.review");
       for (const r of res) result.candidates_written += Number((r as D1Result).meta?.changes ?? 0);
+    }
+    if (bucket.auto.length === 0) continue;
+
+    // Claim first: move each auto candidate to auto_filled (new, or still
+    // pending). Only rows the upsert changed are merged — a concurrent staff
+    // reject (or approve) leaves its row untouched and wins.
+    const claimId = crypto.randomUUID();
+    const claimed = await claimAutoCandidates(db, brandId, bucket.auto, claimId);
+    result.claims_lost += bucket.auto.length - claimed.length;
+    if (claimed.length === 0) continue;
+    result.candidates_written += claimed.length;
+
+    const merge = await mergeIntoBrandOfficialApps(db, brandId, claimed.map((l) => entryForListing(l)));
+    if (!merge.ok) {
+      result.brand_errors.push({ brand_id: brandId, error: merge.error });
+      // Release the claims so a later run (or staff) can decide them.
+      await retryD1(() => db.prepare(`
+        UPDATE app_store_official_candidates
+        SET status = 'pending', decided_by = NULL, decided_at = NULL
+        WHERE brand_id = ? AND status = 'auto_filled' AND json_extract(evidence, '$.claim_id') = ?
+      `).bind(brandId, claimId).run(), "official_candidates.release");
+      result.candidates_written -= claimed.length;
+      continue;
+    }
+    if (merge.added.length > 0) {
+      for (const e of merge.added) progress.added.push({ brand_id: brandId, platform: e.platform, app_id: e.app_id ?? "" });
+      result.official_apps_added += merge.added.length;
+      result.brands_updated++;
+      await reclassify(brandId, merge.added);
     }
   }
   return result;
+}
+
+/**
+ * Guarded claim of a brand's auto candidates (one atomic batch). Returns the
+ * listings whose upsert changed a row. When the batch needed a retry (its
+ * first response may have been lost after commit), the claim is read back by
+ * its id instead of trusting the retried batch's change counts.
+ */
+async function claimAutoCandidates(
+  db: StoreDb,
+  brandId: string,
+  auto: ReadonlyArray<{ listing: CandidateListing; evidence: Record<string, unknown> }>,
+  claimId: string,
+): Promise<CandidateListing[]> {
+  const claimed: CandidateListing[] = [];
+  for (const group of chunks(auto, 50)) {
+    const stmts = group.map((a) => candidateInsert(db, a.listing, "auto_filled", "established_strict_developer", { ...a.evidence, claim_id: claimId }));
+    let attempts = 0;
+    const res = await retryD1(() => { attempts++; return db.batch(stmts); }, "official_candidates.claim");
+    if (attempts === 1) {
+      group.forEach((a, i) => { if (Number((res[i] as D1Result | undefined)?.meta?.changes ?? 0) > 0) claimed.push(a.listing); });
+      continue;
+    }
+    const mine = new Set(((await retryD1(() => db.prepare(`
+      SELECT platform, app_id FROM app_store_official_candidates
+      WHERE brand_id = ? AND status = 'auto_filled' AND json_extract(evidence, '$.claim_id') = ?
+    `).bind(brandId, claimId).all<{ platform: string; app_id: string }>(), "official_candidates.claim_read")).results ?? [])
+      .map((r) => `${r.platform}\u0000${r.app_id}`));
+    for (const a of group) {
+      if (mine.has(`${a.listing.store.trim().toLowerCase()}\u0000${a.listing.app_id}`)) claimed.push(a.listing);
+    }
+  }
+  return claimed;
 }
 
 /**
@@ -555,4 +742,33 @@ function candidateInsert(
     l.app_name, l.developer_name, l.developer_id, reason, JSON.stringify(evidence), status,
     status === "auto_filled" ? "system:autofill" : null,
   );
+}
+
+/**
+ * Removal memory: staff removed these (platform, app_id) entries from the
+ * brand's official_apps, so record each as a `rejected` candidate (whatever
+ * its earlier status) and auto-fill never re-adds it. Returns rows written.
+ */
+export async function rememberRemovedOfficialApps(
+  db: StoreDb,
+  brandId: string,
+  removed: ReadonlyArray<{ platform: string; app_id: string; bundle_id?: string | null; developer_id?: string | null }>,
+  userId: string,
+): Promise<number> {
+  let written = 0;
+  const stmts = removed.map((r) => db.prepare(`
+    INSERT INTO app_store_official_candidates
+      (id, brand_id, platform, app_id, bundle_id, developer_id, reason, evidence, status, decided_by, decided_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'rejected', ?, datetime('now'))
+    ON CONFLICT (brand_id, platform, app_id) DO UPDATE SET
+      status = 'rejected', reason = excluded.reason, decided_by = excluded.decided_by, decided_at = excluded.decided_at
+  `).bind(
+    crypto.randomUUID(), brandId, r.platform, r.app_id, r.bundle_id ?? null, r.developer_id ?? null,
+    REMOVED_FROM_OFFICIAL_APPS_REASON, JSON.stringify({ removed_from_official_apps: true }), userId,
+  ));
+  for (const batch of chunks(stmts, 50)) {
+    const res = await retryD1(() => db.batch(batch), "official_candidates.removed");
+    for (const r of res) written += Number((r as D1Result).meta?.changes ?? 0);
+  }
+  return written;
 }

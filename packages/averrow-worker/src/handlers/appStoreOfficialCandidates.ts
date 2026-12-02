@@ -20,10 +20,14 @@ import { audit } from "../lib/audit";
 import { store } from "../lib/db-registry";
 import { bumpCacheVersion } from "../lib/cache-version";
 import {
+  AUTOFILL_AUDIT_ADDED_CAP,
   entryForListing,
   mergeIntoBrandOfficialApps,
   parseAutofillParams,
+  retryD1,
   runOfficialAutofill,
+  type AutofillProgress,
+  type AutofillResult,
   type CandidateStatus,
 } from "../lib/app-store-official-autofill";
 import { assertBrandAccess, reclassifyAllowlistedListings } from "./appStoreMonitor";
@@ -38,33 +42,58 @@ export async function handleOfficialAutofill(request: Request, env: Env, url: UR
   }
   const parsed = parseAutofillParams(url.searchParams);
   if (!parsed.ok) return Response.json({ success: false, error: parsed.error }, { status: 400 });
-  const result = await runOfficialAutofill(
-    store(env, "core"),
-    parsed.value,
-    (brandId, entries) => reclassifyAllowlistedListings(env, brandId, entries),
-  );
-  if (!result.dry_run) {
-    if (result.official_apps_added > 0) await bumpCacheVersion(env, "appstore");
-    await audit(env, {
-      action: "app_store_official_autofill",
-      userId: null,
-      resourceType: "brands",
-      details: {
-        actor: "internal",
-        cursor: result.cursor,
-        next_cursor: result.next_cursor,
-        limit: result.limit,
-        brands_scanned: result.brands_scanned,
-        auto_fill: result.auto_fill,
-        review: result.review,
-        official_apps_added: result.official_apps_added,
-        brands_updated: result.brands_updated,
-        candidates_written: result.candidates_written,
-        brand_errors: result.brand_errors.length,
-        done: result.done,
-      },
-      request,
-    });
+  const params = parsed.value;
+  // Filled as entries are added, so the audit row lists them even when the
+  // run throws part-way.
+  const progress: AutofillProgress = { added: [] };
+  let result: AutofillResult | null = null;
+  let failure: string | null = null;
+  try {
+    result = await runOfficialAutofill(
+      store(env, "core"),
+      params,
+      (brandId, entries) => reclassifyAllowlistedListings(env, brandId, entries),
+      Date.now(),
+      progress,
+    );
+  } catch (err) {
+    failure = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (!params.dryRun) {
+      if (progress.added.length > 0) {
+        try { await bumpCacheVersion(env, "appstore"); } catch { /* cache bump is best-effort */ }
+      }
+      try {
+        await audit(env, {
+          action: "app_store_official_autofill",
+          userId: null,
+          resourceType: "brands",
+          details: {
+            actor: "internal",
+            outcome: failure === null ? "success" : "failed",
+            error: failure,
+            cursor: params.cursor,
+            limit: params.limit,
+            next_cursor: result?.next_cursor ?? null,
+            brands_scanned: result?.brands_scanned ?? null,
+            auto_fill: result?.auto_fill ?? null,
+            review: result?.review ?? null,
+            official_apps_added: progress.added.length,
+            brands_updated: result?.brands_updated ?? null,
+            candidates_written: result?.candidates_written ?? null,
+            claims_lost: result?.claims_lost ?? null,
+            brand_errors: result?.brand_errors.length ?? null,
+            done: result?.done ?? null,
+            added: progress.added.slice(0, AUTOFILL_AUDIT_ADDED_CAP).map((a) => ({ brand_id: a.brand_id, app_id: a.app_id })),
+            added_truncated: progress.added.length > AUTOFILL_AUDIT_ADDED_CAP,
+          },
+          request,
+        });
+      } catch { /* the audit write must not mask the run's own outcome */ }
+    }
+  }
+  if (failure !== null || result === null) {
+    return Response.json({ success: false, error: "Auto-fill failed part-way; see audit_log for what was added" }, { status: 500 });
   }
   return Response.json({ success: true, data: result });
 }
@@ -175,40 +204,16 @@ export async function handleDecideOfficialCandidate(
     const newStatus = decision === "approve" ? "approved" : "rejected";
     // Claim the decision first (guarded on 'pending'), so two concurrent
     // decisions cannot both apply.
-    const claim = await db.prepare(`
+    const claim = await retryD1(() => db.prepare(`
       UPDATE app_store_official_candidates
       SET status = ?, decided_by = ?, decided_at = datetime('now')
       WHERE id = ? AND status = 'pending'
-    `).bind(newStatus, userId, candidateId).run();
+    `).bind(newStatus, userId, candidateId).run(), "official_candidates.decide");
     if ((claim.meta?.changes ?? 0) === 0) {
       return json({ success: false, error: "Candidate was decided concurrently" }, 409, origin);
     }
 
-    let added = 0;
-    if (decision === "approve") {
-      const entry = entryForListing({
-        store: cand.platform, app_id: cand.app_id, bundle_id: cand.bundle_id,
-        developer_name: cand.developer_name, developer_id: cand.developer_id,
-      });
-      const merge = await mergeIntoBrandOfficialApps(db, cand.brand_id, [entry]);
-      if (!merge.ok) {
-        // Release the claim so the decision can be retried.
-        await db.prepare(`
-          UPDATE app_store_official_candidates
-          SET status = 'pending', decided_by = NULL, decided_at = NULL
-          WHERE id = ? AND status = 'approved'
-        `).bind(candidateId).run();
-        const status = merge.error === "conflict" ? 409 : merge.error === "not_found" ? 404 : 422;
-        return json({ success: false, error: `Could not update official_apps: ${merge.error}` }, status, origin);
-      }
-      added = merge.added.length;
-      // Re-classify against the approved entry even when it was already
-      // present (idempotent; manual classifications untouched).
-      await reclassifyAllowlistedListings(env, cand.brand_id, [entry]);
-      await bumpCacheVersion(env, "appstore");
-    }
-
-    await audit(env, {
+    const auditDecision = (added: number) => audit(env, {
       action: decision === "approve" ? "app_store_official_candidate_approve" : "app_store_official_candidate_reject",
       userId,
       resourceType: "app_store_official_candidate",
@@ -216,6 +221,34 @@ export async function handleDecideOfficialCandidate(
       details: { brand_id: cand.brand_id, platform: cand.platform, app_id: cand.app_id, official_apps_added: added },
       request,
     });
+
+    let added = 0;
+    if (decision === "approve") {
+      // Store-issued ids only — never developer_name (lib/app-store-official-autofill.ts header).
+      const entry = entryForListing({
+        store: cand.platform, app_id: cand.app_id, bundle_id: cand.bundle_id, developer_id: cand.developer_id,
+      });
+      const merge = await mergeIntoBrandOfficialApps(db, cand.brand_id, [entry]);
+      if (!merge.ok) {
+        // Release the claim so the decision can be retried.
+        await retryD1(() => db.prepare(`
+          UPDATE app_store_official_candidates
+          SET status = 'pending', decided_by = NULL, decided_at = NULL
+          WHERE id = ? AND status = 'approved'
+        `).bind(candidateId).run(), "official_candidates.release");
+        const status = merge.error === "conflict" ? 409 : merge.error === "not_found" ? 404 : 422;
+        return json({ success: false, error: `Could not update official_apps: ${merge.error}` }, status, origin);
+      }
+      added = merge.added.length;
+      // Audit as soon as official_apps changed, before the follow-up work.
+      await auditDecision(added);
+      // Re-classify against the approved entry even when it was already
+      // present (idempotent; manual classifications untouched).
+      await reclassifyAllowlistedListings(env, cand.brand_id, [entry]);
+      await bumpCacheVersion(env, "appstore");
+    } else {
+      await auditDecision(0);
+    }
 
     return json({
       success: true,
