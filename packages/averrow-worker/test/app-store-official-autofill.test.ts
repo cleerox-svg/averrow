@@ -112,7 +112,7 @@ describe("candidate selection", () => {
       .toBe("not_strict_anchored");
   });
 
-  it("an open / human-touched impersonation alert or a takedown for the developer goes to review", () => {
+  it("a human-touched impersonation alert or a submitted takedown for the developer goes to review", () => {
     expect(decideOfficialCandidate(input({ impersonationAlert: true }))).toEqual({ action: "review", reason: "impersonation_alert" });
     expect(decideOfficialCandidate(input({ takedownHistory: true }))).toEqual({ action: "review", reason: "takedown_history" });
   });
@@ -259,12 +259,12 @@ function seed(db: SqliteDb): void {
 }
 
 function alert(db: SqliteDb, id: string, listingId: string, over: Record<string, string | null> = {}): void {
-  const cols = { status: "new", assigned_to: null, staff_assigned_to: null, resolution_notes: null, ...over };
+  const cols = { status: "new", assigned_to: null, staff_assigned_to: null, resolution_notes: null, staff_notes: null, ...over };
   db.prepare(`INSERT INTO alerts (id, user_id, brand_id, alert_type, severity, title, summary, source_type, source_id,
-      status, assigned_to, staff_assigned_to, resolution_notes)
-    SELECT ?, 'u1', brand_id, 'app_store_impersonation', 'high', 't', 's', 'app_store_monitor', id, ?, ?, ?, ?
+      status, assigned_to, staff_assigned_to, resolution_notes, staff_notes)
+    SELECT ?, 'u1', brand_id, 'app_store_impersonation', 'high', 't', 's', 'app_store_monitor', id, ?, ?, ?, ?, ?
     FROM app_store_listings WHERE id = ?`)
-    .run(id, cols.status, cols.assigned_to, cols.staff_assigned_to, cols.resolution_notes, listingId);
+    .run(id, cols.status, cols.assigned_to, cols.staff_assigned_to, cols.resolution_notes, cols.staff_notes, listingId);
 }
 
 function officialApps(db: SqliteDb, id: string): unknown[] {
@@ -378,7 +378,7 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
     expect(JSON.parse(rows[1]!.evidence).seller_url).toBeNull();
   });
 
-  it("an open or human-touched impersonation alert, or any takedown, on the developer's listings blocks auto-fill", async () => {
+  it("only a human-touched impersonation alert, or a submitted takedown, on the developer's listings blocks auto-fill", async () => {
     const reasonFor101 = async (mutate: (raw: SqliteDb) => void): Promise<string | undefined> => {
       const raw = openDerivedDb(TABLES);
       seed(raw);
@@ -389,36 +389,44 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
       const res = await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: true }, async () => {}, NOW);
       return res.sample.find((x) => x.app_id === "101")?.reason;
     };
-    expect(await reasonFor101(() => {})).toBe("established_strict_developer");
-    for (const status of ["new", "acknowledged", "investigating"]) {
-      expect(await reasonFor101((r) => alert(r, "al1", "a9", { status })), status).toBe("impersonation_alert");
+    const AUTO = "established_strict_developer";
+    expect(await reasonFor101(() => {})).toBe(AUTO);
+    // Untouched alerts are v1 artifacts, open or closed: not blocking.
+    for (const status of ["new", "acknowledged", "investigating", "false_positive", "resolved"]) {
+      expect(await reasonFor101((r) => alert(r, "al1", "a9", { status })), status).toBe(AUTO);
     }
-    // Closed by automation: not blocking.
     expect(await reasonFor101((r) => alert(r, "al1", "a9", { status: "resolved", resolution_notes: "auto: matches the brand's own app" })))
-      .toBe("established_strict_developer");
-    expect(await reasonFor101((r) => alert(r, "al1", "a9", { status: "false_positive" }))).toBe("established_strict_developer");
-    // Closed, but a human touched it.
+      .toBe(AUTO);
+    // Touched by a human, whatever the status.
     expect(await reasonFor101((r) => alert(r, "al1", "a9", { status: "resolved", resolution_notes: "Confirmed fake, reported" })))
       .toBe("impersonation_alert");
-    expect(await reasonFor101((r) => alert(r, "al1", "a9", { status: "dismissed", staff_assigned_to: "u_staff" }))).toBe("impersonation_alert");
-    expect(await reasonFor101((r) => alert(r, "al1", "a9", { status: "resolved", assigned_to: "u_cust" }))).toBe("impersonation_alert");
-    // An alert whose source_id is stale still resolves through details (brand, store, app_id).
+    expect(await reasonFor101((r) => alert(r, "al1", "a9", { status: "new", staff_assigned_to: "u_staff" }))).toBe("impersonation_alert");
+    expect(await reasonFor101((r) => alert(r, "al1", "a9", { status: "dismissed", assigned_to: "u_cust" }))).toBe("impersonation_alert");
+    expect(await reasonFor101((r) => alert(r, "al1", "a9", { status: "new", staff_notes: "looks real" }))).toBe("impersonation_alert");
+    // A touched alert whose source_id is stale still resolves through details (brand, store, app_id).
     expect(await reasonFor101((r) => {
-      alert(r, "al1", "a9");
+      alert(r, "al1", "a9", { staff_notes: "check" });
       r.exec(`UPDATE alerts SET source_id = 'gone', details = '{"store":"ios","app_id":109}' WHERE id = 'al1'`);
     })).toBe("impersonation_alert");
-    // Any takedown for the listing, by listing id or via its alert, whatever its status.
-    const takedown = (r: SqliteDb, sourceType: string, sourceId: string, status = "failed") =>
-      r.prepare(`INSERT INTO takedown_requests (id, brand_id, target_type, target_value, evidence_summary, source_type, source_id, status)
-        VALUES ('td1', 'b_acme', 'mobile_app', 'x', 'e', ?, ?, ?)`).run(sourceType, sourceId, status);
-    expect(await reasonFor101((r) => takedown(r, "app_store", "a9"))).toBe("takedown_history");
-    expect(await reasonFor101((r) => takedown(r, "app_store_listing", "a9", "draft"))).toBe("takedown_history");
+    // Takedowns block only once actually submitted (submitted_at, or a post-submission status).
+    const takedown = (r: SqliteDb, sourceType: string, sourceId: string, status: string, submittedAt: string | null = null) =>
+      r.prepare(`INSERT INTO takedown_requests (id, brand_id, target_type, target_value, evidence_summary, source_type, source_id, status, submitted_at)
+        VALUES ('td1', 'b_acme', 'mobile_app', 'x', 'e', ?, ?, ?, ?)`).run(sourceType, sourceId, status, submittedAt);
+    for (const status of ["draft", "requested", "failed", "expired"]) {
+      expect(await reasonFor101((r) => takedown(r, "app_store", "a9", status)), status).toBe(AUTO);
+    }
+    for (const status of ["submitted", "pending_response", "taken_down"]) {
+      expect(await reasonFor101((r) => takedown(r, "app_store", "a9", status)), status).toBe("takedown_history");
+    }
+    expect(await reasonFor101((r) => takedown(r, "app_store_listing", "a9", "failed", "2026-11-01 10:00:00"))).toBe("takedown_history");
     expect(await reasonFor101((r) => {
       alert(r, "al1", "a9", { status: "resolved", resolution_notes: "auto: x" });
-      takedown(r, "alert", "al1");
+      takedown(r, "alert", "al1", "submitted", "2026-11-01 10:00:00");
     })).toBe("takedown_history");
-    // Another developer's alert / takedown does not block devA.
-    expect(await reasonFor101((r) => { alert(r, "al1", "a5"); takedown(r, "app_store", "a5"); })).toBe("established_strict_developer");
+    expect(await reasonFor101((r) => { alert(r, "al1", "a9"); takedown(r, "alert", "al1", "draft"); })).toBe(AUTO);
+    // Another developer's touched alert / submitted takedown does not block devA.
+    expect(await reasonFor101((r) => { alert(r, "al1", "a5", { staff_notes: "x" }); takedown(r, "app_store", "a5", "submitted", "2026-11-01"); }))
+      .toBe(AUTO);
   });
 
   it("claim-then-merge: a concurrent staff reject wins; only claimed rows are merged", async () => {

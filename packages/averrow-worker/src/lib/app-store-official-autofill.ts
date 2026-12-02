@@ -34,11 +34,13 @@
  *      domain or a subdomain of it, and that canonical domain is not shared
  *      hosting.
  * Blocking checks 2b / 2c (review): any of the developer's listings for THIS
- * brand has an app_store_impersonation alert that is open (new /
- * acknowledged / investigating) or human-touched (assigned_to,
- * staff_assigned_to, or resolution_notes not written by automation —
- * `auto:` prefix), or any takedown_requests row (by listing id, or via such
- * an alert).
+ * brand has an app_store_impersonation alert a human touched, whatever its
+ * status (assigned_to, staff_assigned_to, staff_notes, or resolution_notes
+ * not written by automation — `auto:` prefix), or a takedown_requests row
+ * that was actually submitted (submitted_at, or status submitted /
+ * pending_response / taken_down; by listing id, or via such an alert).
+ * Untouched alerts and never-submitted Sparrow drafts are v1 artifacts and
+ * do not block (owner decision 2026-12-02 to discount v1 verdicts).
  *
  * Only store-issued ids are written to official_apps (platform, app_id,
  * bundle_id, developer_id) — never developer_name: v1's scanner and triage
@@ -64,7 +66,6 @@ import { D1_OVERLOAD_RETRY_BASE_MS, withD1Retry } from "./d1-retry";
 import { MONITORED_BRAND_PREDICATE_SQL } from "./monitored-brands";
 import { isUnderSharedHosting, normalizeHost, TRUSTED_BRAND_CANONICAL_SQL } from "./safeDomains";
 import { resolvedListingIdSql } from "./app-store-alert-match";
-import { OPEN_ALERT_STATUSES_SQL } from "./tenant-open-alerts";
 
 // ─── Tunables ───────────────────────────────────────────────────
 
@@ -148,10 +149,10 @@ export interface DecisionInput {
   impersonationHistory: boolean;
   /**
    * The developer has a listing for this brand with an app_store_impersonation
-   * alert that is open or a human touched.
+   * alert a human touched (BLOCKING_ALERT_SQL), whatever its status.
    */
   impersonationAlert: boolean;
-  /** The developer has a listing for this brand with any takedown_requests row. */
+  /** The developer has a listing for this brand with a submitted takedown (BLOCKING_TAKEDOWN_SQL). */
   takedownHistory: boolean;
   /** Oldest listing of (store, developer_id), any brand; null when unknown. */
   oldest: OldestListing | null;
@@ -375,13 +376,28 @@ export const BLOCKING_IMPERSONATION_SQL =
 
 /**
  * An app_store_impersonation alert (alias `a`) that blocks auto-fill for its
- * listing's developer: open, or touched by a human — an assignee (customer
- * or staff) or resolution notes not written by automation (`auto:` prefix).
+ * listing's developer: one a human touched, whatever its status — an
+ * assignee (customer or staff), resolution notes not written by automation
+ * (`auto:` prefix), or staff notes. An untouched alert, open or not, is a
+ * v1 scanner artifact (owner decision 2026-12-02 to discount v1 verdicts)
+ * and does not block.
  */
-export const BLOCKING_ALERT_SQL = `(a.status IN ${OPEN_ALERT_STATUSES_SQL}
-  OR COALESCE(a.assigned_to, '') <> ''
+export const BLOCKING_ALERT_SQL = `(COALESCE(a.assigned_to, '') <> ''
   OR COALESCE(a.staff_assigned_to, '') <> ''
-  OR (COALESCE(a.resolution_notes, '') <> '' AND a.resolution_notes NOT LIKE 'auto:%'))`;
+  OR (COALESCE(a.resolution_notes, '') <> '' AND a.resolution_notes NOT LIKE 'auto:%')
+  OR COALESCE(a.staff_notes, '') <> '')`;
+
+/**
+ * Takedown statuses (takedown_requests flow: draft -> requested -> submitted
+ * -> pending_response -> taken_down -> failed | expired) that mean the
+ * request actually went out. A row blocks auto-fill when it has
+ * submitted_at or one of these statuses; a Sparrow `draft`, a `requested`
+ * row awaiting submission, or a `failed` / `expired` row that was never
+ * submitted (no submitted_at) is not a human signal and does not block.
+ */
+export const SUBMITTED_TAKEDOWN_STATUSES = ["submitted", "pending_response", "taken_down"] as const;
+export const BLOCKING_TAKEDOWN_SQL =
+  `(tr.submitted_at IS NOT NULL OR tr.status IN (${SUBMITTED_TAKEDOWN_STATUSES.map((x) => `'${x}'`).join(", ")}))`;
 
 const CANDIDATE_FILTER_SQL = `(l.classification = 'official'
   OR (l.classification_v2 = 'legitimate' AND l.rule_v2 IN (${OWNERSHIP_RULES_V2.map((r) => `'${r}'`).join(", ")})))`;
@@ -542,7 +558,7 @@ export async function runOfficialAutofill(
     `).bind(...chunk).all<DevRow>()).results ?? []) {
       impersonation.add(devKey(r.brand_id, r.store, r.developer_id));
     }
-    // Open / human-touched app_store_impersonation alerts → their listing's
+    // Human-touched app_store_impersonation alerts → their listing's
     // developer (idx_alerts_brand; the listing by source_id, else details).
     for (const r of (await db.prepare(`
       SELECT DISTINCT l.brand_id, l.store, l.developer_id
@@ -553,8 +569,8 @@ export async function runOfficialAutofill(
     `).bind(...chunk).all<DevRow>()).results ?? []) {
       blockingAlert.add(devKey(r.brand_id, r.store, r.developer_id));
     }
-    // Any takedown for a listing: by listing id, or via an
-    // app_store_impersonation alert on it (idx_takedown_brand).
+    // A takedown that was actually submitted for a listing: by listing id,
+    // or via an app_store_impersonation alert on it (idx_takedown_brand).
     for (const r of (await db.prepare(`
       SELECT DISTINCT l.brand_id, l.store, l.developer_id
       FROM takedown_requests tr
@@ -564,6 +580,7 @@ export async function runOfficialAutofill(
         CASE WHEN a.id IS NOT NULL THEN ${resolvedListingIdSql("a")} END,
         CASE WHEN COALESCE(tr.source_type, '') <> 'alert' THEN tr.source_id END)
       WHERE tr.brand_id IN (${ph}) AND l.brand_id = tr.brand_id AND l.developer_id IS NOT NULL
+        AND ${BLOCKING_TAKEDOWN_SQL}
     `).bind(...chunk).all<DevRow>()).results ?? []) {
       takedown.add(devKey(r.brand_id, r.store, r.developer_id));
     }
