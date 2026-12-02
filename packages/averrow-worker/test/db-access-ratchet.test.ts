@@ -20,8 +20,8 @@ import { describe, it, expect } from "vitest";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 
-/** Recorded 2026-11-22 (B1a/B1b: 2293; B1c agent-runs family moved: 2207; B1c review fixes: 2205; B1d feeds + budget families moved: 2106; dead batchInsertOutputs removed 2026-11-23: 2104; B1 wave 2 agent_outputs moved to the agents family: 2058; Safe Browsing feed moved to Web Risk Lookup via store(): 2047; app-store due/ingest selection via store(): 2043; re-synced 2026-12-01 to the actual count 2034 — earlier commits had removed those refs without lowering the baseline). Lower it as callers move; never raise it. */
-const ENV_DB_BASELINE = 2034;
+/** Recorded 2026-11-22 (B1a/B1b: 2293; B1c agent-runs family moved: 2207; B1c review fixes: 2205; B1d feeds + budget families moved: 2106; dead batchInsertOutputs removed 2026-11-23: 2104; B1 wave 2 agent_outputs moved to the agents family: 2058; Safe Browsing feed moved to Web Risk Lookup via store(): 2047; app-store due/ingest selection via store(): 2043; re-synced 2026-12-01 to the actual count 2034 — earlier commits had removed those refs without lowering the baseline; 2026-12-02 official-app auto-fill moved the allowlist re-classify to store() and re-synced: 2022). Lower it as callers move; never raise it. */
+const ENV_DB_BASELINE = 2022;
 
 const SRC = resolve(__dirname, "..", "src");
 const TELEMETRY_BINDING_ALLOWED = new Set(["lib/db-registry.ts", "lib/db-route.ts"]);

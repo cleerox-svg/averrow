@@ -660,6 +660,23 @@ async function handleFetch(request: Request, env: Env, ctx: ExecutionContext): P
         return await handleAppStoreV2Shadow(request, env, url);
       }
 
+      // POST /api/internal/app-store-official-autofill?limit=1..200[&cursor=<brandId>][&dry_run=0]
+      // Official-app auto-fill (lib/app-store-official-autofill.ts): the
+      // strongest ownership candidates are merged into brands.official_apps
+      // (never removing an entry), the rest are queued for staff review in
+      // app_store_official_candidates. DRY RUN unless dry_run=0; one audit
+      // row per applied call; loop on data.next_cursor until data.done.
+      // Deliberately NOT under /api/internal/app-store/ (GitHub-OIDC only).
+      if (url.pathname === '/api/internal/app-store-official-autofill') {
+        const internalSecret = (env as unknown as Record<string, unknown>).AVERROW_INTERNAL_SECRET as string | undefined;
+        const authHeader = request.headers.get('Authorization');
+        if (!timingSafeBearerEq(authHeader, internalSecret)) {
+          return new Response('Unauthorized', { status: 401 });
+        }
+        const { handleOfficialAutofill } = await import('./handlers/appStoreOfficialCandidates');
+        return await handleOfficialAutofill(request, env, url);
+      }
+
       // POST /api/internal/brand-logos/backfill?limit=N[&cursor=<brandId>][&force=1][&dry_run=0]
       // Walks ELIGIBLE brands (tier monitored/customer + trusted canonical
       // domain, not shared hosting) in id order after `cursor`, processing up

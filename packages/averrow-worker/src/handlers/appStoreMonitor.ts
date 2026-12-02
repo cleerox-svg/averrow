@@ -16,6 +16,7 @@ import { newTally, addToTally, recordD1Reads } from "../lib/analytics";
 import type { Env } from "../types";
 import { isPlatformStaff, type AuthContext } from "../middleware/auth";
 import { appStoreV1VisibleSql } from "../lib/app-store-visibility";
+import { store } from "../lib/db-registry";
 
 const VALID_CLASSIFICATIONS = [
   "official",
@@ -35,7 +36,7 @@ const VALID_STATUSES = [
 
 // ─── Shared ownership guard ──────────────────────────────────────
 
-async function assertBrandAccess(
+export async function assertBrandAccess(
   env: Env,
   brandId: string,
   userId: string,
@@ -341,6 +342,51 @@ export async function handleUpdateAppStoreListing(
   }
 }
 
+// ─── Allowlist re-classify (shared with the official-app auto-fill) ───
+
+/**
+ * Re-classify existing rows whose bundle_id or app_id now match an
+ * official_apps entry — flips previously-flagged entries back to 'official'
+ * without waiting for the next scan. Manual classifications are untouched.
+ * Used by PATCH /api/brands/:brandId/official-apps and by the official-app
+ * auto-fill / candidate approval (handlers/appStoreOfficialCandidates.ts).
+ */
+export async function reclassifyAllowlistedListings(
+  env: Env,
+  brandId: string,
+  entries: ReadonlyArray<{ platform: string; app_id?: string; bundle_id?: string }>,
+): Promise<void> {
+  const db = store(env, "core");
+  for (const entry of entries) {
+    if (entry.bundle_id) {
+      await db.prepare(`
+        UPDATE app_store_listings
+        SET classification = 'official',
+            classified_by = 'system',
+            classification_confidence = 1.0,
+            classification_reason = 'Bundle ID allowlisted',
+            severity = 'LOW',
+            impersonation_score = 0,
+            updated_at = datetime('now')
+        WHERE brand_id = ? AND bundle_id = ? AND classified_by != 'manual'
+      `).bind(brandId, entry.bundle_id).run();
+    }
+    if (entry.app_id) {
+      await db.prepare(`
+        UPDATE app_store_listings
+        SET classification = 'official',
+            classified_by = 'system',
+            classification_confidence = 1.0,
+            classification_reason = 'App ID allowlisted',
+            severity = 'LOW',
+            impersonation_score = 0,
+            updated_at = datetime('now')
+        WHERE brand_id = ? AND store = ? AND app_id = ? AND classified_by != 'manual'
+      `).bind(brandId, entry.platform, entry.app_id).run();
+    }
+  }
+}
+
 // ─── PATCH /api/brands/:brandId/official-apps ────────────────────
 
 interface OfficialAppInput {
@@ -395,36 +441,7 @@ export async function handleUpdateOfficialApps(
       "UPDATE brands SET official_apps = ? WHERE id = ?",
     ).bind(JSON.stringify(cleaned), brandId).run();
 
-    // Re-classify any existing rows whose bundle_id or app_id now match the allowlist —
-    // flips previously-flagged entries back to 'official' without waiting for the next scan.
-    for (const entry of cleaned) {
-      if (entry.bundle_id) {
-        await env.DB.prepare(`
-          UPDATE app_store_listings
-          SET classification = 'official',
-              classified_by = 'system',
-              classification_confidence = 1.0,
-              classification_reason = 'Bundle ID allowlisted',
-              severity = 'LOW',
-              impersonation_score = 0,
-              updated_at = datetime('now')
-          WHERE brand_id = ? AND bundle_id = ? AND classified_by != 'manual'
-        `).bind(brandId, entry.bundle_id).run();
-      }
-      if (entry.app_id) {
-        await env.DB.prepare(`
-          UPDATE app_store_listings
-          SET classification = 'official',
-              classified_by = 'system',
-              classification_confidence = 1.0,
-              classification_reason = 'App ID allowlisted',
-              severity = 'LOW',
-              impersonation_score = 0,
-              updated_at = datetime('now')
-          WHERE brand_id = ? AND store = ? AND app_id = ? AND classified_by != 'manual'
-        `).bind(brandId, entry.platform, entry.app_id).run();
-      }
-    }
+    await reclassifyAllowlistedListings(env, brandId, cleaned);
 
     // Allowlist edit may have re-classified many existing listings — invalidate
     // the cache so users immediately see the updated classifications.

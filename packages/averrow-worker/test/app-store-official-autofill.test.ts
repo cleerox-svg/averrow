@@ -1,0 +1,303 @@
+/**
+ * Official-app auto-fill (lib/app-store-official-autofill.ts, migration 0343):
+ * selection rules, merge safety, and the internal run (dry run vs apply)
+ * against the migration-derived schema.
+ */
+
+import { describe, it, expect } from "vitest";
+import {
+  AUTOFILL_MIN_OLDEST_RATINGS,
+  decideOfficialCandidate,
+  isCandidateListing,
+  isEstablishedDeveloper,
+  isOnOfficialApps,
+  mergeOfficialApps,
+  monthsAgoMs,
+  parseAutofillParams,
+  parseOfficialApps,
+  runOfficialAutofill,
+  type CandidateListing,
+  type DecisionInput,
+  type OfficialAppEntry,
+} from "../src/lib/app-store-official-autofill";
+import { d1FromSqlite, hasSqlite, openDerivedDb, type SqliteDb } from "./sqlite-d1-harness";
+
+const NOW = Date.parse("2026-12-02T12:00:00Z");
+const STRICT = JSON.stringify({ developer_strict: true, publisher_anchored: true });
+
+function listing(over: Partial<CandidateListing> = {}): CandidateListing {
+  return {
+    id: "l1", brand_id: "b1", store: "ios", app_id: "111", bundle_id: "com.acme.app",
+    app_name: "Acme", developer_name: "Acme Inc.", developer_id: "dev1", seller_url: "https://acme.com",
+    rating_count: 50_000, release_date: "2018-01-01T00:00:00Z",
+    classification: "suspicious", classification_v2: "legitimate", rule_v2: "S1a", evidence_v2: STRICT,
+    ...over,
+  };
+}
+
+function input(over: Partial<DecisionInput> = {}): DecisionInput {
+  return {
+    listing: listing(),
+    brandTrusted: true,
+    officialApps: [],
+    impersonationHistory: false,
+    oldest: { app_id: "111", release_date: "2018-01-01T00:00:00Z", rating_count: 50_000 },
+    existingStatus: null,
+    nowMs: NOW,
+    ...over,
+  };
+}
+
+describe("established-developer guard", () => {
+  const cutoff = new Date(monthsAgoMs(NOW, 24)).toISOString();
+
+  it("accepts an oldest listing released exactly 24 months ago with exactly 1,000 ratings", () => {
+    expect(isEstablishedDeveloper({ app_id: "x", release_date: cutoff, rating_count: AUTOFILL_MIN_OLDEST_RATINGS }, NOW)).toBe(true);
+  });
+  it("rejects one released a second too recently", () => {
+    const late = new Date(monthsAgoMs(NOW, 24) + 1000).toISOString();
+    expect(isEstablishedDeveloper({ app_id: "x", release_date: late, rating_count: 5000 }, NOW)).toBe(false);
+  });
+  it("rejects 999 ratings, null ratings, an unparseable date and no listing", () => {
+    expect(isEstablishedDeveloper({ app_id: "x", release_date: cutoff, rating_count: 999 }, NOW)).toBe(false);
+    expect(isEstablishedDeveloper({ app_id: "x", release_date: cutoff, rating_count: null }, NOW)).toBe(false);
+    expect(isEstablishedDeveloper({ app_id: "x", release_date: "not a date", rating_count: 5000 }, NOW)).toBe(false);
+    expect(isEstablishedDeveloper(null, NOW)).toBe(false);
+  });
+});
+
+describe("candidate selection", () => {
+  it("ownership rules and v1 official are candidates; other rules are not", () => {
+    for (const rule of ["S1a", "S1b", "S1c", "S1d"]) {
+      expect(isCandidateListing({ classification: "suspicious", classification_v2: "legitimate", rule_v2: rule })).toBe(true);
+    }
+    expect(isCandidateListing({ classification: "official", classification_v2: null, rule_v2: null })).toBe(true);
+    expect(isCandidateListing({ classification: "legitimate", classification_v2: null, rule_v2: null })).toBe(false);
+    expect(isCandidateListing({ classification: "suspicious", classification_v2: "third_party", rule_v2: "S3e" })).toBe(false);
+    expect(isCandidateListing({ classification: "suspicious", classification_v2: "suspicious", rule_v2: "S1u" })).toBe(false);
+  });
+
+  it("auto-fills an established, strict, anchored developer on a trusted brand", () => {
+    expect(decideOfficialCandidate(input())).toEqual({ action: "auto", reason: "established_strict_developer" });
+  });
+
+  it("an untrusted brand goes to review even with perfect evidence", () => {
+    expect(decideOfficialCandidate(input({ brandTrusted: false }))).toEqual({ action: "review", reason: "untrusted_brand" });
+  });
+
+  it("any v1/v2 impersonation history for the developer goes to review", () => {
+    expect(decideOfficialCandidate(input({ impersonationHistory: true }))).toEqual({ action: "review", reason: "impersonation_history" });
+  });
+
+  it("not strict, not anchored, no evidence or no developer id goes to review", () => {
+    const cases = [
+      JSON.stringify({ developer_strict: false, publisher_anchored: true }),
+      JSON.stringify({ developer_strict: true, publisher_anchored: false }),
+      null,
+      "{not json",
+    ];
+    for (const ev of cases) {
+      expect(decideOfficialCandidate(input({ listing: listing({ evidence_v2: ev }) }))).toEqual({ action: "review", reason: "not_strict_anchored" });
+    }
+    expect(decideOfficialCandidate(input({ listing: listing({ developer_id: null }) })).action).toBe("review");
+    // A v1-only official row carries no v2 evidence.
+    expect(decideOfficialCandidate(input({ listing: listing({ classification: "official", classification_v2: null, rule_v2: null, evidence_v2: null }) })).reason)
+      .toBe("not_strict_anchored");
+  });
+
+  it("a young or thinly-rated developer goes to review", () => {
+    expect(decideOfficialCandidate(input({ oldest: { app_id: "1", release_date: "2026-01-01T00:00:00Z", rating_count: 90_000 } })).reason)
+      .toBe("developer_not_established");
+    expect(decideOfficialCandidate(input({ oldest: { app_id: "1", release_date: "2015-01-01T00:00:00Z", rating_count: 10 } })).reason)
+      .toBe("developer_not_established");
+    expect(decideOfficialCandidate(input({ oldest: null })).reason).toBe("developer_not_established");
+  });
+
+  it("skips a listing already on official_apps (app id or bundle id, same platform)", () => {
+    expect(decideOfficialCandidate(input({ officialApps: [{ platform: "ios", app_id: "111" }] })).reason).toBe("already_official");
+    expect(decideOfficialCandidate(input({ officialApps: [{ platform: "IOS", bundle_id: "com.acme.app" }] })).reason).toBe("already_official");
+    expect(decideOfficialCandidate(input({ officialApps: [{ platform: "android", app_id: "111" }] })).action).toBe("auto");
+  });
+
+  it("never revisits a staff decision; a pending row can still be upgraded", () => {
+    expect(decideOfficialCandidate(input({ existingStatus: "rejected" })).reason).toBe("already_decided");
+    expect(decideOfficialCandidate(input({ existingStatus: "approved" })).reason).toBe("already_decided");
+    expect(decideOfficialCandidate(input({ existingStatus: "pending" })).action).toBe("auto");
+  });
+});
+
+describe("official_apps merge", () => {
+  it("never removes or rewrites existing entries, including unknown shapes", () => {
+    const existing: unknown[] = [
+      { platform: "ios", app_id: "1", bundle_id: "a", developer_name: "Staff typed" },
+      { platform: "android", app_id: "com.x", note: "kept" },
+      "odd entry",
+    ];
+    const add: OfficialAppEntry[] = [
+      { platform: "ios", app_id: "1", developer_name: "Different" },
+      { platform: "ios", app_id: "2", bundle_id: "a" },
+      { platform: "ios", app_id: "3" },
+      { platform: "ios", app_id: "3" },
+    ];
+    const { merged, added } = mergeOfficialApps(existing, add);
+    expect(merged.slice(0, 3)).toEqual(existing);
+    expect(added).toEqual([{ platform: "ios", app_id: "3" }]);
+    expect(merged).toHaveLength(4);
+  });
+
+  it("parseOfficialApps refuses non-array JSON (so it is never overwritten)", () => {
+    expect(parseOfficialApps(null)).toEqual([]);
+    expect(parseOfficialApps("")).toEqual([]);
+    expect(parseOfficialApps("[]")).toEqual([]);
+    expect(parseOfficialApps("{}")).toBeNull();
+    expect(parseOfficialApps("garbage")).toBeNull();
+  });
+
+  it("isOnOfficialApps ignores non-object entries", () => {
+    expect(isOnOfficialApps([null, 3, "x"], { platform: "ios", app_id: "1" })).toBe(false);
+  });
+});
+
+describe("params", () => {
+  it("defaults to a dry run and clamps the limit", () => {
+    const p = parseAutofillParams(new URLSearchParams(""));
+    expect(p).toEqual({ ok: true, value: { limit: 50, cursor: null, dryRun: true } });
+    const q = parseAutofillParams(new URLSearchParams("limit=9999&dry_run=0&cursor=b9"));
+    expect(q).toEqual({ ok: true, value: { limit: 200, cursor: "b9", dryRun: false } });
+    expect(parseAutofillParams(new URLSearchParams(`cursor=${"x".repeat(129)}`)).ok).toBe(false);
+  });
+});
+
+// ─── Run against the migration-derived schema ───────────────────
+
+const TABLES = ["brands", "app_store_listings", "app_store_official_candidates"];
+
+function seed(db: SqliteDb): void {
+  const brand = db.prepare(
+    "INSERT INTO brands (id, name, canonical_domain, tier, source, tranco_rank, official_apps) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  );
+  brand.run("b_acme", "Acme", "acme.com", "monitored", "manual", null,
+    JSON.stringify([{ platform: "ios", app_id: "900", bundle_id: "com.acme.old", developer_name: "Acme" }]));
+  brand.run("b_phish", "Phishco", "phishco.com", "monitored", "ai_attributed", null, null);
+  brand.run("b_tracked", "Tracked", "tracked.com", "tracked", "manual", null, null);
+  brand.run("b_imp", "Impco", "impco.com", "monitored", "curated", null, "[]");
+
+  const l = db.prepare(`INSERT INTO app_store_listings
+    (id, brand_id, store, app_id, bundle_id, app_name, developer_name, developer_id, rating_count, release_date,
+     classification, classification_v2, rule_v2, evidence_v2)
+    VALUES (?, ?, 'ios', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  // Acme: established developer (oldest 2015, 20K ratings) → auto.
+  l.run("a1", "b_acme", "101", "com.acme.main", "Acme", "Acme Inc.", "devA", 20_000, "2015-01-01T00:00:00Z", "suspicious", "legitimate", "S1a", STRICT);
+  l.run("a2", "b_acme", "102", "com.acme.pay", "Acme Pay", "Acme Inc.", "devA", 5, "2026-10-01T00:00:00Z", "suspicious", "legitimate", "S1c", STRICT);
+  // Acme: seller-domain-only S1b, not strict → review.
+  l.run("a3", "b_acme", "103", "com.acmegroup", "Acme Group", "Acme Group Holdings", "devB", 30_000, "2014-01-01T00:00:00Z", "suspicious", "legitimate", "S1b",
+    JSON.stringify({ developer_strict: false, publisher_anchored: true }));
+  // Acme: already on official_apps → skip.
+  l.run("a4", "b_acme", "900", "com.acme.old", "Acme Old", "Acme Inc.", "devA", 100, "2016-01-01T00:00:00Z", "official", "official", "S1o", null);
+  // Acme: not a candidate (third party).
+  l.run("a5", "b_acme", "104", "com.fan", "Acme fan", "Fan", "devF", 1, "2026-01-01T00:00:00Z", "suspicious", "third_party", "S3t", null);
+  // Untrusted brand → review.
+  l.run("p1", "b_phish", "201", "com.phish", "Phishco", "Phishco Ltd", "devP", 90_000, "2012-01-01T00:00:00Z", "suspicious", "legitimate", "S1a", STRICT);
+  // Tracked tier → out of scope.
+  l.run("t1", "b_tracked", "301", "com.tracked", "Tracked", "Tracked Inc", "devT", 90_000, "2012-01-01T00:00:00Z", "suspicious", "legitimate", "S1a", STRICT);
+  // Impco: the developer has a v1 impersonation verdict for this brand → review.
+  l.run("i1", "b_imp", "401", "com.imp", "Impco", "Impco Inc", "devI", 90_000, "2012-01-01T00:00:00Z", "suspicious", "legitimate", "S1a", STRICT);
+  l.run("i2", "b_imp", "402", "com.imp.x", "Impco X", "Impco Inc", "devI", 2, "2026-11-01T00:00:00Z", "impersonation", "suspicious", "S3u", null);
+}
+
+function officialApps(db: SqliteDb, id: string): unknown[] {
+  const r = db.prepare("SELECT official_apps FROM brands WHERE id = ?").all(id)[0] as { official_apps: string | null };
+  return r.official_apps ? (JSON.parse(r.official_apps) as unknown[]) : [];
+}
+
+describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
+  it("dry run classifies every candidate and writes nothing", async () => {
+    const raw = openDerivedDb(TABLES);
+    seed(raw);
+    const reclassified: string[] = [];
+    const res = await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: true },
+      async (b) => { reclassified.push(b); }, NOW);
+    expect(res.brands_scanned).toBe(3); // b_acme, b_imp, b_phish (tracked excluded)
+    expect(res.auto_fill).toBe(2); // a1, a2 (developer established through a1)
+    expect(res.review).toBe(3); // a3, p1, i1
+    expect(res.skipped_already_official).toBe(1);
+    expect(res.by_reason).toMatchObject({
+      established_strict_developer: 2, not_strict_anchored: 1, untrusted_brand: 1, impersonation_history: 1, already_official: 1,
+    });
+    expect(res.candidates_written).toBe(0);
+    expect(reclassified).toEqual([]);
+    expect(raw.prepare("SELECT COUNT(*) AS n FROM app_store_official_candidates").all()[0]).toEqual({ n: 0 });
+    expect(officialApps(raw, "b_acme")).toHaveLength(1);
+  });
+
+  it("apply merges auto-fills (keeping existing entries), queues the rest, and is idempotent", async () => {
+    const raw = openDerivedDb(TABLES);
+    seed(raw);
+    const db = d1FromSqlite(raw);
+    const reclassified: Array<[string, number]> = [];
+    const res = await runOfficialAutofill(db, { limit: 50, cursor: null, dryRun: false },
+      async (b, e) => { reclassified.push([b, e.length]); }, NOW);
+    expect(res.official_apps_added).toBe(2);
+    expect(res.brands_updated).toBe(1);
+    expect(res.candidates_written).toBe(5);
+    expect(reclassified).toEqual([["b_acme", 2]]);
+
+    const apps = officialApps(raw, "b_acme") as Array<Record<string, string>>;
+    expect(apps[0]).toEqual({ platform: "ios", app_id: "900", bundle_id: "com.acme.old", developer_name: "Acme" });
+    expect(apps.map((a) => a.app_id)).toEqual(["900", "101", "102"]);
+    expect(officialApps(raw, "b_phish")).toEqual([]);
+    expect(officialApps(raw, "b_imp")).toEqual([]);
+
+    const rows = raw.prepare("SELECT brand_id, app_id, status, reason FROM app_store_official_candidates ORDER BY app_id").all();
+    expect(rows).toEqual([
+      { brand_id: "b_acme", app_id: "101", status: "auto_filled", reason: "established_strict_developer" },
+      { brand_id: "b_acme", app_id: "102", status: "auto_filled", reason: "established_strict_developer" },
+      { brand_id: "b_acme", app_id: "103", status: "pending", reason: "not_strict_anchored" },
+      { brand_id: "b_phish", app_id: "201", status: "pending", reason: "untrusted_brand" },
+      { brand_id: "b_imp", app_id: "401", status: "pending", reason: "impersonation_history" },
+    ].sort((a, b) => a.app_id.localeCompare(b.app_id)));
+
+    // A staff rejection survives a re-run, and nothing is added twice.
+    raw.exec("UPDATE app_store_official_candidates SET status = 'rejected' WHERE app_id = '103'");
+    const again = await runOfficialAutofill(db, { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW);
+    expect(again.official_apps_added).toBe(0);
+    expect(again.candidates_written).toBe(0);
+    expect(raw.prepare("SELECT status FROM app_store_official_candidates WHERE app_id = '103'").all()[0]).toEqual({ status: "rejected" });
+    expect(officialApps(raw, "b_acme")).toHaveLength(3);
+  });
+
+  it("upgrades a pending candidate to auto_filled once the developer qualifies", async () => {
+    const raw = openDerivedDb(TABLES);
+    seed(raw);
+    raw.exec(`INSERT INTO app_store_official_candidates (id, brand_id, platform, app_id, reason, status)
+              VALUES ('c0', 'b_acme', 'ios', '101', 'developer_not_established', 'pending')`);
+    await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW);
+    expect(raw.prepare("SELECT id, status, decided_by FROM app_store_official_candidates WHERE app_id = '101'").all())
+      .toEqual([{ id: "c0", status: "auto_filled", decided_by: "system:autofill" }]);
+  });
+
+  it("leaves a brand with non-array official_apps untouched and reports it", async () => {
+    const raw = openDerivedDb(TABLES);
+    seed(raw);
+    raw.exec(`UPDATE brands SET official_apps = '{"legacy":true}' WHERE id = 'b_acme'`);
+    const res = await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW);
+    expect(res.brand_errors).toEqual([{ brand_id: "b_acme", error: "invalid_json" }]);
+    const row = raw.prepare("SELECT official_apps FROM brands WHERE id = 'b_acme'").all()[0];
+    expect(row).toEqual({ official_apps: '{"legacy":true}' });
+    expect(raw.prepare("SELECT COUNT(*) AS n FROM app_store_official_candidates WHERE status = 'auto_filled'").all()[0]).toEqual({ n: 0 });
+  });
+
+  it("pages by brand id", async () => {
+    const raw = openDerivedDb(TABLES);
+    seed(raw);
+    const db = d1FromSqlite(raw);
+    const p1 = await runOfficialAutofill(db, { limit: 2, cursor: null, dryRun: true }, async () => {}, NOW);
+    expect(p1.brands_scanned).toBe(2);
+    expect(p1.next_cursor).toBe("b_imp");
+    expect(p1.done).toBe(false);
+    const p2 = await runOfficialAutofill(db, { limit: 2, cursor: p1.next_cursor, dryRun: true }, async () => {}, NOW);
+    expect(p2.brands_scanned).toBe(1);
+    expect(p2.done).toBe(true);
+    expect(p2.next_cursor).toBeNull();
+  });
+});
