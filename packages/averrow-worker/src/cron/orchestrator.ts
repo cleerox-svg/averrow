@@ -1601,7 +1601,13 @@ async function runThreatFeedScan(env: Env, ctx: ExecutionContext, scheduledTime:
     try {
       const mod = allAgents["sentinel"];
       if (mod) {
-        await executeAgent(env, mod, { newItems: feedResult.totalNew }, "cron", "event");
+        // Cap Sentinel's D1 retry deadlines at the tick's own cut-off so an
+        // overload can't push the rest of this tick past its wall-clock limit.
+        const { SENTINEL_TICK_GRACE_MS } = await import('../agents/sentinel');
+        await executeAgent(env, mod, {
+          newItems: feedResult.totalNew,
+          tickDeadlineMs: enrichmentDeadlineForTick(scheduledTime.getTime()) + SENTINEL_TICK_GRACE_MS,
+        }, "cron", "event");
       }
     } catch (err) {
       logger.error('threat_feed_scan_sentinel_error', { error: err instanceof Error ? err.message : String(err) });
