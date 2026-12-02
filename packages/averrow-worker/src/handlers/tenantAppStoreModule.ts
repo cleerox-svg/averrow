@@ -13,6 +13,7 @@
 // Phase B sprint 4.
 
 import { maskedClassifiedBySql } from "./tenantUserMasking";
+import { appStoreV1VisibleSql } from "../lib/app-store-visibility";
 import { json } from "../lib/cors";
 import type { Env } from "../types";
 import { verifyOrgAccess } from "../middleware/auth";
@@ -69,13 +70,13 @@ export async function handleGetAppStoreModuleSummary(
        b.id AS brand_id,
        b.name AS brand_name,
        b.canonical_domain,
-       (SELECT COUNT(*) FROM app_store_listings al WHERE al.brand_id = b.id) AS apps_total,
-       (SELECT COUNT(*) FROM app_store_listings al WHERE al.brand_id = b.id AND al.classification = 'official') AS apps_official,
-       (SELECT COUNT(*) FROM app_store_listings al WHERE al.brand_id = b.id AND al.classification = 'legitimate') AS apps_legitimate,
-       (SELECT COUNT(*) FROM app_store_listings al WHERE al.brand_id = b.id AND al.classification = 'suspicious') AS apps_suspicious,
-       (SELECT COUNT(*) FROM app_store_listings al WHERE al.brand_id = b.id AND al.classification = 'impersonation') AS apps_impersonation,
-       (SELECT COUNT(*) FROM app_store_listings al WHERE al.brand_id = b.id AND LOWER(al.severity) IN ('high','critical')) AS apps_high_critical,
-       (SELECT COUNT(DISTINCT al.store) FROM app_store_listings al WHERE al.brand_id = b.id) AS stores_covered
+       (SELECT COUNT(*) FROM app_store_listings al WHERE al.brand_id = b.id AND ${appStoreV1VisibleSql("al")}) AS apps_total,
+       (SELECT COUNT(*) FROM app_store_listings al WHERE al.brand_id = b.id AND ${appStoreV1VisibleSql("al")} AND al.classification = 'official') AS apps_official,
+       (SELECT COUNT(*) FROM app_store_listings al WHERE al.brand_id = b.id AND ${appStoreV1VisibleSql("al")} AND al.classification = 'legitimate') AS apps_legitimate,
+       (SELECT COUNT(*) FROM app_store_listings al WHERE al.brand_id = b.id AND ${appStoreV1VisibleSql("al")} AND al.classification = 'suspicious') AS apps_suspicious,
+       (SELECT COUNT(*) FROM app_store_listings al WHERE al.brand_id = b.id AND ${appStoreV1VisibleSql("al")} AND al.classification = 'impersonation') AS apps_impersonation,
+       (SELECT COUNT(*) FROM app_store_listings al WHERE al.brand_id = b.id AND ${appStoreV1VisibleSql("al")} AND LOWER(al.severity) IN ('high','critical')) AS apps_high_critical,
+       (SELECT COUNT(DISTINCT al.store) FROM app_store_listings al WHERE al.brand_id = b.id AND ${appStoreV1VisibleSql("al")}) AS stores_covered
      FROM brands b
      JOIN org_brands ob ON ob.brand_id = b.id
      WHERE ob.org_id = ?
@@ -186,7 +187,7 @@ export async function handleGetBrandAppStoreFindings(
             classification_reason, ai_assessment, impersonation_score,
             severity, status, created_at
      FROM app_store_listings
-     WHERE brand_id = ?
+     WHERE brand_id = ? AND ${appStoreV1VisibleSql()}
      ORDER BY
        CASE LOWER(severity) WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END,
        CASE classification

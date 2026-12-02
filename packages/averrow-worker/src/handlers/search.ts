@@ -38,6 +38,7 @@ import { getDbContext, getReadSession } from "../lib/db";
 import { cachedValue } from "../lib/cached-value";
 import { clampQuery, buildPrefix } from "../lib/search-prefix";
 import type { Env } from "../types";
+import { appStoreV1VisibleSql } from "../lib/app-store-visibility";
 
 /** One unified search hit across any entity type. */
 interface SearchResult {
@@ -162,7 +163,7 @@ export async function handleUnifiedSearch(request: Request, env: Env): Promise<R
         session.prepare(
           `SELECT brand_id, app_name, developer_name, store
              FROM app_store_listings
-            WHERE app_name LIKE ? ESCAPE '\\'
+            WHERE app_name LIKE ? ESCAPE '\\' AND ${appStoreV1VisibleSql()}
             ORDER BY impersonation_score DESC
             LIMIT ?`,
         ).bind(prefix, perGroup).all<{

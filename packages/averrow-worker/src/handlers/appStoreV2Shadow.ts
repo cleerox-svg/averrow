@@ -6,8 +6,9 @@
  *
  *   POST /api/internal/app-store-classifier-v2/shadow-backfill
  *        ?limit=1..500 (default 200)&cursor=<listing id>&dry_run=0
- *        Computes v2 for one id-ordered page of classified_by='system'
- *        listings after `cursor`. DRY RUN unless dry_run=0. Loop on
+ *        Computes v2 for one id-ordered page of classified_by IN
+ *        ('system', 'v2_shadow') listings after `cursor` (v2_shadow = stored
+ *        from a context-term search only; v1 never classified it). DRY RUN unless dry_run=0. Loop on
  *        data.next_cursor until data.done. One audit_log row per applied call.
  *   GET  /api/internal/app-store-classifier-v2/shadow-report
  *        v1 × v2 confusion counts, per-rule counts, and how many open
@@ -89,6 +90,9 @@ interface BrandRowV2 {
   aliases: string | null;
   brand_keywords: string | null;
   official_apps: string | null;
+  sector: string | null;
+  source: string | null;
+  tranco_rank: number | null;
 }
 
 export interface V2BackfillResult {
@@ -126,7 +130,7 @@ export async function runAppStoreV2ShadowBackfill(
            seller_url, rating_count, release_date, description, classification, severity,
            classification_v2, rule_v2
     FROM app_store_listings
-    WHERE classified_by = 'system' AND id > ?
+    WHERE classified_by IN ('system', 'v2_shadow') AND id > ?
     ORDER BY id
     LIMIT ?
   `).bind(params.cursor ?? "", params.limit).all<ListingRow>()).results ?? [];
@@ -136,7 +140,7 @@ export async function runAppStoreV2ShadowBackfill(
   for (let i = 0; i < brandIds.length; i += BRAND_CHUNK) {
     const chunk = brandIds.slice(i, i + BRAND_CHUNK);
     const b = await db.prepare(`
-      SELECT id, name, canonical_domain, aliases, brand_keywords, official_apps
+      SELECT id, name, canonical_domain, aliases, brand_keywords, official_apps, sector, source, tranco_rank
       FROM brands WHERE id IN (${chunk.map(() => "?").join(", ")})
     `).bind(...chunk).all<BrandRowV2>();
     for (const r of b.results ?? []) brands.set(r.id, toAppStoreBrandV2(r));
@@ -229,7 +233,7 @@ export const OPEN_ALERT_V2_SQL = `
 export interface V2ShadowReport {
   listings: {
     total: number;
-    /** classified_by='system' rows whose v2 is not computed yet (run the backfill). */
+    /** classified_by 'system' or 'v2_shadow' rows whose v2 is not computed yet (run the backfill). */
     system_without_v2: number;
     /** v1 classification → v2 classification ('(none)' = not computed), classified_by='system'. */
     confusion_system: Record<string, Record<string, number>>;
@@ -289,9 +293,9 @@ export async function buildAppStoreV2ShadowReport(env: Env): Promise<V2ShadowRep
     report.listings.total += n;
     const byCb = (report.listings.confusion_by_classified_by[r.classified_by] ??= {});
     bump((byCb[r.v1] ??= {}), r.v2, n);
-    if (r.classified_by === "system") {
-      bump((report.listings.confusion_system[r.v1] ??= {}), r.v2, n);
-      if (r.v2 === "(none)") report.listings.system_without_v2 += n;
+    if (r.classified_by === "system") bump((report.listings.confusion_system[r.v1] ??= {}), r.v2, n);
+    if ((r.classified_by === "system" || r.classified_by === "v2_shadow") && r.v2 === "(none)") {
+      report.listings.system_without_v2 += n;
     }
   }
   for (const r of rules) {

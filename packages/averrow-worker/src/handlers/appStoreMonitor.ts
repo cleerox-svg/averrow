@@ -15,6 +15,7 @@ import { countMonitoredBrandRows } from "../lib/monitored-brands-count";
 import { newTally, addToTally, recordD1Reads } from "../lib/analytics";
 import type { Env } from "../types";
 import { isPlatformStaff, type AuthContext } from "../middleware/auth";
+import { appStoreV1VisibleSql } from "../lib/app-store-visibility";
 
 const VALID_CLASSIFICATIONS = [
   "official",
@@ -117,7 +118,8 @@ export async function handleListAppStoreListings(
 
     const tally = newTally();
 
-    let where = "WHERE brand_id = ?";
+    // Rows stored for the v2 shadow only are not findings (lib/app-store-visibility.ts).
+    let where = `WHERE brand_id = ? AND ${appStoreV1VisibleSql()}`;
     const params: unknown[] = [brandId];
 
     if (store) { where += " AND store = ?"; params.push(store); }
@@ -557,7 +559,7 @@ export async function handleAppStoreOverview(
         FROM app_store_listings asl
         INNER JOIN brands b ON b.id = asl.brand_id
         ${scope}
-        WHERE asl.status = 'active'
+        WHERE asl.status = 'active' AND ${appStoreV1VisibleSql("asl")}
       `).bind(...scopeParams).first<{
         impersonation: number | null;
         suspicious: number | null;

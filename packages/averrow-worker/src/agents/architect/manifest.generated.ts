@@ -77,8 +77,8 @@ export const REPO_MANIFEST: RepoInventory = {
       "reads": [],
       "writes": [],
       "ai_models_referenced": [],
-      "loc": 222,
-      "last_modified": "2026-11-30T13:51:40.643Z"
+      "loc": 225,
+      "last_modified": "2026-12-02T04:00:24.441Z"
     },
     {
       "name": "attributor",
@@ -356,8 +356,8 @@ export const REPO_MANIFEST: RepoInventory = {
         "push_subscriptions"
       ],
       "ai_models_referenced": [],
-      "loc": 3878,
-      "last_modified": "2026-11-30T04:33:48.883Z"
+      "loc": 3888,
+      "last_modified": "2026-12-02T03:19:08.561Z"
     },
     {
       "name": "geo-campaign-assessment",
@@ -781,8 +781,8 @@ export const REPO_MANIFEST: RepoInventory = {
         "url_scan_results"
       ],
       "ai_models_referenced": [],
-      "loc": 1853,
-      "last_modified": "2026-12-01T22:22:39.788Z"
+      "loc": 1863,
+      "last_modified": "2026-12-01T23:38:16.113Z"
     },
     {
       "name": "strategist",
@@ -911,10 +911,10 @@ export const REPO_MANIFEST: RepoInventory = {
     {
       "name": "certstream",
       "path": "packages/averrow-worker/src/feeds/certstream.ts",
-      "source_type": "stream",
+      "source_type": "http",
       "schedule": null,
       "loc": 312,
-      "last_modified": "2026-11-24T06:04:11.741Z"
+      "last_modified": "2026-12-02T03:19:08.565Z"
     },
     {
       "name": "cf_radar_bots",

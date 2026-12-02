@@ -80,27 +80,30 @@ async function runIngest(ctx: AgentContext, batch: AppStoreIngestBatch): Promise
   const { env } = ctx;
   const {
     ingestAppStoreSearchResults,
-    loadIngestableAppStoreBrands,
+    resolveIngestableAppStoreBrands,
+    appStoreIngestTermRejection,
     anyAppStoreBrandDue,
     recordAppStoreIngestSuccess,
   } = await import("../scanners/app-store-monitor");
 
   const startedAt = new Date().toISOString();
 
-  // Brand rows always come from D1 by id, re-checked here (monitored, due,
-  // name = term) — the batch carries ids and search results only.
-  const brands = await loadIngestableAppStoreBrands(env, batch.results.map((r) => r.brand_id), startedAt);
+  // Brand rows always come from D1 by id, re-checked here (monitored, the
+  // primary row of its same-name group, group due, every term one the server
+  // derives for the row) — the batch carries ids, terms and search results only.
+  const { brands, rejected: refused } = await resolveIngestableAppStoreBrands(env, batch.results.map((r) => r.brand_id), startedAt);
   const byId = new Map(brands.map((b) => [b.id, b]));
   const items: AppStoreIngestItem[] = [];
   const rejected: AppStoreBrandOutcome[] = [];
   for (const r of batch.results) {
     const brand = byId.get(r.brand_id);
-    if (brand && brand.name === r.term) {
-      items.push({ brand, search: r.search });
+    const reason = brand ? appStoreIngestTermRejection(brand, r.terms) : refused.get(r.brand_id) ?? "unknown, not monitored, or not due";
+    if (brand && reason === null) {
+      items.push({ brand, search: r.search, sibling_ids: brand.sibling_ids });
     } else {
       rejected.push({
         brand_id: r.brand_id, outcome: "rejected", rows_upserted: 0, alerts_created: 0,
-        reason: brand ? "term does not match the brand name" : "unknown, not monitored, or not due",
+        reason: reason ?? "unknown, not monitored, or not due",
       });
     }
   }
