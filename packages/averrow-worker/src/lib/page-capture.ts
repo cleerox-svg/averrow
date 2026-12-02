@@ -1735,9 +1735,11 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
     return stats;
   }
 
+  const db = env.DB;
+
   // Housekeeping failures must never block claims.
   try {
-    stats.reaped = await reapStuckCaptures(env.DB, startedAt);
+    stats.reaped = await reapStuckCaptures(db, startedAt);
   } catch (err) {
     stats.reap_error = err instanceof Error ? err.message : String(err);
   }
@@ -1758,13 +1760,13 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
   // Due re-captures → queued rows (bounded). First captures still win the
   // claim below (claimCaptures ordering).
   try {
-    stats.recaptures_queued = await promoteDueRecaptures(env.DB, startedAt);
+    stats.recaptures_queued = await promoteDueRecaptures(db, startedAt);
   } catch (err) {
     stats.recapture_promote_error = err instanceof Error ? err.message : String(err);
   }
 
   const limit = Math.max(1, Math.min(opts.limit ?? CAPTURE_BATCH, CAPTURE_BATCH));
-  const claimed = await claimCaptures(env.DB, limit, startedAt);
+  const claimed = await claimCaptures(db, limit, startedAt);
   stats.claimed = claimed.length;
   stats.recaptures_claimed = claimed.filter((r) => (r.recapture_seq ?? 0) > 0).length;
   if (claimed.length === 0) return stats;
@@ -1779,20 +1781,20 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
   try {
     session = await driver.open();
   } catch (err) {
-    await releaseCaptures(env.DB, claimed.map((r) => r.id));
+    await releaseCaptures(db, claimed.map((r) => r.id));
     stats.released = claimed.length;
     throw new Error(`browser session unavailable: ${err instanceof Error ? err.message : String(err)}`);
   }
 
   const guard = makeNavigationGuard(opts.resolve);
-  const store = { DB: env.DB, PHISH_CAPTURES: bucket };
+  const store = { DB: db, PHISH_CAPTURES: bucket };
   try {
     for (let i = 0; i < claimed.length; i++) {
       const row = claimed[i]!;
       // Leave room for one more full page inside the run budget.
       if (clock().getTime() - startedAt.getTime() > CAPTURE_RUN_BUDGET_MS - CAPTURE_PAGE_TIMEOUT_MS) {
         const rest = claimed.slice(i).map((r) => r.id);
-        await releaseCaptures(env.DB, rest);
+        await releaseCaptures(db, rest);
         stats.released += rest.length;
         break;
       }
@@ -1810,22 +1812,22 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
         else stats.captured++;
         // Kit matching first: a match can upgrade the page to live_login,
         // which decides evidence linking and the re-capture chain below.
-        const kitMatched = await matchKitRules(env.DB, row, raw, stored, clock(), stats);
+        const kitMatched = await matchKitRules(db, row, raw, stored, clock(), stats);
         let state = stored.pageState;
         let reason = stored.pageStateReason;
         if (kitMatched > 0 && state !== "live_login") {
           try {
-            ({ state, reason } = await upgradeStateOnKitMatch(env.DB, row.id, stored));
+            ({ state, reason } = await upgradeStateOnKitMatch(db, row.id, stored));
           } catch (err) {
             console.warn(`[page-capture] state upgrade failed for ${row.id}: ${err instanceof Error ? err.message : String(err)}`);
           }
         }
         try {
-          stats.evidence_linked += await linkCaptureEvidence(env.DB, row.id, row.threat_id, { ...stored, pageState: state }, clock(), row.target_key);
+          stats.evidence_linked += await linkCaptureEvidence(db, row.id, row.threat_id, { ...stored, pageState: state }, clock(), row.target_key);
         } catch (err) {
           console.warn(`[page-capture] evidence link failed for ${row.id}: ${err instanceof Error ? err.message : String(err)}`);
         }
-        await afterCapture(env.DB, row, state, reason, clock(), stats);
+        await afterCapture(db, row, state, reason, clock(), stats);
       } catch (err) {
         if (err instanceof CaptureSupersededError) {
           stats.requeued++;
@@ -1833,7 +1835,7 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
         }
         const msg = err instanceof Error ? err.message : String(err);
         const refused = isRefusal(err);
-        const fail = await failCapture(env.DB, row, msg, !refused);
+        const fail = await failCapture(db, row, msg, !refused);
         if (fail.status === "queued") stats.requeued++;
         else {
           stats.failed++;
@@ -1842,7 +1844,7 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
           // Skipped when the row was reaped meanwhile (finalize changed 0
           // rows) — the reaper owns its follow-up.
           if (!refused && fail.changed) {
-            await afterCapture(env.DB, row, fail.pageState, fail.pageStateReason, clock(), stats);
+            await afterCapture(db, row, fail.pageState, fail.pageStateReason, clock(), stats);
           }
         }
       }
