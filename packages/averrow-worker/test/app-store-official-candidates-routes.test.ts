@@ -50,7 +50,7 @@ function setup(): { raw: SqliteDb; auditRaw: SqliteDb; env: Env } {
     CACHE: fakeKv({
       "aasa:v1:acme.com": JSON.stringify({
         ok: true, url: "https://acme.com/.well-known/apple-app-site-association",
-        appIds: ["TEAM1.com.acme.a2", "TEAM1.com.acme.z", "TEAM1.com.acme.y"],
+        appIds: ["ABCDE12345.com.acme.a2", "ABCDE12345.com.acme.z", "ABCDE12345.com.acme.y"],
       }),
     }),
   } as unknown as Env;
@@ -281,6 +281,24 @@ describe.skipIf(!hasSqlite())("official-apps review fixes", () => {
     await call(env, "PATCH", "/api/brands/b1/official-apps", "u_admin", "admin",
       { official_apps: [{ platform: "ios", app_id: "900" }, { platform: "ios", bundle_id: "COM.ACME.A" }] });
     expect(raw.prepare("SELECT classification FROM app_store_listings WHERE id = 'l1'").all()).toEqual([{ classification: "official" }]);
+  });
+
+  it("approve: a merge that throws releases the claim back to pending (503)", async () => {
+    const { raw, env } = setup();
+    const inner = env.DB;
+    (env as unknown as { DB: D1Database }).DB = new Proxy(inner, {
+      get(t, p, r) {
+        if (p === "prepare") return (sql: string) => {
+          if (/^\s*SELECT official_apps FROM brands/.test(sql)) throw new Error("no such table: boom");
+          return t.prepare(sql);
+        };
+        return Reflect.get(t, p, r) as unknown;
+      },
+    });
+    const res = await call(env, "POST", "/api/admin/app-store/official-candidates/c1/approve", "u_admin", "admin");
+    expect(res.status).toBe(503);
+    expect(raw.prepare("SELECT status, decided_by, decided_at FROM app_store_official_candidates WHERE id = 'c1'").all())
+      .toEqual([{ status: "pending", decided_by: null, decided_at: null }]);
   });
 
   it("decide: a claim whose first response was lost (committed, retried) still succeeds for its caller", async () => {

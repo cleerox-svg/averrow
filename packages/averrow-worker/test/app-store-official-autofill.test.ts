@@ -6,6 +6,7 @@
 
 import { describe, it, expect } from "vitest";
 import {
+  AUTOFILL_MAX_AASA_LOOKUPS,
   AUTOFILL_MIN_OLDEST_RATINGS,
   decideOfficialCandidate,
   entryForListing,
@@ -52,6 +53,7 @@ function input(over: Partial<DecisionInput> = {}): DecisionInput {
     oldest: { app_id: "111", release_date: "2018-01-01T00:00:00Z", rating_count: 50_000 },
     existingStatus: null,
     nowMs: NOW,
+    domainAssociation: "ABCDE12345.com.acme.app",
     ...over,
   };
 }
@@ -87,6 +89,13 @@ describe("candidate selection", () => {
 
   it("auto-fills an established, strict, anchored developer on a trusted brand", () => {
     expect(decideOfficialCandidate(input())).toEqual({ action: "auto", reason: "established_strict_developer" });
+  });
+
+  it("never returns auto before the domain check: undefined → needs_domain_check, null → review", () => {
+    expect(decideOfficialCandidate(input({ domainAssociation: undefined }))).toEqual({ action: "needs_domain_check", reason: "needs_domain_check" });
+    expect(decideOfficialCandidate(input({ domainAssociation: null }))).toEqual({ action: "review", reason: "no_domain_association" });
+    // An earlier failing check still wins over the pending domain check.
+    expect(decideOfficialCandidate(input({ domainAssociation: undefined, brandTrusted: false })).reason).toBe("untrusted_brand");
   });
 
   it("an untrusted brand goes to review even with perfect evidence", () => {
@@ -223,7 +232,7 @@ describe("params", () => {
 // ─── Run against the migration-derived schema ───────────────────
 
 /** AASA stub: every seeded bundle id is vouched for by its brand's domain. */
-const AASA_IDS = ["com.acme.main", "com.acme.pay", "com.acme.app", "com.imp", "com.phish", "com.acmegroup"].map((b) => `TEAM123.${b}`);
+const AASA_IDS = ["com.acme.main", "com.acme.pay", "com.acme.app", "com.imp", "com.phish", "com.acmegroup"].map((b) => `ABCDE12345.${b}`);
 const DEPS: AutofillDeps = { aasa: async () => ({ ok: true, appIds: AASA_IDS, url: "https://acme.com/.well-known/apple-app-site-association" }) };
 
 const TABLES = ["brands", "app_store_listings", "app_store_official_candidates", "alerts", "takedown_requests"];
@@ -461,7 +470,7 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
     // No lookup wired, a failed fetch, a lookup that throws, or a file not naming the bundle → review.
     for (const deps of [{}, { aasa: async () => ({ ok: false as const, reason: "http_404" }) },
       { aasa: async () => { throw new Error("boom"); } },
-      { aasa: async () => ({ ok: true as const, appIds: ["TEAM123.com.acme.other", "com.acme.main"], url: "u" }) }] as AutofillDeps[]) {
+      { aasa: async () => ({ ok: true as const, appIds: ["ABCDE12345.com.acme.other", "com.acme.main"], url: "u" }) }] as AutofillDeps[]) {
       const { res } = await run(deps, true);
       expect(res.by_reason.no_domain_association).toBe(2);
       expect(res.auto_fill).toBe(0);
@@ -476,6 +485,57 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
     expect(ev.domain_association).toBe("ABCDE12345.COM.ACME.MAIN");
     const r102 = raw.prepare("SELECT status, reason FROM app_store_official_candidates WHERE app_id = '102'").all();
     expect(r102).toEqual([{ status: "pending", reason: "no_domain_association" }]);
+  });
+
+  it("the domain check applies to iOS only (another store → review, no lookup) and is bounded per run", async () => {
+    const raw = openDerivedDb(TABLES);
+    seed(raw);
+    raw.exec("UPDATE app_store_listings SET store = 'android', rating_count = 50000, release_date = '2015-01-01' WHERE id = 'a2'");
+    const calls: string[] = [];
+    const deps: AutofillDeps = { aasa: async (c) => { calls.push(c); return { ok: true, appIds: AASA_IDS, url: "u" }; } };
+    const res = await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW, undefined, deps);
+    expect(res.auto_fill).toBe(1);
+    const ev = raw.prepare("SELECT app_id, reason, evidence FROM app_store_official_candidates WHERE app_id = '102'").all() as Array<{ reason: string; evidence: string }>;
+    expect(ev[0]!.reason).toBe("no_domain_association");
+    expect(JSON.parse(ev[0]!.evidence).domain_check).toBe("not_ios");
+
+    // Bound: AUTOFILL_MAX_AASA_LOOKUPS brands per run; the rest are deferred to review.
+    const big = openDerivedDb(TABLES);
+    const n = AUTOFILL_MAX_AASA_LOOKUPS + 3;
+    for (let i = 0; i < n; i++) {
+      const id = `b${String(i).padStart(3, "0")}`;
+      big.prepare("INSERT INTO brands (id, name, canonical_domain, tier, source) VALUES (?, ?, ?, 'monitored', 'manual')").run(id, id, `${id}.com`);
+      big.prepare(`INSERT INTO app_store_listings (id, brand_id, store, app_id, bundle_id, app_name, developer_name, developer_id, rating_count,
+          release_date, classification, classification_v2, rule_v2, evidence_v2, seller_url)
+        VALUES (?, ?, 'ios', ?, ?, 'App', 'Dev', ?, 9000, '2015-01-01', 'suspicious', 'legitimate', 'S1a', ?, ?)`)
+        .run(`l${i}`, id, `${i}`, `com.x${i}`, `dev${i}`, STRICT, `https://${id}.com`);
+    }
+    let lookups = 0;
+    const res2 = await runOfficialAutofill(d1FromSqlite(big), { limit: 200, cursor: null, dryRun: true }, async () => {}, NOW, undefined,
+      { aasa: async () => { lookups++; return { ok: false, reason: "http_404" }; } });
+    expect(lookups).toBe(AUTOFILL_MAX_AASA_LOOKUPS);
+    expect(res2.by_reason.no_domain_association).toBe(n);
+  });
+
+  it("a release that fails after a failed merge is recorded with the claim id", async () => {
+    const raw = openDerivedDb(TABLES);
+    seed(raw);
+    raw.exec(`UPDATE brands SET official_apps = '{"legacy":true}' WHERE id = 'b_acme'`);
+    const inner = d1FromSqlite(raw);
+    const db = new Proxy(inner, {
+      get(target, prop, recv) {
+        if (prop === "prepare") return (sql: string) => {
+          if (/SET status = 'pending', decided_by = NULL/.test(sql)) throw new Error("no such table: release_boom");
+          return target.prepare(sql);
+        };
+        return Reflect.get(target, prop, recv) as unknown;
+      },
+    });
+    const progress: AutofillProgress = { added: [], errors: [] };
+    const res = await runOfficialAutofill(db, { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW, progress, DEPS);
+    expect(res.brand_errors).toEqual([{ brand_id: "b_acme", error: "invalid_json" }]);
+    expect(progress.errors).toHaveLength(1);
+    expect(progress.errors[0]!.error).toMatch(/^claims left auto_filled \(claim [0-9a-f-]+\): release failed: no such table: release_boom$/);
   });
 
   it("a rejected / removed app's developer sends the developer's other apps for the brand to review", async () => {

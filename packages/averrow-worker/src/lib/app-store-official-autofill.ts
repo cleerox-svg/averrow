@@ -122,7 +122,12 @@ export type ReviewReason =
 export type AutofillDecision =
   | { action: "skip"; reason: "already_official" | "already_decided" }
   | { action: "auto"; reason: "established_strict_developer" }
-  | { action: "review"; reason: ReviewReason };
+  | { action: "review"; reason: ReviewReason }
+  /** Every other check passed; the caller must look up the AASA file and decide again. */
+  | { action: "needs_domain_check"; reason: "needs_domain_check" };
+
+/** Brands whose AASA file one run may look up (each lookup is up to 2 fetches). */
+export const AUTOFILL_MAX_AASA_LOOKUPS = 50;
 
 export interface CandidateListing {
   id: string;
@@ -338,7 +343,7 @@ export function decideOfficialCandidate(input: DecisionInput): AutofillDecision 
   if (!sellerOnCanonical(listing.seller_url, input.brandCanonical)) {
     return { action: "review", reason: "seller_not_canonical" };
   }
-  if (input.domainAssociation === undefined) return { action: "auto", reason: "established_strict_developer" };
+  if (input.domainAssociation === undefined) return { action: "needs_domain_check", reason: "needs_domain_check" };
   if (!input.domainAssociation) return { action: "review", reason: "no_domain_association" };
   return { action: "auto", reason: "established_strict_developer" };
 }
@@ -663,11 +668,15 @@ export async function runOfficialAutofill(
     }
   }
 
+  // One AASA lookup per brand, at most AUTOFILL_MAX_AASA_LOOKUPS brands per
+  // run; a brand past the bound goes to review (`no_domain_association`,
+  // evidence domain_check = 'deferred') and a later run can upgrade it.
   const aasaByBrand = new Map<string, Promise<AasaResult>>();
   const brandAasa = (brand: BrandRow): Promise<AasaResult> => {
     let p = aasaByBrand.get(brand.id);
     if (!p) {
       const canonical = brand.canonical_domain ?? "";
+      if (aasaByBrand.size >= AUTOFILL_MAX_AASA_LOOKUPS) return Promise.resolve({ ok: false, reason: "deferred" });
       p = deps.aasa && canonical
         ? deps.aasa(canonical).catch((e: unknown) => ({ ok: false as const, reason: e instanceof Error ? e.message : "error" }))
         : Promise.resolve({ ok: false as const, reason: "no_lookup" });
@@ -702,12 +711,21 @@ export async function runOfficialAutofill(
       nowMs,
     };
     let decision = decideOfficialCandidate(input);
-    if (decision.action === "auto") {
-      // Last gate: domain-controlled proof (AASA), one lookup per brand per run.
-      const aasa = await brandAasa(brand);
-      input.domainAssociation = aasa.ok ? matchAasaAppId(aasa.appIds, listing.bundle_id) : null;
+    let domainCheck: string | null = null;
+    if (decision.action === "needs_domain_check") {
+      // Last gate: domain-controlled proof. The AASA file vouches for iOS
+      // bundle ids only, so any other store goes to review.
+      if (listing.store.trim().toLowerCase() === "ios") {
+        const aasa = await brandAasa(brand);
+        input.domainAssociation = aasa.ok ? matchAasaAppId(aasa.appIds, listing.bundle_id) : null;
+        domainCheck = aasa.ok ? (input.domainAssociation ? "matched" : "no_match") : aasa.reason;
+      } else {
+        input.domainAssociation = null;
+        domainCheck = "not_ios";
+      }
       decision = decideOfficialCandidate(input);
     }
+    if (decision.action === "needs_domain_check") continue; // unreachable: domainAssociation is now set
     result.by_reason[decision.reason] = (result.by_reason[decision.reason] ?? 0) + 1;
     if (decision.action === "skip") {
       if (decision.reason === "already_official") result.skipped_already_official++;
@@ -717,6 +735,7 @@ export async function runOfficialAutofill(
     const bucket = perBrand.get(listing.brand_id) ?? { auto: [], review: [] };
     perBrand.set(listing.brand_id, bucket);
     const evidence = candidateEvidence(input, decision);
+    if (domainCheck !== null) evidence.domain_check = domainCheck;
     if (decision.action === "auto") {
       result.auto_fill++;
       bucket.auto.push({ listing, evidence });
@@ -766,13 +785,27 @@ export async function runOfficialAutofill(
       const error = err instanceof Error ? err.message : String(err);
       progress.errors.push({ brand_id: brandId, error });
       result.brand_errors.push({ brand_id: brandId, error: "merge_threw" });
-      try { await release(); } catch { /* left auto_filled; recorded in progress.errors */ }
+      try {
+        await release();
+      } catch (releaseErr) {
+        progress.errors.push({
+          brand_id: brandId,
+          error: `claims left auto_filled (claim ${claimId}): release failed: ${releaseErr instanceof Error ? releaseErr.message : String(releaseErr)}`,
+        });
+      }
       continue;
     }
     if (!merge.ok) {
       result.brand_errors.push({ brand_id: brandId, error: merge.error });
       // Release the claims so a later run (or staff) can decide them.
-      await release();
+      try {
+        await release();
+      } catch (err) {
+        progress.errors.push({
+          brand_id: brandId,
+          error: `claims left auto_filled (claim ${claimId}): release failed: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
       continue;
     }
     result.candidates_written += claimed.length;

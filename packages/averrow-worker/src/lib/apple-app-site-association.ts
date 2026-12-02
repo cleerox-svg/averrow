@@ -9,15 +9,20 @@
  * Handoff). Auto-fill requires it.
  *
  * Fetch rules:
- *   - https only, to the brand's trusted canonical host or www.<canonical>,
- *     at /.well-known/apple-app-site-association, then /apple-app-site-association
- *     on the canonical host (first success wins);
+ *   - https only, to the brand's trusted canonical host itself (never a
+ *     www. or other subdomain), at /.well-known/apple-app-site-association,
+ *     then /apple-app-site-association (first success wins);
  *   - every host passes the page-fetch SSRF guard (static block list +
  *     every DoH-resolved IP validated, lib/page-fetch.ts) before connecting;
  *   - no redirects are followed (Apple does not follow them for AASA either),
  *     5 s per request, 256 KB body cap, JSON only;
- *   - the parsed result (appIDs, or a failure) is cached in KV for 24 h, a
- *     failure for 6 h, so a brand costs at most one fetch per day.
+ *   - only a DEFINITIVE result is cached in KV: a parsed file (24 h) or "no
+ *     file" (every URL answered 404 / 410; 6 h). A network error, timeout,
+ *     unresolvable host, SSRF block or any other status is not cached, so a
+ *     transient failure is retried next run. A cached value whose shape does
+ *     not validate is ignored (refetched);
+ *   - an appID counts only with a 10-character Apple team id
+ *     (`^[A-Z0-9]{10}$`) before the bundle id.
  */
 
 import { assertResolvedHostSafe, defaultResolve, type FetchDeps } from "./page-fetch";
@@ -67,19 +72,44 @@ export function aasaAppIds(doc: unknown): string[] {
   return out;
 }
 
+const TEAM_ID = /^[A-Z0-9]{10}$/u;
+
 /**
  * The appID ("<TEAMID>.<bundle id>") that names `bundleId` (case-insensitive
- * bundle compare), or null. The team id is everything before the first dot.
+ * bundle compare), or null. The team id — everything before the first dot —
+ * must be an Apple team id (10 upper-case letters / digits).
  */
 export function matchAasaAppId(appIds: readonly string[], bundleId: string | null | undefined): string | null {
   const want = (bundleId ?? "").trim().toLowerCase();
   if (!want) return null;
   for (const id of appIds) {
     const dot = id.indexOf(".");
-    if (dot <= 0) continue;
+    if (dot <= 0 || !TEAM_ID.test(id.slice(0, dot))) continue;
     if (id.slice(dot + 1).toLowerCase() === want) return id;
   }
   return null;
+}
+
+/** A cached value as lookupAasa writes it, or null when its shape is off. */
+export function parseCachedAasa(raw: string): AasaResult | null {
+  let v: unknown;
+  try {
+    v = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!v || typeof v !== "object") return null;
+  const o = v as Record<string, unknown>;
+  if (o.ok === true && typeof o.url === "string" && Array.isArray(o.appIds) && o.appIds.every((x) => typeof x === "string")) {
+    return { ok: true, url: o.url, appIds: o.appIds as string[] };
+  }
+  if (o.ok === false && typeof o.reason === "string") return { ok: false, reason: o.reason };
+  return null;
+}
+
+/** A failure that is a real answer ("this domain has no AASA file"), safe to cache. */
+function definitiveFailure(reasons: readonly string[]): boolean {
+  return reasons.length > 0 && reasons.every((r) => r === "http_404" || r === "http_410");
 }
 
 /** Read a body under a hard byte cap (rejects past it). */
@@ -122,7 +152,10 @@ async function fetchOne(url: string, deps: FetchDeps, dns: Map<string, string[]>
   } catch {
     return { ok: false, reason: "fetch_error" };
   }
-  if (res.status !== 200) return { ok: false, reason: `http_${res.status}` };
+  if (res.status !== 200) {
+    try { await res.body?.cancel(); } catch { /* already closed */ }
+    return { ok: false, reason: `http_${res.status}` };
+  }
   let text: string | null;
   try {
     text = await readCapped(res, AASA_MAX_BYTES);
@@ -145,14 +178,13 @@ export function aasaUrls(canonical: string): string[] {
   if (!host || !host.includes(".") || !/^[a-z0-9.-]+$/u.test(host)) return [];
   return [
     `https://${host}/.well-known/apple-app-site-association`,
-    `https://www.${host}/.well-known/apple-app-site-association`,
     `https://${host}/apple-app-site-association`,
   ];
 }
 
 /**
- * The brand canonical domain's AASA appIDs, KV-cached (24 h ok / 6 h
- * failure). Never throws.
+ * The brand canonical domain's AASA appIDs. Definitive results are KV-cached
+ * (24 h file / 6 h no file); transient failures are not. Never throws.
  */
 export async function lookupAasa(canonical: string, deps: AasaDeps): Promise<AasaResult> {
   const urls = aasaUrls(canonical);
@@ -161,7 +193,8 @@ export async function lookupAasa(canonical: string, deps: AasaDeps): Promise<Aas
   if (deps.cache) {
     try {
       const hit = await deps.cache.get(key);
-      if (hit) return JSON.parse(hit) as AasaResult;
+      const cached = hit ? parseCachedAasa(hit) : null;
+      if (cached) return cached;
     } catch { /* cache miss */ }
   }
   const dns = new Map<string, string[]>();
@@ -173,7 +206,7 @@ export async function lookupAasa(canonical: string, deps: AasaDeps): Promise<Aas
     reasons.push(r.reason);
   }
   if (!result.ok) result = { ok: false, reason: reasons.join(",") || "not_found" };
-  if (deps.cache) {
+  if (deps.cache && (result.ok || definitiveFailure(reasons))) {
     try {
       await deps.cache.put(key, JSON.stringify(result), { expirationTtl: result.ok ? AASA_TTL_OK_S : AASA_TTL_FAIL_S });
     } catch { /* best effort */ }

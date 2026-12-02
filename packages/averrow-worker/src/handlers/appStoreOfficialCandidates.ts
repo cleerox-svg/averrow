@@ -245,14 +245,27 @@ export async function handleDecideOfficialCandidate(
       const entry = entryForListing({
         store: cand.platform, app_id: cand.app_id, bundle_id: cand.bundle_id, developer_id: cand.developer_id,
       }, { includeDeveloperId: true });
-      const merge = await mergeIntoBrandOfficialApps(db, cand.brand_id, [entry]);
+      // Release the claim so the decision can be retried (merge failed or threw).
+      const release = () => retryD1(() => db.prepare(`
+        UPDATE app_store_official_candidates
+        SET status = 'pending', decided_by = NULL, decided_at = NULL
+        WHERE id = ? AND status = 'approved' AND decided_by = ?
+      `).bind(candidateId, userId).run(), "official_candidates.release");
+      let merge: Awaited<ReturnType<typeof mergeIntoBrandOfficialApps>>;
+      try {
+        merge = await mergeIntoBrandOfficialApps(db, cand.brand_id, [entry]);
+      } catch {
+        let released = true;
+        try { await release(); } catch { released = false; }
+        return json({
+          success: false,
+          error: released
+            ? "Could not update official_apps; the candidate is pending again, retry"
+            : "Could not update official_apps, and the candidate is still marked approved: retry later or reset it",
+        }, 503, origin);
+      }
       if (!merge.ok) {
-        // Release the claim so the decision can be retried.
-        await retryD1(() => db.prepare(`
-          UPDATE app_store_official_candidates
-          SET status = 'pending', decided_by = NULL, decided_at = NULL
-          WHERE id = ? AND status = 'approved'
-        `).bind(candidateId).run(), "official_candidates.release");
+        await release();
         const status = merge.error === "conflict" ? 409 : merge.error === "not_found" ? 404 : 422;
         return json({ success: false, error: `Could not update official_apps: ${merge.error}` }, status, origin);
       }

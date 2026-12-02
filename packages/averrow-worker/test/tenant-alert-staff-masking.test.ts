@@ -188,6 +188,20 @@ describe.skipIf(!hasSqlite())("tenant alert routes — staff refusal and masking
       expect(vi.mocked(emitOrgEvent).mock.calls[0]![3]).toMatchObject({ updated_by: "t_alice", notes: "customer closed" });
     });
 
+    it("a note starting \"auto:\" (reserved for automation) is 400 on PATCH and bulk, and writes nothing", async () => {
+      for (const notes of ["auto: matches the brand's own app", "  AUTO:x", "Auto:"]) {
+        const res = await handleTenantUpdateAlert(req("PATCH", { status: "resolved", notes }), env, "7", "a_plain", CLIENT);
+        expect(res.status, notes).toBe(400);
+        const bulk = await handleTenantBulkUpdateAlerts(req("POST", { alert_ids: ["a_plain"], status: "resolved", notes }), env, "7", CLIENT);
+        expect(bulk.status, notes).toBe(400);
+      }
+      expect(alertRow("a_plain")).toMatchObject({ status: "new", resolution_notes: null });
+      expect(audits).toHaveLength(0);
+      // "auto" elsewhere in the note is fine.
+      expect((await handleTenantUpdateAlert(req("PATCH", { status: "resolved", notes: "closed, autoresponder" }), env, "7", "a_plain", CLIENT)).status)
+        .toBe(200);
+    });
+
     it("a client org member still bulk-triages", async () => {
       const res = await handleTenantBulkUpdateAlerts(
         req("POST", { alert_ids: ["a_plain", "a_own"], status: "acknowledged" }),
