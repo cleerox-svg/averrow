@@ -9,7 +9,8 @@
 // `release_days` is the age of the listing at IMPOSTOR_NOW_MS. `generic`
 // forces the brand generic through the developer-name data signal (as a
 // brand with many unrelated namesakes would be); otherwise genericness comes
-// from the curated lists, the bundled dictionary and `stats`.
+// from the curated lists, and the bundled dictionary + `stats` (a dictionary
+// word is generic only with dispersion: WORDY below).
 
 import type { AppStoreBrandV2, BrandListingStatsV2 } from "../../src/lib/app-store-classifier-v2";
 
@@ -60,6 +61,9 @@ const SHEIN = brand("Shein", "shein.com", "ecommerce");
 const ETSY = brand("Etsy", "etsy.com", "ecommerce");
 const KRAKEN = brand("Kraken", "kraken.com", "crypto");                      // not in the SCOWL <= 50 list: distinctive
 
+/** Dispersion that makes a dictionary-word brand generic (>= 5 developers, >= 3 categories). */
+const WORDY = { dispersionDevelopers: 6, dispersionCategories: 4 };
+
 const BANKING = "Online banking: check your bank account, pay your credit card and deposit checks.";
 const PAY = "Send money from your bank account or credit card.";
 
@@ -91,22 +95,35 @@ export const IMPOSTOR_CASES: ImpostorCase[] = [
   { brand: SHEIN, app_name: "Shein Orders Free Shipping", developer_name: "Adel Rawass", release_days: 23, rule: "S2c" },
   { brand: ETSY, app_name: "Etsy Seller Login", developer_name: "Shop Tools Inc", rule: "S2c" },
   // Generic brands: a brand-led name lure, or brand-led + context.
-  { brand: LEDGER, app_name: "Ledger Live Login", developer_name: "Wallet Sync Ltd", rule: "S2c" },
-  { brand: CHASE, app_name: "Chase Mobile Banking Login", developer_name: "Maria Lopez", rule: "S2c" },
-  { brand: CHASE, app_name: "Chase", developer_name: "Maria Lopez", description: BANKING, rule: "S3c" },
+  { brand: LEDGER, stats: WORDY, app_name: "Ledger Live Login", developer_name: "Wallet Sync Ltd", rule: "S2c" },
+  { brand: CHASE, stats: WORDY, app_name: "Chase Mobile Banking Login", developer_name: "Maria Lopez", rule: "S2c" },
+  { brand: CHASE, stats: WORDY, app_name: "Chase", developer_name: "Maria Lopez", description: BANKING, rule: "S3c" },
   { brand: CITIZENS, app_name: "Citizens Bank Login", developer_name: "Maria Lopez", rule: "S2c" },
   { brand: NATIONWIDE, app_name: "Nationwide Insurance Claims", developer_name: "Claims Help LLC", release_days: 200,
     description: "File an insurance claim, check your coverage and pay your premium.", rule: "S3h" },
-  { brand: STEAM, app_name: "Steam Wallet Codes", developer_name: "Gift Card Hub", rule: "S2c" },
-  { brand: TELEGRAM, app_name: "Telegram Premium Free", developer_name: "Messenger Plus", rule: "S2c" },
+  { brand: STEAM, stats: WORDY, app_name: "Steam Wallet Codes", developer_name: "Gift Card Hub", rule: "S2c" },
+  { brand: TELEGRAM, stats: WORDY, app_name: "Telegram Premium Free", developer_name: "Messenger Plus", rule: "S2c" },
   { brand: SHELL, app_name: "Shell Rewards Free Fuel", developer_name: "Fuel Deals", rule: "S2c" },
   { brand: OFFICE, app_name: "Office 365 Login", developer_name: "Mail Apps", rule: "S2c" },
   { brand: KRAKEN, app_name: "Kraken", developer_name: "Lee Wong", description: "Buy bitcoin and ethereum, staking and trading on the exchange.", rule: "S3c" },
-  // Known gaps (deliberate): a disclaimer in the description (S2n), and a
-  // lure / credential word that does not lead the name (S2c helper).
+  // Review round 2026-12-02: a dictionary word alone is not generic, a
+  // disclaimer / companion noun needs a corroborated publisher on a new
+  // listing, and S2o never takes the exact name or a new, low-rated one.
+  { brand: CHASE, app_name: "Chase", developer_name: "Chase Mobile LLC", rating_count: 3, release_days: 10, rule: "S3u" },
+  { brand: LEDGER, app_name: "Ledger Live Manager", developer_name: "Sam Lee", release_days: 40,
+    description: "Unofficial companion: track your crypto tokens and staking.", rule: "S3h" },
+  { brand: COINBASE, app_name: "Coinbase Trader", developer_name: "Sam Lee", release_days: 40,
+    description: "An unofficial app to buy bitcoin and ethereum.", rule: "S3h" },
+  { brand: COINBASE, app_name: "Coinbase Tracker", developer_name: "Sam Lee", release_days: 40,
+    description: "Not affiliated with Coinbase. Follow bitcoin prices.", rule: "S3h" },
+  { brand: PAYPAL, app_name: "PayPal", developer_name: "Pay Holdings Ltd", rating_count: 3, release_days: 10,
+    seller_url: "https://paypal.xyz/", rule: "S3c" },
+  // Known gaps (deliberate): a brand-led listing without sector context
+  // (S3h gate), and a lure / credential word that does not lead the name
+  // (S2c helper). Both go to review.
   { brand: PAYPAL, app_name: "PayPal Cash Helper", developer_name: "Jane Doe", release_days: 200,
-    description: "Not affiliated with PayPal. Log in with your PayPal password to see your balance.", rule: "S2n",
-    known_gap: "a disclaimer makes it nominative; the description credential keeps it at suspicious (review), not an alert" },
+    description: "Not affiliated with PayPal. Log in with your PayPal password to see your balance.", rule: "S3h",
+    known_gap: "brand-led but no sector context (a password is not a sector term): review (S3h gate), not an alert" },
   { brand: PAYPAL, app_name: "Free PayPal Money", developer_name: "Jane Doe", rule: "S2c",
     known_gap: "a lure that does not lead the name reads as a helper (\"Games Codes For Roblox\"): review only" },
 ];

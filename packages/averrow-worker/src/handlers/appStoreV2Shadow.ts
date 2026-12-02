@@ -91,6 +91,7 @@ interface BrandRowV2 {
   official_apps: string | null;
   sector: string | null;
   source: string | null;
+  tranco_rank: number | null;
 }
 
 export interface V2BackfillResult {
@@ -138,7 +139,7 @@ export async function runAppStoreV2ShadowBackfill(
   for (let i = 0; i < brandIds.length; i += BRAND_CHUNK) {
     const chunk = brandIds.slice(i, i + BRAND_CHUNK);
     const b = await db.prepare(`
-      SELECT id, name, canonical_domain, aliases, brand_keywords, official_apps, sector, source
+      SELECT id, name, canonical_domain, aliases, brand_keywords, official_apps, sector, source, tranco_rank
       FROM brands WHERE id IN (${chunk.map(() => "?").join(", ")})
     `).bind(...chunk).all<BrandRowV2>();
     for (const r of b.results ?? []) brands.set(r.id, toAppStoreBrandV2(r));
