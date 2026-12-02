@@ -210,7 +210,7 @@ export async function handleDecideOfficialCandidate(
     if ("error" in access) return access.error;
 
     if (cand.status !== "pending") {
-      return json({ success: false, error: `Candidate is already ${cand.status}` }, 409, origin);
+      return json({ success: false, error: `Candidate is already ${cand.status}`, code: "already_decided" }, 409, origin);
     }
 
     const newStatus = decision === "approve" ? "approved" : "rejected";
@@ -235,7 +235,7 @@ export async function handleDecideOfficialCandidate(
       claimed = back?.status === newStatus && back.decided_by === userId;
     }
     if (!claimed) {
-      return json({ success: false, error: "Candidate was decided concurrently" }, 409, origin);
+      return json({ success: false, error: "Candidate was decided concurrently", code: "already_decided" }, 409, origin);
     }
 
     const auditDecision = (added: number) => audit(env, {
@@ -275,7 +275,17 @@ export async function handleDecideOfficialCandidate(
       }
       if (!merge.ok) {
         await release();
-        const status = merge.error === "conflict" ? 409 : merge.error === "not_found" ? 404 : 422;
+        // `code` lets the UI tell a lost official_apps compare-and-set
+        // (merge_conflict: the candidate is pending again, retry) from a
+        // candidate someone already decided (already_decided).
+        if (merge.error === "conflict") {
+          return json({
+            success: false,
+            error: "official_apps changed while approving; the candidate is pending again, retry",
+            code: "merge_conflict",
+          }, 409, origin);
+        }
+        const status = merge.error === "not_found" ? 404 : 422;
         return json({ success: false, error: `Could not update official_apps: ${merge.error}` }, status, origin);
       }
       added = merge.added.length;
