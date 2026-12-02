@@ -462,6 +462,32 @@ describe.skipIf(!hasSqlite())("withD1Meter / trackWaitUntil / workflow meter", (
       ["workflow:test", "core", [2, 0, 1, 0, 0, 1]],
     ]);
   });
+
+  it("runWithWorkflowMeter calls step.sleep / sleepUntil without Function.prototype.bind (RPC stub step)", async () => {
+    // Production `step` is an RPC stub whose methods have no `bind`
+    // ("The RPC receiver does not implement the method \"bind\"" killed
+    // every NEXUS run on 2026-12-02). Model that: methods that throw on bind.
+    const calls: Array<[string, unknown[]]> = [];
+    const rpcMethod = (name: string) => {
+      const fn = async (...a: unknown[]) => { calls.push([name, a]); };
+      Object.defineProperty(fn, "bind", {
+        value: () => { throw new Error('The RPC receiver does not implement the method "bind".'); },
+      });
+      return fn;
+    };
+    const step = {
+      do: async (_name: string, cb: () => Promise<unknown>) => cb(),
+      sleep: rpcMethod("sleep"),
+      sleepUntil: rpcMethod("sleepUntil"),
+    };
+    const base = { DB: realishD1(seeded()), AE: fakeAe() };
+    const until = new Date("2026-12-02T04:34:00Z");
+    await runWithWorkflowMeter("workflow:test", base, step, () => {}, async (s) => {
+      await s.sleepUntil("defer-start", until);
+      await s.sleep("pace", "12 seconds");
+    });
+    expect(calls).toEqual([["sleepUntil", ["defer-start", until]], ["sleep", ["pace", "12 seconds"]]]);
+  });
 });
 
 describe("hourly diagnostics fetchers", () => {
