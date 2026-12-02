@@ -71,6 +71,7 @@ import {
   registrarClusterName,
 } from "./cluster-naming";
 import { SHARED_INFRA_RETIRED_REASON, SUPERSEDED_RETIRED_REASON, type ClusterRetiredReason } from "./cluster-status";
+import { D1_OVERLOAD_RETRY_BASE_MS, isD1OverloadError, withD1Retry } from "./d1-retry";
 
 // ─── ASN normalisation ────────────────────────────────────────────────
 // asnKey / asnKeySql / the shared-infra ASN sets live in
@@ -372,8 +373,8 @@ const UPSERT_LANE_STATUS_SQL = `
             status = excluded.status,
             retired_reason = NULL`;
 
-async function upsertCluster(db: D1Database, c: ClusterUpsert, ownsStatus: boolean): Promise<void> {
-  await db.prepare(ownsStatus ? UPSERT_LANE_STATUS_SQL : UPSERT_KEEP_STATUS_SQL).bind(
+function upsertClusterStmt(db: D1Database, c: ClusterUpsert, ownsStatus: boolean): D1PreparedStatement {
+  return db.prepare(ownsStatus ? UPSERT_LANE_STATUS_SQL : UPSERT_KEEP_STATUS_SQL).bind(
     c.id,
     c.name,
     JSON.stringify(c.asns),
@@ -389,15 +390,165 @@ async function upsertCluster(db: D1Database, c: ClusterUpsert, ownsStatus: boole
     c.lastSeen,
     c.status,
     c.agentNotes,
-  ).run();
+  );
 }
 
 export interface LaneResult {
   clustersWritten: number;
   /** Groups the lane's SELECT returned (before per-row guards). */
   analyzed: number;
-  /** Per-cluster upsert/stamp failures (the lane continues past them). */
+  /**
+   * Per-cluster upsert/stamp failures that survived the retries (the lane
+   * continues past them). An overload rejection that a retry landed is NOT
+   * counted here — see writeRetries.
+   */
   writeErrors: number;
+  /** Write attempts that were retried (overload / transient D1 errors). */
+  writeRetries: number;
+}
+
+// ─── Lane writes: batched, overload-aware (2026-12-02) ───────────────
+//
+// Each lane used to fire one upsert and one stamp per row as separate
+// round trips (~600 sequential writes per NEXUS run) with
+// `catch { writeErrors++ }` around them: a D1 overload rejection ("Too many
+// resources consumed within a 10 second window") was silently dropped and
+// the lane immediately fired the next statement into the same window. The
+// /24 lane's cluster count swinging 0,0,0,0,50,11 across runs was that.
+//
+// Now every row's statements ([upsert, ...stamps], in that order) are
+// grouped into db.batch() calls of ≤ LANE_WRITE_BATCH_STATEMENTS statements
+// (a row is never split across batches), and every batch runs under
+// withD1Retry with the overload backoff (3 s / 6 s / 12 s — past D1's
+// 10 s window). Batching does not change what a lane computes: within one
+// lane the rows' keys are disjoint (one serial / SAN hash / IP / subnet /
+// registrar / ASN+type per threat), so no two rows' stamps can claim the
+// same threat and their relative order is irrelevant; a row's own upsert
+// still precedes its stamps. Every statement is idempotent (deterministic
+// id ON CONFLICT upsert; `cluster_id IS NULL`-guarded stamp), so retrying a
+// batch is safe. A batch is one transaction: if it still fails (a
+// non-retryable error, or retries exhausted) it is replayed row by row with
+// the pre-batching semantics, so one bad row never costs the others.
+// Retries are bounded by a per-lane deadline (LANE_WRITE_RETRY_BUDGET_MS) so
+// a lane step stays well inside a Workflow step's limits.
+//
+// Batches are capped by stamp WEIGHT as well as size: a batch is one
+// transaction, and a threats stamp (above all the ASN lane's
+// `asn IN (…) AND threat_type = ?` mop-up) can touch many rows, so 24 heavy
+// stamps would hold the DB for the whole batch and an overload on the last
+// one would roll back and re-run all of them. At most
+// LANE_WRITE_BATCH_STAMPS stamps go in one batch; a row with more stamps
+// than that gets a batch of its own. After deploy, compare the per-hour
+// `workflow:nexus_run` rows read and overload counts (platform-diagnostics
+// d1_attribution_hourly / databases edges) against the 2026-12-02 baseline
+// (~1.96M rows, 208 overloads/24h) before tuning these caps.
+
+/** Max statements per lane write batch (a row's statements stay together). */
+export const LANE_WRITE_BATCH_STATEMENTS = 24;
+/** Max stamp (UPDATE threats) statements per lane write batch. */
+export const LANE_WRITE_BATCH_STAMPS = 8;
+/** No write retry starts later than this after the lane began writing. */
+export const LANE_WRITE_RETRY_BUDGET_MS = 4 * 60_000;
+/** Retries per batch / statement (overload: 3 s, 6 s, 12 s). */
+const LANE_WRITE_RETRIES = 3;
+
+export interface LaneWriteOptions {
+  /** Epoch ms after which no write retry starts. Default: now + LANE_WRITE_RETRY_BUDGET_MS. */
+  retryDeadline?: number;
+  /** Overload backoff base, ms. Default D1_OVERLOAD_RETRY_BASE_MS (tests shrink it). */
+  overloadBaseMs?: number;
+}
+
+interface ResolvedLaneWriteOptions {
+  retryDeadline: number;
+  overloadBaseMs: number;
+}
+
+function resolveLaneWriteOptions(opts: LaneWriteOptions = {}): ResolvedLaneWriteOptions {
+  return {
+    retryDeadline: opts.retryDeadline ?? Date.now() + LANE_WRITE_RETRY_BUDGET_MS,
+    overloadBaseMs: opts.overloadBaseMs ?? D1_OVERLOAD_RETRY_BASE_MS,
+  };
+}
+
+/** One lane row's writes: its upsert, then its threat stamp(s). */
+interface LaneRowWrite {
+  upsert: D1PreparedStatement;
+  stamps: D1PreparedStatement[];
+}
+
+/** Run `fn` under withD1Retry (overload backoff + deadline), counting retries. */
+async function retryLaneWrite<T>(
+  fn: () => Promise<T>,
+  out: LaneResult,
+  opts: ResolvedLaneWriteOptions,
+  shouldRetry?: (err: unknown) => boolean,
+): Promise<T> {
+  let attempts = 0;
+  try {
+    return await withD1Retry(() => { attempts++; return fn(); }, {
+      retries: LANE_WRITE_RETRIES,
+      overloadBaseMs: opts.overloadBaseMs,
+      deadline: opts.retryDeadline,
+      ...(shouldRetry ? { shouldRetry } : {}),
+    });
+  } finally {
+    out.writeRetries += Math.max(0, attempts - 1);
+  }
+}
+
+/**
+ * Apply the lane's row writes in batches. Returns, per row, whether ALL of
+ * its statements landed. `clustersWritten` / `writeErrors` keep their
+ * pre-batching meaning: a landed upsert counts as written (even if its stamp
+ * then failed), and each row with any failed statement is one write error.
+ */
+async function applyLaneWrites(
+  db: D1Database,
+  writes: LaneRowWrite[],
+  out: LaneResult,
+  opts: ResolvedLaneWriteOptions,
+): Promise<boolean[]> {
+  const ok = new Array<boolean>(writes.length).fill(false);
+  let i = 0;
+  while (i < writes.length) {
+    // Greedy group: at least one row; more while both caps allow.
+    const start = i;
+    let count = 1 + writes[i]!.stamps.length;
+    let stampCount = writes[i]!.stamps.length;
+    i++;
+    while (
+      i < writes.length
+      && count + 1 + writes[i]!.stamps.length <= LANE_WRITE_BATCH_STATEMENTS
+      && stampCount + writes[i]!.stamps.length <= LANE_WRITE_BATCH_STAMPS
+    ) {
+      count += 1 + writes[i]!.stamps.length;
+      stampCount += writes[i]!.stamps.length;
+      i++;
+    }
+    const group = writes.slice(start, i);
+    const stmts = group.flatMap((w) => [w.upsert, ...w.stamps]);
+    try {
+      await retryLaneWrite(() => db.batch(stmts), out, opts);
+      for (let k = start; k < i; k++) ok[k] = true;
+      out.clustersWritten += group.length;
+      continue;
+    } catch {
+      // Fall through: replay row by row so one bad row costs only itself.
+    }
+    for (let k = start; k < i; k++) {
+      const w = writes[k]!;
+      try {
+        await retryLaneWrite(() => w.upsert.run(), out, opts);
+        out.clustersWritten++;
+        for (const s of w.stamps) await retryLaneWrite(() => s.run(), out, opts);
+        ok[k] = true;
+      } catch {
+        out.writeErrors++;
+      }
+    }
+  }
+  return ok;
 }
 
 // ─── Lane C1: SSL cert-serial ─────────────────────────────────────────
@@ -449,14 +600,16 @@ export function computeCertClusterConfidence(brandCount: number): number {
   return Math.min(100, 80 + (brandCount >= 10 ? 20 : brandCount >= 5 ? 10 : 5));
 }
 
-export async function runCertSerialLane(db: D1Database): Promise<LaneResult> {
+export async function runCertSerialLane(db: D1Database, writeOpts?: LaneWriteOptions): Promise<LaneResult> {
   const rows = (await db.prepare(CERT_SERIAL_LANE_SQL).all<CertLaneRow & { ssl_cert_serial: string }>()).results ?? [];
-  const out: LaneResult = { clustersWritten: 0, analyzed: rows.length, writeErrors: 0 };
+  const out: LaneResult = { clustersWritten: 0, analyzed: rows.length, writeErrors: 0, writeRetries: 0 };
+  const opts = resolveLaneWriteOptions(writeOpts);
+  const writes: LaneRowWrite[] = [];
   for (const row of rows) {
     const id = `cluster_cert_${slugifyKey(row.ssl_cert_serial)}`;
     const { countries, countryCounts } = tallyCountries(row.country_list);
-    try {
-      await upsertCluster(db, {
+    writes.push({
+      upsert: upsertClusterStmt(db, {
         id,
         name: certSerialClusterName(row.ssl_cert_serial, row.domain_count),
         asns: splitList(row.asns),
@@ -478,18 +631,16 @@ export async function runCertSerialLane(db: D1Database): Promise<LaneResult> {
           domains_count: row.domain_count,
           threats_count: row.threat_count,
         }),
-      }, false);
-      out.clustersWritten++;
+      }, false),
       // Stamp predicate MIRRORS the SELECT filter exactly.
-      await db.prepare(
+      stamps: [db.prepare(
         `UPDATE threats SET cluster_id = ?
           WHERE ssl_cert_serial = ? AND status = 'active'
             AND target_brand_id IS NOT NULL AND cluster_id IS NULL`,
-      ).bind(id, row.ssl_cert_serial).run();
-    } catch {
-      out.writeErrors++;
-    }
+      ).bind(id, row.ssl_cert_serial)],
+    });
   }
+  await applyLaneWrites(db, writes, out, opts);
   return out;
 }
 
@@ -522,14 +673,16 @@ export const CERT_SAN_LANE_SQL = `
        ORDER BY brand_count DESC, threat_count DESC
        LIMIT 50`;
 
-export async function runCertSanLane(db: D1Database): Promise<LaneResult> {
+export async function runCertSanLane(db: D1Database, writeOpts?: LaneWriteOptions): Promise<LaneResult> {
   const rows = (await db.prepare(CERT_SAN_LANE_SQL).all<CertLaneRow & { ssl_san_hash: string }>()).results ?? [];
-  const out: LaneResult = { clustersWritten: 0, analyzed: rows.length, writeErrors: 0 };
+  const out: LaneResult = { clustersWritten: 0, analyzed: rows.length, writeErrors: 0, writeRetries: 0 };
+  const opts = resolveLaneWriteOptions(writeOpts);
+  const writes: LaneRowWrite[] = [];
   for (const row of rows) {
     const id = `cluster_cert_${slugifyKey(row.ssl_san_hash)}`;
     const { countries, countryCounts } = tallyCountries(row.country_list);
-    try {
-      await upsertCluster(db, {
+    writes.push({
+      upsert: upsertClusterStmt(db, {
         id,
         name: certSanClusterName(row.ssl_san_hash, row.domain_count),
         asns: splitList(row.asns),
@@ -551,17 +704,15 @@ export async function runCertSanLane(db: D1Database): Promise<LaneResult> {
           domains_count: row.domain_count,
           threats_count: row.threat_count,
         }),
-      }, false);
-      out.clustersWritten++;
-      await db.prepare(
+      }, false),
+      stamps: [db.prepare(
         `UPDATE threats SET cluster_id = ?
           WHERE ssl_san_hash = ? AND status = 'active'
             AND target_brand_id IS NOT NULL AND cluster_id IS NULL`,
-      ).bind(id, row.ssl_san_hash).run();
-    } catch {
-      out.writeErrors++;
-    }
+      ).bind(id, row.ssl_san_hash)],
+    });
   }
+  await applyLaneWrites(db, writes, out, opts);
   return out;
 }
 
@@ -612,7 +763,7 @@ export const PER_IP_STAMP_SQL = `UPDATE threats SET cluster_id = ?
             AND ${NOT_BOGON_IP_SQL}
             AND ${NOT_MULTI_TENANT_ASN_SQL}`;
 
-export async function runPerIpLane(db: D1Database): Promise<LaneResult> {
+export async function runPerIpLane(db: D1Database, writeOpts?: LaneWriteOptions): Promise<LaneResult> {
   const rows = (await db.prepare(PER_IP_LANE_SQL).bind(DEFAULT_HUB_FANOUT_THRESHOLD).all<{
     ip_address: string;
     threat_count: number;
@@ -624,15 +775,17 @@ export async function runPerIpLane(db: D1Database): Promise<LaneResult> {
     first_seen: string | null;
     last_seen: string | null;
   }>()).results ?? [];
-  const out: LaneResult = { clustersWritten: 0, analyzed: rows.length, writeErrors: 0 };
+  const out: LaneResult = { clustersWritten: 0, analyzed: rows.length, writeErrors: 0, writeRetries: 0 };
+  const opts = resolveLaneWriteOptions(writeOpts);
+  const writes: LaneRowWrite[] = [];
   for (const row of rows) {
     // Id keeps the historical char-strip (lib/cluster-components
     // extractBridgeKey reconstructs the IP from it).
     const id = `cluster_ip_${row.ip_address.replace(/[^0-9a-f.:]/gi, "")}`;
     const asns = splitList(row.asns);
     const { countries, countryCounts } = tallyCountries(row.country_list);
-    try {
-      await upsertCluster(db, {
+    writes.push({
+      upsert: upsertClusterStmt(db, {
         id,
         name: perIpClusterName(row.ip_address, row.brand_count),
         asns,
@@ -649,13 +802,11 @@ export async function runPerIpLane(db: D1Database): Promise<LaneResult> {
         // Plain string on purpose: per-IP bridge keys are parsed from the id,
         // and classifyClusterKind keys cluster_ip_ rows by prefix.
         agentNotes: `Per-IP fan-out: ${row.ip_address} hosts threats against ${row.brand_count} brands across ${asns.length} ASNs.`,
-      }, false);
-      out.clustersWritten++;
-      await db.prepare(PER_IP_STAMP_SQL).bind(id, row.ip_address).run();
-    } catch {
-      out.writeErrors++;
-    }
+      }, false),
+      stamps: [db.prepare(PER_IP_STAMP_SQL).bind(id, row.ip_address)],
+    });
   }
+  await applyLaneWrites(db, writes, out, opts);
   return out;
 }
 
@@ -733,7 +884,7 @@ export function computeSubnetConfidence(brandCount: number): number {
   return Math.min(100, brandCount >= 100 ? 75 : brandCount >= 25 ? 60 : brandCount >= 10 ? 45 : 30);
 }
 
-export async function runSubnetLane(db: D1Database): Promise<LaneResult> {
+export async function runSubnetLane(db: D1Database, writeOpts?: LaneWriteOptions): Promise<LaneResult> {
   const rows = (await withIndexHintFallback(SUBNET_LANE_SQL, (sql) => db.prepare(sql).bind(DEFAULT_HUB_FANOUT_THRESHOLD).all<{
     subnet24: string;
     threat_count: number;
@@ -746,14 +897,16 @@ export async function runSubnetLane(db: D1Database): Promise<LaneResult> {
     first_seen: string | null;
     last_seen: string | null;
   }>())).results ?? [];
-  const out: LaneResult = { clustersWritten: 0, analyzed: rows.length, writeErrors: 0 };
+  const out: LaneResult = { clustersWritten: 0, analyzed: rows.length, writeErrors: 0, writeRetries: 0 };
+  const opts = resolveLaneWriteOptions(writeOpts);
+  const writes: LaneRowWrite[] = [];
   for (const row of rows) {
     if (row.brand_count > DEFAULT_HUB_FANOUT_THRESHOLD) continue; // belt-and-braces (HAVING caps)
     const id = `cluster_subnet_${slugifyKey(row.subnet24)}`;
     const asns = splitList(row.asns);
     const { countries, countryCounts } = tallyCountries(row.country_list);
-    try {
-      await upsertCluster(db, {
+    writes.push({
+      upsert: upsertClusterStmt(db, {
         id,
         name: subnetClusterName(row.subnet24, row.distinct_ips),
         asns,
@@ -775,13 +928,11 @@ export async function runSubnetLane(db: D1Database): Promise<LaneResult> {
           threats_count: row.threat_count,
           asn_count: asns.length,
         }),
-      }, false);
-      out.clustersWritten++;
-      await db.prepare(SUBNET_STAMP_SQL).bind(id, row.subnet24).run();
-    } catch {
-      out.writeErrors++;
-    }
+      }, false),
+      stamps: [db.prepare(SUBNET_STAMP_SQL).bind(id, row.subnet24)],
+    });
   }
+  await applyLaneWrites(db, writes, out, opts);
   return out;
 }
 
@@ -820,7 +971,7 @@ export function computeRegistrarConfidence(brandCount: number): number {
   return Math.min(50, brandCount >= 25 ? 45 : brandCount >= 10 ? 35 : 25);
 }
 
-export async function runRegistrarLane(db: D1Database): Promise<LaneResult> {
+export async function runRegistrarLane(db: D1Database, writeOpts?: LaneWriteOptions): Promise<LaneResult> {
   const rows = (await db.prepare(REGISTRAR_LANE_SQL).all<{
     registrar: string;
     threat_count: number;
@@ -833,15 +984,17 @@ export async function runRegistrarLane(db: D1Database): Promise<LaneResult> {
     first_seen: string | null;
     last_seen: string | null;
   }>()).results ?? [];
-  const out: LaneResult = { clustersWritten: 0, analyzed: rows.length, writeErrors: 0 };
+  const out: LaneResult = { clustersWritten: 0, analyzed: rows.length, writeErrors: 0, writeRetries: 0 };
+  const opts = resolveLaneWriteOptions(writeOpts);
+  const writes: LaneRowWrite[] = [];
   for (const row of rows) {
     if (row.brand_count > 60) continue;
     if (row.distinct_subnets > 5) continue;
     const id = `cluster_registrar_${slugifyKey(row.registrar)}`;
     const asnsAll = splitList(row.asns);
     const { countries, countryCounts } = tallyCountries(row.country_list);
-    try {
-      await upsertCluster(db, {
+    writes.push({
+      upsert: upsertClusterStmt(db, {
         id,
         name: registrarClusterName(row.registrar),
         asns: asnsAll.slice(0, 1),
@@ -864,18 +1017,16 @@ export async function runRegistrarLane(db: D1Database): Promise<LaneResult> {
           asn_count_observed: asnsAll.length,
           window_days: 14,
         }),
-      }, false);
-      out.clustersWritten++;
-      await db.prepare(
+      }, false),
+      stamps: [db.prepare(
         `UPDATE threats SET cluster_id = ?
           WHERE registrar = ? AND status = 'active'
             AND target_brand_id IS NOT NULL
             AND first_seen >= datetime('now','-14 days') AND cluster_id IS NULL`,
-      ).bind(id, row.registrar).run();
-    } catch {
-      out.writeErrors++;
-    }
+      ).bind(id, row.registrar)],
+    });
   }
+  await applyLaneWrites(db, writes, out, opts);
   return out;
 }
 
@@ -1061,7 +1212,11 @@ export async function readAsnLaneRows<T extends { asn: string; threat_type: stri
 }
 
 /** `eventsDb`: where pivot_detected events are written (routed agent-runs store, Track B1c). */
-export async function runAsnLane(db: D1Database, eventsDb: D1Database = db): Promise<AsnLaneResult> {
+export async function runAsnLane(
+  db: D1Database,
+  eventsDb: D1Database = db,
+  writeOpts?: LaneWriteOptions,
+): Promise<AsnLaneResult> {
   type AsnLaneRow = {
     asn: string;
     threat_type: string;
@@ -1079,10 +1234,22 @@ export async function runAsnLane(db: D1Database, eventsDb: D1Database = db): Pro
   };
   const rows = await readAsnLaneRows<AsnLaneRow>(db);
   const out: AsnLaneResult = {
-    clustersWritten: 0, analyzed: rows.length, writeErrors: 0,
+    clustersWritten: 0, analyzed: rows.length, writeErrors: 0, writeRetries: 0,
     pivotsDetected: 0, accelerating: 0, clusters: [],
   };
+  const opts = resolveLaneWriteOptions(writeOpts);
 
+  type Planned = {
+    row: AsnLaneRow;
+    clusterId: string;
+    clusterName: string;
+    brandIds: string[];
+    confidence: number;
+    isPivoting: boolean;
+    isAccelerating: boolean;
+  };
+  const planned: Planned[] = [];
+  const writes: LaneRowWrite[] = [];
   for (const row of rows) {
     const { countries, countryCounts } = tallyCountries(row.country_list);
     const isPivoting = row.prev_7d > 10 && row.last_7d < row.prev_7d * 0.2;
@@ -1099,8 +1266,20 @@ export async function runAsnLane(db: D1Database, eventsDb: D1Database = db): Pro
     const clusterName = generateClusterName({ asn: row.asn, threat_type: row.threat_type });
     const brandIds = splitList(row.brand_ids);
 
-    try {
-      await upsertCluster(db, {
+    // Stamp: mops up only threats no more-specific lane claimed. Matches
+    // every raw spelling that normalised to this group key.
+    const variants = parseJsonScalarArray(row.raw_asns);
+    const stamps: D1PreparedStatement[] = [];
+    for (let i = 0; i < variants.length; i += ASN_STAMP_VARIANT_CHUNK) {
+      const chunk = variants.slice(i, i + ASN_STAMP_VARIANT_CHUNK);
+      stamps.push(db.prepare(
+        `UPDATE threats SET cluster_id = ?
+          WHERE asn IN (${chunk.map(() => "?").join(", ")})
+            AND threat_type = ? AND status = 'active' AND cluster_id IS NULL`,
+      ).bind(clusterId, ...chunk, row.threat_type));
+    }
+    writes.push({
+      upsert: upsertClusterStmt(db, {
         id: clusterId,
         name: clusterName,
         asns: [row.asn],
@@ -1117,24 +1296,18 @@ export async function runAsnLane(db: D1Database, eventsDb: D1Database = db): Pro
         agentNotes: isPivoting ? "PIVOT DETECTED: activity dropped >80% in last 7 days"
           : isAccelerating ? "ACCELERATING: activity up >50% vs prior week"
           : null,
-      }, true);
-      out.clustersWritten++;
+      }, true),
+      stamps,
+    });
+    planned.push({ row, clusterId, clusterName, brandIds, confidence, isPivoting, isAccelerating });
+  }
 
-      // Stamp: mops up only threats no more-specific lane claimed. Matches
-      // every raw spelling that normalised to this group key.
-      const variants = parseJsonScalarArray(row.raw_asns);
-      for (let i = 0; i < variants.length; i += ASN_STAMP_VARIANT_CHUNK) {
-        const chunk = variants.slice(i, i + ASN_STAMP_VARIANT_CHUNK);
-        await db.prepare(
-          `UPDATE threats SET cluster_id = ?
-            WHERE asn IN (${chunk.map(() => "?").join(", ")})
-              AND threat_type = ? AND status = 'active' AND cluster_id IS NULL`,
-        ).bind(clusterId, ...chunk, row.threat_type).run();
-      }
-    } catch {
-      out.writeErrors++;
-      continue;
-    }
+  const landed = await applyLaneWrites(db, writes, out, opts);
+
+  for (let k = 0; k < planned.length; k++) {
+    // A row whose upsert or stamp failed emits nothing (as before batching).
+    if (!landed[k]) continue;
+    const { row, clusterId, clusterName, brandIds, confidence, isPivoting, isAccelerating } = planned[k]!;
 
     // Dormancy pivot → Observer. The gate moved from `> 40` to the ASN
     // scale's ASN_PIVOT_MIN_CONFIDENCE now that ASN-only confidence is
@@ -1142,14 +1315,16 @@ export async function runAsnLane(db: D1Database, eventsDb: D1Database = db): Pro
     let pivotEmitted = false;
     if (isPivoting && confidence >= ASN_PIVOT_MIN_CONFIDENCE) {
       out.pivotsDetected++;
+      // One id for every attempt. Only an overload rejection (the statement
+      // never ran) is retried, so an ambiguous failure can't double-emit.
+      const eventId = crypto.randomUUID();
+      const payload = JSON.stringify(buildDormancyPivotPayload(clusterId, row.asn, clusterName));
       try {
-        await eventsDb.prepare(`
+        await retryLaneWrite(() => eventsDb.prepare(`
           INSERT INTO agent_events (id, event_type, source_agent, target_agent, payload_json, priority)
           VALUES (?, 'pivot_detected', 'nexus', 'observer', ?, 1)
-        `).bind(
-          crypto.randomUUID(),
-          JSON.stringify(buildDormancyPivotPayload(clusterId, row.asn, clusterName)),
-        ).run();
+        `).bind(eventId, payload).run(), out, opts,
+        (err) => isD1OverloadError(err instanceof Error ? err.message : String(err)));
         pivotEmitted = true;
       } catch {
         out.writeErrors++;

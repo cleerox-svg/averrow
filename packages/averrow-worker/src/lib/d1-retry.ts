@@ -104,6 +104,27 @@ export function d1RetryDelayMs(
   return baseMs * 2 ** attempt + Math.floor(random() * baseMs);
 }
 
+const DEADLINE_GIVE_UP = Symbol.for("averrow.d1Retry.deadlineGiveUp");
+
+function markDeadlineGiveUp(err: unknown): void {
+  if (err !== null && typeof err === "object") {
+    try {
+      Object.defineProperty(err, DEADLINE_GIVE_UP, { value: true, enumerable: false, configurable: true });
+    } catch {
+      // Frozen error object — the caller just sees an ordinary failure.
+    }
+  }
+}
+
+/**
+ * True when withD1Retry re-threw a retryable error only because the next
+ * retry's sleep would have ended past `opts.deadline` (out of time, not a
+ * persistent failure). The error itself is unchanged.
+ */
+export function isD1RetryDeadlineGiveUp(err: unknown): boolean {
+  return err !== null && typeof err === "object" && (err as Record<symbol, unknown>)[DEADLINE_GIVE_UP] === true;
+}
+
 const defaultShouldRetry = (err: unknown): boolean =>
   isTransientD1Error(err instanceof Error ? err.message : String(err));
 
@@ -134,8 +155,12 @@ export async function withD1Retry<T>(
       const delay = opts.delaysMs
         ? (opts.delaysMs[attempt] ?? 0)
         : d1RetryDelayMs(attempt, msg, opts);
-      // Out of wall-clock budget → surface the error rather than sleep past it.
-      if (opts.deadline !== undefined && Date.now() + delay > opts.deadline) throw err;
+      // Out of wall-clock budget → surface the error rather than sleep past it,
+      // marked so a caller can tell "ran out of time" from "kept failing".
+      if (opts.deadline !== undefined && Date.now() + delay > opts.deadline) {
+        markDeadlineGiveUp(err);
+        throw err;
+      }
       if (opts.label) {
         console.warn(
           `[d1-retry] ${opts.label}: transient D1 error (attempt ${attempt + 1}/${retries + 1}), retrying in ${delay}ms — ${msg}`,
@@ -146,4 +171,26 @@ export async function withD1Retry<T>(
   }
   // Unreachable (loop either returns or throws), but satisfies the type checker.
   throw lastErr;
+}
+
+/**
+ * Run an idempotent D1 statement inside an agent run, riding out D1's 10 s
+ * overload window with the overload backoff (3 s / 6 s / 12 s + jitter) and
+ * the short default backoff for other transient errors — but never starting
+ * a retry whose sleep would end past `deadline` (the caller's run budget).
+ * Non-transient errors re-throw at once. Shared by cartographer
+ * (`cartographerD1`) and strategist.
+ */
+export function withOverloadRetry<T>(fn: () => Promise<T>, deadline: number, label: string): Promise<T> {
+  return withD1Retry(fn, {
+    retries: 3,
+    overloadBaseMs: D1_OVERLOAD_RETRY_BASE_MS,
+    deadline,
+    label,
+  });
+}
+
+/** True for a thrown D1 error that is transient (overload, reset, network) — see isTransientD1Error. */
+export function isTransientD1Failure(err: unknown): boolean {
+  return isTransientD1Error(err instanceof Error ? err.message : String(err));
 }

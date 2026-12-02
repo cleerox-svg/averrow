@@ -105,8 +105,12 @@ describe.skipIf(!hasSqlite())("NEXUS lane parity — behavioural", () => {
     const step = {
       do: async (_name: string, optsOrFn: unknown, maybeFn?: () => Promise<unknown>) =>
         (typeof optsOrFn === "function" ? (optsOrFn as () => Promise<unknown>)() : maybeFn!()),
+      // Pacing / deferred-start sleeps are no-ops here: they must not change results.
+      sleep: async () => {},
+      sleepUntil: async () => {},
     };
-    await wf.run({ payload: {}, timestamp: new Date(), instanceId: "test" } as never, step as never);
+    // A cron-window timestamp, so the deferred-start path runs too.
+    await wf.run({ payload: {}, timestamp: new Date("2026-12-02T04:07:05Z"), instanceId: "test" } as never, step as never);
 
     const sa = snapshot(a.raw);
     const sw = snapshot(w.raw);

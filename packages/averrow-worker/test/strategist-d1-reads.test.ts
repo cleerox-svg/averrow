@@ -8,6 +8,8 @@
  *   NX4 registrar brand COUNT (≤10) .. idx_threats_brand_created, ~315K each
  *   campaign brand/provider refresh .. every campaign, ~0.7M
  *   fallback COUNT(DISTINCT …) ....... idx_threats_campaign, ~1.19M each
+ *     (unreachable; dropped 2026-12 — the rename diagnostic always made
+ *      `outputs` non-empty)
  *
  * Plans are taken on openMigratedDb() (every migration, tables + indexes) in
  * three planner-stat modes: none, ANALYZE over seeded data, and injected
@@ -16,7 +18,7 @@
  * with the INDEXED BY hints stripped (= the pre-0315 SQL).
  */
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import {
@@ -25,7 +27,8 @@ import {
 } from "./sqlite-d1-harness";
 import { stripIndexedBy } from "../src/lib/indexed-by-fallback";
 import {
-  strategistAgent, refreshCampaignCounts, fullCountRefreshKey, shouldRunFullCountRefresh, CAMPAIGN_COUNTS_SET_SQL,
+  strategistAgent, refreshCampaignCounts, CAMPAIGN_COUNTS_SET_SQL,
+  runCountSweep, loadCountSweepState, isCountSweepDue, COUNT_SWEEP_KEY,
 } from "../src/agents/strategist";
 
 const ROOT = resolve(__dirname, "..");
@@ -40,8 +43,10 @@ const S1 = sqlContaining(SRC, ["GROUP BY ip_address", "HAVING COUNT(*) >= 3"]);
 const S2 = sqlContaining(SRC, ["GROUP BY registrar", "HAVING COUNT(*) >= 5"]);
 const REG_UPDATE = sqlContaining(SRC, ["UPDATE threats", "WHERE registrar = ?"]);
 const IP_UPDATE = sqlContaining(SRC, ["UPDATE threats SET campaign_id = ?", "WHERE ip_address = ?"]);
-const FB_IP = sqlContaining(SRC, ["COUNT(DISTINCT ip_address)"]);
-const FB_REG = sqlContaining(SRC, ["COUNT(DISTINCT registrar)"]);
+// The former fallback distinct counts (dropped 2026-12), kept verbatim so
+// the hinted-vs-unhinted parity and plan pins below still document them.
+const FB_IP = `SELECT COUNT(DISTINCT ip_address) as n FROM threats INDEXED BY idx_threats_no_campaign_ip WHERE ip_address IS NOT NULL AND status = 'active' AND campaign_id IS NULL`;
+const FB_REG = `SELECT COUNT(DISTINCT registrar) as n FROM threats INDEXED BY idx_threats_no_campaign_registrar WHERE registrar IS NOT NULL AND status = 'active' AND campaign_id IS NULL AND created_at >= datetime('now', '-7 days')`;
 // Brands context read — its template has a ${regPlaceholders} interpolation,
 // so it is reconstructed here and pinned to the source by a marker check.
 const REG_BRANDS_MARKER = "SELECT DISTINCT t.registrar, t.target_brand_id, b.name FROM threats t";
@@ -372,10 +377,15 @@ describe.skipIf(!hasSqlite())("campaign brand/provider count refresh", () => {
     expect(counts(db)).toEqual([{ id: "c1", b: 2, p: 1 }, { id: "c2", b: 99, p: 99 }]);
   });
 
-  it('"all" → every campaign, same values as the pre-0315 global statement', async () => {
+  it("full sweep → every campaign, same values as the pre-0315 global statement, threat_count too", async () => {
     const db = setup();
-    await refreshCampaignCounts(d1FromSqlite(db), "all");
+    const kv = fakeKv();
+    const r = await runCountSweep(d1FromSqlite(db), kv, await loadCountSweepState(kv), { deadline: Date.now() + 60_000 });
+    expect(r.complete).toBe(true);
     expect(counts(db)).toEqual([{ id: "c1", b: 2, p: 1 }, { id: "c2", b: 1, p: 1 }]);
+    expect(db.prepare("SELECT id, threat_count AS t FROM campaigns WHERE id IN ('c1','c2') ORDER BY id").all())
+      .toEqual([{ id: "c1", t: 3 }, { id: "c2", t: 1 }]);
+    expect(JSON.parse(kv.store.get(COUNT_SWEEP_KEY)!)).toMatchObject({ cursor: "", sweepStartedAt: null });
   });
 
   it("single-subquery SET == the old two-subquery statement (NULLs, empty campaign) and walks threats once", () => {
@@ -392,10 +402,15 @@ describe.skipIf(!hasSqlite())("campaign brand/provider count refresh", () => {
         ('x5', 'f', 'phishing', 'low', 'active', NULL, 'p3', 'c2'),
         ('x6', 'f', 'phishing', 'low', 'active', 'bA', NULL, 'c2');`);
     const all = (db: SqliteDb) => db.prepare("SELECT id, brand_count AS b, provider_count AS p FROM campaigns ORDER BY id").all();
-    const a = setup(); seed(a); a.exec(LEGACY);
+    // The strategist cluster loops' own threat_count write, verbatim.
+    const LEGACY_TC = `UPDATE campaigns SET threat_count = (SELECT COUNT(*) FROM threats WHERE campaign_id = campaigns.id)`;
+    const tc = (db: SqliteDb) => db.prepare("SELECT id, threat_count AS t FROM campaigns ORDER BY id").all();
+    const a = setup(); seed(a); a.exec(LEGACY); a.exec(LEGACY_TC);
     const b = setup(); seed(b); b.exec(CAMPAIGN_COUNTS_SET_SQL);
     expect(all(b)).toEqual(all(a));
+    expect(tc(b)).toEqual(tc(a));
     expect(all(b)).toContainEqual({ id: "c3", b: 0, p: 0 });
+    expect(tc(b)).toContainEqual({ id: "c3", t: 0 });
     const p = (b.prepare(`EXPLAIN QUERY PLAN ${CAMPAIGN_COUNTS_SET_SQL}`).all() as Array<{ detail: string }>).map((r) => r.detail);
     expect(p.filter((d) => /SEARCH threats USING (COVERING )?INDEX idx_threats_campaign/.test(d))).toHaveLength(1);
   });
@@ -407,16 +422,22 @@ describe.skipIf(!hasSqlite())("campaign brand/provider count refresh", () => {
     expect(log).toHaveLength(0);
   });
 
-  it("day stamp gate: missing → full, present → touched-only, KV error → full", async () => {
-    const now = new Date("2026-11-02T06:10:00Z");
-    expect(fullCountRefreshKey(now)).toBe("strategist:campaign_counts_full:2026-11-02");
-    expect(await shouldRunFullCountRefresh(fakeKv(), now)).toBe(true);
-    expect(await shouldRunFullCountRefresh(fakeKv({ [fullCountRefreshKey(now)]: "1" }), now)).toBe(false);
+  it("sweep state: missing / KV error / old day-keyed keys → fresh sweep from the start", async () => {
+    expect(COUNT_SWEEP_KEY).toBe("strategist:campaign_counts_sweep");
+    const fresh = { cursor: "", sweepStartedAt: null, lastCompletedAt: null, failAfter: null, failCount: 0 };
+    expect(await loadCountSweepState(fakeKv())).toEqual(fresh);
     const broken = { get: async () => { throw new Error("kv down"); } } as unknown as KVNamespace;
-    expect(await shouldRunFullCountRefresh(broken, now)).toBe(true);
+    expect(await loadCountSweepState(broken)).toEqual(fresh);
+    expect(await loadCountSweepState(fakeKv({
+      "strategist:campaign_counts_full:2026-12-01": "1",
+      "strategist:campaign_counts_cursor:2026-12-01": "c0042",
+    }))).toEqual(fresh);
+    expect(await loadCountSweepState(fakeKv({ [COUNT_SWEEP_KEY]: "{not json" }))).toEqual(fresh);
+    expect(isCountSweepDue(fresh, Date.parse("2026-12-01T06:10:00Z"))).toBe(true);
   });
 
   describe("end to end (execute)", () => {
+    afterEach(() => { vi.useRealTimers(); });
     function seedRun(db: SqliteDb): void {
       db.exec(`
         INSERT INTO campaigns (id, name, threat_count, brand_count, provider_count, status) VALUES
@@ -447,22 +468,40 @@ describe.skipIf(!hasSqlite())("campaign brand/provider count refresh", () => {
       return { result, camp, stale: stale[0]!.b };
     }
 
-    it("stamped day: the new IP campaign is counted, the untouched one is left alone", async () => {
-      const kv = fakeKv({ [fullCountRefreshKey(new Date())]: "1" });
+    it("sweep completed < 20h ago: the new IP campaign is counted, the untouched one is left alone", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-11-02T18:10:00Z"));
+      const kv = fakeKv({ [COUNT_SWEEP_KEY]: JSON.stringify({ cursor: "", sweepStartedAt: null, lastCompletedAt: "2026-11-02T06:12:00Z", failAfter: null, failCount: 0 }) });
       const { result, camp, stale } = await run(kv);
       expect(camp).toHaveLength(1);
       expect(camp[0]).toMatchObject({ b: 2, p: 3 });
       expect(stale).toBe(99);
       expect(result.output.campaignCountsRefreshed).toBe(1);
+      expect(result.output.campaignCountsFull).toEqual({ status: "recently_completed" });
     });
 
-    it("first run of the day: every campaign is recomputed and the day is stamped", async () => {
+    it("06:10 run, unstamped day: every campaign is recomputed and the day is stamped", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-11-02T06:10:00Z"));
       const kv = fakeKv();
       const { result, camp, stale } = await run(kv);
       expect(camp[0]).toMatchObject({ b: 2, p: 3 });
       expect(stale).toBe(1);
-      expect(result.output.campaignCountsRefreshed).toBe("all");
-      expect(kv.store.has(fullCountRefreshKey(new Date()))).toBe(true);
+      expect(result.output.campaignCountsRefreshed).toBe(1);
+      expect(result.output.campaignCountsFull).toMatchObject({ status: "complete", cursor: "", last_completed_at: "2026-11-02T06:10:00.000Z" });
+      expect(result.degraded).toBeUndefined();
+      expect(kv.store.has(COUNT_SWEEP_KEY)).toBe(true);
+    });
+
+    it("00:10 run, unstamped day: no full pass (NEXUS hour), touched campaigns only", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-11-02T00:10:00Z"));
+      const kv = fakeKv();
+      const { result, camp, stale } = await run(kv);
+      expect(camp[0]).toMatchObject({ b: 2, p: 3 });
+      expect(stale).toBe(99);
+      expect(result.output.campaignCountsFull).toEqual({ status: "not_scheduled_hour" });
+      expect(kv.store.size).toBe(0);
     });
   });
 });
