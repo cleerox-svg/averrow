@@ -141,9 +141,10 @@ describe("synthetic impostors keep alerting", () => {
   it(">= 30 cases across generic and distinctive brands; all but the documented gaps alert", () => {
     expect(IMPOSTOR_CASES.length).toBeGreaterThanOrEqual(30);
     const alerting = IMPOSTOR_CASES.filter((c) => alertTier.has(run(c).classification));
-    // Round 5 added a third documented gap (R3 on an exact name in an implausible category).
+    // Round 5's third documented gap (R3 on an exact name in an implausible
+    // category) is closed: R3 no longer caps an exact-name squat.
     const gaps = IMPOSTOR_CASES.filter((c) => c.known_gap).length;
-    expect(gaps).toBe(3);
+    expect(gaps).toBe(2);
     expect(alerting.length).toBe(IMPOSTOR_CASES.length - gaps);
     // Every case with a plausible (or neutral) category keeps alerting.
     expect(IMPOSTOR_CASES.filter((c) => c.categories && !c.known_gap).length).toBeGreaterThanOrEqual(15);
@@ -624,6 +625,16 @@ describe("round 5 rules", () => {
     expect(v(tesla, L("Home for Tesla Owners", "Tesla Apps LLC"))).toBe("suspicious MEDIUM S3u"); // not brand-led
     expect(v(PAYPAL, L("PayPal Cash", "PayPal Wallet Tools", { description: "Send money from your bank account." })))
       .toBe("impersonation HIGH S3u");
+    // A genuine capital I in the brand ("LinkedIn") is not folded to l in the
+    // leftover developer words; a lookalike one ("PayPaI") still is.
+    const linkedin = B("LinkedIn", "linkedin.com", { sector: "tech" });
+    const fresh = { rating_count: 3, release_date: new Date(NOW - 12 * DAY).toISOString() };
+    expect(v(linkedin, L("LinkedIn Jobs Finder", "LinkedIn Mobile Tools", fresh))).toBe("impersonation HIGH S3u");
+    expect(v(linkedin, L("LinkedIn Jobs Finder", "LinkedIn Mobile Tools LLC", fresh))).toBe("impersonation HIGH S3u");
+    expect(v(PAYPAL, L("PayPal Jobs Finder", "PayPal Mobile Tools", fresh))).toBe("impersonation HIGH S3u");
+    expect(v(PAYPAL, L("PayPal Jobs Finder", "PayPaI Mobile Tools", fresh))).toBe("impersonation HIGH S3u");
+    expect(classifyAppV2(linkedin, L("LinkedIn Jobs Finder", "LinkedIn Recruiting Partners", fresh), ctx()).evidence.precision_cap)
+      .toBe("namesake_developer");
   });
 
   it("R2: an organisation selling from the brand's exact registrable domain is S2o; not the exact name, an individual or a lure", () => {
@@ -656,6 +667,28 @@ describe("round 5 rules", () => {
     // A sector without a plausible-category list never caps.
     expect(v(B("Netflix", "netflix.com", { sector: "entertainment" }), L("Netflix", "Jane Doe", { categories: ["Food & Drink"] })))
       .toBe("impersonation CRITICAL S3c");
+  });
+
+  it("R3 exempts an exact-name squat: an individual, or new + low-rated with no seller website of its own", () => {
+    const coinbase = B("Coinbase", "coinbase.com", { sector: "crypto" });
+    const games = { categories: ["Games"], rating_count: 3, release_date: new Date(NOW - 12 * DAY).toISOString() };
+    const capOf = (dev: string, over: Partial<AppListingV2> = {}) =>
+      classifyAppV2(coinbase, L("Coinbase", dev, { ...games, ...over }), ctx()).evidence.precision_cap;
+    expect(v(coinbase, L("Coinbase", "John Smith", games))).toBe("impersonation CRITICAL S3c");
+    expect(v(coinbase, L("Coinbase", "Crypto Apps LLC", games))).toBe("impersonation CRITICAL S3c");
+    // An individual is exempt however old or well rated …
+    expect(capOf("John Smith", { rating_count: 5000, release_date: new Date(NOW - 900 * DAY).toISOString() })).toBeUndefined();
+    // … an organisation only while new and low-rated with no seller site
+    // (an older or well-rated one never reaches the alert tier anyway).
+    expect(capOf("Crypto Apps LLC", { seller_url: "https://coinbase-games.example" })).toBe("category_mismatch");
+    expect(v(coinbase, L("Coinbase", "Crypto Apps LLC", { ...games, seller_url: "https://coinbase-games.example" })))
+      .toBe("suspicious MEDIUM S3c");
+    expect(v(coinbase, L("Coinbase", "Crypto Apps LLC", { ...games, release_date: new Date(NOW - 120 * DAY).toISOString() })))
+      .not.toMatch(/^impersonation/);
+    // A non-exact name is still capped.
+    const quest = { ...games, description: "Buy bitcoin and crypto in your wallet." };
+    expect(v(coinbase, L("Coinbase Quest", "John Smith", { ...quest, categories: [] }))).toMatch(/^impersonation/);
+    expect(classifyAppV2(coinbase, L("Coinbase Quest", "John Smith", quest), ctx()).evidence.precision_cap).toBe("category_mismatch");
   });
 
   it("R5: a legal disclaimer in an informational / reseller description caps a non-exact name", () => {

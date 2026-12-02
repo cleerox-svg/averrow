@@ -1468,7 +1468,10 @@ export function classifyAppV2(
     // "Vanguard Protection" (a security company) is a distinct business.
     if (verdict.rule === "S3u") {
       const devTokenWords = new Set(devTokens.flatMap((t) => t.split(" ")));
-      const residual = confusableSkeleton(stripCompanySuffix(foldCapitalI(devRaw)), fold).split(" ")
+      // Same skeleton choice as the developer match (matchingSkeleton): the
+      // capital-I fold only when it is what makes a brand token match, so
+      // the genuine "LinkedIn" is not read as "Linkedln" and left over.
+      const residual = stripCompanySuffix(devMatch).split(" ")
         .filter((w) => w && !devTokenWords.has(w) && !LEGAL_FORM_WORDS.has(w));
       const appish = residual.every((w) => APPISH_DEVELOPER_WORDS.has(w));
       if (!(brandLed && (exactName || context || nameLure || appish))) return cap("namesake_developer");
@@ -1480,9 +1483,16 @@ export function classifyAppV2(
       !individual && devRaw.length > 0 && !nameLure && !exactName) {
       return cap("own_domain_seller", "S2o");
     }
-    // R3: every store category is implausible for the brand's sector.
+    // R3: every store category is implausible for the brand's sector. Not
+    // for the exact brand name from an individual, or new (<= 90 days) and
+    // low-rated with no seller website of its own: "Coinbase" by a person,
+    // 12 days old, filed under Games is a squatted name, and the category is
+    // the impostor's choice. An organisation that names its own website
+    // ("Tuta" by BAYALINK, tutahire.com, a courier app) is the namesake
+    // business R3 exists for, however new.
     const plausible = SECTOR_PLAUSIBLE_CATEGORIES[sectorKey];
-    if (plausible && categories.length > 0 && !nameLure && !canonicalInDescription &&
+    const exactNameSquat = exactName && (individual || (within90d && lowUs && sellerDomain === null));
+    if (plausible && categories.length > 0 && !nameLure && !canonicalInDescription && !exactNameSquat &&
       categories.every((k) => !NEUTRAL_STORE_CATEGORIES.has(k) && !plausible.includes(k))) {
       return cap("category_mismatch");
     }

@@ -156,10 +156,15 @@ export const IMPOSTOR_CASES: ImpostorCase[] = [
   { brand: brand("Outlook", "outlook.com", "tech"), app_name: "0utlook Mail Login", developer_name: "Jane Doe", categories: ["Productivity"], rule: "S2c" },
   { brand: brand("LinkedIn", "linkedin.com", "tech"), app_name: "LinkedIn", developer_name: "John Smith", categories: ["Social Networking"], rule: "S3c" },
   { brand: brand("LinkedIn", "linkedin.com", "tech"), app_name: "1inkedIn Login", developer_name: "John Smith", rule: "S2c" },
-  // Known gaps (deliberate): R3 holds an exact-name impostor whose every
-  // category is implausible for the sector at review.
-  { brand: PAYPAL, app_name: "PayPal", developer_name: "John Smith", categories: ["Games"], rule: "S3c",
-    known_gap: "R3: every category (Games) implausible for a fintech brand: review, the cost of the category-mismatch cap" },
+  // R3 never caps the exact name from an individual, or new + low-rated
+  // without a seller website of its own: the category is the impostor's choice.
+  { brand: PAYPAL, app_name: "PayPal", developer_name: "John Smith", categories: ["Games"], rule: "S3c" },
+  { brand: COINBASE, app_name: "Coinbase", developer_name: "John Smith", rating_count: 3, release_days: 12, categories: ["Games"], rule: "S3c" },
+  { brand: COINBASE, app_name: "Coinbase", developer_name: "Crypto Apps LLC", rating_count: 3, release_days: 12, categories: ["Games"], rule: "S3c" },
+  // R1: a brand-named developer plus app words, with a genuine capital I in the brand.
+  { brand: brand("LinkedIn", "linkedin.com", "tech"), app_name: "LinkedIn Jobs Finder", developer_name: "LinkedIn Mobile Tools",
+    rating_count: 3, release_days: 12, rule: "S3u" },
+  { brand: PAYPAL, app_name: "PayPal Jobs Finder", developer_name: "PayPaI Mobile Tools", rating_count: 3, release_days: 12, rule: "S3u" },
   // Known gaps (deliberate): a brand-led listing without sector context
   // (S3h gate), and a lure / credential word that does not lead the name
   // (S2c helper). Both go to review.
