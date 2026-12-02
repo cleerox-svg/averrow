@@ -449,7 +449,10 @@ const V2_ONLY_V1_VERDICT: ClassificationResult = {
 };
 
 /** Alert source ids per statement (D1 caps a statement at 100 binds). */
-const OPEN_ALERT_SOURCE_CHUNK = 90;
+const OPEN_ALERT_SOURCE_CHUNK = 90; // + the re-alert statuses, still < 100 binds
+
+/** Alert statuses that let a later live scan alert the same listing again. */
+export const APP_STORE_ALERT_REALERT_STATUSES: readonly string[] = ["resolved"];
 
 /**
  * Listing ids that already have an app_store_impersonation alert a human has
@@ -466,9 +469,6 @@ const OPEN_ALERT_SOURCE_CHUNK = 90;
  * alert a manual-classified active listing.
  * One read per 90 ids, served by idx_alerts_source (source_type, source_id).
  */
-/** Alert statuses that let a later live scan alert the same listing again. */
-export const APP_STORE_ALERT_REALERT_STATUSES: readonly string[] = ["resolved"];
-
 export async function handledAppStoreAlertSourceIds(env: Env, listingIds: readonly string[]): Promise<Set<string>> {
   const out = new Set<string>();
   const ids = [...new Set(listingIds)];
@@ -479,8 +479,8 @@ export async function handledAppStoreAlertSourceIds(env: Env, listingIds: readon
       WHERE source_type = 'app_store_monitor'
         AND source_id IN (${chunk.map(() => "?").join(", ")})
         AND alert_type = 'app_store_impersonation'
-        AND COALESCE(status, '') <> 'resolved'
-    `).bind(...chunk).all<{ source_id: string }>();
+        AND COALESCE(status, '') NOT IN (${APP_STORE_ALERT_REALERT_STATUSES.map(() => "?").join(", ")})
+    `).bind(...chunk, ...APP_STORE_ALERT_REALERT_STATUSES).all<{ source_id: string }>();
     for (const r of rows.results ?? []) out.add(r.source_id);
   }
   return out;
@@ -656,9 +656,10 @@ export async function scanAppStoreForBrand(
       if (alertId) {
         alertsCreated++;
         results[c.index]!.alert_id = alertId;
-      } else {
-        // A concurrent ingest created it after our pre-read (or the brand is
-        // tracked-tier): nothing inserted, no triage, no fan-out.
+      } else if (brand.tier !== "tracked") {
+        // A concurrent ingest created it after our pre-read: nothing
+        // inserted, no triage, no fan-out. (A tracked-tier brand's null is
+        // createAlert's tier gate, not a dedupe, so it is not counted.)
         alertsDeduped++;
       }
     } catch (alertErr) {

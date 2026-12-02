@@ -107,9 +107,10 @@ export interface AppStoreScheduleMember {
   /**
    * May share a search with same-name rows: a trusted canonical brand
    * (TRUSTED_BRAND_CANONICAL_SQL, never self_service / public_assess /
-   * ai_attributed), that no org has claimed, and that no anonymous
-   * self-service monitor request put on the watchlist (monitored_brands
-   * added_by = 'self_service'). Anything else is searched alone, so an
+   * ai_attributed), that no org has claimed, and that is not on the
+   * watchlist ONLY through anonymous self-service monitor requests (every
+   * monitored_brands row added_by = 'self_service'; a staff-added row wins).
+   * Anything else is searched alone, so an
    * anonymously created brand row can never become a group's primary and an
    * org-claimed brand never loses its own search.
    */
