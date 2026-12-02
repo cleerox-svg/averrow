@@ -9,15 +9,23 @@
  * Handoff). Auto-fill requires it.
  *
  * Fetch rules:
- *   - https only, to the brand's trusted canonical host itself (never a
- *     www. or other subdomain), at /.well-known/apple-app-site-association,
- *     then /apple-app-site-association (first success wins);
- *   - every host passes the page-fetch SSRF guard (static block list +
- *     every DoH-resolved IP validated, lib/page-fetch.ts) before connecting;
- *   - no redirects are followed (Apple does not follow them for AASA either),
- *     5 s per request, 256 KB body cap, JSON only;
+ *   - https only, to the brand's trusted canonical host itself, at
+ *     /.well-known/apple-app-site-association, then /apple-app-site-association
+ *     (first success wins);
+ *   - exactly ONE redirect hop is allowed, and only canonical -> www.
+ *     (2026-12-02: many brands redirect the apex to www): a 301/302/303/307/
+ *     308 whose Location is https, on host exactly `www.<canonical>`, with
+ *     no userinfo, no port, no query and one of the two AASA paths
+ *     (`aasaRedirectTarget`). Any other Location is refused
+ *     (`redirect_refused`); a redirect from the www host is never followed
+ *     (`redirect_second_hop`). The result's `url` is the URL that served the
+ *     file, `redirectedFrom` the canonical URL that pointed to it;
+ *   - every host (the www target too) passes the page-fetch SSRF guard
+ *     (static block list + every DoH-resolved IP validated,
+ *     lib/page-fetch.ts) before connecting;
+ *   - 5 s per request, 256 KB body cap, JSON only;
  *   - only a DEFINITIVE result is cached in KV: a parsed file (24 h) or "no
- *     file" (every URL answered 404 / 410; 6 h). A network error, timeout,
+ *     file" (every URL, or its allowed www target, answered 404 / 410; 6 h). A network error, timeout,
  *     unresolvable host, SSRF block or any other status is not cached, so a
  *     transient failure is retried next run. A cached value whose shape does
  *     not validate is ignored (refetched);
@@ -36,7 +44,13 @@ const CACHE_PREFIX = "aasa:v1:";
 /** Cap on appIDs kept from one file (a large file is still one brand). */
 const MAX_APP_IDS = 2_000;
 
-export type AasaResult = { ok: true; appIds: string[]; url: string } | { ok: false; reason: string };
+export type AasaResult =
+  | { ok: true; appIds: string[]; url: string; redirectedFrom?: string }
+  | { ok: false; reason: string };
+
+/** The two AASA paths Apple reads. */
+export const AASA_PATHS = ["/.well-known/apple-app-site-association", "/apple-app-site-association"] as const;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 interface KvLike {
   get(key: string): Promise<string | null>;
@@ -101,7 +115,10 @@ export function parseCachedAasa(raw: string): AasaResult | null {
   if (!v || typeof v !== "object") return null;
   const o = v as Record<string, unknown>;
   if (o.ok === true && typeof o.url === "string" && Array.isArray(o.appIds) && o.appIds.every((x) => typeof x === "string")) {
-    return { ok: true, url: o.url, appIds: o.appIds as string[] };
+    if (o.redirectedFrom !== undefined && typeof o.redirectedFrom !== "string") return null;
+    const r: AasaResult = { ok: true, url: o.url, appIds: o.appIds as string[] };
+    if (typeof o.redirectedFrom === "string") r.redirectedFrom = o.redirectedFrom;
+    return r;
   }
   if (o.ok === false && typeof o.reason === "string") return { ok: false, reason: o.reason };
   return null;
@@ -109,7 +126,8 @@ export function parseCachedAasa(raw: string): AasaResult | null {
 
 /** A failure that is a real answer ("this domain has no AASA file"), safe to cache. */
 function definitiveFailure(reasons: readonly string[]): boolean {
-  return reasons.length > 0 && reasons.every((r) => r === "http_404" || r === "http_410");
+  return reasons.length > 0
+    && reasons.every((r) => r === "http_404" || r === "http_410" || r === "www_http_404" || r === "www_http_410");
 }
 
 /** Read a body under a hard byte cap (rejects past it). */
@@ -137,10 +155,39 @@ async function readCapped(res: Response, max: number): Promise<string | null> {
   return new TextDecoder().decode(bytes);
 }
 
-async function fetchOne(url: string, deps: FetchDeps, dns: Map<string, string[]>): Promise<AasaResult> {
+/**
+ * The allowed redirect target for an AASA request to the canonical host, or
+ * null. Only `https://www.<canonicalHost>` + one of the two AASA paths, no
+ * userinfo, no port, no query (a fragment is dropped). Pure.
+ */
+export function aasaRedirectTarget(fromUrl: string, location: string | null, canonicalHost: string): string | null {
+  if (!location || !canonicalHost) return null;
+  let u: URL;
+  try {
+    u = new URL(location.trim(), fromUrl);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:") return null;
+  if (u.username !== "" || u.password !== "" || u.port !== "") return null;
+  if (u.hostname !== `www.${canonicalHost}`) return null;
+  if (!(AASA_PATHS as readonly string[]).includes(u.pathname)) return null;
+  if (u.search !== "") return null;
+  return `https://${u.hostname}${u.pathname}`;
+}
+
+/** One fetch: a parsed file, or a failure carrying a 3xx's Location (null when not a redirect). */
+type FetchStep = AasaResult | { ok: false; reason: string; redirect: string | null };
+
+async function cancelBody(res: Response): Promise<void> {
+  try { await res.body?.cancel(); } catch { /* already closed */ }
+}
+
+/** One SSRF-guarded GET (redirect: manual). A 3xx returns its Location for the caller to judge. */
+async function fetchStep(url: string, deps: FetchDeps, dns: Map<string, string[]>, reasonPrefix: string): Promise<FetchStep> {
   const u = new URL(url);
   const safe = await assertResolvedHostSafe(u.hostname, deps, dns);
-  if (!safe.ok) return { ok: false, reason: `blocked: ${safe.reason}` };
+  if (!safe.ok) return { ok: false, reason: `${reasonPrefix}blocked: ${safe.reason}`, redirect: null };
   let res: Response;
   try {
     res = await deps.fetchImpl(url, {
@@ -150,36 +197,51 @@ async function fetchOne(url: string, deps: FetchDeps, dns: Map<string, string[]>
       headers: { Accept: "application/json" },
     } as RequestInit);
   } catch {
-    return { ok: false, reason: "fetch_error" };
+    return { ok: false, reason: `${reasonPrefix}fetch_error`, redirect: null };
   }
   if (res.status !== 200) {
-    try { await res.body?.cancel(); } catch { /* already closed */ }
-    return { ok: false, reason: `http_${res.status}` };
+    const redirect = REDIRECT_STATUSES.has(res.status) ? res.headers.get("location") ?? "" : null;
+    await cancelBody(res);
+    return { ok: false, reason: `${reasonPrefix}http_${res.status}`, redirect };
   }
   let text: string | null;
   try {
     text = await readCapped(res, AASA_MAX_BYTES);
   } catch {
-    return { ok: false, reason: "read_error" };
+    return { ok: false, reason: `${reasonPrefix}read_error`, redirect: null };
   }
-  if (text === null) return { ok: false, reason: "oversize" };
+  if (text === null) return { ok: false, reason: `${reasonPrefix}oversize`, redirect: null };
   let doc: unknown;
   try {
     doc = JSON.parse(text);
   } catch {
-    return { ok: false, reason: "not_json" };
+    return { ok: false, reason: `${reasonPrefix}not_json`, redirect: null };
   }
   return { ok: true, appIds: aasaAppIds(doc), url };
+}
+
+/**
+ * Fetch one canonical AASA URL, following at most ONE redirect hop to an
+ * AASA path on `www.<canonical>`. The target passes the SSRF guard before it
+ * is fetched; a redirect from it is never followed.
+ */
+async function fetchOne(url: string, canonicalHost: string, deps: FetchDeps, dns: Map<string, string[]>): Promise<AasaResult> {
+  const first = await fetchStep(url, deps, dns, "");
+  if (first.ok) return first;
+  if (!("redirect" in first) || first.redirect === null) return { ok: false, reason: first.reason };
+  const target = aasaRedirectTarget(url, first.redirect, canonicalHost);
+  if (!target) return { ok: false, reason: "redirect_refused" };
+  const second = await fetchStep(target, deps, dns, "www_");
+  if (second.ok) return { ok: true, appIds: second.appIds, url: second.url, redirectedFrom: url };
+  if ("redirect" in second && second.redirect !== null) return { ok: false, reason: "redirect_second_hop" };
+  return { ok: false, reason: second.reason };
 }
 
 /** The AASA URLs tried for a canonical domain, in order (https only). */
 export function aasaUrls(canonical: string): string[] {
   const host = normalizeHost(canonical).replace(/^www\./u, "");
   if (!host || !host.includes(".") || !/^[a-z0-9.-]+$/u.test(host)) return [];
-  return [
-    `https://${host}/.well-known/apple-app-site-association`,
-    `https://${host}/apple-app-site-association`,
-  ];
+  return AASA_PATHS.map((p) => `https://${host}${p}`);
 }
 
 /**
@@ -189,7 +251,8 @@ export function aasaUrls(canonical: string): string[] {
 export async function lookupAasa(canonical: string, deps: AasaDeps): Promise<AasaResult> {
   const urls = aasaUrls(canonical);
   if (urls.length === 0) return { ok: false, reason: "bad_canonical" };
-  const key = `${CACHE_PREFIX}${new URL(urls[0]!).hostname}`;
+  const canonicalHost = new URL(urls[0]!).hostname;
+  const key = `${CACHE_PREFIX}${canonicalHost}`;
   if (deps.cache) {
     try {
       const hit = await deps.cache.get(key);
@@ -201,7 +264,7 @@ export async function lookupAasa(canonical: string, deps: AasaDeps): Promise<Aas
   let result: AasaResult = { ok: false, reason: "not_found" };
   const reasons: string[] = [];
   for (const url of urls) {
-    const r = await fetchOne(url, deps, dns);
+    const r = await fetchOne(url, canonicalHost, deps, dns);
     if (r.ok) { result = r; break; }
     reasons.push(r.reason);
   }

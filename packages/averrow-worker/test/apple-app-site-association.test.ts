@@ -10,6 +10,7 @@ import {
   AASA_TTL_FAIL_S,
   AASA_TTL_OK_S,
   aasaAppIds,
+  aasaRedirectTarget,
   aasaUrls,
   lookupAasa,
   matchAasaAppId,
@@ -172,5 +173,105 @@ describe("lookupAasa", () => {
     const r = await lookupAasa("acme.com", d);
     expect(r.ok).toBe(true);
     expect(calls).toHaveLength(1);
+  });
+});
+
+describe("AASA redirect: one canonical -> www hop", () => {
+  const WK = "https://acme.com/.well-known/apple-app-site-association";
+  const ROOT = "https://acme.com/apple-app-site-association";
+
+  it("aasaRedirectTarget accepts only https www.<canonical> + an AASA path", () => {
+    expect(aasaRedirectTarget(WK, "https://www.acme.com/.well-known/apple-app-site-association", "acme.com"))
+      .toBe("https://www.acme.com/.well-known/apple-app-site-association");
+    expect(aasaRedirectTarget(ROOT, "https://www.acme.com/apple-app-site-association", "acme.com"))
+      .toBe("https://www.acme.com/apple-app-site-association");
+    // Either AASA path is fine; a fragment is dropped.
+    expect(aasaRedirectTarget(WK, "https://WWW.ACME.COM/apple-app-site-association#x", "acme.com"))
+      .toBe("https://www.acme.com/apple-app-site-association");
+    for (const loc of [
+      "http://www.acme.com/.well-known/apple-app-site-association", // scheme
+      "https://evil.example/.well-known/apple-app-site-association", // host
+      "https://acme.com.evil.example/.well-known/apple-app-site-association",
+      "https://app.acme.com/.well-known/apple-app-site-association", // other subdomain
+      "https://www.www.acme.com/.well-known/apple-app-site-association",
+      "https://www.acme.com./.well-known/apple-app-site-association",
+      "https://www.acme.com/", // path
+      "https://www.acme.com/.well-known/apple-app-site-association.json",
+      "https://www.acme.com/.well-known/apple-app-site-association?x=1", // query
+      "https://user:pw@www.acme.com/.well-known/apple-app-site-association", // userinfo
+      "https://www.acme.com:8443/.well-known/apple-app-site-association", // port
+      "/.well-known/apple-app-site-association", // relative = same (non-www) host
+      "",
+      null,
+    ]) {
+      expect(aasaRedirectTarget(WK, loc, "acme.com")).toBeNull();
+    }
+  });
+
+  it("follows an allowed hop and records which URL served the file", async () => {
+    const cache = kv();
+    const { d, calls } = deps((url) => url.startsWith("https://acme.com/")
+      ? new Response(null, { status: 301, headers: { location: "https://www.acme.com/.well-known/apple-app-site-association" } })
+      : new Response(JSON.stringify(DOC), { status: 200 }), { cache });
+    const r = await lookupAasa("acme.com", d);
+    expect(r).toMatchObject({
+      ok: true,
+      url: "https://www.acme.com/.well-known/apple-app-site-association",
+      redirectedFrom: WK,
+    });
+    expect(calls.map((c) => c.url)).toEqual([WK, "https://www.acme.com/.well-known/apple-app-site-association"]);
+    expect(calls.every((c) => c.redirect === "manual")).toBe(true);
+    // Same caching rule: a parsed file is cached for 24 h (with its source URL).
+    expect(cache.ttl.get("aasa:v1:acme.com")).toBe(AASA_TTL_OK_S);
+    expect(parseCachedAasa(cache.store.get("aasa:v1:acme.com")!)).toMatchObject({ redirectedFrom: WK });
+  });
+
+  it("refuses a redirect to another host, path or scheme (never fetched)", async () => {
+    for (const loc of [
+      "https://evil.example/.well-known/apple-app-site-association",
+      "https://www.acme.com/other",
+      "http://www.acme.com/.well-known/apple-app-site-association",
+    ]) {
+      const { d, calls } = deps((url) => url.startsWith("https://acme.com/")
+        ? new Response(null, { status: 302, headers: { location: loc } })
+        : new Response(JSON.stringify(DOC), { status: 200 }));
+      expect(await lookupAasa("acme.com", d)).toEqual({ ok: false, reason: "redirect_refused,redirect_refused" });
+      expect(calls.map((c) => c.url)).toEqual([WK, ROOT]);
+    }
+  });
+
+  it("never follows a second hop", async () => {
+    const cache = kv();
+    const { d, calls } = deps((url) => url.startsWith("https://acme.com/")
+      ? new Response(null, { status: 301, headers: { location: url.replace("https://acme.com", "https://www.acme.com") } })
+      : new Response(null, { status: 301, headers: { location: "https://cdn.acme.com/aasa.json" } }));
+    expect(await lookupAasa("acme.com", d)).toEqual({ ok: false, reason: "redirect_second_hop,redirect_second_hop" });
+    expect(calls.map((c) => c.url)).toEqual([
+      WK, "https://www.acme.com/.well-known/apple-app-site-association",
+      ROOT, "https://www.acme.com/apple-app-site-association",
+    ]);
+    expect(cache.store.size).toBe(0);
+  });
+
+  it("runs the SSRF guard on the www host before fetching it", async () => {
+    const cache = kv();
+    const { d, calls } = deps(
+      () => new Response(null, { status: 301, headers: { location: "https://www.acme.com/.well-known/apple-app-site-association" } }),
+      { cache, resolve: async (host) => (host === "www.acme.com" ? ["169.254.169.254"] : ["93.184.216.34"]) },
+    );
+    const r = await lookupAasa("acme.com", d);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toMatch(/^www_blocked: /u);
+    expect(calls.map((c) => c.url)).toEqual([WK, ROOT]);
+    expect(cache.store.size).toBe(0);
+  });
+
+  it("a www target answering 404 on both paths is a definitive no-file (6 h)", async () => {
+    const cache = kv();
+    const { d } = deps((url) => url.startsWith("https://acme.com/")
+      ? new Response(null, { status: 308, headers: { location: url.replace("https://acme.com", "https://www.acme.com") } })
+      : new Response("", { status: 404 }), { cache });
+    expect(await lookupAasa("acme.com", d)).toEqual({ ok: false, reason: "www_http_404,www_http_404" });
+    expect(cache.ttl.get("aasa:v1:acme.com")).toBe(AASA_TTL_FAIL_S);
   });
 });
