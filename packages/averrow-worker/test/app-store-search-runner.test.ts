@@ -217,6 +217,35 @@ describe("runSearches rate limiting (L1)", () => {
     expect(seen.map((x) => `${x.brand_id}:${(x.searches as R[])[0]!.status}`)).toEqual(["b0:ok", "b1:failed", "b2:failed", "b3:ok"]);
   });
 
+  it("a brand counts toward the streak only when EVERY term was rate-limited; partly answered brands are posted", async () => {
+    const c = clock();
+    // Every brand's second term is rate-limited, its bare name answers.
+    const fetchImpl = vi.fn(async (url: string) =>
+      new URL(url).searchParams.get("term")!.endsWith(" bank")
+        ? new Response("", { status: 429, statusText: "Too Many Requests" })
+        : json({ results: [{ trackId: 1, trackName: "A" }] }));
+    const twoTerm = Array.from({ length: 5 }, (_, i) => ({ brand_id: `b${i}`, term: `T${i}`, terms: [`T${i}`, `T${i} bank`] }));
+    const seen: R[] = [];
+    const out = await r.runSearches(twoTerm, {
+      fetchImpl, sleep: c.sleep, now: c.now, startedAt: c.now(), onResult: async (x: R) => { seen.push(x); },
+    });
+    expect(out).toMatchObject({ rate_limited: false, unreported: 0, brands_searched: 5 });
+    expect(seen).toHaveLength(5);
+    expect((seen[0]!.searches as R[]).map((s) => [s.term, s.status, s.http_status ?? null])).toEqual([["T0", "ok", null], ["T0 bank", "failed", 429]]);
+    // The posted shape is accepted by the Worker (merged ok, partial failure kept).
+    const parsed = parseAppStoreIngestBody({ run_id: "1.1", results: seen });
+    expect(parsed.ok && parsed.value.results[0]!.search).toMatchObject({ status: "ok", partial_failure: { http_status: 429 } });
+
+    // Every term rate-limited, three brands in a row: the runner stops and holds those three.
+    const allLimited = vi.fn(async () => new Response("", { status: 429 }));
+    const held: R[] = [];
+    const stop = await r.runSearches(twoTerm, {
+      fetchImpl: allLimited, sleep: c.sleep, now: c.now, startedAt: c.now(), onResult: async (x: R) => { held.push(x); },
+    });
+    expect(stop).toMatchObject({ rate_limited: true, unreported: 3 });
+    expect(held).toEqual([]);
+  });
+
   it("pacing counts from the retry request (end of the 60s wait), not the first attempt", async () => {
     const c = clock();
     const starts: Array<[string, number]> = [];

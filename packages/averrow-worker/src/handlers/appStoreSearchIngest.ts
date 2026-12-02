@@ -157,8 +157,9 @@ function parseOneSearch(entry: unknown, at: string): OneSearch {
 
 /**
  * One brand's searches → one result: ok when any term answered (apps
- * de-duplicated by app id, first term first), failed (first error) only when
- * every term failed.
+ * de-duplicated by app id, first term first; a term that failed beside one
+ * that answered is kept as `partial_failure`, so the brand is retried at the
+ * next run), failed (first error) only when every term failed.
  */
 export function mergeSearches(searches: readonly PrefetchedAppStoreSearch[]): PrefetchedAppStoreSearch {
   const ok = searches.filter((s): s is Extract<PrefetchedAppStoreSearch, { status: "ok" }> => s.status === "ok");
@@ -172,7 +173,10 @@ export function mergeSearches(searches: readonly PrefetchedAppStoreSearch[]): Pr
       apps.push(app);
     }
   }
-  return { status: "ok", apps };
+  const failed = searches.find((s): s is Extract<PrefetchedAppStoreSearch, { status: "failed" }> => s.status === "failed");
+  return failed
+    ? { status: "ok", apps, partial_failure: { error: failed.error, http_status: failed.http_status } }
+    : { status: "ok", apps };
 }
 
 /**
