@@ -30,6 +30,7 @@
 // matches SQLite's datetime() arithmetic exactly.
 
 import type { Env } from '../types';
+import { appStoreV1VisibleSql } from "./app-store-visibility";
 
 export interface CubeBuildResult {
   rowsWritten: number;
@@ -677,7 +678,7 @@ export async function buildAppStoreBrandSummary(env: Env): Promise<CubeBuildResu
         SUM(CASE WHEN severity = 'HIGH'     THEN 1 ELSE 0 END),
         datetime('now')
       FROM app_store_listings
-      WHERE status = 'active' AND brand_id IS NOT NULL
+      WHERE status = 'active' AND brand_id IS NOT NULL AND ${appStoreV1VisibleSql()}
       GROUP BY brand_id
       ON CONFLICT(brand_id) DO UPDATE SET
         total_active         = excluded.total_active,

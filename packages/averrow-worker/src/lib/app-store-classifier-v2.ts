@@ -1062,18 +1062,14 @@ export function classifyAppV2(
   // Ratings are from the US storefront only, so a regional listing's low
   // count is not an aggravator. The only regional signal is a real
   // country-code seller domain (the description and name are attacker-
-  // controlled text), and it never shields the exact brand name unless the
-  // publisher is anchored or established — individual or organisation ("PayPal"
-  // by "Pay Holdings Ltd" selling from paypal.de is not regional).
-  // A ccTLD is cheap, so it only counts when the seller's registrable label
-  // is the brand's own (absa.co.ug for absa.co.za) or the publisher is
-  // corroborated.
+  // controlled text). A ccTLD seller URL is cheap and self-declared — even
+  // one on the brand's own label (coinbase.cm) — so it only counts for an
+  // anchored or established publisher, at every tier ("Coinbase Free
+  // Bitcoin" by a 10-day-old "Coin Holdings Ltd" from coinbase.cm is S2c HIGH).
   const sellerTld = sellerDomain ? sellerDomain.split(".").pop() ?? "" : "";
   const sameLabel = sellerDomain !== null && p.canonicalRegistered !== null &&
     sellerDomain.split(".")[0] === p.canonicalRegistered.split(".")[0];
-  const regional = sellerTld.length === 2 && !VANITY_CCTLDS.has(sellerTld) &&
-    (sameLabel || publisherAnchored || established) &&
-    !(exactName && !publisherAnchored && !established);
+  const regional = sellerTld.length === 2 && !VANITY_CCTLDS.has(sellerTld) && (publisherAnchored || established);
 
   // Strict developer match, in PLAIN form (no skeleton): the developer name
   // is an ownership phrase plus only geography / connectors.
@@ -1195,14 +1191,18 @@ export function classifyAppV2(
       if (!brandLed) return result("suspicious", "S2c", "MEDIUM");
     } else {
       // ── Nominative / companion (never with a name lure) ──
-      if (NOMINATIVE.test(appPlain) && !TRANSACTIONAL.test(appPlain)) return nominative("S2b");
+      // Nominative words ("for", "learn", "guide", "news" …) are self-declared
+      // too: on a new, low-rated listing they downgrade only for a
+      // corroborated publisher (as S2n / S2d) — "Tracker for Coinbase" from a
+      // fresh account goes on to the S3 tiers.
+      const selfDeclaredOk = corroborated || !(within18m && lowUs);
+      if (NOMINATIVE.test(appPlain) && !TRANSACTIONAL.test(appPlain) && selfDeclaredOk) return nominative("S2b");
       const cryptoSeed = sectorKey === "crypto" && SEED_PHRASE.test(description);
       if (!exactName && !cryptoSeed) {
         // A companion noun or a disclaimer is self-declared: on a new,
         // low-rated listing it downgrades only for a corroborated publisher
         // (as S2d), or "Coinbase Tracker … unofficial" would escape.
-        const kind = nominativeKind(listing.app_name ?? "", appPlain, appName, p.tokens, description,
-          corroborated || !(within18m && lowUs));
+        const kind = nominativeKind(listing.app_name ?? "", appPlain, appName, p.tokens, description, selfDeclaredOk);
         if (kind) {
           evidence.nominative = kind;
           return nominative("S2n");
@@ -1445,9 +1445,11 @@ export interface BrandListingGroupV2 {
   /**
    * App names of the group's AGED listings (first seen > 7 days ago),
    * except listings v2 classed impersonation or a human classified (a flood
-   * of impostors must not make its own brand generic). v1 labels and
-   * 'suspicious' are not excluded: v1 is noisy, and excluding v2's own
-   * reviews would let genericness feed back on itself.
+   * of impostors must not make its own brand generic). A listing v2 rated
+   * suspicious or v1 rated impersonation counts only when established
+   * (released > 18 months ago, or >= 1,000 ratings): a disputed NEW listing
+   * is not evidence that the word is in ordinary use, but neither v1's noise
+   * nor v2's own review label may silently remove an old, real namesake.
    */
   aged_app_names: string[];
   /** Highest rating count among its listings released >= 24 months ago (0 if none). */
@@ -1509,6 +1511,7 @@ export async function loadBrandListingStatsV2(
   const ids = [...brands.keys()];
   const agedCutoff = sqliteUtc(nowMs - VERIFIED_PUBLISHER_MIN_AGE_DAYS * 86_400_000);
   const oldCutoff = new Date(monthsAgoUtc(nowMs, DOMINANT_MIN_AGE_MONTHS)).toISOString();
+  const disputedCutoff = new Date(monthsAgoUtc(nowMs, HIGH_RELEASE_MONTHS)).toISOString();
   for (let i = 0; i < ids.length; i += V2_BRAND_CHUNK) {
     const chunk = ids.slice(i, i + V2_BRAND_CHUNK);
     const rows = await db.prepare(`
@@ -1517,13 +1520,16 @@ export async function loadBrandListingStatsV2(
              GROUP_CONCAT(CASE WHEN first_seen <= ?
                                 AND COALESCE(classification_v2, '') <> 'impersonation'
                                 AND COALESCE(classified_by, '') <> 'manual'
+                                AND (COALESCE(classification_v2, '') <> 'suspicious' AND COALESCE(classification, '') <> 'impersonation'
+                                     OR (release_date IS NOT NULL AND release_date <= ?)
+                                     OR COALESCE(rating_count, 0) >= ${ESTABLISHED_MIN_RATINGS})
                                THEN app_name END, char(30)) AS aged_app_names,
              MAX(CASE WHEN release_date IS NOT NULL AND release_date <= ? THEN COALESCE(rating_count, 0) ELSE 0 END) AS old_max_ratings
       FROM app_store_listings
       WHERE brand_id IN (${chunk.map(() => "?").join(", ")})
         AND developer_name IS NOT NULL AND developer_name <> ''
       GROUP BY brand_id, COALESCE(NULLIF(developer_id, ''), developer_name), category
-    `).bind(agedCutoff, oldCutoff, ...chunk)
+    `).bind(agedCutoff, disputedCutoff, oldCutoff, ...chunk)
       .all<{ brand_id: string; developer_id: string | null; developer_name: string | null; category: string | null; aged_app_names: string | null; old_max_ratings: number | null }>();
     for (const r of rows.results ?? []) {
       let list = groups.get(r.brand_id);

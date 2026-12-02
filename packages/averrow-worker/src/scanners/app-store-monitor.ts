@@ -30,7 +30,6 @@ import {
   type AppStoreScheduleMember,
 } from "../lib/app-store-search-terms";
 import { TRUSTED_BRAND_CANONICAL_SQL } from "../lib/safeDomains";
-import { OPEN_ALERT_STATUSES_SQL } from "../lib/tenant-open-alerts";
 import {
   classifyWithBatchContext,
   loadAppStoreV2BatchContext,
@@ -330,6 +329,8 @@ export type PrefetchedAppStoreSearch =
     partial_failure?: { error: string; http_status: number | null };
     /** app_id → the terms that returned it (ingest). Absent = every app came from the bare-name search. */
     app_terms?: Record<string, string[]>;
+    /** Every term that failed beside one that answered (ingest). */
+    failed_terms?: Array<{ term: string; error: string; http_status: number | null }>;
   }
   | { status: "failed"; error: string; http_status: number | null };
 
@@ -388,13 +389,15 @@ const UPSERT_LISTING_SQL = `
         severity              = excluded.severity,
         last_checked          = datetime('now'),
         updated_at            = datetime('now')
-      RETURNING id
+      RETURNING id, classified_by, classification
     `;
 
 /**
  * Upsert for an app only a context term returned (v2 shadow only): the same
- * INSERT (its v1 values are V2_ONLY_V1_VERDICT), but a conflict refreshes the
- * store metadata only and never touches an existing row's v1 columns.
+ * INSERT (its v1 values are V2_ONLY_V1_VERDICT, classified_by
+ * APP_STORE_V2_SHADOW_ONLY so human-facing readers skip it,
+ * lib/app-store-visibility.ts), but a conflict refreshes the store metadata
+ * only and never touches an existing row's v1 columns.
  */
 const UPSERT_LISTING_V2_ONLY_SQL = `
       INSERT INTO app_store_listings (
@@ -409,7 +412,7 @@ const UPSERT_LISTING_V2_ONLY_SQL = `
         ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?,
-        ?, 'system', ?, ?,
+        ?, 'v2_shadow', ?, ?,
         ?, ?, ?, 'active', datetime('now')
       )
       ON CONFLICT (brand_id, store, app_id) DO UPDATE SET
@@ -431,7 +434,7 @@ const UPSERT_LISTING_V2_ONLY_SQL = `
         description       = excluded.description,
         last_checked      = datetime('now'),
         updated_at        = datetime('now')
-      RETURNING id
+      RETURNING id, classified_by, classification
     `;
 
 /** v1 columns of an app stored for the v2 shadow only: a non-finding. */
@@ -449,12 +452,14 @@ const V2_ONLY_V1_VERDICT: ClassificationResult = {
 const OPEN_ALERT_SOURCE_CHUNK = 90;
 
 /**
- * Listing ids that already have an OPEN app_store_impersonation alert
- * (status new / acknowledged / investigating — resolved, dismissed and
- * false_positive are closed). One read per 90 ids, served by
- * idx_alerts_source (source_type, source_id).
+ * Listing ids that already have an app_store_impersonation alert a human has
+ * not RESOLVED: open (new / acknowledged / investigating) or closed as
+ * handled (false_positive, dismissed — the same "already alerted" rule as
+ * the claim-time backfill's primeDedup, lib/alert-backfill.ts). Only a
+ * `resolved` alert lets a later scan alert again (the impostor came back).
+ * One read per 90 ids, served by idx_alerts_source (source_type, source_id).
  */
-export async function openAppStoreAlertSourceIds(env: Env, listingIds: readonly string[]): Promise<Set<string>> {
+export async function handledAppStoreAlertSourceIds(env: Env, listingIds: readonly string[]): Promise<Set<string>> {
   const out = new Set<string>();
   const ids = [...new Set(listingIds)];
   for (let i = 0; i < ids.length; i += OPEN_ALERT_SOURCE_CHUNK) {
@@ -464,7 +469,7 @@ export async function openAppStoreAlertSourceIds(env: Env, listingIds: readonly 
       WHERE source_type = 'app_store_monitor'
         AND source_id IN (${chunk.map(() => "?").join(", ")})
         AND alert_type = 'app_store_impersonation'
-        AND status IN ${OPEN_ALERT_STATUSES_SQL}
+        AND COALESCE(status, '') <> 'resolved'
     `).bind(...chunk).all<{ source_id: string }>();
     for (const r of rows.results ?? []) out.add(r.source_id);
   }
@@ -552,7 +557,7 @@ export async function scanAppStoreForBrand(
       app.version, JSON.stringify(app.categories), description,
       verdict.classification, verdict.confidence, verdict.reason,
       verdict.impersonation_score, JSON.stringify(verdict.signals), verdict.severity,
-    ).first<{ id: string }>();
+    ).first<{ id: string; classified_by: string | null; classification: string | null }>();
     if (!upserted?.id) {
       // Without the stored id there is nothing to alert on or report; skip
       // this app only, the rest of the brand's results still go through.
@@ -563,7 +568,11 @@ export async function scanAppStoreForBrand(
     written.push({ id: listingId, app });
     if (shadowOnly) continue;
 
-    if ((verdict.severity === "HIGH" || verdict.severity === "CRITICAL") && verdict.classification === "impersonation" && alertUserId) {
+    // A human's classification of the stored row wins: no alert for a listing
+    // staff marked (classified_by 'manual' — the upsert preserves it).
+    const humanClassified = upserted.classified_by === "manual";
+    if ((verdict.severity === "HIGH" || verdict.severity === "CRITICAL") && verdict.classification === "impersonation" &&
+      alertUserId && !humanClassified) {
       candidates.push({ index: results.length, listingId, app, verdict });
     }
     results.push({
@@ -579,14 +588,15 @@ export async function scanAppStoreForBrand(
     });
   }
 
-  // Alert on HIGH/CRITICAL impersonation findings: never twice for a listing
-  // with an alert still open (createAlert does not dedupe), and at most
+  // Alert on HIGH/CRITICAL impersonation findings: never again for a listing
+  // whose alert is open or was closed as handled (false_positive /
+  // dismissed) — createAlert does not dedupe — and at most
   // MAX_APPSTORE_ALERTS_PER_BRAND_SCAN NEW alerts per scan — the rest are
   // counted and alert on a later scan once earlier ones close.
   let alertsCreated = 0;
   let alertsCapped = 0;
   let alertsDeduped = 0;
-  const open = await openAppStoreAlertSourceIds(env, candidates.map((c) => c.listingId));
+  const open = await handledAppStoreAlertSourceIds(env, candidates.map((c) => c.listingId));
   for (const c of candidates) {
     if (open.has(c.listingId)) {
       alertsDeduped++;
@@ -1057,9 +1067,16 @@ export function searchFailureRetryHours(consecutiveFailures: number): number | n
   return null;
 }
 
-/** Bump the brand's consecutive-failure counter; KV errors count as a first failure. */
-async function recordSearchFailure(env: Env, brandId: string): Promise<number> {
-  const key = APPSTORE_SEARCH_FAIL_KV_PREFIX + brandId;
+/**
+ * KV counter of consecutive PARTIAL searches per brand (the bare-name term
+ * answered, a context term failed) — its own ladder, so a flaky context
+ * term never lengthens a real search failure's backoff or the reverse.
+ */
+export const APPSTORE_PARTIAL_FAIL_KV_PREFIX = "appstore:partial_fail:";
+
+/** Bump a consecutive-failure counter (full failures by default); KV errors count as a first failure. */
+async function recordSearchFailure(env: Env, brandId: string, prefix: string = APPSTORE_SEARCH_FAIL_KV_PREFIX): Promise<number> {
+  const key = prefix + brandId;
   let previous = 0;
   try {
     previous = Number.parseInt((await env.CACHE.get(key)) ?? "0", 10) || 0;
@@ -1075,9 +1092,9 @@ async function recordSearchFailure(env: Env, brandId: string): Promise<number> {
   return n;
 }
 
-/** Reset the counter after a successful search (delete only when present). */
-export async function clearAppStoreSearchFailures(env: Env, brandId: string): Promise<void> {
-  const key = APPSTORE_SEARCH_FAIL_KV_PREFIX + brandId;
+/** Reset a counter after a successful search (delete only when present). */
+export async function clearAppStoreSearchFailures(env: Env, brandId: string, prefix: string = APPSTORE_SEARCH_FAIL_KV_PREFIX): Promise<void> {
+  const key = prefix + brandId;
   try {
     if ((await env.CACHE.get(key)) !== null) await env.CACHE.delete(key);
   } catch {
@@ -1499,8 +1516,17 @@ export async function ingestAppStoreSearchResults(
   };
   const outcomes: AppStoreBrandOutcome[] = [];
 
-  for (const { brand, search: prefetched, sibling_ids: siblings = [] } of items) {
+  for (const { brand, search: posted, sibling_ids: siblings = [] } of items) {
     stats.searches_attempted++;
+    // The bare-name term is the v1 search: if IT failed, the brand was not
+    // searched for v1, whatever a context term returned — a search failure
+    // (nothing written, checked:false, the full-failure ladder).
+    const bareFailure = posted.status === "ok"
+      ? (posted.failed_terms ?? []).find((f) => f.term === brand.name) ?? null
+      : null;
+    const prefetched: PrefetchedAppStoreSearch = bareFailure
+      ? { status: "failed", error: bareFailure.error, http_status: bareFailure.http_status }
+      : posted;
 
     let scan: AppStoreBrandScan;
     try {
@@ -1558,18 +1584,20 @@ export async function ingestAppStoreSearchResults(
     stats.alerts_deduped += scan.alerts_deduped ?? 0;
     stats.shadow_only_listings += scan.shadow_only ?? 0;
     stats.brands_processed++;
-    // One term answered, another failed: the listings found are written, but
-    // the brand was only partly searched. That counts as a failure on the
-    // consecutive-failure ladder (next run → 24h → the normal interval), so
-    // a term that always fails cannot rescan the brand every run.
+    // The bare name answered but a context term failed: the listings found
+    // are written and the v1 search succeeded (its failure counter clears),
+    // but the brand was only partly searched. A partial search has its own
+    // ladder (next run → 24h → the normal interval) so a context term that
+    // always fails cannot rescan the brand every run; a full success clears it.
     const partial = prefetched.status === "ok" ? prefetched.partial_failure ?? null : null;
     let retryHours: number | null = null;
+    await clearAppStoreSearchFailures(env, brand.id);
     if (partial) {
       stats.searches_partial++;
       if (stats.search_first_error === null) stats.search_first_error = partial.error.slice(0, FIRST_ERROR_MAX_CHARS);
-      retryHours = searchFailureRetryHours(await recordSearchFailure(env, brand.id));
+      retryHours = searchFailureRetryHours(await recordSearchFailure(env, brand.id, APPSTORE_PARTIAL_FAIL_KV_PREFIX));
     } else {
-      await clearAppStoreSearchFailures(env, brand.id);
+      await clearAppStoreSearchFailures(env, brand.id, APPSTORE_PARTIAL_FAIL_KV_PREFIX);
     }
     outcomes.push({
       brand_id: brand.id,

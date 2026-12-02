@@ -488,10 +488,13 @@ describe("code re-review round 2 probes (regressions)", () => {
     expect(classifyAppV2(PAYPAL, L("PayPal", "John Smith Studio"), ctx()).evidence.individual_publisher).toBe(true);
     for (const w of ["Apps", "Media", "Labs"]) expect(classifyAppV2(PAYPAL, L("PayPal", `Jo ${w}`), ctx()).evidence.individual_publisher).toBe(true);
     // Nominative references: brand-led, new and unrated → the round-3 floor makes them suspicious.
-    expect(v(PAYPAL, L("PayPal for Business", "X Ltd"))).toBe("suspicious MEDIUM S2b");
-    expect(v(PAYPAL, L("PayPal Guide", "John Smith"))).toBe("suspicious MEDIUM S2b");
-    expect(v(PAYPAL, L("PayPal News", "John Smith"))).toBe("suspicious MEDIUM S2b");
-    expect(v(PAYPAL, L("Learn PayPal Basics", "John Smith"))).toBe("third_party LOW S2b");
+    // New, low-rated and uncorroborated: nominative words no longer downgrade (review round 3),
+    // so the S3 tiers decide — review without context, never third_party.
+    expect(v(PAYPAL, L("PayPal for Business", "X Ltd"))).toBe("suspicious MEDIUM S3h");
+    expect(v(PAYPAL, L("PayPal Guide", "John Smith"))).toBe("suspicious MEDIUM S3h");
+    expect(v(PAYPAL, L("PayPal News", "John Smith"))).toBe("suspicious MEDIUM S3h");
+    expect(v(PAYPAL, L("Learn PayPal Basics", "John Smith"))).toBe("suspicious MEDIUM S3h");
+    expect(v(PAYPAL, L("Learn PayPal Basics", "John Smith", { release_date: isoDaysAgo(900) }))).toBe("third_party LOW S2b");
   });
 
   it("N1: a seller URL only adds to corroborated evidence; shared hosting never counts", () => {
@@ -521,10 +524,13 @@ describe("code re-review round 2 probes (regressions)", () => {
     expect(v(PAYPAL, L("PayPal", "John Smith", { description: "made by chad in georgia" }))).toBe("impersonation CRITICAL S3c");
     // A ccTLD seller caps a listing only on the brand's own label (or when corroborated). S2o
     // needs an aged listing or a corroborated publisher, so a new one is the regional cap.
-    expect(v(PAYPAL, L("PayPal Cash Kenya", "Nairobi Media Ltd", { seller_url: "https://paypal.co.ke", ...PAY_DESC }))).toBe("suspicious MEDIUM S3h");
+    // Review round 3: a ccTLD seller — even on the brand's own label — never buys the regional cap
+    // without an anchored or established publisher.
+    expect(v(PAYPAL, L("PayPal Cash Kenya", "Nairobi Media Ltd", { seller_url: "https://paypal.co.ke", ...PAY_DESC }))).toBe("impersonation HIGH S3h");
     expect(v(PAYPAL, L("PayPal Cash Kenya", "Nairobi Media Ltd", { seller_url: "https://paypal.co.ke", ...PAY_DESC, release_date: isoDaysAgo(900), rating_count: 3 })))
       .toBe("suspicious MEDIUM S2o");
-    expect(v(PAYPAL, L("PayPal Cash Kenya", "Jane Doe", { seller_url: "https://paypal.co.ke", ...PAY_DESC }))).toBe("suspicious MEDIUM S3h");
+    expect(v(PAYPAL, L("PayPal Cash Kenya", "Jane Doe", { seller_url: "https://paypal.co.ke", ...PAY_DESC }))).toBe("impersonation HIGH S3h");
+    expect(classifyAppV2(PAYPAL, L("PayPal Cash Kenya", "Jane Doe", { seller_url: "https://paypal.co.ke" }), ctx({ publishers: pub(2, true) })).evidence.regional).toBe(true);
     expect(v(PAYPAL, L("PayPal Cash Kenya", "Nairobi Media Ltd", { seller_url: "https://nmedia.co.ke", ...PAY_DESC }))).toBe("impersonation HIGH S3h");
   });
 
@@ -592,9 +598,9 @@ describe("code re-review round 3 probes (regressions)", () => {
 
   it("M1: brand-led companion apps that are new and low-rated reach at least suspicious", () => {
     for (const app of ["PayPal for Business", "PayPal for iPhone", "PayPal Business Edition", "PayPal News", "PayPal Guide", "PayPal Fan Club"]) {
-      ok(PAYPAL, app, "X Ltd", "suspicious MEDIUM S2b");
+      ok(PAYPAL, app, "X Ltd", "suspicious MEDIUM S3h"); // no S2b downgrade when new + uncorroborated (round 3)
     }
-    ok(B("Coinbase", "coinbase.com"), "Coinbase for Business", "X Ltd", "suspicious MEDIUM S2b");
+    ok(B("Coinbase", "coinbase.com"), "Coinbase for Business", "X Ltd", "suspicious MEDIUM S3h");
     // Old / well-rated companions, or anchored ones, stay third_party.
     ok(PAYPAL, "PayPal for Business", "X Ltd", "third_party LOW S2b", { release_date: isoDaysAgo(1500), rating_count: 3000 });
     ok(PAYPAL, "PayPal Guide", "X Ltd", "third_party LOW S2b", {}, ctx({ publishers: pub(1, true) }));
@@ -619,8 +625,12 @@ describe("code re-review round 3 probes (regressions)", () => {
     ok(PAYPAL, "PayPal Login", "PayPal Help Ltd", "impersonation HIGH S3u", { seller_url: "https://x.ng" });
     ok(PAYPAL, "PayPal Login", "John Smith", "impersonation CRITICAL S2c", { seller_url: "https://x.ng" });
     // The brand's own label on a ccTLD (absa.co.ug for absa.co.za) is regional.
+    // The brand's own label on a ccTLD (absa.co.ug for absa.co.za) is regional only for an anchored /
+    // established publisher (review round 3); otherwise the tiers decide.
     ok(B("Absa", "absa.co.za", { sector: "banking" }), "Absa Uganda Cash", "Kampala Fintech Ltd", "suspicious MEDIUM S3h", { seller_url: "https://www.absa.co.ug/" });
-    ok(B("Absa", "absa.co.za", { sector: "banking" }), "Absa Uganda Cash", "Jane Doe", "suspicious MEDIUM S3h", { seller_url: "https://www.absa.co.ug/", description: "Mobile banking" });
+    ok(B("Absa", "absa.co.za", { sector: "banking" }), "Absa Uganda Cash", "Jane Doe", "impersonation HIGH S3h", { seller_url: "https://www.absa.co.ug/", description: "Mobile banking" });
+    ok(B("Absa", "absa.co.za", { sector: "banking" }), "Absa Uganda Cash", "Jane Doe", "suspicious MEDIUM S3h",
+      { seller_url: "https://www.absa.co.ug/", description: "Mobile banking" }, ctx({ publishers: pub(2, true) }));
     ok(B("Absa", "absa.co.za", { sector: "banking" }), "Absa Uganda Cash", "Jane Doe", "impersonation HIGH S3h", { seller_url: "https://absa-ug.com/", description: "Mobile banking" });
   });
 
@@ -784,8 +794,15 @@ describe.skipIf(!hasSqlite())("D1: batch context, listing-id fix, backfill, repo
       classification_v2: "impersonation" });
     insertListing("zi2", "b2", "zi2", "zi2", { app_name: "Zentrix Pay", developer_name: "Reviewed Two", categories: '["Navigation"]',
       classification: "unrelated", classified_by: "manual" });
+    // A listing v1 rated impersonation / v2 rated suspicious counts only when established (released
+    // > 18 months ago or >= 1,000 ratings): zv1 is an old namesake and counts, zv2 is a fresh disputed
+    // listing and does not.
     insertListing("zv1", "b2", "zv1", "zv1", { app_name: "Zentrix Lamp", developer_name: "Counted V1", categories: '["Lifestyle"]',
+      classification: "impersonation", classification_v2: "suspicious", release_date: "2020-01-01T00:00:00Z" });
+    insertListing("zv2", "b2", "zv2", "zv2", { app_name: "Zentrix Coin", developer_name: "Fresh Disputed", categories: '["Shopping"]',
       classification: "impersonation", classification_v2: "suspicious" });
+    insertListing("zv3", "b2", "zv3", "zv3", { app_name: "Zentrix Atlas Pro", developer_name: "Rated Disputed", categories: '["Weather"]',
+      classification: "unrelated", classification_v2: "suspicious", rating_count: 1500 });
     // Not counted: a companion / nominative / lure name, a fresh listing, an anchored developer.
     insertListing("zx1", "b2", "zx1", "zx1", { app_name: "Zentrix Remote", developer_name: "Remote Co", categories: '["Utilities"]' });
     insertListing("zx2", "b2", "zx2", "zx2", { app_name: "Free Zentrix Coins", developer_name: "Lure Co", categories: '["Games"]' });
@@ -797,7 +814,7 @@ describe.skipIf(!hasSqlite())("D1: batch context, listing-id fix, backfill, repo
     const brands = new Map<string, AppStoreBrandV2>([["b1", B("Acme", "acme.example")], ["b2", B("Zentrix", "zentrix.example")]]);
     log.length = 0;
     const stats = await loadBrandListingStatsV2(env.DB, brands, new Map([["b2", new Set(["zx4"])]]), nowMs);
-    expect(stats.get("b2")).toEqual({ dispersionDevelopers: 9, dispersionCategories: 9, dominant: false, ownedListing: false });
+    expect(stats.get("b2")).toEqual({ dispersionDevelopers: 10, dispersionCategories: 10, dominant: false, ownedListing: false });
     expect(stats.get("b1")).toEqual({ dispersionDevelopers: 0, dispersionCategories: 0, dominant: true, ownedListing: true });
     expect(log).toHaveLength(1);
     // Wired into the batch context: Zentrix is generic by dispersion, Acme (a dictionary word) is dominant.

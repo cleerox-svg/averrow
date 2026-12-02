@@ -107,7 +107,7 @@ describe("the analyst's 146 labelled alert-tier rows (prod 2026-12-02)", () => {
       "F ALERT": 3,
       "O REVIEW": 2, "O SUPPRESSED": 1,
       "U CLEAR": 9, "U REVIEW": 63, "U SUPPRESSED": 13,
-      "N ALERT": 2, "N CLEAR": 10, "N REVIEW": 22, "N SUPPRESSED": 2,
+      "N ALERT": 2, "N CLEAR": 9, "N REVIEW": 23, "N SUPPRESSED": 2,
       "P ALERT": 1, "P CLEAR": 2, "P REVIEW": 14,
       "Q REVIEW": 2,
     });
@@ -254,6 +254,33 @@ describe("S2d events, S2o own-label seller", () => {
     // Corroborated ownership still wins (S1b), and a name lure is not capped.
     expect(v(kroger, L("Kroger Pay", "Kroger Co", { seller_url: "https://www.kroger.com/", ...old }))).toBe("legitimate LOW S1b");
     expect(v(kroger, L("Kroger Free Coupons", "Patchboard, LLC", { seller_url: "https://www.kroger.com/" }))).toBe("impersonation HIGH S2c");
+  });
+});
+
+describe("review round 3: regional cap, S2b gate", () => {
+  const coinbase = B("Coinbase", "coinbase.com", { sector: "crypto" });
+  it("a ccTLD seller on the brand's own label buys the regional cap only for an anchored or established publisher, at every tier", () => {
+    const fresh = { seller_url: "https://coinbase.cm/", rating_count: 3, release_date: new Date(NOW - 10 * DAY).toISOString() };
+    expect(v(coinbase, L("Coinbase Free Bitcoin", "Coin Holdings Ltd", fresh))).toBe("impersonation HIGH S2c");
+    expect(classifyAppV2(coinbase, L("Coinbase Free Bitcoin", "Coin Holdings Ltd", fresh), ctx()).evidence.regional).toBe(false);
+    // Anchored: regional (and the alert tier caps at review anyway).
+    const anchored = ctx({ publishers: new Map([["d1", { listings: 2, anchored: true }]]) });
+    expect(classifyAppV2(coinbase, L("Coinbase Free Bitcoin", "Coin Holdings Ltd", fresh), anchored).evidence.regional).toBe(true);
+    expect(v(coinbase, L("Coinbase Free Bitcoin", "Coin Holdings Ltd", fresh), anchored)).toBe("suspicious MEDIUM S2c");
+    // Statista Kenya from statista.co.ke by an unanchored company: no regional cap; without context
+    // the S3h gate keeps it at review, with context it alerts.
+    const st = B("Statista", "statista.com");
+    const stKenya = { seller_url: "https://statista.co.ke/", release_date: new Date(NOW - 60 * DAY).toISOString() };
+    expect(v(st, L("Statista Kenya", "IMPERIOPAY LTD", stKenya))).toBe("suspicious MEDIUM S3h");
+    expect(v(st, L("Statista Kenya", "IMPERIOPAY LTD", { ...stKenya, description: "Data from statista.com" }))).toBe("impersonation HIGH S3h");
+  });
+
+  it("S2b (\"for <brand>\", learn, guide, news …) needs a corroborated publisher on a new, low-rated listing", () => {
+    expect(v(coinbase, L("Tracker for Coinbase", "Sam Lee"))).toBe("suspicious MEDIUM S3h");
+    expect(v(coinbase, L("Tracker for Coinbase", "Sam Lee", old))).toBe("third_party LOW S2b");
+    expect(v(coinbase, L("Tracker for Coinbase", "Sam Lee"), ctx({ publishers: new Map([["d1", { listings: 1, anchored: true }]]) })))
+      .toBe("third_party LOW S2b");
+    expect(v(B("Php", "php.net"), L("Learn PHP Offline", "Shahbaz Khan", old))).toBe("third_party LOW S2b");
   });
 });
 

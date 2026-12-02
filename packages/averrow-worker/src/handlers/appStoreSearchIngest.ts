@@ -160,7 +160,9 @@ function parseOneSearch(entry: unknown, at: string): OneSearch {
  * de-duplicated by app id, first term first, each tagged in `app_terms`
  * with every term that returned it — live v1 classifies only the bare-name
  * term's apps; a term that failed beside one that answered is kept as
- * `partial_failure`), failed (first error) only when every term failed.
+ * `partial_failure`, and every failed term in `failed_terms` — the ingest
+ * treats a failed BARE-NAME term as a failed search), failed (first error)
+ * only when every term failed.
  */
 export function mergeSearches(searches: ReadonlyArray<{ term: string; search: PrefetchedAppStoreSearch }>): PrefetchedAppStoreSearch {
   const ok = searches.filter((s): s is { term: string; search: Extract<PrefetchedAppStoreSearch, { status: "ok" }> } => s.search.status === "ok");
@@ -178,9 +180,11 @@ export function mergeSearches(searches: ReadonlyArray<{ term: string; search: Pr
       apps.push(app);
     }
   }
-  const failed = searches.find((s) => s.search.status === "failed")?.search;
-  return failed && failed.status === "failed"
-    ? { status: "ok", apps, app_terms: appTerms, partial_failure: { error: failed.error, http_status: failed.http_status } }
+  const failedTerms = searches.flatMap((s) =>
+    s.search.status === "failed" ? [{ term: s.term, error: s.search.error, http_status: s.search.http_status }] : []);
+  const first = failedTerms[0];
+  return first
+    ? { status: "ok", apps, app_terms: appTerms, partial_failure: { error: first.error, http_status: first.http_status }, failed_terms: failedTerms }
     : { status: "ok", apps, app_terms: appTerms };
 }
 

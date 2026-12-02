@@ -438,34 +438,56 @@ describe.skipIf(!hasSqlite())("app-store search endpoints (index.ts → real SQL
       disperse("p1", "Compound");
       raw.exec("UPDATE brand_monitor_schedule SET next_check = '2026-01-01 00:00:00' WHERE brand_id = 'p1'");
       const kvStore = (env.CACHE as unknown as { store: Map<string, string> }).store;
-      kvStore.set("appstore:search_fail:p1", "1");
+      // The partial ladder has its OWN counter (review round 3); a bare-name success clears the full one.
+      kvStore.set("appstore:partial_fail:p1", "1");
+      kvStore.set("appstore:search_fail:p1", "2");
       const res = await ingest([{ brand_id: "p1", searches: [
         { term: "Compound", status: "ok", apps: [rawApp({ trackName: "Compound Wallet" })] },
         { term: "Compound crypto", status: "failed", http_status: 429, error: "iTunes search failed: 429" },
       ] }]);
       expect(res.status).toBe(200);
       const body = await res.json() as { data: Record<string, unknown> };
-      // A second consecutive failure (the counter was 1): the failure ladder's 24h, not a fixed retry.
+      // A second consecutive partial: the ladder's 24h, not a fixed retry.
       expect(body.data).toMatchObject({
         brands_processed: 1, searches_partial: 1, searches_failed: 0,
         outcomes: [{ brand_id: "p1", outcome: "scanned", partial_failure: "iTunes search failed: 429", retry_hours: 24 }],
       });
-      expect(kvStore.get("appstore:search_fail:p1")).toBe("2");
+      expect(kvStore.get("appstore:partial_fail:p1")).toBe("2");
+      expect(kvStore.has("appstore:search_fail:p1")).toBe(false);
       const h = hoursUntil(scheduleRow("p1").next_check);
       expect(h).toBeGreaterThan(23);
       expect(h).toBeLessThan(25);
-      // A third: the brand's normal interval — a permanently failing term cannot rescan it every run.
+      // A third: the brand's normal interval — a permanently failing context term cannot rescan it every run.
       raw.exec("UPDATE brand_monitor_schedule SET next_check = '2026-01-01 00:00:00' WHERE brand_id = 'p1'");
       const again = await ingest([{ brand_id: "p1", searches: [
         { term: "Compound", status: "ok", apps: [] },
         { term: "Compound crypto", status: "failed", http_status: 429, error: "iTunes search failed: 429" },
       ] }]);
       expect(await again.json()).toMatchObject({ data: { outcomes: [{ brand_id: "p1", retry_hours: null }] } });
-      expect(kvStore.get("appstore:search_fail:p1")).toBe("3");
-      // Both terms answering clears the counter.
+      expect(kvStore.get("appstore:partial_fail:p1")).toBe("3");
+      // Both terms answering clears it.
       raw.exec("UPDATE brand_monitor_schedule SET next_check = '2026-01-01 00:00:00' WHERE brand_id = 'p1'");
       await ingest([{ brand_id: "p1", searches: [{ term: "Compound", status: "ok", apps: [] }, { term: "Compound crypto", status: "ok", apps: [] }] }]);
-      expect(kvStore.has("appstore:search_fail:p1")).toBe(false);
+      expect(kvStore.has("appstore:partial_fail:p1")).toBe(false);
+    }, 60_000);
+
+    it("the BARE-NAME term failing while a context term answered is a search failure (nothing written, full ladder)", async () => {
+      quiet();
+      watch("bf", "Compound", "compound.finance", { sector: "crypto" });
+      disperse("bf", "Compound");
+      raw.exec("UPDATE brand_monitor_schedule SET next_check = '2026-01-01 00:00:00' WHERE brand_id = 'bf'");
+      const kvStore = (env.CACHE as unknown as { store: Map<string, string> }).store;
+      const res = await ingest([{ brand_id: "bf", searches: [
+        { term: "Compound", status: "failed", http_status: 503, error: "iTunes search failed: 503" },
+        { term: "Compound crypto", status: "ok", apps: [rawApp({ trackId: 777, trackName: "Compound Wallet" })] },
+      ] }]);
+      expect(await res.json()).toMatchObject({
+        data: { brands_processed: 0, searches_failed: 1, searches_partial: 0, outcomes: [{ brand_id: "bf", outcome: "search_failed", consecutive_failures: 1, retry_hours: 1 }] },
+      });
+      expect(raw.prepare("SELECT COUNT(*) AS n FROM app_store_listings WHERE brand_id = 'bf' AND app_id = '777'").get()).toEqual({ n: 0 });
+      expect(scheduleRow("bf").last_checked).toBeNull();
+      expect(kvStore.get("appstore:search_fail:bf")).toBe("1");
+      expect(kvStore.has("appstore:partial_fail:bf")).toBe(false);
     }, 60_000);
 
     it("alerts are capped at 10 per brand per ingest; every listing still upserts", async () => {
@@ -556,6 +578,51 @@ describe.skipIf(!hasSqlite())("app-store search endpoints (index.ts → real SQL
       ] }]);
       expect(raw.prepare("SELECT classification, severity FROM app_store_listings WHERE brand_id = 'cx' AND app_id = '501'").get())
         .toEqual({ classification: bare.classification, severity: bare.severity });
+    }, 60_000);
+
+    it("false_positive / dismissed alerts are handled (only resolved re-alerts); 10 marked false_positive → the next scan alerts the remaining 2", async () => {
+      const apps = Array.from({ length: 12 }, (_, i) => rawApp({ trackId: 2000 + i, bundleId: `com.evil.fp${i}` }));
+      expect(await data(await ingest([{ brand_id: "b1", term: "Acme", status: "ok", apps }])))
+        .toMatchObject({ alerts_created: 10, alerts_capped: 2 });
+      raw.prepare("UPDATE alerts SET status = 'false_positive'").run();
+      makeDue("b1");
+      expect(await data(await ingest([{ brand_id: "b1", term: "Acme", status: "ok", apps }])))
+        .toMatchObject({ alerts_created: 2, alerts_deduped: 10, alerts_capped: 0 });
+      raw.prepare("UPDATE alerts SET status = 'dismissed' WHERE status = 'new'").run();
+      makeDue("b1");
+      expect(await data(await ingest([{ brand_id: "b1", term: "Acme", status: "ok", apps }])))
+        .toMatchObject({ alerts_created: 0, alerts_deduped: 12 });
+    }, 60_000);
+
+    it("a listing staff classified (classified_by manual) never alerts", async () => {
+      expect(await data(await ingest([{ brand_id: "b1", term: "Acme", status: "ok", apps: [rawApp()] }]))).toMatchObject({ alerts_created: 1 });
+      raw.prepare("UPDATE alerts SET status = 'resolved'").run();
+      raw.prepare("UPDATE app_store_listings SET classified_by = 'manual', classification = 'impersonation' WHERE brand_id = 'b1'").run();
+      makeDue("b1");
+      expect(await data(await ingest([{ brand_id: "b1", term: "Acme", status: "ok", apps: [rawApp()] }])))
+        .toMatchObject({ alerts_created: 0 });
+      expect(raw.prepare("SELECT classified_by FROM app_store_listings WHERE brand_id = 'b1'").get()).toEqual({ classified_by: "manual" });
+    }, 60_000);
+
+    it("context-only rows are marked v2_shadow and left out of human-facing counts (app-store brand summary)", async () => {
+      raw.exec("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00'");
+      watch("hx", "Compound", "compound.finance", { sector: "crypto" });
+      disperse("hx", "Compound");
+      raw.exec("UPDATE app_store_listings SET status = 'resolved' WHERE brand_id = 'hx'"); // only this ingest's rows are active
+      await ingest([{ brand_id: "hx", searches: [
+        { term: "Compound", status: "ok", apps: [rawApp({ trackId: 601, trackName: "Compound Wallet", bundleId: "com.x.601" })] },
+        { term: "Compound crypto", status: "ok", apps: [rawApp({ trackId: 602, trackName: "Compound Wallet Pro", bundleId: "com.x.602" })] },
+      ] }]);
+      expect(raw.prepare("SELECT app_id, classified_by FROM app_store_listings WHERE brand_id = 'hx' AND app_id IN ('601', '602') ORDER BY app_id").all())
+        .toEqual([{ app_id: "601", classified_by: "system" }, { app_id: "602", classified_by: "v2_shadow" }]);
+      const { buildAppStoreBrandSummary } = await import("../src/lib/cube-builder");
+      await buildAppStoreBrandSummary(env);
+      expect(raw.prepare("SELECT total_active FROM app_store_brand_summary WHERE brand_id = 'hx'").get()).toEqual({ total_active: 1 });
+      // Once the bare-name search returns it, v1 owns the row and it is visible.
+      makeDue("hx");
+      await ingest([{ brand_id: "hx", term: "Compound", status: "ok", apps: [rawApp({ trackId: 602, trackName: "Compound Wallet Pro", bundleId: "com.x.602" })] }]);
+      expect(raw.prepare("SELECT classified_by FROM app_store_listings WHERE brand_id = 'hx' AND app_id = '602'").get())
+        .toEqual({ classified_by: "system" });
     }, 60_000);
 
     it("the bare-name search must be in every post (a context-only post is refused)", async () => {
