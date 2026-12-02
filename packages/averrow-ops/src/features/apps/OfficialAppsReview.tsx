@@ -37,7 +37,7 @@ const STATUS_VARIANT: Record<CandidateStatus, 'success' | 'critical' | 'default'
 // The kit's inline Select sizes to its longest option; on a phone it must fill the
 // card instead (stacked under the search) and truncate long labels.
 const SELECT_WRAP = 'min-w-0 max-w-full sm:w-auto [&>.ds-select-wrap]:block [&>.ds-select-wrap]:w-full [&>.ds-select-wrap]:min-w-0 sm:[&>.ds-select-wrap]:inline-block sm:[&>.ds-select-wrap]:w-auto';
-const SELECT_CLS = 'w-full min-w-0 max-w-full truncate sm:w-auto sm:min-w-[148px] sm:max-w-[16rem]';
+const SELECT_CLS = 'w-full min-w-0 max-w-full truncate sm:w-auto sm:min-w-[148px] sm:max-w-[16rem] text-left [text-align-last:left]';
 
 interface Decision { candidate: OfficialCandidate; decision: 'approve' | 'reject' }
 
@@ -276,6 +276,7 @@ export function OfficialAppsReview() {
 
       <FilterBar
         size="md"
+        searchDivider={false}
         filterLabel="Status"
         filters={[
           ...CANDIDATE_STATUSES.map((s) => ({ value: s as StatusFilter, label: STATUS_LABELS[s] })),
