@@ -24,17 +24,21 @@ import { callAnthropicJSON, isAiTaskAllowed } from "../lib/anthropic";
 import { classifySaasTechnique } from "../lib/saas-classifier";
 import { HOT_PATH_HAIKU } from "../lib/ai-models";
 import { cachedCount, THREATS_TOTAL_TTL_S } from "../lib/cached-count";
-import { withOverloadRetry } from "../lib/d1-retry";
+import { withOverloadRetry, isTransientD1Failure, isD1RetryDeadlineGiveUp } from "../lib/d1-retry";
 
 /**
  * Overload budgets (2026-12-02: three runs in a row failed within a second on
  * "D1 DB is overloaded" and tripped the auto-pause). D1 rejects every
  * statement for a rolling 10 s window once overloaded, so reads and the
- * per-threat UPDATE retry with the overload backoff (3 s / 6 s / 12 s), but
+ * per-threat write retry with the overload backoff (3 s / 6 s / 12 s), but
  * never start a retry past these offsets from run start: Sentinel is awaited
  * inline in the hourly :07 tick and must not hold it for long.
  */
 export const SENTINEL_READ_DEADLINE_MS = 60_000;
+/** Sentinel's hard stop inside the :07 tick: the enrichment loop's tick
+ *  deadline (scheduledTime + 12 min) plus this grace, passed by the
+ *  orchestrator as `input.tickDeadlineMs`. */
+export const SENTINEL_TICK_GRACE_MS = 30_000;
 export const SENTINEL_WRITE_DEADLINE_MS = 150_000;
 
 // ─── Homoglyph & brand-squatting detection ──────────────────────
@@ -168,19 +172,53 @@ export const sentinelAgent: AgentModule = {
   async execute(ctx: AgentContext): Promise<AgentResult> {
     const { env } = ctx;
     const runStart = Date.now();
-    const readDeadline = runStart + SENTINEL_READ_DEADLINE_MS;
-    const writeDeadline = runStart + SENTINEL_WRITE_DEADLINE_MS;
+    // The orchestrator passes the tick's own cut-off (`tickDeadlineMs`) so a
+    // long overload can't push the rest of the :07 tick (analyst, hour-gated
+    // dispatches) past the invocation's wall-clock limit.
+    const tickDeadline = typeof ctx.input?.tickDeadlineMs === "number"
+      ? ctx.input.tickDeadlineMs
+      : Number.POSITIVE_INFINITY;
+    const readDeadline = Math.min(runStart + SENTINEL_READ_DEADLINE_MS, tickDeadline);
+    const writeDeadline = Math.min(runStart + SENTINEL_WRITE_DEADLINE_MS, tickDeadline);
 
-    // Load monitored brand keywords from DB, fall back to hardcoded list
-    const monitoredBrands = await withOverloadRetry(
-      () => env.DB.prepare(
-        `SELECT b.name FROM brands b
-         INNER JOIN monitored_brands mb ON mb.brand_id = b.id
-         WHERE mb.status = 'active'`
-      ).all<{ name: string }>(),
-      readDeadline,
-      "sentinel monitored-brands read",
-    ).catch(() => ({ results: [] as { name: string }[] }));
+    // A read that still fails on a transient D1 error (overload) after its
+    // retries ends the run as degraded with NOTHING written: classifying
+    // with the fallback brand list would permanently stamp confidence_score
+    // on rows Sentinel never revisits, and failing the run would count
+    // toward the agent auto-pause. The NULL-confidence rows wait for the
+    // next tick.
+    const skippedForOverload = (what: string, err: unknown): AgentResult => {
+      const reason = `${what} unavailable (D1 overloaded) — run skipped, nothing classified`;
+      console.warn(`[sentinel] ${reason}:`, err);
+      return {
+        itemsProcessed: 0,
+        itemsCreated: 0,
+        itemsUpdated: 0,
+        output: { classified: 0, skipped: "d1_overloaded" },
+        tokensUsed: 0,
+        degraded: { reason },
+      };
+    };
+
+    // Load monitored brand keywords from DB. The hardcoded list is used only
+    // when the read SUCCEEDS with no rows (or fails non-transiently, as before).
+    let monitoredBrands: { results: { name: string }[] };
+    try {
+      monitoredBrands = await withOverloadRetry(
+        () => env.DB.prepare(
+          `SELECT b.name FROM brands b
+           INNER JOIN monitored_brands mb ON mb.brand_id = b.id
+           WHERE mb.status = 'active'`
+        ).all<{ name: string }>(),
+        readDeadline,
+        "sentinel monitored-brands read",
+      );
+    } catch (err) {
+      if (isTransientD1Failure(err) || isD1RetryDeadlineGiveUp(err)) {
+        return skippedForOverload("monitored brands", err);
+      }
+      monitoredBrands = { results: [] };
+    }
 
     const brandKeywords = monitoredBrands.results.length > 0
       ? monitoredBrands.results.map((b) => b.name.toLowerCase().replace(/[^a-z0-9]/g, "")).filter((k) => k.length >= 3)
@@ -190,7 +228,14 @@ export const sentinelAgent: AgentModule = {
     // top-level read is unguarded (unlike monitoredBrands above, which has
     // a .catch fallback), so a transient error here fails the whole run.
     // The overload backoff rides out D1's 10 s window. Idempotent read.
-    const threats = await withOverloadRetry(
+    let threats: { results: Array<{
+      id: string; malicious_url: string | null; malicious_domain: string | null;
+      ip_address: string | null; asn: string | null; country_code: string | null;
+      source_feed: string; ioc_value: string | null;
+      threat_type: string | null; target_brand_id: string | null;
+    }> };
+    try {
+    threats = await withOverloadRetry(
       () =>
         env.DB.prepare(
           `SELECT id, malicious_url, malicious_domain, ip_address, asn, country_code, source_feed, ioc_value, threat_type, target_brand_id
@@ -206,6 +251,12 @@ export const sentinelAgent: AgentModule = {
       readDeadline,
       "sentinel unclassified-threats read",
     );
+    } catch (err) {
+      if (isTransientD1Failure(err) || isD1RetryDeadlineGiveUp(err)) {
+        return skippedForOverload("unclassified threats", err);
+      }
+      throw err;
+    }
 
     // Both counts are diagnostic only — cache via cachedCount (KV-
     // backed) so we don't full-scan the 174K-row threats table on
@@ -221,7 +272,7 @@ export const sentinelAgent: AgentModule = {
     // well within tolerance and quadruples the hit rate.
     // 2026-10: shared THREATS_TOTAL_TTL_S (6h) — diagnostic-only here.
     // Diagnostic-only: a failed count (e.g. D1 overloaded on a cache miss)
-    // must never fail the run — it reads as 0 in the summary.
+    // must never fail the run — it reads as "unknown" / null in the summary.
     const diagnosticCount = (key: string, ttl: number, sql: string): Promise<{ n: number } | null> =>
       cachedCount(env, key, ttl, async () => {
         const row = await env.DB.prepare(sql).first<{ n: number }>();
@@ -287,7 +338,16 @@ export const sentinelAgent: AgentModule = {
     const SENTINEL_CONCURRENCY = 5;
     const threatList = threats.results;
 
+    // Stop starting waves once the write deadline has passed or a write
+    // gave up on it: each remaining write would make one attempt against an
+    // overloaded DB and fail. Unprocessed rows keep NULL confidence and are
+    // picked up next tick.
+    let writeBudgetSpent = false;
     for (let i = 0; i < threatList.length; i += SENTINEL_CONCURRENCY) {
+      if (writeBudgetSpent || Date.now() >= writeDeadline) {
+        writeBudgetSpent = true;
+        break;
+      }
       const wave = threatList.slice(i, i + SENTINEL_CONCURRENCY);
       await Promise.all(wave.map((threat) => processThreat(threat)));
     }
@@ -443,6 +503,7 @@ export const sentinelAgent: AgentModule = {
         );
         itemsUpdated++;
       } catch (err) {
+        if (isD1RetryDeadlineGiveUp(err)) writeBudgetSpent = true;
         console.error(`[sentinel] update failed for ${threat.id}:`, err);
       }
     }
@@ -462,7 +523,7 @@ export const sentinelAgent: AgentModule = {
       type: "classification",
       summary: itemsProcessed > 0
         ? `Sentinel classified ${itemsUpdated} threats (${itemsProcessed} processed, ${impersonationsFound} impersonations, rules=${itemsProcessed}, credentialPathEscalations=${credentialPathEscalations})`
-        : `Sentinel found 0 unclassified threats (${totalCount?.n ?? 0} total in DB, ${nullCount?.n ?? 0} with NULL confidence)`,
+        : `Sentinel found 0 unclassified threats (${totalCount?.n ?? "unknown"} total in DB, ${nullCount?.n ?? "unknown"} with NULL confidence)`,
       severity: "info",
       details: {
         processed: itemsProcessed,
@@ -470,8 +531,8 @@ export const sentinelAgent: AgentModule = {
         impersonationsFound,
         rulesClassified: itemsProcessed,
         credentialPathEscalations,
-        totalThreats: totalCount?.n ?? 0,
-        nullConfidenceThreats: nullCount?.n ?? 0,
+        totalThreats: totalCount?.n ?? null,
+        nullConfidenceThreats: nullCount?.n ?? null,
       },
     });
 
@@ -482,6 +543,11 @@ export const sentinelAgent: AgentModule = {
       output: { classified: itemsUpdated, impersonationsFound, credentialPathEscalations },
       tokensUsed: 0,
       agentOutputs: outputs,
+      // Some fetched threats were not classified (a write failed or the write
+      // deadline ran out) → 'partial' with completed_at, not 'success'.
+      ...(itemsUpdated < threatList.length
+        ? { degraded: { reason: `classified ${itemsUpdated} of ${threatList.length} fetched threats (D1 writes failed or write deadline reached)` } }
+        : {}),
     };
   },
 };
