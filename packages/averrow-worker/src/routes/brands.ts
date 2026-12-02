@@ -37,6 +37,9 @@ import {
   handleAppStoreOverview,
 } from "../handlers/appStoreMonitor";
 import {
+  handleListOfficialCandidates, handleDecideOfficialCandidate,
+} from "../handlers/appStoreOfficialCandidates";
+import {
   handleListDarkWebMentions, handleTriggerDarkWebScan,
   handleUpdateDarkWebMention, handleDarkWebOverview,
   handleListAllDarkWebMentions,
@@ -359,6 +362,24 @@ export function registerBrandRoutes(router: RouterType<IRequest>): void {
     const ctx = await requireStaffMutation(request, env);
     if (!isAuthContext(ctx)) return ctx;
     return handleUpdateOfficialApps(request, env, request.params["brandId"] ?? "", ctx.userId);
+  });
+  // Official-app auto-fill review list (handlers/appStoreOfficialCandidates.ts).
+  // Approve / reject use the official-apps PATCH guard exactly:
+  // requireStaffMutation here + assertBrandAccess(write) in the handler.
+  router.get("/api/admin/app-store/official-candidates", async (request: Request, env: Env) => {
+    const ctx = await requireStaff(request, env);
+    if (!isAuthContext(ctx)) return ctx;
+    return handleListOfficialCandidates(request, env);
+  });
+  router.post("/api/admin/app-store/official-candidates/:id/approve", async (request: Request & { params: Record<string, string> }, env: Env) => {
+    const ctx = await requireStaffMutation(request, env);
+    if (!isAuthContext(ctx)) return ctx;
+    return handleDecideOfficialCandidate(request, env, request.params["id"] ?? "", ctx.userId, "approve");
+  });
+  router.post("/api/admin/app-store/official-candidates/:id/reject", async (request: Request & { params: Record<string, string> }, env: Env) => {
+    const ctx = await requireStaffMutation(request, env);
+    if (!isAuthContext(ctx)) return ctx;
+    return handleDecideOfficialCandidate(request, env, request.params["id"] ?? "", ctx.userId, "reject");
   });
 
   // ─── Dark-Web Mention Monitoring ─────────────────────────────────

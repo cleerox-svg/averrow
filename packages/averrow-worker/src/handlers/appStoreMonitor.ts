@@ -16,6 +16,8 @@ import { newTally, addToTally, recordD1Reads } from "../lib/analytics";
 import type { Env } from "../types";
 import { isPlatformStaff, type AuthContext } from "../middleware/auth";
 import { appStoreV1VisibleSql } from "../lib/app-store-visibility";
+import { store } from "../lib/db-registry";
+import { parseOfficialApps, rememberRemovedOfficialApps } from "../lib/app-store-official-autofill";
 
 const VALID_CLASSIFICATIONS = [
   "official",
@@ -35,7 +37,7 @@ const VALID_STATUSES = [
 
 // ─── Shared ownership guard ──────────────────────────────────────
 
-async function assertBrandAccess(
+export async function assertBrandAccess(
   env: Env,
   brandId: string,
   userId: string,
@@ -341,7 +343,81 @@ export async function handleUpdateAppStoreListing(
   }
 }
 
+// ─── Allowlist re-classify (shared with the official-app auto-fill) ───
+
+/**
+ * Re-classify existing rows whose bundle_id or app_id now match an
+ * official_apps entry — flips previously-flagged entries back to 'official'
+ * without waiting for the next scan. Manual classifications are untouched.
+ * Used by PATCH /api/brands/:brandId/official-apps and by the official-app
+ * auto-fill / candidate approval (handlers/appStoreOfficialCandidates.ts).
+ */
+export async function reclassifyAllowlistedListings(
+  env: Env,
+  brandId: string,
+  entries: ReadonlyArray<{ platform: string; app_id?: string; bundle_id?: string }>,
+): Promise<void> {
+  const db = store(env, "core");
+  for (const entry of entries) {
+    if (entry.bundle_id) {
+      await db.prepare(`
+        UPDATE app_store_listings
+        SET classification = 'official',
+            classified_by = 'system',
+            classification_confidence = 1.0,
+            classification_reason = 'Bundle ID allowlisted',
+            severity = 'LOW',
+            impersonation_score = 0,
+            updated_at = datetime('now')
+        WHERE brand_id = ? AND store = ? AND LOWER(bundle_id) = LOWER(?) AND classified_by != 'manual'
+      `).bind(brandId, entry.platform, entry.bundle_id).run();
+    }
+    if (entry.app_id) {
+      await db.prepare(`
+        UPDATE app_store_listings
+        SET classification = 'official',
+            classified_by = 'system',
+            classification_confidence = 1.0,
+            classification_reason = 'App ID allowlisted',
+            severity = 'LOW',
+            impersonation_score = 0,
+            updated_at = datetime('now')
+        WHERE brand_id = ? AND store = ? AND app_id = ? AND classified_by != 'manual'
+      `).bind(brandId, entry.platform, entry.app_id).run();
+    }
+  }
+}
+
 // ─── PATCH /api/brands/:brandId/official-apps ────────────────────
+
+/**
+ * Entries of the stored official_apps that the new list no longer carries,
+ * by (platform, app_id) — the key app_store_official_candidates uses. An
+ * entry without an app_id has no candidate key and is not returned.
+ */
+export function removedOfficialAppEntries(
+  previous: readonly unknown[],
+  next: ReadonlyArray<{ platform: string; app_id?: string }>,
+): Array<{ platform: string; app_id: string; bundle_id: string | null; developer_id: string | null }> {
+  const keep = new Set(next.filter((e) => e.app_id).map((e) => `${e.platform.toLowerCase()}\u0000${e.app_id}`));
+  const out = new Map<string, { platform: string; app_id: string; bundle_id: string | null; developer_id: string | null }>();
+  for (const raw of previous) {
+    if (!raw || typeof raw !== "object") continue;
+    const o = raw as Record<string, unknown>;
+    const platform = typeof o.platform === "string" ? o.platform.trim().toLowerCase() : "";
+    const appId = typeof o.app_id === "string" ? o.app_id.trim() : typeof o.app_id === "number" ? String(o.app_id) : "";
+    if (!platform || !appId) continue;
+    const key = `${platform}\u0000${appId}`;
+    if (keep.has(key) || out.has(key)) continue;
+    out.set(key, {
+      platform,
+      app_id: appId,
+      bundle_id: typeof o.bundle_id === "string" && o.bundle_id.trim() ? o.bundle_id.trim() : null,
+      developer_id: typeof o.developer_id === "string" && o.developer_id.trim() ? o.developer_id.trim() : null,
+    });
+  }
+  return [...out.values()];
+}
 
 interface OfficialAppInput {
   platform: string;
@@ -389,42 +465,33 @@ export async function handleUpdateOfficialApps(
       });
     }
 
+    // Removal memory: entries staff take OFF the list become 'rejected'
+    // candidates so the official-app auto-fill never re-adds them. Written
+    // BEFORE the list changes, so no auto-fill run can see the entry gone
+    // without its rejection.
+    const before = await store(env, "core").prepare("SELECT official_apps FROM brands WHERE id = ?")
+      .bind(brandId).first<{ official_apps: string | null }>();
+    if (!before) return json({ success: false, error: "Brand not found" }, 404, origin);
+    const removed = removedOfficialAppEntries(parseOfficialApps(before.official_apps) ?? [], cleaned);
+    const rejectedWritten = removed.length > 0
+      ? await rememberRemovedOfficialApps(store(env, "core"), brandId, removed, userId)
+      : 0;
+
+    // Compare-and-set on the JSON read above: a concurrent edit (another
+    // staff PATCH, an auto-fill merge) makes this 409 instead of being lost.
     // `brands` has no `updated_at` column (prod + migrations) — naming it
     // made every call throw "no such column" and return 500 (2026-11-30).
-    await env.DB.prepare(
-      "UPDATE brands SET official_apps = ? WHERE id = ?",
-    ).bind(JSON.stringify(cleaned), brandId).run();
-
-    // Re-classify any existing rows whose bundle_id or app_id now match the allowlist —
-    // flips previously-flagged entries back to 'official' without waiting for the next scan.
-    for (const entry of cleaned) {
-      if (entry.bundle_id) {
-        await env.DB.prepare(`
-          UPDATE app_store_listings
-          SET classification = 'official',
-              classified_by = 'system',
-              classification_confidence = 1.0,
-              classification_reason = 'Bundle ID allowlisted',
-              severity = 'LOW',
-              impersonation_score = 0,
-              updated_at = datetime('now')
-          WHERE brand_id = ? AND bundle_id = ? AND classified_by != 'manual'
-        `).bind(brandId, entry.bundle_id).run();
-      }
-      if (entry.app_id) {
-        await env.DB.prepare(`
-          UPDATE app_store_listings
-          SET classification = 'official',
-              classified_by = 'system',
-              classification_confidence = 1.0,
-              classification_reason = 'App ID allowlisted',
-              severity = 'LOW',
-              impersonation_score = 0,
-              updated_at = datetime('now')
-          WHERE brand_id = ? AND store = ? AND app_id = ? AND classified_by != 'manual'
-        `).bind(brandId, entry.platform, entry.app_id).run();
-      }
+    const write = await env.DB.prepare(
+      "UPDATE brands SET official_apps = ? WHERE id = ? AND COALESCE(official_apps, '') = ?",
+    ).bind(JSON.stringify(cleaned), brandId, before.official_apps ?? "").run();
+    if ((write.meta?.changes ?? 0) === 0) {
+      return json({
+        success: false,
+        error: "official_apps changed since it was read; reload and retry",
+      }, 409, origin);
     }
+
+    await reclassifyAllowlistedListings(env, brandId, cleaned);
 
     // Allowlist edit may have re-classified many existing listings — invalidate
     // the cache so users immediately see the updated classifications.
@@ -435,7 +502,12 @@ export async function handleUpdateOfficialApps(
       userId,
       resourceType: "brand",
       resourceId: brandId,
-      details: { count: cleaned.length },
+      details: {
+        count: cleaned.length,
+        removed: removed.slice(0, 50).map((r) => ({ platform: r.platform, app_id: r.app_id })),
+        removed_count: removed.length,
+        rejected_candidates_written: rejectedWritten,
+      },
       request,
     });
 

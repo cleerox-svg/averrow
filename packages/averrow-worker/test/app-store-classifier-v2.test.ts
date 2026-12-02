@@ -46,7 +46,7 @@ import {
   type AppStoreBrandV2,
   type PublisherEvidenceV2,
 } from "../src/lib/app-store-classifier-v2";
-import { scanAppStoreForBrand, type BrandRow } from "../src/scanners/app-store-monitor";
+import { scanAppStoreForBrand, v2ListingFromITunesApp, type BrandRow } from "../src/scanners/app-store-monitor";
 import { buildAppStoreV2ShadowReport, handleAppStoreV2Shadow, parseV2BackfillParams } from "../src/handlers/appStoreV2Shadow";
 import { OPEN_ALERT_STATUSES, OPEN_ALERT_STATUSES_SQL, TENANT_OPEN_ALERTS_COUNT_SQL } from "../src/lib/tenant-open-alerts";
 import type { ITunesApp } from "../src/feeds/itunes";
@@ -886,6 +886,45 @@ describe.skipIf(!hasSqlite())("D1: batch context, listing-id fix, backfill, repo
     const r = await scanAppStoreForBrand(env, acmeRow, { status: "ok", apps: [app()] }, { userId: "u1" });
     expect(r.results).toHaveLength(1);
     expect(createAlert).toHaveBeenCalledTimes(1);
+  });
+
+  // Round 5 R3 (category mismatch) needs the listing's categories: a bank
+  // brand's impostor-shaped listing in Education / News is capped, the same
+  // listing in Finance is not. Both callers must pass categories through.
+  const BANK_ROW: BrandRow = {
+    id: "b3", name: "Globank", domain: "globank.example", aliases: null, brand_keywords: null, official_apps: null, sector: "banking",
+  };
+  const bankApp = (appId: string, categories: string[]) => app({
+    app_id: appId, bundle_id: `com.x.${appId}`, app_name: "Globank Institute", developer_name: "Eventogy Ltd", developer_id: `d${appId}`,
+    description: "Globank bank research and analysis on the global economy", categories,
+  });
+  const v2Of = (appId: string) => {
+    const r = raw.prepare("SELECT classification_v2, rule_v2, evidence_v2 FROM app_store_listings WHERE app_id = ?").get(appId) as
+      { classification_v2: string; rule_v2: string; evidence_v2: string };
+    return { classification: r.classification_v2, rule: r.rule_v2, cap: (JSON.parse(r.evidence_v2) as { precision_cap?: string }).precision_cap };
+  };
+
+  it("scanner: passes the app's categories to v2, so R3 caps an off-sector listing", async () => {
+    raw.prepare("INSERT INTO brands (id, name, canonical_domain, tier, sector) VALUES ('b3', 'Globank', 'globank.example', 'monitored', 'banking')").run();
+    expect(v2ListingFromITunesApp(bankApp("701", ["Education", "News"])).categories).toEqual(["Education", "News"]);
+    await scanAppStoreForBrand(env, BANK_ROW, { status: "ok", apps: [bankApp("701", ["Education", "News"]), bankApp("702", ["Finance"])] }, { userId: "u1" });
+    expect(v2Of("701")).toEqual({ classification: "suspicious", rule: "S3h", cap: "category_mismatch" });
+    expect(v2Of("702")).toEqual({ classification: "impersonation", rule: "S3h", cap: undefined });
+  });
+
+  it("backfill: reads the stored categories, so R3 caps an off-sector listing", async () => {
+    raw.prepare("INSERT INTO brands (id, name, canonical_domain, tier, sector) VALUES ('b3', 'Globank', 'globank.example', 'monitored', 'banking')").run();
+    const row = (id: string, cats: string | null) => insertListing(id, "b3", id, `d${id}`, {
+      app_name: "Globank Institute", developer_name: "Eventogy Ltd", bundle_id: `com.x.${id}`,
+      description: "Globank bank research and analysis on the global economy", categories: cats,
+    });
+    row("801", JSON.stringify(["Education", "News"]));
+    row("802", JSON.stringify(["Finance"]));
+    row("803", null); // unknown categories: R3 never fires
+    expect(await body(await post("?dry_run=0"))).toMatchObject({ scanned: 3, written: 3 });
+    expect(v2Of("801")).toEqual({ classification: "suspicious", rule: "S3h", cap: "category_mismatch" });
+    expect(v2Of("802")).toEqual({ classification: "impersonation", rule: "S3h", cap: undefined });
+    expect(v2Of("803")).toEqual({ classification: "impersonation", rule: "S3h", cap: undefined });
   });
 
   const post = (qs: string) =>

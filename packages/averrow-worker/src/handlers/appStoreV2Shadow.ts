@@ -29,6 +29,7 @@ import {
   type AppStoreBrandV2,
 } from "../lib/app-store-classifier-v2";
 import { OPEN_ALERT_STATUSES_SQL } from "../lib/tenant-open-alerts";
+import { listingByDetailsSql, listingBySourceSql } from "../lib/app-store-alert-match";
 import { store } from "../lib/db-registry";
 import { audit } from "../lib/audit";
 import type { Env } from "../types";
@@ -77,6 +78,8 @@ interface ListingRow {
   rating_count: number | null;
   release_date: string | null;
   description: string | null;
+  /** Stored JSON-array text (iTunes genres); the classifier parses it (R3). */
+  categories: string | null;
   classification: string | null;
   severity: string | null;
   classification_v2: string | null;
@@ -127,7 +130,7 @@ export async function runAppStoreV2ShadowBackfill(
   const db = store(env, "core");
   const rows = (await db.prepare(`
     SELECT id, brand_id, store, app_id, bundle_id, app_name, developer_name, developer_id,
-           seller_url, rating_count, release_date, description, classification, severity,
+           seller_url, rating_count, release_date, description, categories, classification, severity,
            classification_v2, rule_v2
     FROM app_store_listings
     WHERE classified_by IN ('system', 'v2_shadow') AND id > ?
@@ -198,28 +201,19 @@ export async function runAppStoreV2ShadowBackfill(
 // ─── Shadow report ──────────────────────────────────────────────
 
 /**
- * Open app_store_impersonation alerts → their listing. The alert's
- * source_id is tried first; alerts raised before the source_id fix point at
- * a listing id that never existed, so fall back to (brand_id, store,
- * app_id) from details.
+ * Open app_store_impersonation alerts → their listing. The matching rule
+ * (source_id first, else brand + store + app_id from details for alerts
+ * raised before the source_id fix) lives in lib/app-store-alert-match.ts,
+ * shared with the alert cleanup tool.
  */
 export const OPEN_ALERT_V2_SQL = `
-  WITH open_alerts AS (
-    SELECT a.id, a.brand_id, a.source_id,
-           CASE WHEN json_valid(a.details) THEN json_extract(a.details, '$.store') END AS d_store,
-           CASE WHEN json_valid(a.details) THEN CAST(json_extract(a.details, '$.app_id') AS TEXT) END AS d_app_id
+  WITH resolved AS (
+    SELECT a.id,
+           ${listingBySourceSql("a")} AS by_source,
+           ${listingByDetailsSql("a")} AS by_details
     FROM alerts a
     WHERE a.alert_type = 'app_store_impersonation'
       AND a.status IN ${OPEN_ALERT_STATUSES_SQL}
-  ),
-  resolved AS (
-    SELECT oa.id,
-           (SELECT l.id FROM app_store_listings l WHERE l.id = oa.source_id) AS by_source,
-           (SELECT l.id FROM app_store_listings l
-             WHERE l.brand_id = oa.brand_id
-               AND l.store = COALESCE(oa.d_store, 'ios')
-               AND l.app_id = oa.d_app_id) AS by_details
-    FROM open_alerts oa
   )
   SELECT CASE WHEN r.by_source IS NOT NULL THEN 'source_id'
               WHEN r.by_details IS NOT NULL THEN 'details'
@@ -332,6 +326,10 @@ export async function buildAppStoreV2ShadowReport(env: Env): Promise<V2ShadowRep
 export async function handleAppStoreV2Shadow(request: Request, env: Env, url: URL): Promise<Response> {
   if (url.pathname === "/api/internal/app-store-classifier-v2/shadow-report" && request.method === "GET") {
     return Response.json({ success: true, data: await buildAppStoreV2ShadowReport(env) });
+  }
+  if (url.pathname === "/api/internal/app-store-classifier-v2/alert-cleanup") {
+    const { handleAppStoreAlertCleanup } = await import("./appStoreAlertCleanup");
+    return handleAppStoreAlertCleanup(request, env, url);
   }
   if (url.pathname === "/api/internal/app-store-classifier-v2/shadow-backfill" && request.method === "POST") {
     const parsed = parseV2BackfillParams(url.searchParams);

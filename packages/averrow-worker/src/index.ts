@@ -642,6 +642,9 @@ async function handleFetch(request: Request, env: Env, ctx: ExecutionContext): P
 
       // GET  /api/internal/app-store-classifier-v2/shadow-report
       // POST /api/internal/app-store-classifier-v2/shadow-backfill?limit=N[&cursor=<listingId>][&dry_run=0]
+      // POST /api/internal/app-store-classifier-v2/alert-cleanup?step=relink|collapse|retriage|undo[&dry_run=0]
+      //      (handlers/appStoreAlertCleanup.ts — undoable via app_store_alert_cleanup_log, migration 0343;
+      //       retriage is 409 until v2 is promoted)
       // App-store classifier v2 SHADOW (handlers/appStoreV2Shadow.ts): the
       // report is read-only (v1 × v2 confusion, open alerts v2 would
       // dismiss by rule); the backfill writes only the *_v2 columns, is a
@@ -655,6 +658,23 @@ async function handleFetch(request: Request, env: Env, ctx: ExecutionContext): P
         }
         const { handleAppStoreV2Shadow } = await import('./handlers/appStoreV2Shadow');
         return await handleAppStoreV2Shadow(request, env, url);
+      }
+
+      // POST /api/internal/app-store-official-autofill?limit=1..200[&cursor=<brandId>][&dry_run=0]
+      // Official-app auto-fill (lib/app-store-official-autofill.ts): the
+      // strongest ownership candidates are merged into brands.official_apps
+      // (never removing an entry), the rest are queued for staff review in
+      // app_store_official_candidates. DRY RUN unless dry_run=0; one audit
+      // row per applied call; loop on data.next_cursor until data.done.
+      // Deliberately NOT under /api/internal/app-store/ (GitHub-OIDC only).
+      if (url.pathname === '/api/internal/app-store-official-autofill') {
+        const internalSecret = (env as unknown as Record<string, unknown>).AVERROW_INTERNAL_SECRET as string | undefined;
+        const authHeader = request.headers.get('Authorization');
+        if (!timingSafeBearerEq(authHeader, internalSecret)) {
+          return new Response('Unauthorized', { status: 401 });
+        }
+        const { handleOfficialAutofill } = await import('./handlers/appStoreOfficialCandidates');
+        return await handleOfficialAutofill(request, env, url);
       }
 
       // POST /api/internal/brand-logos/backfill?limit=N[&cursor=<brandId>][&force=1][&dry_run=0]

@@ -696,6 +696,32 @@ describe.skipIf(!hasSqlite())("app-store search endpoints (index.ts → real SQL
       const d = (await res.json() as { data: { brands: Array<{ brand_id: string }> } }).data;
       expect(d.brands.map((b) => b.brand_id).sort()).toEqual(["s_anon", "s_real"]);
     }, 60_000);
+
+    it("a self_service row does not ungroup a brand staff also put on the watchlist (a staff row wins)", async () => {
+      raw.exec("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00'");
+      raw.prepare("INSERT OR IGNORE INTO users (id, email, name, role) VALUES ('self_service', 'self-service@example.invalid', 'Self service', 'client')").run();
+      watch("m_real", "Quorvex", "quorvex.com", { tranco: 500 });
+      watch("m_both", "Quorvex", "quorvex-app.com", { tranco: 100, addedBy: "self_service" });
+      // Staff also watch m_both (another watchlist row: PK is brand_id + tenant_id).
+      raw.prepare("INSERT INTO monitored_brands (brand_id, tenant_id, added_by) VALUES ('m_both', 'staff_tenant', 'u1')").run();
+      const res = await call("GET", "/api/internal/app-store/due?limit=10", await token());
+      const d = (await res.json() as { data: { brands: Array<{ brand_id: string }> } }).data;
+      // Grouped: one entry, on the better-ranked primary.
+      expect(d.brands.map((b) => b.brand_id)).toEqual(["m_both"]);
+    }, 60_000);
+
+    it("loadAppStoreScheduleMembers: ungroupable only when EVERY watchlist row is self_service", async () => {
+      const { loadAppStoreScheduleMembers } = await import("../src/scanners/app-store-monitor");
+      raw.exec("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00'");
+      raw.prepare("INSERT OR IGNORE INTO users (id, email, name, role) VALUES ('self_service', 'self-service@example.invalid', 'Self service', 'client')").run();
+      watch("g_anon", "Pellmora", "pellmora.com", { addedBy: "self_service" });
+      watch("g_mixed", "Brivane", "brivane.com", { addedBy: "self_service" });
+      raw.prepare("INSERT INTO monitored_brands (brand_id, tenant_id, added_by) VALUES ('g_mixed', 'staff_tenant', 'u1')").run();
+      watch("g_staff", "Ostrelle", "ostrelle.com");
+      const members = await loadAppStoreScheduleMembers(env, new Date().toISOString());
+      const groupable = Object.fromEntries(members.filter((m) => m.id.startsWith("g_")).map((m) => [m.id, m.groupable]));
+      expect(groupable).toEqual({ g_anon: false, g_mixed: true, g_staff: true });
+    }, 60_000);
   });
 
   describe("admin agent trigger cannot ingest (H1)", () => {

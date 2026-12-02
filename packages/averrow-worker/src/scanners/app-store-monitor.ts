@@ -36,6 +36,7 @@ import {
   parseJsonArray,
   shadowUpdateStatement,
   toAppStoreBrandV2,
+  type AppListingV2,
 } from "../lib/app-store-classifier-v2";
 import type { Env } from "../types";
 
@@ -449,7 +450,10 @@ const V2_ONLY_V1_VERDICT: ClassificationResult = {
 };
 
 /** Alert source ids per statement (D1 caps a statement at 100 binds). */
-const OPEN_ALERT_SOURCE_CHUNK = 90;
+const OPEN_ALERT_SOURCE_CHUNK = 90; // + the re-alert statuses, still < 100 binds
+
+/** Alert statuses that let a later live scan alert the same listing again. */
+export const APP_STORE_ALERT_REALERT_STATUSES: readonly string[] = ["resolved"];
 
 /**
  * Listing ids that already have an app_store_impersonation alert a human has
@@ -476,8 +480,8 @@ export async function handledAppStoreAlertSourceIds(env: Env, listingIds: readon
       WHERE source_type = 'app_store_monitor'
         AND source_id IN (${chunk.map(() => "?").join(", ")})
         AND alert_type = 'app_store_impersonation'
-        AND COALESCE(status, '') <> 'resolved'
-    `).bind(...chunk).all<{ source_id: string }>();
+        AND COALESCE(status, '') NOT IN (${APP_STORE_ALERT_REALERT_STATUSES.map(() => "?").join(", ")})
+    `).bind(...chunk, ...APP_STORE_ALERT_REALERT_STATUSES).all<{ source_id: string }>();
     for (const r of rows.results ?? []) out.add(r.source_id);
   }
   return out;
@@ -600,9 +604,12 @@ export async function scanAppStoreForBrand(
 
   // Alert on HIGH/CRITICAL impersonation findings: never again for a listing
   // whose alert is open or was closed as handled (false_positive /
-  // dismissed) — createAlert does not dedupe — and at most
+  // dismissed) and at most
   // MAX_APPSTORE_ALERTS_PER_BRAND_SCAN NEW alerts per scan — the rest are
-  // counted and alert on a later scan once earlier ones close.
+  // counted and alert on a later scan once earlier ones close. The pre-read
+  // below is the cheap batch filter; the authoritative check is createAlert's
+  // dedupeBySource (one INSERT … WHERE NOT EXISTS), so two overlapping
+  // ingests for the same listing cannot both create an alert.
   let alertsCreated = 0;
   let alertsCapped = 0;
   let alertsDeduped = 0;
@@ -638,6 +645,7 @@ export async function scanAppStoreForBrand(
         },
         sourceType: "app_store_monitor",
         sourceId: listingId,
+        dedupeBySource: { excludeStatuses: APP_STORE_ALERT_REALERT_STATUSES },
         eventData: {
           store: STORE_IOS,
           app_id: app.app_id,
@@ -649,6 +657,11 @@ export async function scanAppStoreForBrand(
       if (alertId) {
         alertsCreated++;
         results[c.index]!.alert_id = alertId;
+      } else if (brand.tier !== "tracked") {
+        // A concurrent ingest created it after our pre-read: nothing
+        // inserted, no triage, no fan-out. (A tracked-tier brand's null is
+        // createAlert's tier gate, not a dedupe, so it is not counted.)
+        alertsDeduped++;
       }
     } catch (alertErr) {
       logger.error("app_store_monitor_alert_error", {
@@ -711,6 +724,27 @@ export async function scanAppStoreForBrand(
 const V2_SHADOW_BATCH = 50;
 
 /**
+ * The v2 classifier input for a scanned iOS app. `categories` (iTunes
+ * `genres`, primary first) feeds round 5's R3 category-mismatch cap; without
+ * it R3 never fires.
+ */
+export function v2ListingFromITunesApp(app: ITunesApp): AppListingV2 {
+  return {
+    store: STORE_IOS,
+    app_id: app.app_id,
+    bundle_id: app.bundle_id,
+    app_name: app.app_name,
+    developer_name: app.developer_name,
+    developer_id: app.developer_id,
+    seller_url: app.seller_url,
+    rating_count: app.rating_count,
+    release_date: app.release_date,
+    description: app.description,
+    categories: app.categories,
+  };
+}
+
+/**
  * Compute v2 for the listings one brand scan just wrote and store it in the
  * shadow columns. Batch context (publisher evidence, data-driven generic
  * tokens, trusted seller domains) is one set of grouped reads per scan;
@@ -731,18 +765,7 @@ async function writeAppStoreV2Shadow(
   );
   const stmts: D1PreparedStatement[] = [];
   for (const { id, app } of written) {
-    const v2 = classifyWithBatchContext(batch, brand.id, {
-      store: STORE_IOS,
-      app_id: app.app_id,
-      bundle_id: app.bundle_id,
-      app_name: app.app_name,
-      developer_name: app.developer_name,
-      developer_id: app.developer_id,
-      seller_url: app.seller_url,
-      rating_count: app.rating_count,
-      release_date: app.release_date,
-      description: app.description,
-    });
+    const v2 = classifyWithBatchContext(batch, brand.id, v2ListingFromITunesApp(app));
     if (v2) stmts.push(shadowUpdateStatement(db, id, v2));
   }
   for (let i = 0; i < stmts.length; i += V2_SHADOW_BATCH) {
@@ -1283,8 +1306,10 @@ const BRAND_ID_CHUNK = 90;
  * once per call with what same-name grouping needs. Grouping itself happens
  * in JS (groupAppStoreSchedules): SQLite's lower() / trim() are ASCII- and
  * space-only. `groupable` = trusted canonical brand (TRUSTED_BRAND_CANONICAL_SQL)
- * that no org has claimed and that the anonymous public monitor did not add
- * (monitored_brands.added_by = 'self_service').
+ * that no org has claimed and that is not watched ONLY because the anonymous
+ * public monitor added it: ungroupable when every monitored_brands row for the
+ * brand has added_by = 'self_service'; one staff-added (any other added_by)
+ * watchlist row wins. The outer EXISTS guarantees at least one row.
  */
 export async function loadAppStoreScheduleMembers(env: Env, nowIso: string): Promise<AppStoreScheduleMember[]> {
   const rows = await store(env, "core").prepare(`
@@ -1292,7 +1317,8 @@ export async function loadAppStoreScheduleMembers(env: Env, nowIso: string): Pro
            MAX(CASE WHEN bms.next_check IS NULL OR bms.next_check <= ? THEN 1 ELSE 0 END) AS due,
            MAX(${TRUSTED_BRAND_CANONICAL_SQL}) AS trusted,
            MAX(CASE WHEN EXISTS (SELECT 1 FROM org_brands ob WHERE ob.brand_id = b.id) THEN 1 ELSE 0 END) AS claimed,
-           MAX(CASE WHEN EXISTS (SELECT 1 FROM monitored_brands sm WHERE sm.brand_id = b.id AND sm.added_by = 'self_service')
+           MAX(CASE WHEN NOT EXISTS (SELECT 1 FROM monitored_brands sm
+                                     WHERE sm.brand_id = b.id AND COALESCE(sm.added_by, '') <> 'self_service')
                     THEN 1 ELSE 0 END) AS self_service
     FROM brand_monitor_schedule bms
     CROSS JOIN brands b
