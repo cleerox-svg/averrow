@@ -128,4 +128,12 @@ describe('FilterBar search keys and size', () => {
     expect(onChange).toHaveBeenCalledWith('');
     expect(screen.getByRole('button', { name: 'All' }).className).toContain('text-[13px]');
   });
+
+  it('draws the search/pill divider by default and omits it with searchDivider={false}', () => {
+    const props = { search: { value: '', onChange: () => {} }, filters: FILTERS, active: 'all', onChange: () => {} };
+    const { container, rerender } = render(<FilterBar {...props} />);
+    expect(container.querySelector('div[aria-hidden].w-px')).not.toBeNull();
+    rerender(<FilterBar {...props} searchDivider={false} />);
+    expect(container.querySelector('div[aria-hidden].w-px')).toBeNull();
+  });
 });

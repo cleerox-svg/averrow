@@ -32,6 +32,12 @@ export interface FilterBarProps<V extends string = string> {
    * pills wrap onto their own row beneath it.
    */
   searchAccessory?: React.ReactNode;
+  /**
+   * Thin vertical rule between the search box and the pills (default true). Pass
+   * false when the pills wrap onto their own row on narrow screens, where the rule
+   * would otherwise dangle at the right edge of the search input.
+   */
+  searchDivider?: boolean;
   /** Right-side slot for action buttons. */
   actions?: React.ReactNode;
   /** Extra filter rows (e.g. a secondary group). */
@@ -49,7 +55,7 @@ const FOCUS_RING =
 // "show this subset" switches, not a form-style radio selection, and a
 // toggle reads naturally with a count in its name ("Critical, 12").
 export function FilterBar<V extends string = string>({
-  filters, active, onChange, search, searchAccessory, actions, children, className, filterLabel, size = 'sm',
+  filters, active, onChange, search, searchAccessory, searchDivider = true, actions, children, className, filterLabel, size = 'sm',
 }: FilterBarProps<V>) {
   const searchId = React.useId();
   const md = size === 'md';
@@ -83,7 +89,7 @@ export function FilterBar<V extends string = string>({
           </div>
         )}
 
-        {search && !searchAccessory && filters && filters.length > 0 && (
+        {search && !searchAccessory && searchDivider && filters && filters.length > 0 && (
           <div aria-hidden className="h-5 w-px shrink-0 bg-[var(--border-base)]" />
         )}
 
