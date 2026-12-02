@@ -65,9 +65,12 @@ export function appStoreSearchTerms(prepared: Pick<PreparedAppStoreBrandV2, "bra
  * Exactly the terms an ingest may carry for this brand: what the due
  * endpoint hands out (always including the bare name, which is also the
  * single-term legacy shape). Recomputed from the brand row and its listing
- * evidence, never from the runner. Genericness reads only listings first
- * seen > 7 days ago (and old listings for dominance), so a run's own ingest
- * cannot change the set between its due call and its posts.
+ * evidence, never from the runner. The set CAN change between a due call
+ * and its ingest — a Tranco import or a backfill can move the brand's rank,
+ * sector or listing evidence — and the ingest then rejects the brand's
+ * context term. That is self-healing: the brand was not written, its
+ * schedule did not advance, so it is still due and the next due call hands
+ * out the new set.
  */
 export function allowedAppStoreSearchTerms(prepared: Pick<PreparedAppStoreBrandV2, "brand" | "generic" | "dominant">): Set<string> {
   return new Set(appStoreSearchTerms(prepared));
@@ -104,9 +107,11 @@ export interface AppStoreScheduleMember {
   /**
    * May share a search with same-name rows: a trusted canonical brand
    * (TRUSTED_BRAND_CANONICAL_SQL, never self_service / public_assess /
-   * ai_attributed) that no org has claimed. Anything else is searched alone,
-   * so an anonymously created brand row can never become a group's primary
-   * and an org-claimed brand never loses its own search.
+   * ai_attributed), that no org has claimed, and that no anonymous
+   * self-service monitor request put on the watchlist (monitored_brands
+   * added_by = 'self_service'). Anything else is searched alone, so an
+   * anonymously created brand row can never become a group's primary and an
+   * org-claimed brand never loses its own search.
    */
   groupable: boolean;
 }

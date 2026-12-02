@@ -157,26 +157,31 @@ function parseOneSearch(entry: unknown, at: string): OneSearch {
 
 /**
  * One brand's searches → one result: ok when any term answered (apps
- * de-duplicated by app id, first term first; a term that failed beside one
- * that answered is kept as `partial_failure`, so the brand is retried at the
- * next run), failed (first error) only when every term failed.
+ * de-duplicated by app id, first term first, each tagged in `app_terms`
+ * with every term that returned it — live v1 classifies only the bare-name
+ * term's apps; a term that failed beside one that answered is kept as
+ * `partial_failure`), failed (first error) only when every term failed.
  */
-export function mergeSearches(searches: readonly PrefetchedAppStoreSearch[]): PrefetchedAppStoreSearch {
-  const ok = searches.filter((s): s is Extract<PrefetchedAppStoreSearch, { status: "ok" }> => s.status === "ok");
-  if (ok.length === 0) return searches[0]!;
-  const seen = new Set<string>();
+export function mergeSearches(searches: ReadonlyArray<{ term: string; search: PrefetchedAppStoreSearch }>): PrefetchedAppStoreSearch {
+  const ok = searches.filter((s): s is { term: string; search: Extract<PrefetchedAppStoreSearch, { status: "ok" }> } => s.search.status === "ok");
+  if (ok.length === 0) return searches[0]!.search;
+  const appTerms: Record<string, string[]> = {};
   const apps: ITunesApp[] = [];
-  for (const s of ok) {
-    for (const app of s.apps) {
-      if (seen.has(app.app_id)) continue;
-      seen.add(app.app_id);
+  for (const { term, search } of ok) {
+    for (const app of search.apps) {
+      const tags = appTerms[app.app_id];
+      if (tags) {
+        if (!tags.includes(term)) tags.push(term);
+        continue;
+      }
+      appTerms[app.app_id] = [term];
       apps.push(app);
     }
   }
-  const failed = searches.find((s): s is Extract<PrefetchedAppStoreSearch, { status: "failed" }> => s.status === "failed");
-  return failed
-    ? { status: "ok", apps, partial_failure: { error: failed.error, http_status: failed.http_status } }
-    : { status: "ok", apps };
+  const failed = searches.find((s) => s.search.status === "failed")?.search;
+  return failed && failed.status === "failed"
+    ? { status: "ok", apps, app_terms: appTerms, partial_failure: { error: failed.error, http_status: failed.http_status } }
+    : { status: "ok", apps, app_terms: appTerms };
 }
 
 /**
@@ -220,14 +225,14 @@ export function parseAppStoreIngestBody(raw: unknown): ParseOutcome {
       entries = [r];
     }
     const terms: string[] = [];
-    const searches: PrefetchedAppStoreSearch[] = [];
+    const searches: Array<{ term: string; search: PrefetchedAppStoreSearch }> = [];
     for (const [k, rawEntry] of entries.entries()) {
       const where = r.searches !== undefined ? `${at}.searches[${k}]` : at;
       const parsed = parseOneSearch(rawEntry, where);
       if (!parsed.ok) return parsed;
       if (terms.includes(parsed.term)) return { ok: false, error: `${where}.term is duplicated` };
       terms.push(parsed.term);
-      searches.push(parsed.search);
+      searches.push({ term: parsed.term, search: parsed.search });
     }
     results.push({ brand_id: r.brand_id, terms, search: mergeSearches(searches) });
   }

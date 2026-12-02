@@ -57,15 +57,15 @@
  *        certification prep, "for <brand>", a companion noun next to the
  *        brand ("Docker Monitor", "Roku TV Remote"), or a description
  *        disclaimer ("not affiliated with", "unofficial")      → third_party
- *        A companion noun or a disclaimer on a new, low-rated listing needs
- *        a corroborated publisher. Not for a crypto brand whose description
+ *        "for <brand>", a companion noun or a disclaimer on a new, low-rated
+ *        listing needs a corroborated publisher. Not for a crypto brand whose description
  *        asks about seed / recovery phrases.
  *   S2d  event / programme app ("2026", festival, summit, awards …) by an
  *        organisation, no name lure, not the exact name; a new low-rated
  *        one also needs a corroborated publisher             → third_party
  *   S2o  seller on the brand's own label (any TLD) + an organisation, no
- *        name lure, not the exact name and not new + low-rated (unless the
- *        publisher is corroborated): never ownership, never an alert → suspicious
+ *        name lure, and not new + low-rated unless the publisher is
+ *        corroborated: never ownership, never an alert         → suspicious
  *   S3e  brand word in the developer name of an anchored publisher or of
  *        an organisation with an established listing (not strict, so not
  *        ownership; not an impostor pattern either)            → third_party
@@ -1062,8 +1062,9 @@ export function classifyAppV2(
   // Ratings are from the US storefront only, so a regional listing's low
   // count is not an aggravator. The only regional signal is a real
   // country-code seller domain (the description and name are attacker-
-  // controlled text), and it never shields an unanchored individual using
-  // the exact brand name.
+  // controlled text), and it never shields the exact brand name unless the
+  // publisher is anchored or established — individual or organisation ("PayPal"
+  // by "Pay Holdings Ltd" selling from paypal.de is not regional).
   // A ccTLD is cheap, so it only counts when the seller's registrable label
   // is the brand's own (absa.co.ug for absa.co.za) or the publisher is
   // corroborated.
@@ -1072,7 +1073,7 @@ export function classifyAppV2(
     sellerDomain.split(".")[0] === p.canonicalRegistered.split(".")[0];
   const regional = sellerTld.length === 2 && !VANITY_CCTLDS.has(sellerTld) &&
     (sameLabel || publisherAnchored || established) &&
-    !(individual && exactName && !publisherAnchored);
+    !(exactName && !publisherAnchored && !established);
 
   // Strict developer match, in PLAIN form (no skeleton): the developer name
   // is an ownership phrase plus only geography / connectors.
@@ -1218,11 +1219,11 @@ export function classifyAppV2(
       // A seller on the brand's own label (kroger.com, raymondjames.uk.com)
       // from an organisation: a vendor build or a subsidiary. Never ownership
       // (the seller URL is self-declared), never an alert either.
-      // Not for the exact name or a new, low-rated listing unless the
-      // publisher is corroborated: "PayPal" by "Pay Holdings Ltd" selling
-      // from paypal.xyz, ten days old, must still reach S3c.
-      if (sameLabel && !individual && devRaw.length > 0 &&
-        (corroborated || (!exactName && !(within18m && lowUs)))) {
+      // A new, low-rated listing needs a corroborated publisher (the exact
+      // name included): "PayPal" by "Pay Holdings Ltd" selling from
+      // paypal.xyz, ten days old, must still reach S3c. An established
+      // organisation on the brand's label keeps S2o, exact name or not.
+      if (sameLabel && !individual && devRaw.length > 0 && (corroborated || !(within18m && lowUs))) {
         return result("suspicious", "S2o", "MEDIUM");
       }
     }
@@ -1305,8 +1306,8 @@ function nominativeKind(
   selfDeclaredOk = true,
 ): AppEvidenceV2["nominative"] | null {
   if (EXAM_CODE.test(foldMarks(rawName).toLowerCase()) || EXAM_WORDS.test(appPlain)) return "exam";
-  if (tokens.some((t) => wordIn(`for ${t}`, appSkeleton))) return "for_brand";
   if (!selfDeclaredOk) return null;
+  if (tokens.some((t) => wordIn(`for ${t}`, appSkeleton))) return "for_brand";
   if (!NOT_COMPANION.test(appPlain)) {
     const words = appSkeleton.split(" ");
     for (const t of tokens) {
@@ -1442,9 +1443,11 @@ export interface BrandListingGroupV2 {
   /** Primary store category ("" when unknown). */
   category: string;
   /**
-   * App names of the group's AGED listings (first seen > 7 days ago) that
-   * neither v1 nor v2 classed impersonation / suspicious (a flood of impostor
-   * listings must not make its own brand generic).
+   * App names of the group's AGED listings (first seen > 7 days ago),
+   * except listings v2 classed impersonation or a human classified (a flood
+   * of impostors must not make its own brand generic). v1 labels and
+   * 'suspicious' are not excluded: v1 is noisy, and excluding v2's own
+   * reviews would let genericness feed back on itself.
    */
   aged_app_names: string[];
   /** Highest rating count among its listings released >= 24 months ago (0 if none). */
@@ -1512,8 +1515,8 @@ export async function loadBrandListingStatsV2(
       SELECT brand_id, NULLIF(developer_id, '') AS developer_id, MAX(developer_name) AS developer_name,
              COALESCE(CASE WHEN json_valid(categories) THEN json_extract(categories, '$[0]') END, '') AS category,
              GROUP_CONCAT(CASE WHEN first_seen <= ?
-                                AND COALESCE(classification, '') NOT IN ('impersonation', 'suspicious')
-                                AND COALESCE(classification_v2, '') NOT IN ('impersonation', 'suspicious')
+                                AND COALESCE(classification_v2, '') <> 'impersonation'
+                                AND COALESCE(classified_by, '') <> 'manual'
                                THEN app_name END, char(30)) AS aged_app_names,
              MAX(CASE WHEN release_date IS NOT NULL AND release_date <= ? THEN COALESCE(rating_count, 0) ELSE 0 END) AS old_max_ratings
       FROM app_store_listings

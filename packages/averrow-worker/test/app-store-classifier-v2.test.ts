@@ -357,8 +357,10 @@ describe("code-review probes (regressions)", () => {
     expect(v(st, L("Statista", "IMPERIOPAY LTD", { release_date: isoDaysAgo(200) }))).toBe("suspicious MEDIUM S3h");
     expect(v(st, L("Statista", "IMPERIOPAY LTD", { release_date: isoDaysAgo(700) }))).not.toMatch(/^impersonation/);
     // Regional: only a real country-code seller domain (not the name or description).
-    // statista.com.cn is on the brand's own label: regional, capped at review (S2o never takes the exact name).
-    expect(v(st, L("Statista", "IMPERIOPAY LTD", { seller_url: "https://statista.com.cn/" }))).toBe("suspicious MEDIUM S3c");
+    // statista.com.cn is on the brand's own label, but a self-declared seller URL never makes an
+    // unanchored, unestablished exact name regional (individual or organisation).
+    expect(v(st, L("Statista", "IMPERIOPAY LTD", { seller_url: "https://statista.com.cn/" }))).toBe("impersonation CRITICAL S3c");
+    expect(v(st, L("Statista Kenya", "IMPERIOPAY LTD", { seller_url: "https://statista.co.ke/", release_date: isoDaysAgo(60) }))).toBe("suspicious MEDIUM S3h");
     expect(v(st, L("Statista", "Jane Doe", { seller_url: "https://statista.com.cn/" }))).toBe("impersonation CRITICAL S3c");
     expect(v(st, L("Statista", "IMPERIOPAY LTD", { seller_url: "https://imperio.com.cn/" }))).toBe("impersonation CRITICAL S3c");
     expect(v(st, L("Statista Kenya", "IMPERIOPAY LTD", { description: "statista.com for Kenya" }))).toBe("impersonation HIGH S3h");
@@ -776,11 +778,14 @@ describe.skipIf(!hasSqlite())("D1: batch context, listing-id fix, backfill, repo
       app_name: `Zentrix ${["Run", "Budget", "Beats", "Trips", "Menu", "Fit", "Class", "Desk"][i]}`, developer_name: `Studio ${i} LLC`,
       categories: JSON.stringify([c, "Utilities"]), classification: "unrelated",
     }));
-    // Not counted: a listing v1 or v2 classed impersonation / suspicious (a flood of impostors
-    // must not make its own brand generic).
-    insertListing("zi1", "b2", "zi1", "zi1", { app_name: "Zentrix Lens", developer_name: "Impostor One", categories: '["Shopping"]' });
-    insertListing("zi2", "b2", "zi2", "zi2", { app_name: "Zentrix Pay", developer_name: "Impostor Two", categories: '["Navigation"]',
-      classification: "unrelated", classification_v2: "suspicious" });
+    // Not counted: a listing v2 classed impersonation, or a human classified (a flood of
+    // impostors must not make its own brand generic). v1 labels and v2 'suspicious' still count.
+    insertListing("zi1", "b2", "zi1", "zi1", { app_name: "Zentrix Lens", developer_name: "Impostor One", categories: '["Shopping"]',
+      classification_v2: "impersonation" });
+    insertListing("zi2", "b2", "zi2", "zi2", { app_name: "Zentrix Pay", developer_name: "Reviewed Two", categories: '["Navigation"]',
+      classification: "unrelated", classified_by: "manual" });
+    insertListing("zv1", "b2", "zv1", "zv1", { app_name: "Zentrix Lamp", developer_name: "Counted V1", categories: '["Lifestyle"]',
+      classification: "impersonation", classification_v2: "suspicious" });
     // Not counted: a companion / nominative / lure name, a fresh listing, an anchored developer.
     insertListing("zx1", "b2", "zx1", "zx1", { app_name: "Zentrix Remote", developer_name: "Remote Co", categories: '["Utilities"]' });
     insertListing("zx2", "b2", "zx2", "zx2", { app_name: "Free Zentrix Coins", developer_name: "Lure Co", categories: '["Games"]' });
@@ -792,7 +797,7 @@ describe.skipIf(!hasSqlite())("D1: batch context, listing-id fix, backfill, repo
     const brands = new Map<string, AppStoreBrandV2>([["b1", B("Acme", "acme.example")], ["b2", B("Zentrix", "zentrix.example")]]);
     log.length = 0;
     const stats = await loadBrandListingStatsV2(env.DB, brands, new Map([["b2", new Set(["zx4"])]]), nowMs);
-    expect(stats.get("b2")).toEqual({ dispersionDevelopers: 8, dispersionCategories: 8, dominant: false, ownedListing: false });
+    expect(stats.get("b2")).toEqual({ dispersionDevelopers: 9, dispersionCategories: 9, dominant: false, ownedListing: false });
     expect(stats.get("b1")).toEqual({ dispersionDevelopers: 0, dispersionCategories: 0, dominant: true, ownedListing: true });
     expect(log).toHaveLength(1);
     // Wired into the batch context: Zentrix is generic by dispersion, Acme (a dictionary word) is dominant.

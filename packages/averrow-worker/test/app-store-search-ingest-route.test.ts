@@ -16,7 +16,16 @@ import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vite
 vi.mock("cloudflare:workers", () => ({ WorkflowEntrypoint: class {}, DurableObject: class {}, WorkerEntrypoint: class {} }));
 vi.mock("cloudflare:workflows", () => ({ NonRetryableError: class extends Error {} }));
 vi.mock("../src/lib/brand-scoring", () => ({ computeBrandExposureScore: vi.fn(async () => undefined) }));
-vi.mock("../src/lib/alerts", () => ({ createAlert: vi.fn(async () => "alert-1") }));
+// The mock writes a real (open) alert row, so the scanner's open-alert dedupe sees it.
+vi.mock("../src/lib/alerts", () => ({
+  createAlert: vi.fn(async (db: D1Database, p: { brandId: string; userId: string; alertType: string; severity: string; sourceType?: string; sourceId?: string }) => {
+    const id = `alert-${crypto.randomUUID()}`;
+    await db.prepare(`INSERT INTO alerts (id, brand_id, user_id, alert_type, severity, title, summary, source_type, source_id, status)
+      VALUES (?, ?, ?, ?, ?, 't', 's', ?, ?, 'new')`)
+      .bind(id, p.brandId, p.userId, p.alertType, p.severity.toLowerCase(), p.sourceType ?? null, p.sourceId ?? null).run();
+    return id;
+  }),
+}));
 
 import worker from "../src/index";
 import { hasSqlite, openMigratedDb, d1FromSqlite, fakeKv, type SqliteDb } from "./sqlite-d1-harness";
@@ -423,7 +432,7 @@ describe.skipIf(!hasSqlite())("app-store search endpoints (index.ts → real SQL
       expect(raw.prepare("SELECT COUNT(*) AS n FROM app_store_listings").get()).toEqual({ n: 0 });
     });
 
-    it("one term failing beside one that answered: listings written, failure counter kept, retried at the next run", async () => {
+    it("one term failing beside one that answered: listings written, on the failure ladder (next run → 24h → interval)", async () => {
       quiet();
       watch("p1", "Compound", "compound.finance", { sector: "crypto" });
       disperse("p1", "Compound");
@@ -436,14 +445,27 @@ describe.skipIf(!hasSqlite())("app-store search endpoints (index.ts → real SQL
       ] }]);
       expect(res.status).toBe(200);
       const body = await res.json() as { data: Record<string, unknown> };
+      // A second consecutive failure (the counter was 1): the failure ladder's 24h, not a fixed retry.
       expect(body.data).toMatchObject({
         brands_processed: 1, searches_partial: 1, searches_failed: 0,
-        outcomes: [{ brand_id: "p1", outcome: "scanned", partial_failure: "iTunes search failed: 429", retry_hours: 1 }],
+        outcomes: [{ brand_id: "p1", outcome: "scanned", partial_failure: "iTunes search failed: 429", retry_hours: 24 }],
       });
-      expect(kvStore.get("appstore:search_fail:p1")).toBe("1");
+      expect(kvStore.get("appstore:search_fail:p1")).toBe("2");
       const h = hoursUntil(scheduleRow("p1").next_check);
-      expect(h).toBeGreaterThan(0.5);
-      expect(h).toBeLessThan(2);
+      expect(h).toBeGreaterThan(23);
+      expect(h).toBeLessThan(25);
+      // A third: the brand's normal interval — a permanently failing term cannot rescan it every run.
+      raw.exec("UPDATE brand_monitor_schedule SET next_check = '2026-01-01 00:00:00' WHERE brand_id = 'p1'");
+      const again = await ingest([{ brand_id: "p1", searches: [
+        { term: "Compound", status: "ok", apps: [] },
+        { term: "Compound crypto", status: "failed", http_status: 429, error: "iTunes search failed: 429" },
+      ] }]);
+      expect(await again.json()).toMatchObject({ data: { outcomes: [{ brand_id: "p1", retry_hours: null }] } });
+      expect(kvStore.get("appstore:search_fail:p1")).toBe("3");
+      // Both terms answering clears the counter.
+      raw.exec("UPDATE brand_monitor_schedule SET next_check = '2026-01-01 00:00:00' WHERE brand_id = 'p1'");
+      await ingest([{ brand_id: "p1", searches: [{ term: "Compound", status: "ok", apps: [] }, { term: "Compound crypto", status: "ok", apps: [] }] }]);
+      expect(kvStore.has("appstore:search_fail:p1")).toBe(false);
     }, 60_000);
 
     it("alerts are capped at 10 per brand per ingest; every listing still upserts", async () => {
@@ -453,6 +475,112 @@ describe.skipIf(!hasSqlite())("app-store search endpoints (index.ts → real SQL
       const body = await res.json() as { data: Record<string, unknown> };
       expect(body.data).toMatchObject({ rows_upserted: 14, alerts_created: 10, alerts_capped: 4 });
       expect(raw.prepare("SELECT COUNT(*) AS n FROM app_store_listings WHERE brand_id = 'b1'").get()).toEqual({ n: 14 });
+    }, 60_000);
+  });
+
+  describe("v1 sees bare-name results only; alert dedupe; self-service rows (review round 2)", () => {
+    const watch = (id: string, name: string, domain: string, extra: { sector?: string | null; tranco?: number | null; addedBy?: string } = {}) => {
+      raw.prepare("INSERT INTO brands (id, name, canonical_domain, tier, tranco_rank, sector, source) VALUES (?, ?, ?, 'monitored', ?, ?, 'curated')")
+        .run(id, name, domain, extra.tranco ?? null, extra.sector ?? null);
+      raw.prepare("INSERT INTO monitored_brands (brand_id, added_by) VALUES (?, ?)").run(id, extra.addedBy ?? "u1");
+      raw.prepare(`INSERT INTO brand_monitor_schedule (id, brand_id, monitor_type, platform, check_interval_hours, enabled, next_check)
+        VALUES (?, ?, 'appstore', 'ios', 24, 1, '2026-01-01 00:00:00')`).run(`s-${id}`, id);
+    };
+    const makeDue = (id: string) => raw.prepare("UPDATE brand_monitor_schedule SET next_check = '2026-01-01 00:00:00' WHERE brand_id = ?").run(id);
+    const data = async (res: Response) => ((await res.json()) as { data: Record<string, unknown> }).data;
+    const disperse = (brandId: string, word: string) => {
+      const cats = ["Games", "Finance", "Music", "Travel", "Education", "Health & Fitness"];
+      for (let i = 0; i < 6; i++) {
+        raw.prepare(`INSERT INTO app_store_listings (id, brand_id, store, app_id, app_name, developer_name, developer_id, categories,
+            rating_count, release_date, classification, classified_by, severity, first_seen)
+          VALUES (?, ?, 'ios', ?, ?, ?, ?, ?, 10, '2020-01-01T00:00:00Z', 'unrelated', 'system', 'LOW', '2026-01-01 00:00:00')`)
+          .run(`${brandId}-d${i}`, brandId, `${brandId}-a${i}`, `${word} ${["Run", "Budget", "Beats", "Trips", "Class", "Fit"][i]}`,
+            `Studio ${i} LLC`, `${brandId}-dev${i}`, JSON.stringify([cats[i]]));
+      }
+    };
+
+    it("a still-open alert for the listing is never duplicated; once closed, a later scan alerts again", async () => {
+      expect(await data(await ingest([{ brand_id: "b1", term: "Acme", status: "ok", apps: [rawApp()] }]))).toMatchObject({ alerts_created: 1 });
+      makeDue("b1");
+      expect(await data(await ingest([{ brand_id: "b1", term: "Acme", status: "ok", apps: [rawApp()] }])))
+        .toMatchObject({ alerts_created: 0, alerts_deduped: 1 });
+      for (const status of ["acknowledged", "investigating"]) {
+        raw.prepare("UPDATE alerts SET status = ?").run(status);
+        makeDue("b1");
+        expect(await data(await ingest([{ brand_id: "b1", term: "Acme", status: "ok", apps: [rawApp()] }])), status)
+          .toMatchObject({ alerts_created: 0, alerts_deduped: 1 });
+      }
+      raw.prepare("UPDATE alerts SET status = 'resolved'").run();
+      makeDue("b1");
+      expect(await data(await ingest([{ brand_id: "b1", term: "Acme", status: "ok", apps: [rawApp()] }])))
+        .toMatchObject({ alerts_created: 1, alerts_deduped: 0 });
+      expect(raw.prepare("SELECT COUNT(*) AS n FROM alerts WHERE status = 'new'").get()).toEqual({ n: 1 });
+    }, 60_000);
+
+    it("the 10-alert cap counts only NEW alerts: listings 11+ alert on a later scan", async () => {
+      const apps = Array.from({ length: 14 }, (_, i) => rawApp({ trackId: 1000 + i, bundleId: `com.evil.acme${i}` }));
+      expect(await data(await ingest([{ brand_id: "b1", term: "Acme", status: "ok", apps }])))
+        .toMatchObject({ rows_upserted: 14, alerts_created: 10, alerts_capped: 4, alerts_deduped: 0 });
+      makeDue("b1");
+      expect(await data(await ingest([{ brand_id: "b1", term: "Acme", status: "ok", apps }])))
+        .toMatchObject({ alerts_created: 4, alerts_capped: 0, alerts_deduped: 10 });
+      expect(raw.prepare("SELECT COUNT(DISTINCT source_id) AS n FROM alerts").get()).toEqual({ n: 14 });
+    }, 60_000);
+
+    it("live v1 classifies only the bare-name search's apps; context-term-only apps are stored for v2 only", async () => {
+      raw.exec("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00'");
+      watch("cx", "Compound", "compound.finance", { sector: "crypto" });
+      disperse("cx", "Compound");
+      const res = await ingest([{ brand_id: "cx", searches: [
+        { term: "Compound", status: "ok", apps: [rawApp({ trackId: 501, trackName: "Compound Wallet", bundleId: "com.x.501" })] },
+        { term: "Compound crypto", status: "ok", apps: [
+          rawApp({ trackId: 501, trackName: "Compound Wallet", bundleId: "com.x.501" }),   // also from the bare name: v1 sees it
+          rawApp({ trackId: 502, trackName: "Compound Wallet Pro", bundleId: "com.x.502" }), // context term only: v2 shadow only
+        ] },
+      ] }]);
+      expect(await data(res)).toMatchObject({ rows_upserted: 1, shadow_only_listings: 1 });
+      const rows = raw.prepare("SELECT app_id, classification, severity, classification_v2 FROM app_store_listings WHERE brand_id = 'cx' AND app_id IN ('501', '502') ORDER BY app_id")
+        .all() as Array<Record<string, string | null>>;
+      expect(rows).toHaveLength(2);
+      const [bare, contextOnly] = rows as [Record<string, string | null>, Record<string, string | null>];
+      expect(bare.classification).not.toBe("unknown"); // v1 classified the bare-name app
+      expect([contextOnly.classification, contextOnly.severity]).toEqual(["unknown", "LOW"]); // v1 never saw this one
+      expect(rows.every((r) => r.classification_v2 !== null)).toBe(true); // both are in the v2 shadow
+      const contextOnlyId = (raw.prepare("SELECT id FROM app_store_listings WHERE brand_id = 'cx' AND app_id = '502'").get() as { id: string }).id;
+      expect(raw.prepare("SELECT COUNT(*) AS n FROM alerts WHERE source_id = ?").get(contextOnlyId)).toEqual({ n: 0 });
+      // A later context-only sighting of a v1-classified listing leaves its v1 columns alone.
+      makeDue("cx");
+      await ingest([{ brand_id: "cx", searches: [
+        { term: "Compound", status: "ok", apps: [] },
+        { term: "Compound crypto", status: "ok", apps: [rawApp({ trackId: 501, trackName: "Compound Wallet", bundleId: "com.x.501" })] },
+      ] }]);
+      expect(raw.prepare("SELECT classification, severity FROM app_store_listings WHERE brand_id = 'cx' AND app_id = '501'").get())
+        .toEqual({ classification: bare.classification, severity: bare.severity });
+    }, 60_000);
+
+    it("the bare-name search must be in every post (a context-only post is refused)", async () => {
+      raw.exec("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00'");
+      watch("cb", "Compound", "compound.finance", { sector: "crypto" });
+      disperse("cb", "Compound");
+      const res = await ingest([{ brand_id: "cb", searches: [{ term: "Compound crypto", status: "ok", apps: [rawApp()] }] }]);
+      expect(res.status).toBe(422);
+      expect(await res.json()).toMatchObject({ rejected: [{ brand_id: "cb", reason: "the bare brand-name search is missing" }] });
+      expect(raw.prepare("SELECT COUNT(*) AS n FROM app_store_listings WHERE brand_id = 'cb' AND app_id = '111'").get()).toEqual({ n: 0 });
+      expect(scheduleRow("cb").next_check).toBe("2026-01-01 00:00:00");
+      // The legacy single-term shape must be the bare name too.
+      const legacy = await ingest([{ brand_id: "cb", term: "Compound crypto", status: "ok", apps: [] }]);
+      expect(legacy.status).toBe(422);
+      expect((await ingest([{ brand_id: "cb", term: "Compound", status: "ok", apps: [] }])).status).toBe(200);
+    }, 60_000);
+
+    it("a brand the anonymous public monitor added (added_by self_service) never groups", async () => {
+      raw.exec("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00'");
+      raw.prepare("INSERT OR IGNORE INTO users (id, email, name, role) VALUES ('self_service', 'self-service@example.invalid', 'Self service', 'client')").run();
+      watch("s_real", "Zentrix", "zentrix.com", { tranco: 500 });
+      watch("s_anon", "Zentrix", "zentrix-app.com", { tranco: 100, addedBy: "self_service" }); // better rank: would otherwise be primary
+      const res = await call("GET", "/api/internal/app-store/due?limit=10", await token());
+      const d = (await res.json() as { data: { brands: Array<{ brand_id: string }> } }).data;
+      expect(d.brands.map((b) => b.brand_id).sort()).toEqual(["s_anon", "s_real"]);
     }, 60_000);
   });
 

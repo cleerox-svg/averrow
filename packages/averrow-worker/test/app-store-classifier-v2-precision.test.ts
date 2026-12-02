@@ -182,6 +182,9 @@ describe("S2n nominative / companion", () => {
     expect(v(coinbase, L("Coinbase Tracker", "Sam Lee", { description: "Follow bitcoin prices" }))).toBe("impersonation HIGH S3h");
     expect(v(coinbase, L("Coinbase Tracker", "Sam Lee", { description: "Follow bitcoin prices" }), ctx({ publishers: new Map([["d1", { listings: 2, anchored: true }]]) })))
       .toBe("third_party LOW S2n");
+    // "for <brand>" gets the same gate (an S2n path: the name carries a transactional word, so S2b does not take it).
+    expect(classifyAppV2(PAYPAL, L("Pay for PayPal", "Sam Lee", old), ctx()).evidence.nominative).toBe("for_brand");
+    expect(classifyAppV2(PAYPAL, L("Pay for PayPal", "Sam Lee"), ctx()).rule).not.toBe("S2n");
     // live / bank / banking / trading / exchange / wallet are never companion names.
     for (const app of ["Ledger Live Manager", "Coinbase Exchange Tracker", "Coinbase Trading Notes", "Chase Bank Widget", "Chase Banking Tips"]) {
       expect(classifyAppV2(B(app.split(" ")[0]!, "x.com"), L(app, "Jane Doe", old), ctx()).rule, app).not.toBe("S2n");
@@ -226,7 +229,7 @@ describe("S2d events, S2o own-label seller", () => {
     expect(v(B("Chubb", "chubb.com"), L("Chubb Summit", "Jane Doe", old))).not.toBe("third_party LOW S2d"); // individual
   });
 
-  it("an organisation selling from the brand's own label (any TLD): review; never the exact name or a new, low-rated listing", () => {
+  it("an organisation selling from the brand's own label (any TLD): review; a new, low-rated one needs corroboration", () => {
     const kroger = B("Kroger", "kroger.com", { sector: "retail" });
     const aged = { release_date: new Date(NOW - 900 * DAY).toISOString(), rating_count: 12 };
     expect(v(kroger, L("Kroger Wellness Shop", "Patchboard, LLC", { seller_url: "https://www.kroger.com/f/x", description: "shopping deals and coupons", ...aged })))
@@ -240,7 +243,14 @@ describe("S2d events, S2o own-label seller", () => {
     // The exact name from a brand-like company on a lookalike TLD of the brand's label.
     expect(v(PAYPAL, L("PayPal", "Pay Holdings Ltd", { seller_url: "https://paypal.xyz/", rating_count: 3, release_date: new Date(NOW - 10 * DAY).toISOString() })))
       .toBe("impersonation CRITICAL S3c");
-    expect(v(PAYPAL, L("PayPal", "Pay Holdings Ltd", { seller_url: "https://paypal.xyz/", ...aged }))).not.toBe("suspicious MEDIUM S2o");
+    // An ESTABLISHED organisation on the brand's label keeps S2o, exact name or not.
+    expect(v(PAYPAL, L("PayPal", "Pay Holdings Ltd", { seller_url: "https://paypal.xyz/", ...aged }))).toBe("suspicious MEDIUM S2o");
+    // A ccTLD on the brand's label never makes an unanchored, unestablished exact name regional.
+    expect(v(PAYPAL, L("PayPal", "Pay Holdings Ltd", { seller_url: "https://paypal.de/", rating_count: 3, release_date: new Date(NOW - 10 * DAY).toISOString() })))
+      .toBe("impersonation CRITICAL S3c");
+    expect(classifyAppV2(PAYPAL, L("PayPal", "Pay Holdings Ltd", { seller_url: "https://paypal.de/", rating_count: 3 }), ctx()).evidence.regional).toBe(false);
+    expect(v(PAYPAL, L("PayPal", "Pay Holdings Ltd", { seller_url: "https://paypal.de/", rating_count: 3 }),
+      ctx({ publishers: new Map([["d1", { listings: 2, anchored: true }]]) }))).toBe("suspicious MEDIUM S2o");
     // Corroborated ownership still wins (S1b), and a name lure is not capped.
     expect(v(kroger, L("Kroger Pay", "Kroger Co", { seller_url: "https://www.kroger.com/", ...old }))).toBe("legitimate LOW S1b");
     expect(v(kroger, L("Kroger Free Coupons", "Patchboard, LLC", { seller_url: "https://www.kroger.com/" }))).toBe("impersonation HIGH S2c");

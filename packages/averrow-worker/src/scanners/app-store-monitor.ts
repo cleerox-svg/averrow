@@ -30,6 +30,7 @@ import {
   type AppStoreScheduleMember,
 } from "../lib/app-store-search-terms";
 import { TRUSTED_BRAND_CANONICAL_SQL } from "../lib/safeDomains";
+import { OPEN_ALERT_STATUSES_SQL } from "../lib/tenant-open-alerts";
 import {
   classifyWithBatchContext,
   loadAppStoreV2BatchContext,
@@ -303,6 +304,10 @@ export interface AppStoreBrandScan {
   search: AppStoreSearchOutcome;
   /** HIGH/CRITICAL impersonation findings not alerted because the brand hit MAX_APPSTORE_ALERTS_PER_BRAND_SCAN. */
   alerts_capped?: number;
+  /** Findings not alerted because their listing already has an open alert. */
+  alerts_deduped?: number;
+  /** Apps only a context term returned: stored for the v2 shadow only (not in `results`). */
+  shadow_only?: number;
 }
 
 /**
@@ -323,76 +328,13 @@ export type PrefetchedAppStoreSearch =
     apps: ITunesApp[];
     /** Set when one of the brand's terms failed while another answered: the brand was only partly searched. */
     partial_failure?: { error: string; http_status: number | null };
+    /** app_id → the terms that returned it (ingest). Absent = every app came from the bare-name search. */
+    app_terms?: Record<string, string[]>;
   }
   | { status: "failed"; error: string; http_status: number | null };
 
-/**
- * Process one brand's pre-fetched iOS App Store search: classify each hit,
- * upsert into `app_store_listings`, and create HIGH/CRITICAL alerts.
- * A failed search returns (no throw) with `results: []` and
- * `search.status='failed'`.
- *
- * Caller drives ownership checks; this function trusts the brand row.
- */
-export async function scanAppStoreForBrand(
-  env: Env,
-  brand: BrandRow,
-  prefetched: PrefetchedAppStoreSearch,
-  opts: { userId?: string | null; triggeredBy?: string } = {},
-): Promise<AppStoreBrandScan> {
-  const ctx = buildBrandContext(brand);
-  const results: AppStoreScanResult[] = [];
-
-  if (prefetched.status === "failed") {
-    logger.warn("app_store_monitor_search_error", {
-      brand_id: brand.id,
-      brand_name: brand.name,
-      error: prefetched.error,
-    });
-    return {
-      results,
-      search: {
-        status: "failed",
-        apps_returned: 0,
-        error: prefetched.error,
-        http_status: prefetched.http_status,
-      },
-    };
-  }
-  const apps = prefetched.apps;
-  const search: AppStoreSearchOutcome = {
-    status: apps.length === 0 ? "empty" : "ok",
-    apps_returned: apps.length,
-    error: null,
-    http_status: null,
-  };
-
-  // Resolve alert recipient once — same fallback as social-monitor.
-  let alertUserId = opts.userId ?? null;
-  if (!alertUserId) {
-    const monitoredBy = await env.DB.prepare(
-      "SELECT added_by FROM monitored_brands WHERE brand_id = ? LIMIT 1",
-    ).bind(brand.id).first<{ added_by: string }>();
-    alertUserId = monitoredBy?.added_by ?? null;
-  }
-
-  const written: Array<{ id: string; app: ITunesApp }> = [];
-  let alertsCreated = 0;
-  let alertsCapped = 0;
-  for (const app of apps) {
-    const verdict = classifyApp(ctx, app, STORE_IOS);
-    if (verdict.classification === "unknown") continue;
-
-    const description = app.description
-      ? app.description.slice(0, MAX_DESCRIPTION_CHARS)
-      : null;
-
-    // Upsert — preserve manual classifications and prior status transitions.
-    // RETURNING id: on a conflict the row keeps its ORIGINAL id, so the
-    // fresh UUID bound below is only the id of a brand-new row. Alerts and
-    // results must reference the id actually stored (before this fix 229 of
-    // 283 alerts pointed at a listing id that never existed).
-    const upserted = await env.DB.prepare(`
+/** Listing upsert (v1 + store metadata; manual classifications preserved). */
+const UPSERT_LISTING_SQL = `
       INSERT INTO app_store_listings (
         id, brand_id, store, app_id, bundle_id, app_name, developer_name,
         developer_id, seller_url, app_url, icon_url,
@@ -447,7 +389,163 @@ export async function scanAppStoreForBrand(
         last_checked          = datetime('now'),
         updated_at            = datetime('now')
       RETURNING id
-    `).bind(
+    `;
+
+/**
+ * Upsert for an app only a context term returned (v2 shadow only): the same
+ * INSERT (its v1 values are V2_ONLY_V1_VERDICT), but a conflict refreshes the
+ * store metadata only and never touches an existing row's v1 columns.
+ */
+const UPSERT_LISTING_V2_ONLY_SQL = `
+      INSERT INTO app_store_listings (
+        id, brand_id, store, app_id, bundle_id, app_name, developer_name,
+        developer_id, seller_url, app_url, icon_url,
+        price, currency, rating, rating_count, release_date, store_updated_at,
+        version, categories, description,
+        classification, classified_by, classification_confidence, classification_reason,
+        impersonation_score, impersonation_signals, severity, status, last_checked
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?,
+        ?, 'system', ?, ?,
+        ?, ?, ?, 'active', datetime('now')
+      )
+      ON CONFLICT (brand_id, store, app_id) DO UPDATE SET
+        bundle_id         = excluded.bundle_id,
+        app_name          = excluded.app_name,
+        developer_name    = excluded.developer_name,
+        developer_id      = excluded.developer_id,
+        seller_url        = excluded.seller_url,
+        app_url           = excluded.app_url,
+        icon_url          = excluded.icon_url,
+        price             = excluded.price,
+        currency          = excluded.currency,
+        rating            = excluded.rating,
+        rating_count      = excluded.rating_count,
+        release_date      = excluded.release_date,
+        store_updated_at  = excluded.store_updated_at,
+        version           = excluded.version,
+        categories        = excluded.categories,
+        description       = excluded.description,
+        last_checked      = datetime('now'),
+        updated_at        = datetime('now')
+      RETURNING id
+    `;
+
+/** v1 columns of an app stored for the v2 shadow only: a non-finding. */
+const V2_ONLY_V1_VERDICT: ClassificationResult = {
+  classification: "unknown",
+  confidence: 0,
+  severity: "LOW",
+  impersonation_score: 0,
+  signals: [],
+  reason: "Context-term search result: stored for the v2 shadow classifier only.",
+  needs_ai_review: false,
+};
+
+/** Alert source ids per statement (D1 caps a statement at 100 binds). */
+const OPEN_ALERT_SOURCE_CHUNK = 90;
+
+/**
+ * Listing ids that already have an OPEN app_store_impersonation alert
+ * (status new / acknowledged / investigating — resolved, dismissed and
+ * false_positive are closed). One read per 90 ids, served by
+ * idx_alerts_source (source_type, source_id).
+ */
+export async function openAppStoreAlertSourceIds(env: Env, listingIds: readonly string[]): Promise<Set<string>> {
+  const out = new Set<string>();
+  const ids = [...new Set(listingIds)];
+  for (let i = 0; i < ids.length; i += OPEN_ALERT_SOURCE_CHUNK) {
+    const chunk = ids.slice(i, i + OPEN_ALERT_SOURCE_CHUNK);
+    const rows = await env.DB.prepare(`
+      SELECT DISTINCT source_id FROM alerts
+      WHERE source_type = 'app_store_monitor'
+        AND source_id IN (${chunk.map(() => "?").join(", ")})
+        AND alert_type = 'app_store_impersonation'
+        AND status IN ${OPEN_ALERT_STATUSES_SQL}
+    `).bind(...chunk).all<{ source_id: string }>();
+    for (const r of rows.results ?? []) out.add(r.source_id);
+  }
+  return out;
+}
+
+/**
+ * Process one brand's pre-fetched iOS App Store search: classify each hit,
+ * upsert into `app_store_listings`, and create HIGH/CRITICAL alerts.
+ * A failed search returns (no throw) with `results: []` and
+ * `search.status='failed'`.
+ *
+ * Caller drives ownership checks; this function trusts the brand row.
+ */
+export async function scanAppStoreForBrand(
+  env: Env,
+  brand: BrandRow,
+  prefetched: PrefetchedAppStoreSearch,
+  opts: { userId?: string | null; triggeredBy?: string } = {},
+): Promise<AppStoreBrandScan> {
+  const ctx = buildBrandContext(brand);
+  const results: AppStoreScanResult[] = [];
+
+  if (prefetched.status === "failed") {
+    logger.warn("app_store_monitor_search_error", {
+      brand_id: brand.id,
+      brand_name: brand.name,
+      error: prefetched.error,
+    });
+    return {
+      results,
+      search: {
+        status: "failed",
+        apps_returned: 0,
+        error: prefetched.error,
+        http_status: prefetched.http_status,
+      },
+    };
+  }
+  const apps = prefetched.apps;
+  const search: AppStoreSearchOutcome = {
+    status: apps.length === 0 ? "empty" : "ok",
+    apps_returned: apps.length,
+    error: null,
+    http_status: null,
+  };
+
+  // Resolve alert recipient once — same fallback as social-monitor.
+  let alertUserId = opts.userId ?? null;
+  if (!alertUserId) {
+    const monitoredBy = await env.DB.prepare(
+      "SELECT added_by FROM monitored_brands WHERE brand_id = ? LIMIT 1",
+    ).bind(brand.id).first<{ added_by: string }>();
+    alertUserId = monitoredBy?.added_by ?? null;
+  }
+
+  // While v2 is shadow, live v1 sees only what the BARE-NAME search
+  // returned (the term it always searched). An app that only a context term
+  // ("Compound crypto") returned is stored for the v2 shadow only: on insert
+  // its v1 columns are a non-finding ('unknown', LOW, no signals), on a
+  // conflict its v1 columns are left as they are, and it never alerts.
+  const appTerms = prefetched.app_terms ?? null;
+  const v2Only = (app: ITunesApp) => appTerms !== null && !(appTerms[app.app_id] ?? []).includes(brand.name);
+
+  const written: Array<{ id: string; app: ITunesApp }> = [];
+  const candidates: Array<{ index: number; listingId: string; app: ITunesApp; verdict: ClassificationResult }> = [];
+  for (const app of apps) {
+    const shadowOnly = v2Only(app);
+    const verdict: ClassificationResult = shadowOnly ? V2_ONLY_V1_VERDICT : classifyApp(ctx, app, STORE_IOS);
+    if (!shadowOnly && verdict.classification === "unknown") continue;
+
+    const description = app.description
+      ? app.description.slice(0, MAX_DESCRIPTION_CHARS)
+      : null;
+
+    // Upsert — preserve manual classifications and prior status transitions.
+    // RETURNING id: on a conflict the row keeps its ORIGINAL id, so the
+    // fresh UUID bound below is only the id of a brand-new row. Alerts and
+    // results must reference the id actually stored (before this fix 229 of
+    // 283 alerts pointed at a listing id that never existed).
+    const upserted = await env.DB.prepare(shadowOnly ? UPSERT_LISTING_V2_ONLY_SQL : UPSERT_LISTING_SQL).bind(
       crypto.randomUUID(), brand.id, STORE_IOS, app.app_id, app.bundle_id, app.app_name, app.developer_name,
       app.developer_id, app.seller_url, app.app_url, app.icon_url,
       app.price, app.currency, app.rating, app.rating_count, app.release_date, app.store_updated_at,
@@ -463,53 +561,11 @@ export async function scanAppStoreForBrand(
     }
     const listingId = upserted.id;
     written.push({ id: listingId, app });
+    if (shadowOnly) continue;
 
-    // Alert on HIGH/CRITICAL impersonation findings.
-    let alertId: string | null = null;
-    const alertWorthy = (verdict.severity === "HIGH" || verdict.severity === "CRITICAL") &&
-      verdict.classification === "impersonation" && alertUserId !== null;
-    if (alertWorthy && alertsCreated >= MAX_APPSTORE_ALERTS_PER_BRAND_SCAN) alertsCapped++;
-    if (alertWorthy && alertUserId && alertsCreated < MAX_APPSTORE_ALERTS_PER_BRAND_SCAN) {
-      try {
-        alertId = await createAlert(env.DB, {
-          brandId: brand.id,
-          userId: alertUserId,
-          alertType: "app_store_impersonation",
-          severity: verdict.severity,
-          title: `${verdict.severity === "CRITICAL" ? "Likely" : "Possible"} impersonation app on iOS App Store: "${app.app_name}"`,
-          summary: `App "${app.app_name}" by "${app.developer_name ?? "unknown developer"}" on the iOS App Store appears to impersonate ${brand.name}. Impersonation score: ${(verdict.impersonation_score * 100).toFixed(0)}%.`,
-          details: {
-            store: STORE_IOS,
-            app_id: app.app_id,
-            bundle_id: app.bundle_id,
-            app_name: app.app_name,
-            developer_name: app.developer_name,
-            app_url: app.app_url,
-            impersonation_score: verdict.impersonation_score,
-            signals: verdict.signals,
-            reason: verdict.reason,
-          },
-          sourceType: "app_store_monitor",
-          sourceId: listingId,
-          eventData: {
-            store: STORE_IOS,
-            app_id: app.app_id,
-            app_url: app.app_url,
-            impersonation_score: verdict.impersonation_score,
-          },
-        }, { env });
-
-        if (alertId) alertsCreated++;
-        // alert.created fans out from createAlert itself (G4).
-      } catch (alertErr) {
-        logger.error("app_store_monitor_alert_error", {
-          brand_id: brand.id,
-          app_id: app.app_id,
-          error: alertErr instanceof Error ? alertErr.message : String(alertErr),
-        });
-      }
+    if ((verdict.severity === "HIGH" || verdict.severity === "CRITICAL") && verdict.classification === "impersonation" && alertUserId) {
+      candidates.push({ index: results.length, listingId, app, verdict });
     }
-
     results.push({
       listing_id: listingId,
       store: STORE_IOS,
@@ -519,8 +575,68 @@ export async function scanAppStoreForBrand(
       classification: verdict.classification,
       severity: verdict.severity,
       impersonation_score: verdict.impersonation_score,
-      alert_id: alertId,
+      alert_id: null,
     });
+  }
+
+  // Alert on HIGH/CRITICAL impersonation findings: never twice for a listing
+  // with an alert still open (createAlert does not dedupe), and at most
+  // MAX_APPSTORE_ALERTS_PER_BRAND_SCAN NEW alerts per scan — the rest are
+  // counted and alert on a later scan once earlier ones close.
+  let alertsCreated = 0;
+  let alertsCapped = 0;
+  let alertsDeduped = 0;
+  const open = await openAppStoreAlertSourceIds(env, candidates.map((c) => c.listingId));
+  for (const c of candidates) {
+    if (open.has(c.listingId)) {
+      alertsDeduped++;
+      continue;
+    }
+    if (alertsCreated >= MAX_APPSTORE_ALERTS_PER_BRAND_SCAN) {
+      alertsCapped++;
+      continue;
+    }
+    const { app, verdict, listingId } = c;
+    try {
+      const alertId = await createAlert(env.DB, {
+        brandId: brand.id,
+        userId: alertUserId!,
+        alertType: "app_store_impersonation",
+        severity: verdict.severity,
+        title: `${verdict.severity === "CRITICAL" ? "Likely" : "Possible"} impersonation app on iOS App Store: "${app.app_name}"`,
+        summary: `App "${app.app_name}" by "${app.developer_name ?? "unknown developer"}" on the iOS App Store appears to impersonate ${brand.name}. Impersonation score: ${(verdict.impersonation_score * 100).toFixed(0)}%.`,
+        details: {
+          store: STORE_IOS,
+          app_id: app.app_id,
+          bundle_id: app.bundle_id,
+          app_name: app.app_name,
+          developer_name: app.developer_name,
+          app_url: app.app_url,
+          impersonation_score: verdict.impersonation_score,
+          signals: verdict.signals,
+          reason: verdict.reason,
+        },
+        sourceType: "app_store_monitor",
+        sourceId: listingId,
+        eventData: {
+          store: STORE_IOS,
+          app_id: app.app_id,
+          app_url: app.app_url,
+          impersonation_score: verdict.impersonation_score,
+        },
+      }, { env });
+      // alert.created fans out from createAlert itself (G4).
+      if (alertId) {
+        alertsCreated++;
+        results[c.index]!.alert_id = alertId;
+      }
+    } catch (alertErr) {
+      logger.error("app_store_monitor_alert_error", {
+        brand_id: brand.id,
+        app_id: app.app_id,
+        error: alertErr instanceof Error ? alertErr.message : String(alertErr),
+      });
+    }
   }
 
   // v2 SHADOW classification: written to the *_v2 columns only, never to
@@ -562,7 +678,13 @@ export async function scanAppStoreForBrand(
       brand_id: brand.id, alerts_created: alertsCreated, alerts_capped: alertsCapped,
     });
   }
-  return { results, search, ...(alertsCapped > 0 ? { alerts_capped: alertsCapped } : {}) };
+  return {
+    results,
+    search,
+    ...(alertsCapped > 0 ? { alerts_capped: alertsCapped } : {}),
+    ...(alertsDeduped > 0 ? { alerts_deduped: alertsDeduped } : {}),
+    ...(written.length > results.length ? { shadow_only: written.length - results.length } : {}),
+  };
 }
 
 /** Shadow-UPDATE statements per D1 batch. */
@@ -999,6 +1121,10 @@ export type AppStoreMonitorBatchStats = {
   searches_partial: number;
   /** HIGH/CRITICAL findings not alerted because their brand hit MAX_APPSTORE_ALERTS_PER_BRAND_SCAN. */
   alerts_capped: number;
+  /** Findings not alerted because their listing already had an open alert. */
+  alerts_deduped: number;
+  /** Apps only a context term returned: stored for the v2 shadow only. */
+  shadow_only_listings: number;
   search_first_error: string | null;
   /** Failed searches by HTTP status; a non-HTTP failure counts as "no_response". */
   search_failure_status_counts: Record<string, number>;
@@ -1130,14 +1256,17 @@ const BRAND_ID_CHUNK = 90;
  * once per call with what same-name grouping needs. Grouping itself happens
  * in JS (groupAppStoreSchedules): SQLite's lower() / trim() are ASCII- and
  * space-only. `groupable` = trusted canonical brand (TRUSTED_BRAND_CANONICAL_SQL)
- * that no org has claimed.
+ * that no org has claimed and that the anonymous public monitor did not add
+ * (monitored_brands.added_by = 'self_service').
  */
 export async function loadAppStoreScheduleMembers(env: Env, nowIso: string): Promise<AppStoreScheduleMember[]> {
   const rows = await store(env, "core").prepare(`
     SELECT b.id, b.name, b.tier, b.tranco_rank,
            MAX(CASE WHEN bms.next_check IS NULL OR bms.next_check <= ? THEN 1 ELSE 0 END) AS due,
            MAX(${TRUSTED_BRAND_CANONICAL_SQL}) AS trusted,
-           MAX(CASE WHEN EXISTS (SELECT 1 FROM org_brands ob WHERE ob.brand_id = b.id) THEN 1 ELSE 0 END) AS claimed
+           MAX(CASE WHEN EXISTS (SELECT 1 FROM org_brands ob WHERE ob.brand_id = b.id) THEN 1 ELSE 0 END) AS claimed,
+           MAX(CASE WHEN EXISTS (SELECT 1 FROM monitored_brands sm WHERE sm.brand_id = b.id AND sm.added_by = 'self_service')
+                    THEN 1 ELSE 0 END) AS self_service
     FROM brand_monitor_schedule bms
     CROSS JOIN brands b
     WHERE b.id = bms.brand_id
@@ -1145,14 +1274,14 @@ export async function loadAppStoreScheduleMembers(env: Env, nowIso: string): Pro
       AND EXISTS (SELECT 1 FROM monitored_brands mb WHERE mb.brand_id = b.id)
     GROUP BY b.id
   `).bind(toSqliteUtc(nowIso))
-    .all<{ id: string; name: string; tier: string | null; tranco_rank: number | null; due: number; trusted: number; claimed: number }>();
+    .all<{ id: string; name: string; tier: string | null; tranco_rank: number | null; due: number; trusted: number; claimed: number; self_service: number }>();
   return (rows.results ?? []).map((r) => ({
     id: r.id,
     name: r.name,
     tier: r.tier ?? null,
     tranco_rank: r.tranco_rank ?? null,
     due: Number(r.due) === 1,
-    groupable: Number(r.trusted) === 1 && Number(r.claimed) === 0,
+    groupable: Number(r.trusted) === 1 && Number(r.claimed) === 0 && Number(r.self_service) === 0,
   }));
 }
 
@@ -1314,10 +1443,17 @@ export async function loadIngestableAppStoreBrands(
   return (await resolveIngestableAppStoreBrands(env, brandIds, nowIso)).brands;
 }
 
-/** Why an ingest result may not be written for this brand, or null when every posted term is one /due derives for it. */
+/**
+ * Why an ingest result may not be written for this brand, or null when every
+ * posted term is one /due derives for it AND the bare name is among them:
+ * live v1 classifies only the bare-name search's apps, so a post without it
+ * would advance the schedule with v1 having seen nothing.
+ */
 export function appStoreIngestTermRejection(brand: IngestableAppStoreBrand, terms: readonly string[]): string | null {
   const allowed = new Set(brand.allowed_terms);
-  return terms.length > 0 && terms.every((t) => allowed.has(t)) ? null : "term is not one the server derived for this brand";
+  if (terms.length === 0 || !terms.every((t) => allowed.has(t))) return "term is not one the server derived for this brand";
+  if (!terms.includes(brand.name)) return "the bare brand-name search is missing";
+  return null;
 }
 
 /**
@@ -1358,7 +1494,7 @@ export async function ingestAppStoreSearchResults(
     brands_processed: 0, rows_upserted: 0, alerts_created: 0,
     ai_processed: 0, ai_upgraded: 0, ai_skipped_disabled: false,
     searches_attempted: 0, searches_failed: 0, brands_errored: 0, searches_empty: 0,
-    searches_partial: 0, alerts_capped: 0,
+    searches_partial: 0, alerts_capped: 0, alerts_deduped: 0, shadow_only_listings: 0,
     search_first_error: null, search_failure_status_counts: {},
   };
   const outcomes: AppStoreBrandOutcome[] = [];
@@ -1419,26 +1555,31 @@ export async function ingestAppStoreSearchResults(
     stats.rows_upserted += results.length;
     stats.alerts_created += alerts;
     stats.alerts_capped += scan.alerts_capped ?? 0;
+    stats.alerts_deduped += scan.alerts_deduped ?? 0;
+    stats.shadow_only_listings += scan.shadow_only ?? 0;
     stats.brands_processed++;
     // One term answered, another failed: the listings found are written, but
-    // the brand was only partly searched — keep the failure counter and come
-    // back at the next run instead of a full interval.
+    // the brand was only partly searched. That counts as a failure on the
+    // consecutive-failure ladder (next run → 24h → the normal interval), so
+    // a term that always fails cannot rescan the brand every run.
     const partial = prefetched.status === "ok" ? prefetched.partial_failure ?? null : null;
+    let retryHours: number | null = null;
+    if (partial) {
+      stats.searches_partial++;
+      if (stats.search_first_error === null) stats.search_first_error = partial.error.slice(0, FIRST_ERROR_MAX_CHARS);
+      retryHours = searchFailureRetryHours(await recordSearchFailure(env, brand.id));
+    } else {
+      await clearAppStoreSearchFailures(env, brand.id);
+    }
     outcomes.push({
       brand_id: brand.id,
       outcome: search.status === "empty" ? "empty" : "scanned",
       rows_upserted: results.length,
       alerts_created: alerts,
-      ...(partial ? { partial_failure: partial.error, retry_hours: RETRY_AT_NEXT_RUN_HOURS } : {}),
+      ...(partial ? { partial_failure: partial.error, retry_hours: retryHours } : {}),
       ...(scan.alerts_capped ? { alerts_capped: scan.alerts_capped } : {}),
     });
-    if (partial) {
-      stats.searches_partial++;
-      if (stats.search_first_error === null) stats.search_first_error = partial.error.slice(0, FIRST_ERROR_MAX_CHARS);
-    } else {
-      await clearAppStoreSearchFailures(env, brand.id);
-    }
-    const scheduleOpts = { checked: true, delayHours: partial ? RETRY_AT_NEXT_RUN_HOURS : null };
+    const scheduleOpts = { checked: true, delayHours: retryHours };
     await syncSiblingSchedules(env, siblings, now, scheduleOpts);
     try {
       await updateAppStoreSchedule(env, brand.id, now, scheduleOpts);
