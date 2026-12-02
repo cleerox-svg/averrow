@@ -29,6 +29,7 @@ vi.mock("cloudflare:workers", () => ({
 import { hasSqlite, openMigratedDb, d1FromSqlite, fakeKv, type SqliteDb } from "./sqlite-d1-harness";
 import { seedScenario, insertThreats, many } from "./nexus-fixtures";
 import {
+  LANE_WRITE_BATCH_STAMPS,
   LANE_WRITE_BATCH_STATEMENTS,
   runAsnLane,
   runCertSanLane,
@@ -43,7 +44,10 @@ import {
   NEXUS_CRON_START_MINUTE,
   NEXUS_STEP_CONFIG,
   nexusDeferredStartAt,
+  nexusOnDemandParams,
 } from "../src/workflows/nexusRun";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { computeIsStalled } from "../src/agents/flightControl";
 import { nexusAgent } from "../src/agents/nexus";
 import type { Env } from "../src/types";
@@ -149,6 +153,7 @@ describe.skipIf(!hasSqlite())("NEXUS lane writes — batching + overload retry",
     expect(db.batches.length).toBeGreaterThan(1);
     for (const batch of db.batches) {
       expect(batch.length).toBeLessThanOrEqual(LANE_WRITE_BATCH_STATEMENTS);
+      expect(batch.filter((st) => !isUpsert(st.__sql ?? "")).length).toBeLessThanOrEqual(LANE_WRITE_BATCH_STAMPS);
       // Pairs: [upsert, stamp] × n, each stamp binding its own upsert's id.
       expect(batch.length % 2).toBe(0);
       for (let i = 0; i < batch.length; i += 2) {
@@ -158,6 +163,38 @@ describe.skipIf(!hasSqlite())("NEXUS lane writes — batching + overload retry",
       }
     }
     expect(db.batches.flat().length).toBe(r.analyzed * 2);
+    // 1 stamp per row → the stamp cap (not the statement cap) bounds each batch.
+    expect(Math.max(...db.batches.map((b) => b.length))).toBe(LANE_WRITE_BATCH_STAMPS * 2);
+  });
+
+  it("batches cap heavy stamps: ≤ LANE_WRITE_BATCH_STAMPS per batch; a row over the cap gets its own batch", async () => {
+    const raw = openMigratedDb();
+    // One ASN group with 800 raw spellings → 9 stamp chunks (90 variants each).
+    insertThreats(raw, many(800, (i) => ({
+      id: `v_${i}`, threat_type: "malware_distribution", asn: `AS4242 Net ${i}`, brand: `w${i % 5}`,
+    })));
+    // Plus ordinary single-spelling ASN groups (1 stamp each).
+    for (let g = 0; g < 12; g++) {
+      insertThreats(raw, many(10, (i) => ({
+        id: `g${g}_${i}`, threat_type: "phishing", asn: `AS${50000 + g}`, brand: `q${i % 3}`,
+      })));
+    }
+    const db = faultyDb(d1FromSqlite(raw), {});
+    const r = await runAsnLane(db, db, FAST);
+    expect(r.writeErrors).toBe(0);
+    expect(r.clustersWritten).toBe(13);
+    const stampsOf = (b: Stmt[]) => b.filter((st) => !isUpsert(st.__sql ?? "")).length;
+    const heavy = db.batches.filter((b) => b.some((st) => st.__bound?.[0] === "cluster_asn_as4242_malware_distribution"));
+    expect(heavy.length).toBe(1);
+    expect(heavy[0]!.length).toBe(10); // its upsert + 9 stamps, alone
+    for (const b of db.batches) {
+      if (b === heavy[0]) continue;
+      expect(stampsOf(b)).toBeLessThanOrEqual(LANE_WRITE_BATCH_STAMPS);
+      expect(b.length).toBeLessThanOrEqual(LANE_WRITE_BATCH_STATEMENTS);
+    }
+    // Every variant was stamped.
+    const unstamped = raw.prepare("SELECT COUNT(*) AS n FROM threats WHERE id LIKE 'v_%' AND cluster_id IS NULL").all()[0] as { n: number };
+    expect(unstamped.n).toBe(0);
   });
 
   it("an overloaded batch is retried and lands — counted as a retry, not a lost write", async () => {
@@ -253,6 +290,31 @@ async function runWorkflow(timestamp: string, payload: Record<string, unknown> =
   await wf.run({ payload, timestamp: new Date(timestamp), instanceId: "t" } as never, recordingStep(calls) as never);
   return { raw, calls };
 }
+
+describe("on-demand NEXUS workflow route", () => {
+  it("defaults to immediate; ?immediate=0 / false opts into the deferral", () => {
+    const u = (q: string) => new URL(`https://x/api/internal/agents/nexus/workflow${q}`);
+    expect(nexusOnDemandParams(u(""))).toEqual({ immediate: true });
+    expect(nexusOnDemandParams(u("?immediate=1"))).toEqual({ immediate: true });
+    expect(nexusOnDemandParams(u("?immediate=0"))).toEqual({ immediate: false });
+    expect(nexusOnDemandParams(u("?immediate=false"))).toEqual({ immediate: false });
+  });
+
+  it("the route forwards those params to NEXUS_RUN.create", () => {
+    const text = readFileSync(resolve(__dirname, "..", "src", "index.ts"), "utf8");
+    const at = text.indexOf("url.pathname === '/api/internal/agents/nexus/workflow'");
+    expect(at).toBeGreaterThan(-1);
+    const body = text.slice(at, at + 500);
+    expect(body).toMatch(/const params = nexusOnDemandParams\(url\)/);
+    expect(body).toMatch(/NEXUS_RUN\.create\(\{ id, params \}\)/);
+    expect(body).not.toMatch(/params: \{\}/);
+  });
+
+  it.skipIf(!hasSqlite())("an immediate on-demand run inside the cron window starts at once", async () => {
+    const { calls } = await runWorkflow("2026-12-02T04:15:00Z", { ...nexusOnDemandParams(new URL("https://x/")) });
+    expect(calls.some((c) => c.kind === "sleepUntil")).toBe(false);
+  });
+});
 
 describe("nexusDeferredStartAt", () => {
   it("defers only an instance created in the orchestrator's NEXUS tick window", () => {

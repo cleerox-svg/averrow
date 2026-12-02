@@ -38,6 +38,7 @@ import { registerExportRoutes } from "./routes/export";
 import { registerSparrowRoutes } from "./routes/sparrow";
 import { registerThreatActorRoutes } from "./routes/threatActors";
 import { registerSearchRoutes } from "./routes/search";
+import { nexusOnDemandParams } from "./workflows/nexusRun";
 
 export { ThreatPushHub } from "./durableObjects/ThreatPushHub";
 export { CertStreamMonitor } from "./durableObjects/CertStreamMonitor";
@@ -987,11 +988,13 @@ async function handleFetch(request: Request, env: Env, ctx: ExecutionContext): P
           });
         }
 
-        // NEXUS durable workflow — on-demand correlation run
+        // NEXUS durable workflow — on-demand correlation run. Starts at once
+        // by default (`?immediate=0` = the cron-window HH:34 deferral).
         if (url.pathname === '/api/internal/agents/nexus/workflow') {
           const id = crypto.randomUUID();
-          const instance = await env.NEXUS_RUN.create({ id, params: {} });
-          return Response.json({ triggered: true, instanceId: instance.id });
+          const params = nexusOnDemandParams(url);
+          const instance = await env.NEXUS_RUN.create({ id, params });
+          return Response.json({ triggered: true, instanceId: instance.id, immediate: params.immediate });
         }
 
         // Cartographer main workflow — on-demand cart run via the

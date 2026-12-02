@@ -40,8 +40,10 @@ HH:34 before their first D1 step (2026-12-02, D1 overload de-stacking —
 and `workflow_dispatched` row are written at create time, so expect
 `batch_complete` ~30 min after `workflow_dispatched`; an instance in
 `waiting` state between :07 and :34 is normal. The on-demand
-`/api/internal/agents/nexus/workflow` route starts at once (outside that
-window) or with `params.immediate: true`.
+`POST /api/internal/agents/nexus/workflow` route starts at once by default
+(it passes `params.immediate: true`); add `?immediate=0` to get the cron
+deferral instead. An immediate on-demand run during the :07–:34 window
+starts beside the waiting cron instance's later burst, not with it.
 
 Alert template: `renderPlatformWorkflowDispatchSilent` in
 `lib/platform-templates.ts`. Group key:

@@ -18,7 +18,7 @@ import {
 import { runWithWorkflowMeter } from '../lib/d1-meter';
 import { telemetryStore } from "../lib/db-route";
 
-type NexusWorkflowParams = {
+export type NexusWorkflowParams = {
   forceRefresh?: boolean;
   /** Skip the cron-window start deferral (see nexusDeferredStartAt). */
   immediate?: boolean;
@@ -41,12 +41,16 @@ type NexusWorkflowParams = {
 //      HH:NEXUS_CRON_START_MINUTE. :34 is the quietest stretch of a NEXUS
 //      hour: after the feed pool / enrichment loop (≤ :19), the :09
 //      cartographer (≤ :17), the :16–:23 crons and Navigator's :25 phase D;
-//      after the :29 nrd_hagezi start (45 s processing budget); before the
-//      00:41 observer and the :47 cube_healer (00 / 12). Only the 00/12
+//      after the :29 nrd_hagezi start (45 s processing budget). The 00/12
 //      daily_snapshots (:28, chunked with 500 ms pauses, ≤ 8 min) can still
-//      be finishing. An instance created any other time (the on-demand
-//      /api/internal/agents/nexus/workflow route, a late tick) or with
-//      `immediate: true` starts at once. The sleep is a Workflow sleep (no
+//      be finishing. A normal run's work spans ~:34–:38, ahead of the 00:41
+//      observer and the :47 cube_healer (00 / 12); under sustained
+//      overload (write retries up to 4 min per lane, step retries at
+//      15 s / 30 s) it can run past :41 and overlap them on the 00 / 12
+//      hours. An instance created any other time (a late tick), or with
+//      `immediate: true` (the on-demand
+//      /api/internal/agents/nexus/workflow route's default — see
+//      nexusOnDemandParams), starts at once. The sleep is a Workflow sleep (no
 //      CPU, no D1) computed from event.timestamp, so a replay resolves to
 //      the same instant. Supervision is unaffected: the dispatch KV stamp
 //      and the `workflow_dispatched` row are written at create time, and
@@ -70,6 +74,16 @@ export const NEXUS_STEP_CONFIG = {
   retries: { limit: 2, delay: '15 seconds', backoff: 'exponential' },
   timeout: '10 minutes',
 } as const;
+
+/**
+ * Params for the on-demand `POST /api/internal/agents/nexus/workflow` route.
+ * An operator triggering NEXUS wants it now, so `immediate` defaults to
+ * true; `?immediate=0` (or `false`) opts into the cron-window deferral.
+ */
+export function nexusOnDemandParams(url: URL): NexusWorkflowParams {
+  const raw = url.searchParams.get('immediate');
+  return { immediate: !(raw === '0' || raw === 'false') };
+}
 
 /**
  * When a run created at `createdAt` should start its heavy work, or null to

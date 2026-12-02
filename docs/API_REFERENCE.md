@@ -1397,7 +1397,7 @@ All internal endpoints require `Authorization: Bearer $AVERROW_INTERNAL_SECRET`.
 | POST | `/api/internal/agents/cartographer/backfill` | Run Cartographer backfill inline |
 | POST | `/api/internal/agents/cartographer/backfill-workflow` | Dispatch Cartographer backfill as a durable Workflow |
 | GET | `/api/internal/agents/cartographer/backfill-workflow/:instanceId` | Check backfill workflow status |
-| POST | `/api/internal/agents/nexus/workflow` | Dispatch NEXUS as a durable Workflow |
+| POST | `/api/internal/agents/nexus/workflow` | Dispatch NEXUS as a durable Workflow. Starts at once by default (`params.immediate: true`); `?immediate=0` (or `false`) applies the cron-window deferral (an instance created at UTC hour % 4 === 0 before HH:34 sleeps until HH:34). Response: `{ triggered, instanceId, immediate }`. Internal-secret auth unchanged |
 | GET | `/api/internal/agents/nexus/workflow/:instanceId` | Check NEXUS workflow status |
 | POST | `/api/internal/agents/cartographer/main-workflow` | Dispatch the Cartographer main run as a durable Workflow (PR-M manual validation hook) |
 | POST | `/api/internal/agents/campaign_hunter/workflow` | Dispatch Campaign Hunter as a durable Workflow (agentic investigation loop). Body: `{ brandName, brandDomain, brandId? }`. Input is validated with `CampaignHunterInputSchema` (charset/length bounds); invalid input returns **400** `{ error: "invalid input", issues: ["path: message"] }`. Returns `{ triggered, runId, instanceId }`; poll the run via the status endpoint below. A deliberate AI skip (task off `AI_CLAUDE_TASKS`, spend throttle) finishes the run as `success` with an info diagnostic, not `failed`. |

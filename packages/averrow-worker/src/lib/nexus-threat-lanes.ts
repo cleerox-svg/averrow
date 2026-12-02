@@ -431,9 +431,22 @@ export interface LaneResult {
 // the pre-batching semantics, so one bad row never costs the others.
 // Retries are bounded by a per-lane deadline (LANE_WRITE_RETRY_BUDGET_MS) so
 // a lane step stays well inside a Workflow step's limits.
+//
+// Batches are capped by stamp WEIGHT as well as size: a batch is one
+// transaction, and a threats stamp (above all the ASN lane's
+// `asn IN (…) AND threat_type = ?` mop-up) can touch many rows, so 24 heavy
+// stamps would hold the DB for the whole batch and an overload on the last
+// one would roll back and re-run all of them. At most
+// LANE_WRITE_BATCH_STAMPS stamps go in one batch; a row with more stamps
+// than that gets a batch of its own. After deploy, compare the per-hour
+// `workflow:nexus_run` rows read and overload counts (platform-diagnostics
+// d1_attribution_hourly / databases edges) against the 2026-12-02 baseline
+// (~1.96M rows, 208 overloads/24h) before tuning these caps.
 
 /** Max statements per lane write batch (a row's statements stay together). */
 export const LANE_WRITE_BATCH_STATEMENTS = 24;
+/** Max stamp (UPDATE threats) statements per lane write batch. */
+export const LANE_WRITE_BATCH_STAMPS = 8;
 /** No write retry starts later than this after the lane began writing. */
 export const LANE_WRITE_RETRY_BUDGET_MS = 4 * 60_000;
 /** Retries per batch / statement (overload: 3 s, 6 s, 12 s). */
@@ -499,12 +512,18 @@ async function applyLaneWrites(
   const ok = new Array<boolean>(writes.length).fill(false);
   let i = 0;
   while (i < writes.length) {
-    // Greedy group: at least one row; more while the statement cap allows.
+    // Greedy group: at least one row; more while both caps allow.
     const start = i;
     let count = 1 + writes[i]!.stamps.length;
+    let stampCount = writes[i]!.stamps.length;
     i++;
-    while (i < writes.length && count + 1 + writes[i]!.stamps.length <= LANE_WRITE_BATCH_STATEMENTS) {
+    while (
+      i < writes.length
+      && count + 1 + writes[i]!.stamps.length <= LANE_WRITE_BATCH_STATEMENTS
+      && stampCount + writes[i]!.stamps.length <= LANE_WRITE_BATCH_STAMPS
+    ) {
       count += 1 + writes[i]!.stamps.length;
+      stampCount += writes[i]!.stamps.length;
       i++;
     }
     const group = writes.slice(start, i);
