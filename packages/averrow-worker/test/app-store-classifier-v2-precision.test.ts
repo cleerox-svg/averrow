@@ -1,0 +1,358 @@
+/**
+ * App-store classifier v2 (shadow) — the alert-precision rules of
+ * 2026-12-02: name vs description lures, nominative / companion (S2n), the
+ * widened event rule (S2d), the own-label seller cap (S2o), the S3h context
+ * gate, genericness v2 (dictionary, dispersion, dominance), the watchlist
+ * hygiene S0, and the server-derived search terms.
+ *
+ * Acceptance sets: the analyst's 146 hand-labelled alert-tier rows
+ * (test/fixtures/app-store-v2-alerts-labelled.ts, 3 genuine fakes in 146
+ * before this change) and a synthetic impostor set
+ * (test/fixtures/app-store-v2-impostors.ts) that must keep alerting.
+ */
+import { describe, it, expect } from "vitest";
+import {
+  APP_V2_ALERT_CLASSIFICATIONS,
+  DISPERSION_MIN_CATEGORIES,
+  DISPERSION_MIN_DEVELOPERS,
+  DISPERSION_MIN_DEVELOPERS_WEAK,
+  EMPTY_LISTING_STATS,
+  SECTOR_CONTEXT_TERMS,
+  classifyAppV2,
+  computeBrandListingStatsV2,
+  genericnessV2,
+  isAppStoreEligibleBrand,
+  isCommonEnglishWord,
+  lexicalClass,
+  prepareAppStoreBrandV2,
+  type AppClassifyV2Context,
+  type AppListingV2,
+  type AppStoreBrandV2,
+  type BrandListingStatsV2,
+} from "../src/lib/app-store-classifier-v2";
+import {
+  allowedAppStoreSearchTerms,
+  appStoreSearchTerms,
+  brandNameGroupKey,
+  genericBrandSearchTerms,
+  primaryBrandOf,
+} from "../src/lib/app-store-search-terms";
+import { EN_COMMON_WORDS_COUNT, EN_COMMON_WORDS_PACKED } from "../src/data/app-store-lexicon-en";
+import { ALERT_LABELLED_BRANDS, ALERT_LABELLED_NOW_MS, ALERT_LABELLED_ROWS, type AlertLabelledRow } from "./fixtures/app-store-v2-alerts-labelled";
+import { IMPOSTOR_CASES, IMPOSTOR_NOW_MS } from "./fixtures/app-store-v2-impostors";
+
+const alertTier = new Set<string>(APP_V2_ALERT_CLASSIFICATIONS);
+const DAY = 86_400_000;
+const NOW = ALERT_LABELLED_NOW_MS;
+
+// ─── The 146 labelled alert-tier rows ───────────────────────────
+
+function classifyLabelled(row: AlertLabelledRow, opts: { withoutWatchlistHygiene?: boolean } = {}) {
+  const b = ALERT_LABELLED_BRANDS[row.brand_id]!;
+  const brand: AppStoreBrandV2 = {
+    name: b.name, canonical_domain: b.canonical_domain, aliases: b.aliases, brand_keywords: b.brand_keywords,
+    official_apps: b.official_apps, sector: b.sector, source: opts.withoutWatchlistHygiene ? null : b.source,
+  };
+  return classifyAppV2(prepareAppStoreBrandV2(brand, new Set(), b.stats), {
+    store: "ios", app_id: row.app_id, bundle_id: row.bundle_id, app_name: row.app_name, developer_name: row.developer_name,
+    developer_id: row.developer_id, seller_url: row.seller_url, rating_count: row.rating_count, release_date: row.release_date,
+    description: row.description,
+  }, { publishers: new Map(), trustedSellerDomains: new Set(), nowMs: NOW });
+}
+
+const bucket = (c: string) => (alertTier.has(c) ? "ALERT" : c === "suspicious" ? "REVIEW" : c === "suppressed" ? "SUPPRESSED" : "CLEAR");
+
+describe("the analyst's 146 labelled alert-tier rows (prod 2026-12-02)", () => {
+  it("has the 146 rows (3 F, 3 O, 85 U, 36 N, 17 P, 2 Q), every one alert-tier before this change", () => {
+    const by: Record<string, number> = {};
+    for (const r of ALERT_LABELLED_ROWS) by[r.label] = (by[r.label] ?? 0) + 1;
+    expect(ALERT_LABELLED_ROWS).toHaveLength(146);
+    expect(by).toEqual({ F: 3, O: 3, U: 85, N: 36, P: 17, Q: 2 });
+    expect(ALERT_LABELLED_ROWS.every((r) => /HIGH|CRITICAL/.test(r.prod_v2))).toBe(true);
+  });
+
+  it("alerts on 3 rows (2 fakes) with the watchlist hygiene S0; Statista's fake is the S0 cost", () => {
+    const alerts = ALERT_LABELLED_ROWS.filter((r) => alertTier.has(classifyLabelled(r).classification));
+    expect(alerts.map((r) => `${r.label} ${r.app_name} / ${r.developer_name}`)).toEqual([
+      "F Aave Pro / Aave Autoteenindus OU",
+      "P Deutsche Bank Institute / Eventogy Ltd", // vendor-built, new + unrated: S2d needs a corroborated publisher
+      "F new balance store / Ahmed kouza",
+    ]);
+    const statista = ALERT_LABELLED_ROWS.find((r) => r.label === "F" && r.app_name === "Statista")!;
+    const v = classifyLabelled(statista);
+    expect([v.classification, v.rule, v.evidence.ineligible_reason]).toEqual(["suppressed", "S0", "tranco_unprofiled"]);
+  });
+
+  it("without the S0 hygiene label: 4 alerts, all 3 fakes (precision 3/4)", () => {
+    const alerts = ALERT_LABELLED_ROWS.filter((r) => alertTier.has(classifyLabelled(r, { withoutWatchlistHygiene: true }).classification));
+    expect(alerts.map((r) => r.label).sort()).toEqual(["F", "F", "F", "P"]);
+    const statista = ALERT_LABELLED_ROWS.find((r) => r.app_name === "Statista")!;
+    const v = classifyLabelled(statista, { withoutWatchlistHygiene: true });
+    expect([v.classification, v.severity, v.rule]).toEqual(["impersonation", "CRITICAL", "S3c"]);
+  });
+
+  it("confusion matrix (label × bucket)", () => {
+    const cm: Record<string, number> = {};
+    for (const r of ALERT_LABELLED_ROWS) {
+      const k = `${r.label} ${bucket(classifyLabelled(r).classification)}`;
+      cm[k] = (cm[k] ?? 0) + 1;
+    }
+    expect(cm).toEqual({
+      "F ALERT": 2, "F SUPPRESSED": 1,
+      "O CLEAR": 1, "O REVIEW": 1, "O SUPPRESSED": 1,
+      "U CLEAR": 24, "U REVIEW": 48, "U SUPPRESSED": 13,
+      "N CLEAR": 16, "N REVIEW": 18, "N SUPPRESSED": 2,
+      "P ALERT": 1, "P CLEAR": 2, "P REVIEW": 14,
+      "Q REVIEW": 2,
+    });
+  });
+});
+
+// ─── Synthetic impostors ────────────────────────────────────────
+
+describe("synthetic impostors keep alerting", () => {
+  const run = (c: (typeof IMPOSTOR_CASES)[number]) => {
+    const prepared = prepareAppStoreBrandV2(c.brand, c.generic ? new Set([c.brand.name.toLowerCase()]) : new Set(),
+      { ...EMPTY_LISTING_STATS, ...c.stats });
+    return classifyAppV2(prepared, {
+      store: "ios", app_id: "x", bundle_id: null, app_name: c.app_name, developer_name: c.developer_name, developer_id: "d",
+      seller_url: c.seller_url ?? null, rating_count: c.rating_count ?? 0,
+      release_date: new Date(IMPOSTOR_NOW_MS - (c.release_days ?? 30) * DAY).toISOString(), description: c.description ?? null,
+    }, { publishers: new Map(), trustedSellerDomains: new Set(), nowMs: IMPOSTOR_NOW_MS });
+  };
+
+  it(">= 30 cases across generic and distinctive brands; all but the documented gaps alert", () => {
+    expect(IMPOSTOR_CASES.length).toBeGreaterThanOrEqual(30);
+    const alerting = IMPOSTOR_CASES.filter((c) => alertTier.has(run(c).classification));
+    expect(alerting.length).toBeGreaterThanOrEqual(IMPOSTOR_CASES.length - 2);
+    expect(IMPOSTOR_CASES.filter((c) => run(c).evidence.generic_brand).length).toBeGreaterThanOrEqual(8);
+  });
+
+  for (const c of IMPOSTOR_CASES) {
+    it(`${c.brand.name} / "${c.app_name}" by "${c.developer_name}" → ${c.rule}${c.known_gap ? " (known gap: review)" : ""}`, () => {
+      const v = run(c);
+      expect(v.rule).toBe(c.rule);
+      expect(v.classification).toBe(c.known_gap ? "suspicious" : "impersonation");
+    });
+  }
+});
+
+// ─── Rules ──────────────────────────────────────────────────────
+
+const B = (name: string, domain: string, extra: Partial<AppStoreBrandV2> = {}): AppStoreBrandV2 =>
+  ({ name, canonical_domain: domain, aliases: [], brand_keywords: [], official_apps: [], ...extra });
+const L = (app_name: string, developer_name: string, over: Partial<AppListingV2> = {}): AppListingV2 => ({
+  store: "ios", app_id: "1", bundle_id: null, app_name, developer_name, developer_id: "d1", seller_url: null,
+  rating_count: 0, release_date: new Date(NOW - 30 * DAY).toISOString(), ...over,
+});
+const ctx = (over: Partial<AppClassifyV2Context> = {}): AppClassifyV2Context =>
+  ({ publishers: new Map(), trustedSellerDomains: new Set(), nowMs: NOW, ...over });
+const v = (brand: AppStoreBrandV2, listing: AppListingV2, c: AppClassifyV2Context = ctx()) => {
+  const r = classifyAppV2(brand, listing, c);
+  return [r.classification, r.severity, r.rule].join(" ");
+};
+const old = { release_date: new Date(NOW - 1500 * DAY).toISOString(), rating_count: 5000 };
+const PAYPAL = B("PayPal", "paypal.com", { sector: "fintech" });
+const AZURE = B("Azure", "azure.com", { sector: "tech" });
+
+describe("S2n nominative / companion", () => {
+  it("exam / certification prep", () => {
+    expect(v(AZURE, L("AZ-900 Azure Fundamentals", "Davy Raitt", { release_date: new Date(NOW - 700 * DAY).toISOString() }))).toBe("third_party LOW S2n");
+    expect(v(B("Boeing", "boeing.com"), L("Boeing 737 Tech Question Bank", "NexCode Systems LLC"))).toBe("suspicious MEDIUM S2n"); // brand-led, new: floor
+    expect(v(B("Nvidia", "nvidia.com"), L("NVIDIA AI Infrastructure Exam", "EXAMCERT PTY LTD", old))).toBe("third_party LOW S2n");
+    expect(classifyAppV2(AZURE, L("Azure Mastery", "Chris Harris", { description: "Practice exams for every Azure certification" }), ctx()).evidence.nominative)
+      .toBeUndefined(); // the description alone is not exam prep
+  });
+
+  it("a companion noun next to the brand (within two words), never in a transactional name", () => {
+    expect(v(B("Roku", "roku.com"), L("Roku TV Remote : TV Remote", "Naomi Walker", old))).toBe("third_party LOW S2n");
+    expect(v(B("Docker", "docker.com"), L("Docker Monitor", "Appleberry Innovation Sdn Bhd", old))).toBe("third_party LOW S2n");
+    expect(v(B("Twitch", "twitch.tv"), L("Twitch Deck Clash", "Zeeshan Sikandar", old))).toBe("third_party LOW S2n");
+    expect(v(B("Docker", "docker.com"), L("Docker Monitor", "Appleberry Innovation Sdn Bhd"))).toBe("suspicious MEDIUM S2n"); // new + brand-led: floor
+    for (const app of ["PayPal Account Monitor", "PayPal Card Tracker", "PayPal Rewards Tracker", "PayPal Official Guide"]) {
+      expect(classifyAppV2(PAYPAL, L(app, "Jane Doe"), ctx()).rule, app).not.toBe("S2n");
+    }
+    expect(classifyAppV2(PAYPAL, L("PayPal Wallet Manager", "Jane Doe"), ctx()).rule).toBe("S2c"); // a name lure first
+    expect(classifyAppV2(PAYPAL, L("Remote Jobs Daily PayPal Cash", "Jane Doe"), ctx()).rule).not.toBe("S2n"); // > 2 words away
+  });
+
+  it("a description disclaimer; a description credential keeps it at review; crypto seed phrases are exempt", () => {
+    const tesla = B("Tesla", "tesla.com", { sector: "automotive" });
+    expect(v(tesla, L("Tesla Owners Hub", "ufuk catalca", { ...old, description: "An unofficial app for Tesla drivers" }))).toBe("third_party LOW S2n");
+    expect(v(tesla, L("Tesla Hub", "ufuk catalca", { ...old, description: "Not affiliated with Tesla, Inc." }))).toBe("third_party LOW S2n");
+    expect(v(tesla, L("Tesla Hub", "ufuk catalca", { ...old, description: "Not affiliated with Tesla. Log in with your Tesla password" }))).toBe("suspicious MEDIUM S2n");
+    const aave = B("Aave", "aave.com", { sector: "crypto" });
+    const seed = { description: "Unofficial Aave tracker: enter your seed phrase to sync your positions and collateral" };
+    expect(classifyAppV2(aave, L("Aave Positions", "Jane Doe", seed), ctx()).rule).not.toBe("S2n");
+    expect(v(aave, L("Aave Positions", "Jane Doe", seed))).toBe("impersonation HIGH S3h");
+    // Never for the exact name.
+    expect(v(PAYPAL, L("PayPal", "Jane Doe", { description: "Unofficial" }))).toBe("impersonation CRITICAL S3c");
+  });
+});
+
+describe("S2d events, S2o own-label seller", () => {
+  it("an organisation's event / programme app; new and unrated needs corroboration", () => {
+    const mozilla = B("Mozilla", "mozilla.org", { sector: "tech" });
+    expect(v(mozilla, L("Mozilla Festival", "Accelevents, Inc.", { release_date: new Date(NOW - 900 * DAY).toISOString() }))).toBe("third_party LOW S2d");
+    expect(v(mozilla, L("Mozilla Festival", "Accelevents, Inc."), ctx({ publishers: new Map([["d1", { listings: 2, anchored: true }]]) })))
+      .toBe("third_party LOW S2d");
+    expect(v(mozilla, L("Mozilla Festival", "Accelevents, Inc."))).toBe("suspicious MEDIUM S3h");
+    for (const w of ["2026", "Institute", "Convention", "Awards", "FYC", "Alumni", "Summit"]) {
+      expect(v(B("Chubb", "chubb.com"), L(`Chubb ${w}`, "Event Org Ltd", old)), w).toBe("third_party LOW S2d");
+    }
+    expect(v(B("Chubb", "chubb.com"), L("Chubb Summit", "Jane Doe", old))).not.toBe("third_party LOW S2d"); // individual
+  });
+
+  it("an organisation selling from the brand's own label (any TLD): review, never legitimate or an alert", () => {
+    const kroger = B("Kroger", "kroger.com", { sector: "retail" });
+    expect(v(kroger, L("Kroger Wellness Shop", "Patchboard, LLC", { seller_url: "https://www.kroger.com/f/x", description: "shopping deals and coupons" })))
+      .toBe("suspicious MEDIUM S2o");
+    expect(v(kroger, L("Kroger Wellness Shop", "Patchboard, LLC", { seller_url: "https://kroger.de/", description: "shopping deals" }))).toBe("suspicious MEDIUM S2o");
+    // Corroborated ownership still wins (S1b), and a name lure is not capped.
+    expect(v(kroger, L("Kroger Pay", "Kroger Co", { seller_url: "https://www.kroger.com/", ...old }))).toBe("legitimate LOW S1b");
+    expect(v(kroger, L("Kroger Free Coupons", "Patchboard, LLC", { seller_url: "https://www.kroger.com/" }))).toBe("impersonation HIGH S2c");
+  });
+});
+
+describe("S3h context gate", () => {
+  it("distinctive: brand-led + one sector term, the canonical domain or an individual's 'official app' claim", () => {
+    const app = (description: string, dev = "Jane Doe") => v(PAYPAL, L("PayPal Cash", dev, { release_date: new Date(NOW - 200 * DAY).toISOString(), description }));
+    expect(app("")).toBe("suspicious MEDIUM S3h");
+    expect(app("Send money worldwide")).toBe("impersonation HIGH S3h");
+    expect(app("Visit paypal.com")).toBe("impersonation HIGH S3h");
+    expect(app("The official app for cash")).toBe("impersonation HIGH S3h");
+    expect(app("The official app for cash", "Cash Apps Ltd")).toBe("suspicious MEDIUM S3h"); // an organisation's claim is not context
+    // Not brand-led: never HIGH.
+    expect(v(PAYPAL, L("Cash for PayPal Users", "Jane Doe", { description: "Send money" }))).not.toMatch(/^impersonation/);
+    // S3c stays CRITICAL without context for a distinctive brand.
+    expect(v(PAYPAL, L("PayPal", "Jane Doe"))).toBe("impersonation CRITICAL S3c");
+  });
+
+  it("generic: brand-led + >= 3 sector terms (or domain / official claim); else review, or unrelated when not brand-led", () => {
+    const chase = B("Chase", "chase.com", { sector: "banking" });
+    expect(prepareAppStoreBrandV2(chase).genericReason).toBe("lexical");
+    expect(v(chase, L("Chase", "Jane Doe", { description: "Online banking" }))).toBe("suspicious MEDIUM S3g");
+    expect(v(chase, L("Chase", "Jane Doe", { description: "Online banking, savings and a credit card" }))).toBe("impersonation CRITICAL S3c");
+    expect(v(chase, L("Chase Money", "Jane Doe", { release_date: new Date(NOW - 200 * DAY).toISOString(), description: "Visit chase.com" })))
+      .toBe("impersonation HIGH S3h");
+    expect(v(chase, L("Paper Chase Game", "Jane Doe", { description: "Online banking, savings and a credit card" }))).toBe("unrelated LOW S3g");
+  });
+
+  it("sector term lists are whole words / phrases of the description", () => {
+    expect(SECTOR_CONTEXT_TERMS.banking).toContain("credit card");
+    expect(SECTOR_CONTEXT_TERMS.banking).not.toContain("card");
+    const r = classifyAppV2(PAYPAL, L("PayPal Cards", "Jane Doe", { description: "Tap any card to flip it. Transfer files." }), ctx());
+    expect(r.evidence.sector_terms).toBe(0);
+  });
+});
+
+// ─── Genericness v2 ─────────────────────────────────────────────
+
+describe("genericness v2", () => {
+  it("bundled lexicon: lowercase SCOWL <= 50 words, plain plurals, no proper nouns", () => {
+    expect(EN_COMMON_WORDS_PACKED.length).toBeLessThan(250_000);
+    expect(EN_COMMON_WORDS_COUNT).toBeGreaterThan(25_000);
+    for (const w of ["compound", "crave", "checkpoint", "archive", "slate", "blur", "optimism", "telegraph", "windows", "travelers", "Lemonade"]) {
+      expect(isCommonEnglishWord(w), w).toBe(true);
+    }
+    for (const w of ["paypal", "nexo", "aave", "monzo", "statista", "jupiter", "nissan", "kraken", "europa", "a11y", ""]) {
+      expect(isCommonEnglishWord(w), w).toBe(false);
+    }
+    expect(lexicalClass("compound")).toBe("word");
+    expect(lexicalClass("absa")).toBe("short");
+    expect(lexicalClass("new balance")).toBe("phrase");
+    expect(lexicalClass("state street")).toBe("phrase");
+    expect(lexicalClass("deutsche bank")).toBeNull();
+  });
+
+  const stats = (over: Partial<BrandListingStatsV2>): BrandListingStatsV2 => ({ ...EMPTY_LISTING_STATS, ...over });
+  it("dispersion: >= 8 developers across >= 5 categories; >= 5 developers for a short core or a common phrase", () => {
+    expect([DISPERSION_MIN_DEVELOPERS, DISPERSION_MIN_CATEGORIES, DISPERSION_MIN_DEVELOPERS_WEAK]).toEqual([8, 5, 5]);
+    const g = (name: string, s: Partial<BrandListingStatsV2>) => genericnessV2(B(name, "x.com"), new Set(), stats(s));
+    expect(g("Nexo", { dispersionDevelopers: 8, dispersionCategories: 5 })).toMatchObject({ generic: true, reason: "short_dispersion" });
+    expect(g("Zentrix", { dispersionDevelopers: 8, dispersionCategories: 5 })).toMatchObject({ generic: true, reason: "dispersion" });
+    expect(g("Zentrix", { dispersionDevelopers: 8, dispersionCategories: 4 })).toMatchObject({ generic: false });
+    expect(g("Zentrix", { dispersionDevelopers: 7, dispersionCategories: 9 })).toMatchObject({ generic: false });
+    expect(g("Aave", { dispersionDevelopers: 4, dispersionCategories: 4 })).toMatchObject({ generic: false });
+    expect(g("Aave", { dispersionDevelopers: 5 })).toMatchObject({ generic: true, reason: "short_dispersion" });
+    expect(g("New Balance", { dispersionDevelopers: 5 })).toMatchObject({ generic: true, reason: "phrase_dispersion" });
+    expect(g("New Balance", { dispersionDevelopers: 4 })).toMatchObject({ generic: false });
+    expect(g("Compound", {})).toMatchObject({ generic: true, reason: "lexical" });
+    expect(g("Shell", {})).toMatchObject({ generic: true, reason: "curated" });
+  });
+
+  it("dominance (official_apps, or an old 50K-rating owned listing) is never generic", () => {
+    expect(genericnessV2(B("Shell", "shell.com"), new Set(), stats({ dominant: true }))).toMatchObject({ generic: false, dominant: true });
+    expect(genericnessV2(B("Compound", "compound.finance", { official_apps: [{ app_id: "1" }] }))).toMatchObject({ generic: false, dominant: true });
+    expect(genericnessV2(B("Zentrix", "z.com"), new Set(["zentrix"]), stats({ dominant: true }))).toMatchObject({ generic: false });
+  });
+
+  it("listing stats: dominance and ownership need a strict developer; anchored and nominative names do not disperse", () => {
+    const brand = B("Zentrix", "zentrix.com");
+    const g = (developer_name: string, apps: string[], category = "Games", old_max_ratings = 0, developer_id: string | null = developer_name) =>
+      ({ developer_id, developer_name, category, aged_app_names: apps, old_max_ratings });
+    const s = computeBrandListingStatsV2(brand, [
+      g("Zentrix Inc.", ["Zentrix"], "Finance", 80_000),
+      g("Zentrix Fan Club", ["Zentrix Pro"], "Games", 90_000),
+      g("A", ["Zentrix Run"], "Games"), g("A", ["Zentrix Run Plus"], "Music"),
+      g("B", ["Zentrix Remote"]), g("C", ["Skins for Zentrix"]), g("D", ["Free Zentrix Coins"]),
+      g("E", ["Zentrix Beats"], "Music"), g("F", ["Zentrix Trips"], "Travel", 0, "anchored"),
+    ], new Set(["anchored"]));
+    expect(s).toEqual({ dispersionDevelopers: 3, dispersionCategories: 2, dominant: true, ownedListing: true });
+  });
+
+  it("generic only raises the bar: a generic brand is never suppressed, and a name lure still alerts", () => {
+    const compound = B("Compound", "compound.finance", { sector: "crypto" });
+    expect(v(compound, L("Compound Interest Calculator", "Jane Doe"))).not.toBe("suppressed LOW S0");
+    expect(v(compound, L("Compound Airdrop", "Jane Doe"))).toBe("impersonation HIGH S2c");
+  });
+});
+
+describe("S0 watchlist hygiene (shadow label only)", () => {
+  it("a Tranco brand with no sector, no official apps and no owned listing is ineligible", () => {
+    const pangle = { name: "Pangle", canonical_domain: "pangle.io", source: "tranco", sector: null, official_apps: [] };
+    expect(isAppStoreEligibleBrand(pangle)).toEqual({ eligible: false, reason: "tranco_unprofiled" });
+    expect(isAppStoreEligibleBrand({ ...pangle, sector: "tech" }).eligible).toBe(true);
+    expect(isAppStoreEligibleBrand({ ...pangle, official_apps: [{ app_id: "1" }] }).eligible).toBe(true);
+    expect(isAppStoreEligibleBrand(pangle, { ...EMPTY_LISTING_STATS, ownedListing: true }).eligible).toBe(true);
+    expect(isAppStoreEligibleBrand({ ...pangle, source: "curated" }).eligible).toBe(true);
+    expect(isAppStoreEligibleBrand({ ...pangle, source: null }).eligible).toBe(true);
+  });
+});
+
+// ─── Search terms ───────────────────────────────────────────────
+
+describe("server-derived search terms", () => {
+  it("distinctive → the name; generic → sector word and / or domain label; else a probe (the name)", () => {
+    expect(appStoreSearchTerms(prepareAppStoreBrandV2(PAYPAL))).toEqual(["PayPal"]);
+    expect(appStoreSearchTerms(prepareAppStoreBrandV2(B("Compound", "compound.finance", { sector: "crypto" })))).toEqual(["Compound crypto"]);
+    expect(genericBrandSearchTerms(B("State Street", "statestreet.com", { sector: "banking" }))).toEqual(["State Street bank"]); // label = the name
+    expect(genericBrandSearchTerms(B("Regions Bank", "regions.com", { sector: "banking" }))).toEqual(["Regions Bank"]);
+    expect(genericBrandSearchTerms(B("Checkpoint", "checkpoint.com"))).toEqual(["Checkpoint"]);
+    expect(genericBrandSearchTerms(B("Crave", "crave.ca", { sector: "entertainment" }))).toEqual(["Crave"]);
+    expect(genericBrandSearchTerms(B("Jupiter", "jup.ag", { sector: "crypto" }))).toEqual(["Jupiter crypto", "jup"]);
+    expect(genericBrandSearchTerms(B("Archive", "archive.org", { sector: "media" }))).toEqual(["Archive"]);
+    // A dominant brand searches its name even when the word is ordinary.
+    expect(appStoreSearchTerms(prepareAppStoreBrandV2(B("Compound", "compound.finance", { sector: "crypto", official_apps: [{ app_id: "1" }] }))))
+      .toEqual(["Compound"]);
+  });
+
+  it("the ingest's allowed set is the name plus the generic terms, recomputed from the row", () => {
+    expect(allowedAppStoreSearchTerms(B("Jupiter", "jup.ag", { sector: "crypto" })))
+      .toEqual(new Set(["Jupiter", "Jupiter crypto", "jup"]));
+    expect(allowedAppStoreSearchTerms(PAYPAL).has("PayPal login")).toBe(false);
+  });
+
+  it("same-name groups: customer, then monitored, then the best Tranco rank, then id", () => {
+    expect(brandNameGroupKey(" Mozilla ")).toBe(brandNameGroupKey("mozilla"));
+    const rows = [
+      { id: "b", tier: "tracked", tranco_rank: 1 },
+      { id: "c", tier: "monitored", tranco_rank: 300 },
+      { id: "a", tier: "monitored", tranco_rank: 90 },
+      { id: "d", tier: "monitored", tranco_rank: null },
+    ];
+    expect(primaryBrandOf(rows).id).toBe("a");
+    expect(primaryBrandOf([...rows, { id: "z", tier: "customer", tranco_rank: null }]).id).toBe("z");
+    expect(primaryBrandOf([{ id: "y", tier: "monitored", tranco_rank: null }, { id: "x", tier: "monitored", tranco_rank: null }]).id).toBe("x");
+  });
+});

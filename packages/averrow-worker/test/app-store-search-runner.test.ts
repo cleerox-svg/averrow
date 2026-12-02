@@ -10,13 +10,16 @@ import * as runner from "../../../scripts/app-store-search.mjs";
 import { ITUNES_RAW_STRING_CAPS, ITUNES_RAW_MAX_GENRES, ITUNES_RAW_GENRE_MAX_CHARS } from "../src/feeds/itunes";
 import { parseAppStoreIngestBody, APPSTORE_INGEST_MAX_APPS_PER_BRAND } from "../src/handlers/appStoreSearchIngest";
 import { APPSTORE_DUE_MAX_LIMIT, APPSTORE_INGEST_MAX_BRANDS } from "../src/scanners/app-store-monitor";
+import { MAX_APPSTORE_SEARCH_TERMS } from "../src/lib/app-store-search-terms";
 
 type R = Record<string, unknown>;
 const r = runner as unknown as {
   buildSearchUrl(t: string): string;
   projectApp(a: unknown): R | null;
   searchBrand(t: string, o: R): Promise<R>;
-  runSearches(due: R[], o: R): Promise<{ searched: number; stopped_early: boolean; rate_limited: boolean; unreported: number }>;
+  runSearches(due: R[], o: R): Promise<{ searched: number; brands_searched: number; stopped_early: boolean; search_budget_hit: boolean; rate_limited: boolean; unreported: number }>;
+  termsOf(entry: R): string[];
+  MAX_TERMS_PER_BRAND: number;
   chunkResults(rs: R[], o?: R): R[][];
   makeTokenProvider(o: R): () => Promise<string>;
   main(o: R): Promise<number>;
@@ -49,6 +52,46 @@ describe("runner ↔ Worker contract", () => {
     expect(r.MAX_BRANDS_PER_POST).toBeLessThanOrEqual(APPSTORE_INGEST_MAX_BRANDS);
     expect(r.MAX_DUE_LIMIT).toBe(APPSTORE_DUE_MAX_LIMIT);
     expect(r.DEFAULT_DUE_LIMIT).toBe(250);
+    expect(r.MAX_TERMS_PER_BRAND).toBe(MAX_APPSTORE_SEARCH_TERMS);
+  });
+
+  it("posts the multi-term shape the Worker validates and merges", () => {
+    const parsed = parseAppStoreIngestBody({
+      run_id: "1.1",
+      results: [{
+        brand_id: "b",
+        searches: [
+          { term: "Compound crypto", status: "ok", apps: [{ trackId: 1, trackName: "A" }, { trackId: 2, trackName: "B" }] },
+          { term: "compound", status: "ok", apps: [{ trackId: 2, trackName: "B" }, { trackId: 3, trackName: "C" }] },
+        ],
+      }],
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const [res] = parsed.value.results;
+    expect(res!.terms).toEqual(["Compound crypto", "compound"]);
+    expect(res!.search.status === "ok" && res!.search.apps.map((a) => a.app_id)).toEqual(["1", "2", "3"]);
+    // One term failing and one answering is a scan; both failing is a failed search.
+    const mixed = parseAppStoreIngestBody({ run_id: "1.1", results: [{ brand_id: "b", searches: [
+      { term: "x", status: "failed", http_status: 500, error: "boom" }, { term: "y", status: "ok", apps: [] },
+    ] }] });
+    expect(mixed.ok && mixed.value.results[0]!.search.status).toBe("ok");
+    const failed = parseAppStoreIngestBody({ run_id: "1.1", results: [{ brand_id: "b", searches: [
+      { term: "x", status: "failed", http_status: 500, error: "boom" }, { term: "y", status: "failed", error: "net" },
+    ] }] });
+    expect(failed.ok && failed.value.results[0]!.search).toEqual({ status: "failed", error: "boom", http_status: 500 });
+    for (const bad of [
+      { brand_id: "b", searches: [] },
+      { brand_id: "b", searches: [{ term: "a", status: "ok", apps: [] }, { term: "b", status: "ok", apps: [] }, { term: "c", status: "ok", apps: [] }] },
+      { brand_id: "b", searches: [{ term: "a", status: "ok", apps: [] }, { term: "a", status: "ok", apps: [] }] },
+      { brand_id: "b", term: "a", searches: [{ term: "a", status: "ok", apps: [] }] },
+    ]) expect(parseAppStoreIngestBody({ run_id: "1.1", results: [bad] }).ok, JSON.stringify(bad)).toBe(false);
+  });
+
+  it("reads `terms`, or the single `term` of an older Worker", () => {
+    expect(r.termsOf({ brand_id: "b", term: "A" })).toEqual(["A"]);
+    expect(r.termsOf({ brand_id: "b", term: "A", terms: ["A", "B", "A", "C"] })).toEqual(["A", "B"]);
+    expect(r.termsOf({ brand_id: "b", terms: [7, ""] })).toEqual([]);
   });
 
   it("search URL uses the Worker's former parameters", () => {
@@ -120,8 +163,26 @@ describe("runSearches", () => {
       onResult: async (x: R) => { seen.push(x); },
     });
     for (let i = 1; i < starts.length; i++) expect(starts[i]! - starts[i - 1]!).toBe(r.SEARCH_PACING_MS);
-    expect(out).toEqual({ searched: 4, stopped_early: true, rate_limited: false, unreported: 0 }); // starts at 0, 3.2, 6.4, 9.6 s
-    expect(seen[0]).toEqual({ brand_id: "b0", term: "T0", status: "ok", apps: [] });
+    expect(out).toEqual({ searched: 4, brands_searched: 4, stopped_early: true, search_budget_hit: false, rate_limited: false, unreported: 0 }); // starts at 0, 3.2, 6.4, 9.6 s
+    expect(seen[0]).toEqual({ brand_id: "b0", searches: [{ term: "T0", status: "ok", apps: [] }] });
+  });
+
+  it("searches every term of a brand, paced, and caps a run by SEARCHES (never part of a brand)", async () => {
+    const c = clock();
+    const terms: string[] = [];
+    const fetchImpl = vi.fn(async (url: string) => { terms.push(new URL(url).searchParams.get("term")!); c.advance(100); return json({ results: [] }); });
+    const due = [
+      { brand_id: "b0", term: "A", terms: ["A", "A bank"] },
+      { brand_id: "b1", term: "B", terms: ["B"] },
+      { brand_id: "b2", term: "C", terms: ["C", "c-label"] },
+    ];
+    const seen: R[] = [];
+    const out = await r.runSearches(due, {
+      fetchImpl, sleep: c.sleep, now: c.now, startedAt: c.now(), maxSearches: 4, onResult: async (x: R) => { seen.push(x); },
+    });
+    expect(terms).toEqual(["A", "A bank", "B"]);
+    expect(out).toMatchObject({ searched: 3, brands_searched: 2, stopped_early: true, search_budget_hit: true });
+    expect(seen.map((x) => (x.searches as R[]).map((s) => s.term))).toEqual([["A", "A bank"], ["B"]]);
   });
 });
 
@@ -138,7 +199,7 @@ describe("runSearches rate limiting (L1)", () => {
     const out = await r.runSearches(due(10), {
       fetchImpl, sleep: c.sleep, now: c.now, startedAt: c.now(), onResult: async (x: R) => { seen.push(x); },
     });
-    expect(out).toEqual({ searched: 4, stopped_early: true, rate_limited: true, unreported: 3 });
+    expect(out).toEqual({ searched: 4, brands_searched: 4, stopped_early: true, search_budget_hit: false, rate_limited: true, unreported: 3 });
     expect(seen.map((x) => x.brand_id)).toEqual(["b0"]);
   });
 
@@ -153,7 +214,7 @@ describe("runSearches rate limiting (L1)", () => {
       fetchImpl, sleep: c.sleep, now: c.now, startedAt: c.now(), onResult: async (x: R) => { seen.push(x); },
     });
     expect(out.rate_limited).toBe(false);
-    expect(seen.map((x) => `${x.brand_id}:${x.status}`)).toEqual(["b0:ok", "b1:failed", "b2:failed", "b3:ok"]);
+    expect(seen.map((x) => `${x.brand_id}:${(x.searches as R[])[0]!.status}`)).toEqual(["b0:ok", "b1:failed", "b2:failed", "b3:ok"]);
   });
 
   it("pacing counts from the retry request (end of the 60s wait), not the first attempt", async () => {
@@ -239,13 +300,26 @@ describe("main", () => {
     expect(await r.main({ env, fetchImpl: w.fetchImpl, sleep: c.sleep, now: c.now, log: quiet })).toBe(0);
     expect(w.posts.map((p) => (p.results as unknown[]).length)).toEqual([25, 5]);
     expect(w.posts[0]!.run_id).toBe("42.2");
+    expect((w.posts[0]!.results as R[])[0]).toEqual({ brand_id: "b0", searches: [{ term: "T0", status: "ok", apps: [] }] });
+    // Every post passes the Worker's validator.
+    for (const p of w.posts) expect(parseAppStoreIngestBody(p).ok).toBe(true);
+  });
+
+  it("the search budget is APP_STORE_DUE_LIMIT searches, whatever the terms per brand", async () => {
+    const two = Array.from({ length: 200 }, (_, i) => ({ brand_id: `b${i}`, term: `T${i}`, terms: [`T${i}`, `T${i} bank`] }));
+    const w = worker({ due: two });
+    const c = clock();
+    expect(await r.main({ env, fetchImpl: w.fetchImpl, sleep: c.sleep, now: c.now, log: quiet })).toBe(0);
+    const itunes = w.fetchImpl.mock.calls.filter(([u]) => String(u).startsWith("https://itunes.apple.com/"));
+    expect(itunes).toHaveLength(250);
+    expect(w.posts.flatMap((p) => p.results as R[])).toHaveLength(125);
   });
 
   it("a bad Apple day still exits 0: brand-level failures posted, a runner-level 429 streak not posted", async () => {
     const w500 = worker({ due: due(2), itunesStatus: 500 });
     let c = clock();
     expect(await r.main({ env, fetchImpl: w500.fetchImpl, sleep: c.sleep, now: c.now, log: quiet })).toBe(0);
-    expect((w500.posts[0]!.results as R[]).every((x) => x.status === "failed" && x.http_status === 500)).toBe(true);
+    expect((w500.posts[0]!.results as R[]).every((x) => (x.searches as R[]).every((s) => s.status === "failed" && s.http_status === 500))).toBe(true);
 
     const w429 = worker({ due: due(5), itunesStatus: 429 });
     c = clock();

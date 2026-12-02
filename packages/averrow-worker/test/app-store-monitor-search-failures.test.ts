@@ -88,7 +88,7 @@ describe.skipIf(!hasSqlite())("app-store ingest accounting (real SQLite)", () =>
   const items = (search: PrefetchedAppStoreSearch, ids = ["b1", "b2"]) => ids.map((id) => ({ brand: brandRow(id), search }));
   const NAMES: Record<string, string> = { b1: "Acme", b2: "Globex" };
   const results = (search: PrefetchedAppStoreSearch, ids = ["b1", "b2"]) =>
-    ids.map((id) => ({ brand_id: id, term: NAMES[id]!, search }));
+    ids.map((id) => ({ brand_id: id, terms: [NAMES[id]!], search }));
   const ingestRun = async (batchResults: ReturnType<typeof results>) =>
     (await runAppStoreIngestAgent(env, { run_id: "gh.1", results: batchResults })).result!;
   const hoursUntil = (sqliteTs: string) =>
@@ -258,8 +258,8 @@ describe.skipIf(!hasSqlite())("app-store ingest accounting (real SQLite)", () =>
       } as unknown as D1Database,
     } as Env;
     const result = await ingestRun([
-      { brand_id: "b1", term: "Acme", search: { status: "ok", apps: [app()] } },
-      { brand_id: "b2", term: "Globex", search: FAIL_429 },
+      { brand_id: "b1", terms: ["Acme"], search: { status: "ok", apps: [app()] } },
+      { brand_id: "b2", terms: ["Globex"], search: FAIL_429 },
     ]);
     expect(result.degraded?.reason).toBe("no brand scanned: 1 searches failed, 1 brands errored in processing");
     expect(result.output).toMatchObject({ brands_errored: 1, searches_failed: 1 });
@@ -268,8 +268,8 @@ describe.skipIf(!hasSqlite())("app-store ingest accounting (real SQLite)", () =>
 
   it("agent ingest mode: a partial failure is not degraded and stamps the marker", async () => {
     const result = await ingestRun([
-      { brand_id: "b1", term: "Acme", search: FAIL_429 },
-      { brand_id: "b2", term: "Globex", search: EMPTY },
+      { brand_id: "b1", terms: ["Acme"], search: FAIL_429 },
+      { brand_id: "b2", terms: ["Globex"], search: EMPTY },
     ]);
     expect(result.degraded).toBeUndefined();
     expect(result.agentOutputs![0]!.severity).toBe("medium");
@@ -279,11 +279,11 @@ describe.skipIf(!hasSqlite())("app-store ingest accounting (real SQLite)", () =>
   it("agent ingest mode: re-checks brands from D1 — a no-longer-due or misnamed brand is rejected, not written", async () => {
     raw.prepare("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00' WHERE brand_id = 'b2'").run();
     const result = await ingestRun([
-      { brand_id: "b1", term: "Not Acme", search: { status: "ok", apps: [app()] } },
-      { brand_id: "b2", term: "Globex", search: { status: "ok", apps: [app()] } },
+      { brand_id: "b1", terms: ["Not Acme"], search: { status: "ok", apps: [app()] } },
+      { brand_id: "b2", terms: ["Globex"], search: { status: "ok", apps: [app()] } },
     ]);
     expect((result.output as { outcomes: unknown[] }).outcomes).toEqual([
-      { brand_id: "b1", outcome: "rejected", rows_upserted: 0, alerts_created: 0, reason: "term does not match the brand name" },
+      { brand_id: "b1", outcome: "rejected", rows_upserted: 0, alerts_created: 0, reason: "term is not one the server derived for this brand" },
       { brand_id: "b2", outcome: "rejected", rows_upserted: 0, alerts_created: 0, reason: "unknown, not monitored, or not due" },
     ]);
     expect(raw.prepare("SELECT COUNT(*) AS n FROM app_store_listings").get()).toEqual({ n: 0 });

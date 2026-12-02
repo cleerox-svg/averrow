@@ -207,3 +207,100 @@ export const LABELLED_APP_ROWS: LabelledAppRow[] = [
   {"brand": "SushiSwap", "domain": "sushi.com", "app_name": "Masami Sushi", "developer_name": "ALDAR AL-RAEDA TRADING COMPANY", "seller_url": "https://skylinedynamics.com/", "rating_count": 47, "release_date": null, "v1": "suspicious", "label": "U", "why": "restaurant", "developer_id": "dev:aldar-al-raeda-trading-company", "verified_publisher": false, "expected": {"classification": "unrelated", "severity": "LOW", "rule": "S2a"}},
   {"brand": "Netflix", "domain": "netflix.net", "app_name": "Into the Breach", "developer_name": "Netflix, Inc.", "seller_url": null, "rating_count": 5968, "release_date": null, "v1": "suspicious", "label": "O", "why": "own", "developer_id": "dev:netflix-inc", "verified_publisher": true, "expected": {"classification": "official", "severity": "LOW", "rule": "S1a"}},
 ];
+
+// ─── Appended 2026-12-02 for the v2 alert-precision rules ───────
+// Brand profile per canonical domain (prod brands.sector / source) and the
+// per-brand listing stats loadBrandListingStatsV2 would compute (from the
+// analyst's aggregate over prod listings, agg.txt: dispersion developers /
+// categories; dominant = an owned listing with >= 50K ratings or
+// official_apps; ownedListing = any owned listing). The New Balance row's
+// stored description (prod listing e395d218, same listing as the 146-row
+// fixture) is the only description: no other row's verdict depends on one.
+
+export const LABELLED_BRAND_PROFILE: Record<string, {
+  sector: string | null; source: string;
+  stats: { dispersionDevelopers: number; dispersionCategories: number; dominant: boolean; ownedListing: boolean };
+}> = {
+  "a2z.com": {"sector": "other", "source": "tranco", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+  "aave.com": {"sector": "crypto", "source": "curated", "stats": {"dispersionDevelopers": 4, "dispersionCategories": 4, "dominant": false, "ownedListing": false}},
+  "absa.co.za": {"sector": "banking", "source": "curated", "stats": {"dispersionDevelopers": 7, "dispersionCategories": 5, "dominant": false, "ownedListing": true}},
+  "adobe.com": {"sector": "tech", "source": "tranco", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": true, "ownedListing": true}},
+  "adobe.io": {"sector": "tech", "source": "tranco", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": true, "ownedListing": true}},
+  "adobe.net": {"sector": null, "source": "tranco", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": true, "ownedListing": true}},
+  "adp.com": {"sector": "tech", "source": "curated", "stats": {"dispersionDevelopers": 6, "dispersionCategories": 3, "dominant": false, "ownedListing": true}},
+  "mizuho-fg.co.jp": {"sector": "banking", "source": "curated", "stats": {"dispersionDevelopers": 5, "dispersionCategories": 3, "dominant": false, "ownedListing": false}},
+  "moe.video": {"sector": null, "source": "tranco", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+  "msc.com": {"sector": "logistics", "source": "curated", "stats": {"dispersionDevelopers": 25, "dispersionCategories": 11, "dominant": false, "ownedListing": false}},
+  "mysql.com": {"sector": null, "source": "tranco", "stats": {"dispersionDevelopers": 18, "dispersionCategories": 4, "dominant": false, "ownedListing": false}},
+  "nationwide.com": {"sector": "insurance", "source": "curated", "stats": {"dispersionDevelopers": 10, "dispersionCategories": 7, "dominant": true, "ownedListing": true}},
+  "netflix.net": {"sector": null, "source": "tranco", "stats": {"dispersionDevelopers": 2, "dispersionCategories": 2, "dominant": true, "ownedListing": true}},
+  "newbalance.com": {"sector": "ecommerce", "source": "curated", "stats": {"dispersionDevelopers": 1, "dispersionCategories": 1, "dominant": false, "ownedListing": false}},
+  "nexo.com": {"sector": "crypto", "source": "curated", "stats": {"dispersionDevelopers": 33, "dispersionCategories": 12, "dominant": false, "ownedListing": true}},
+  "nexteraenergy.com": {"sector": "energy", "source": "curated", "stats": {"dispersionDevelopers": 1, "dispersionCategories": 1, "dominant": false, "ownedListing": false}},
+  "nic.ru": {"sector": "government", "source": "tranco", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+  "nih.gov": {"sector": "government", "source": "tranco", "stats": {"dispersionDevelopers": 15, "dispersionCategories": 8, "dominant": false, "ownedListing": false}},
+  "nissan.com": {"sector": "automotive", "source": "curated", "stats": {"dispersionDevelopers": 22, "dispersionCategories": 10, "dominant": true, "ownedListing": true}},
+  "nist.gov": {"sector": "government", "source": "tranco", "stats": {"dispersionDevelopers": 10, "dispersionCategories": 4, "dominant": false, "ownedListing": false}},
+  "northerntrust.com": {"sector": "banking", "source": "curated", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": true}},
+  "ntp.org": {"sector": "tech", "source": "tranco", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+  "ntt.com": {"sector": "telecom", "source": "curated", "stats": {"dispersionDevelopers": 9, "dispersionCategories": 7, "dominant": false, "ownedListing": false}},
+  "ocbc.com": {"sector": "banking", "source": "curated", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": true}},
+  "office.com": {"sector": "tech", "source": "tranco", "stats": {"dispersionDevelopers": 24, "dispersionCategories": 4, "dominant": false, "ownedListing": false}},
+  "office.net": {"sector": "tech", "source": "tranco", "stats": {"dispersionDevelopers": 24, "dispersionCategories": 4, "dominant": false, "ownedListing": false}},
+  "one.one": {"sector": "tech", "source": "tranco", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+  "onelink.me": {"sector": null, "source": "tranco", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+  "openx.net": {"sector": "tech", "source": "tranco", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+  "opera.com": {"sector": "tech", "source": "tranco", "stats": {"dispersionDevelopers": 22, "dispersionCategories": 9, "dominant": false, "ownedListing": false}},
+  "oracle.com": {"sector": "tech", "source": "tranco", "stats": {"dispersionDevelopers": 16, "dispersionCategories": 7, "dominant": false, "ownedListing": false}},
+  "ox.ac.uk": {"sector": "education", "source": "curated", "stats": {"dispersionDevelopers": 3, "dispersionCategories": 2, "dominant": false, "ownedListing": false}},
+  "pages.dev": {"sector": "tech", "source": "tranco", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+  "paloaltonetworks.com": {"sector": "tech", "source": "tranco", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": true}},
+  "pancakeswap.finance": {"sector": "crypto", "source": "curated", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+  "php.net": {"sector": null, "source": "tranco", "stats": {"dispersionDevelopers": 34, "dispersionCategories": 8, "dominant": false, "ownedListing": false}},
+  "pki.goog": {"sector": "tech", "source": "tranco", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+  "progressive.com": {"sector": "insurance", "source": "curated", "stats": {"dispersionDevelopers": 12, "dispersionCategories": 7, "dominant": true, "ownedListing": true}},
+  "prudential.com": {"sector": "insurance", "source": "curated", "stats": {"dispersionDevelopers": 10, "dispersionCategories": 5, "dominant": false, "ownedListing": false}},
+  "quickconnect.to": {"sector": null, "source": "tranco", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+  "reddit.com": {"sector": "tech", "source": "tranco", "stats": {"dispersionDevelopers": 27, "dispersionCategories": 5, "dominant": true, "ownedListing": true}},
+  "reg.ru": {"sector": "tech", "source": "tranco", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+  "regions.com": {"sector": "banking", "source": "curated", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+  "remax.com": {"sector": "real_estate", "source": "curated", "stats": {"dispersionDevelopers": 22, "dispersionCategories": 4, "dominant": false, "ownedListing": false}},
+  "revenue.ie": {"sector": "government", "source": "curated", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+  "ripn.net": {"sector": "other", "source": "tranco", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+  "robinhood.com": {"sector": "fintech", "source": "curated", "stats": {"dispersionDevelopers": 3, "dispersionCategories": 3, "dominant": true, "ownedListing": true}},
+  "roblox.com": {"sector": "entertainment", "source": "tranco", "stats": {"dispersionDevelopers": 17, "dispersionCategories": 5, "dominant": true, "ownedListing": true}},
+  "roku.com": {"sector": "tech", "source": "tranco", "stats": {"dispersionDevelopers": 36, "dispersionCategories": 5, "dominant": true, "ownedListing": true}},
+  "rossstores.com": {"sector": "retail", "source": "curated", "stats": {"dispersionDevelopers": 4, "dispersionCategories": 3, "dominant": false, "ownedListing": false}},
+  "salesforce.com": {"sector": "tech", "source": "tranco", "stats": {"dispersionDevelopers": 9, "dispersionCategories": 4, "dominant": false, "ownedListing": false}},
+  "samsung.com": {"sector": "tech", "source": "tranco", "stats": {"dispersionDevelopers": 28, "dispersionCategories": 10, "dominant": false, "ownedListing": true}},
+  "sanofi.com": {"sector": "healthcare", "source": "curated", "stats": {"dispersionDevelopers": 3, "dispersionCategories": 4, "dominant": false, "ownedListing": false}},
+  "santander.co.uk": {"sector": "banking", "source": "curated", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": true}},
+  "sap.com": {"sector": "tech", "source": "curated", "stats": {"dispersionDevelopers": 9, "dispersionCategories": 4, "dominant": false, "ownedListing": true}},
+  "sba.gov": {"sector": "government", "source": "curated", "stats": {"dispersionDevelopers": 1, "dispersionCategories": 1, "dominant": false, "ownedListing": false}},
+  "schwab.com": {"sector": "banking", "source": "curated", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": true, "ownedListing": true}},
+  "sentinelone.com": {"sector": "tech", "source": "curated", "stats": {"dispersionDevelopers": 2, "dispersionCategories": 1, "dominant": false, "ownedListing": false}},
+  "sentry.io": {"sector": "tech", "source": "tranco", "stats": {"dispersionDevelopers": 57, "dispersionCategories": 15, "dominant": false, "ownedListing": false}},
+  "sfx.ms": {"sector": null, "source": "tranco", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+  "sharefile.com": {"sector": "tech", "source": "curated", "stats": {"dispersionDevelopers": 2, "dispersionCategories": 2, "dominant": false, "ownedListing": false}},
+  "shell.com": {"sector": "energy", "source": "curated", "stats": {"dispersionDevelopers": 36, "dispersionCategories": 13, "dominant": false, "ownedListing": false}},
+  "siemens.com": {"sector": "tech", "source": "curated", "stats": {"dispersionDevelopers": 6, "dispersionCategories": 6, "dominant": false, "ownedListing": false}},
+  "skyhigh.cloud": {"sector": null, "source": "tranco", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+  "sobeys.com": {"sector": "retail", "source": "curated", "stats": {"dispersionDevelopers": 1, "dispersionCategories": 1, "dominant": false, "ownedListing": false}},
+  "sofi.com": {"sector": "fintech", "source": "curated", "stats": {"dispersionDevelopers": 8, "dispersionCategories": 7, "dominant": true, "ownedListing": true}},
+  "souq.com": {"sector": "ecommerce", "source": "curated", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+  "speedtest.net": {"sector": null, "source": "tranco", "stats": {"dispersionDevelopers": 7, "dispersionCategories": 3, "dominant": false, "ownedListing": false}},
+  "standardbank.com": {"sector": "banking", "source": "curated", "stats": {"dispersionDevelopers": 4, "dispersionCategories": 2, "dominant": false, "ownedListing": false}},
+  "stanford.edu": {"sector": null, "source": "tranco", "stats": {"dispersionDevelopers": 22, "dispersionCategories": 12, "dominant": false, "ownedListing": false}},
+  "starbucks.com": {"sector": "food_bev", "source": "curated", "stats": {"dispersionDevelopers": 1, "dispersionCategories": 1, "dominant": false, "ownedListing": true}},
+  "static.microsoft": {"sector": "tech", "source": "tranco", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+  "statista.com": {"sector": null, "source": "tranco", "stats": {"dispersionDevelopers": 1, "dispersionCategories": 1, "dominant": false, "ownedListing": false}},
+  "steamcommunity.com": {"sector": null, "source": "tranco", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+  "stripe.com": {"sector": "banking", "source": "tranco", "stats": {"dispersionDevelopers": 21, "dispersionCategories": 4, "dominant": true, "ownedListing": true}},
+  "suncor.com": {"sector": "energy", "source": "curated", "stats": {"dispersionDevelopers": 3, "dispersionCategories": 3, "dominant": false, "ownedListing": false}},
+  "sushi.com": {"sector": "crypto", "source": "curated", "stats": {"dispersionDevelopers": 0, "dispersionCategories": 0, "dominant": false, "ownedListing": false}},
+};
+
+/** Stored descriptions (excerpts) keyed by app name + developer. */
+export const LABELLED_DESCRIPTIONS: Record<string, string> = {
+  "new balance store|Ahmed kouza": "Build A Bear Shopping  Discover the latest fashion trends with our easy-to-use shopping app, designed for customers across France.  Browse a wide selection of stylish clothing for women, men, and kids at affordable prices. Whether you're looking for everyday outfits, elegant dresses, trendy tops, jeans, jackets, shoes, or fashion accessories, you'll find everything you need in one place.",
+};

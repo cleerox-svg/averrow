@@ -8,12 +8,17 @@
  * search (prod 2026-11-30: 20/20 searches HTTP 429). This script:
  *
  *   1. mints a GitHub Actions OIDC token (audience averrow-app-store-search),
- *   2. GET  /api/internal/app-store/due?limit=N   → [{ brand_id, term }],
- *   3. searches iTunes for each term, ~3.2 s apart (Apple allows ~20/min);
- *      a 429 waits 60 s and retries that brand once, then records it failed;
- *      3 such failures in a row = the runner is rate-limited: stop, and leave
- *      those brands and the rest unreported (still due, no backoff),
- *   4. POST /api/internal/app-store/ingest in chunks of ≤25 brands.
+ *   2. GET  /api/internal/app-store/due?limit=N   → [{ brand_id, terms }]
+ *      (N counts SEARCHES: the Worker derives 1-2 terms per brand — the
+ *      brand name, or sector / domain terms for a brand whose name is an
+ *      ordinary word — and stops handing out brands at N searches),
+ *   3. searches iTunes for each term, ~3.2 s apart (Apple allows ~20/min),
+ *      never more than N searches per run and never part of a brand's terms;
+ *      a 429 waits 60 s and retries that search once, then records it failed;
+ *      3 rate-limited brands in a row = the runner is rate-limited: stop, and
+ *      leave those brands and the rest unreported (still due, no backoff),
+ *   4. POST /api/internal/app-store/ingest in chunks of ≤25 brands, each as
+ *      { brand_id, searches: [{ term, status, apps | error }] }.
  *
  * The Worker keeps all classification / upsert / alert / schedule logic.
  * Plain Node 22, no dependencies. Exit code is non-zero only when the Worker
@@ -38,10 +43,12 @@ export const MAX_BRANDS_PER_POST = 25;
 /** Well under the Worker's 2 MB body cap. */
 export const MAX_POST_BYTES = 1_500_000;
 export const TOKEN_MAX_AGE_MS = 4 * 60_000;
-/** 250 × 4 runs/day = 1,000/day ≥ the ~820 watchlist brands; ~13.3 min of pacing. */
+/** Searches per run: 250 × 4 runs/day = 1,000 searches/day; ~13.3 min of pacing. */
 export const DEFAULT_DUE_LIMIT = 250;
 /** The Worker's cap (APPSTORE_DUE_MAX_LIMIT). */
 export const MAX_DUE_LIMIT = 300;
+/** The Worker's cap on terms per brand (MAX_APPSTORE_SEARCH_TERMS). */
+export const MAX_TERMS_PER_BRAND = 2;
 
 // Mirrors packages/averrow-worker/src/feeds/itunes.ts ITUNES_RAW_STRING_CAPS
 // and the ingest handler's caps — the Worker REJECTS anything longer, so we
@@ -153,18 +160,26 @@ export async function searchBrand(term, { fetchImpl = fetch, sleep = sleepReal, 
   return first;
 }
 
-/** Consecutive post-retry 429s that mean the RUNNER is rate-limited. */
+/** Consecutive rate-limited brands (a post-retry 429 on any term) that mean the RUNNER is rate-limited. */
 export const RATE_LIMIT_STREAK_STOP = 3;
 
-const isRateLimited = (r) => r.status === "failed" && r.http_status === 429;
+const isRateLimited = (r) => r.searches.some((s) => s.status === "failed" && s.http_status === 429);
+
+/** A due entry's terms: `terms` (Worker since 2026-12-02) or the single `term`; deduplicated, ≤ MAX_TERMS_PER_BRAND. */
+export function termsOf(entry) {
+  const raw = Array.isArray(entry?.terms) ? entry.terms : [entry?.term];
+  return [...new Set(raw.filter((t) => typeof t === "string" && t.length > 0))].slice(0, MAX_TERMS_PER_BRAND);
+}
 
 /**
- * Search each due brand in order, ~SEARCH_PACING_MS between request starts,
- * stopping (leaving the rest unsearched, still due) once the wall budget is
- * spent. After RATE_LIMIT_STREAK_STOP consecutive post-retry 429s the runner
+ * Search each due brand's terms in order, ~SEARCH_PACING_MS between request
+ * starts, stopping (leaving the rest unsearched, still due) once the wall
+ * budget or `maxSearches` is spent — a brand is searched whole or not at all.
+ * After RATE_LIMIT_STREAK_STOP consecutive rate-limited brands the runner
  * itself is rate-limited: stop, and do NOT report the streak's brands — they
- * stay due with no backoff count (a single 429 between successes is still
- * reported as that brand's failure). `onResult` is awaited per reported brand.
+ * stay due with no backoff count (a single rate-limited brand between
+ * successes is still reported). `onResult` is awaited per reported brand
+ * with { brand_id, searches: [{ term, status, apps | error, http_status }] }.
  */
 export async function runSearches(due, {
   fetchImpl = fetch,
@@ -172,23 +187,38 @@ export async function runSearches(due, {
   now = Date.now,
   startedAt = now(),
   maxWallMs = MAX_WALL_MS,
+  maxSearches = Number.POSITIVE_INFINITY,
   pacingMs = SEARCH_PACING_MS,
   onResult = async () => {},
 } = {}) {
   let searched = 0;
+  let brandsSearched = 0;
   let lastStart = null;
   let streak = [];
   let rateLimited = false;
-  for (const { brand_id, term } of due) {
-    if (lastStart !== null) {
-      const wait = pacingMs - (now() - lastStart);
-      if (wait > 0) await sleep(wait);
+  let budgetStop = false;
+  outer: for (const entry of due) {
+    const terms = termsOf(entry);
+    if (terms.length === 0) continue;
+    if (searched + terms.length > maxSearches) {
+      budgetStop = true;
+      break;
     }
-    // Never START a search past the budget (checked after the pacing wait).
-    if (now() - startedAt >= maxWallMs) break;
-    const r = await searchBrand(term, { fetchImpl, sleep, onRequest: () => { lastStart = now(); } });
-    searched++;
-    const result = { brand_id, term, ...r };
+    const searches = [];
+    for (const term of terms) {
+      if (lastStart !== null) {
+        const wait = pacingMs - (now() - lastStart);
+        if (wait > 0) await sleep(wait);
+      }
+      // Never START a brand past the budget (checked after the pacing wait);
+      // a brand already started finishes its terms.
+      if (searches.length === 0 && now() - startedAt >= maxWallMs) break outer;
+      const r = await searchBrand(term, { fetchImpl, sleep, onRequest: () => { lastStart = now(); } });
+      searched++;
+      searches.push({ term, ...r });
+    }
+    brandsSearched++;
+    const result = { brand_id: entry.brand_id, searches };
     if (isRateLimited(result)) {
       streak.push(result);
       if (streak.length >= RATE_LIMIT_STREAK_STOP) {
@@ -205,7 +235,9 @@ export async function runSearches(due, {
   if (!rateLimited) for (const held of streak) await onResult(held);
   return {
     searched,
-    stopped_early: searched < due.length,
+    brands_searched: brandsSearched,
+    stopped_early: brandsSearched < due.length,
+    search_budget_hit: budgetStop,
     rate_limited: rateLimited,
     unreported: rateLimited ? streak.length : 0,
   };
@@ -311,7 +343,8 @@ export async function main({ env = process.env, fetchImpl = fetch, sleep = sleep
     return 1;
   }
   const due = dueBody.data.brands;
-  log(`${due.length} brands due (limit ${limit})`);
+  const plannedSearches = due.reduce((n, d) => n + termsOf(d).length, 0);
+  log(`${due.length} brands due, ${plannedSearches} searches (limit ${limit} searches)`);
 
   let posted = 0;
   const post = async (results) => {
@@ -362,10 +395,10 @@ export async function main({ env = process.env, fetchImpl = fetch, sleep = sleep
   } else {
     let buffer = [];
     let failed = 0;
-    const { searched, stopped_early, rate_limited, unreported } = await runSearches(due, {
-      fetchImpl, sleep, now, startedAt,
+    const { searched, brands_searched, stopped_early, rate_limited, unreported } = await runSearches(due, {
+      fetchImpl, sleep, now, startedAt, maxSearches: limit,
       onResult: async (r) => {
-        if (r.status === "failed") failed++;
+        if (r.searches.every((s) => s.status === "failed")) failed++;
         buffer.push(r);
         if (buffer.length >= MAX_BRANDS_PER_POST) {
           const out = buffer;
@@ -378,7 +411,7 @@ export async function main({ env = process.env, fetchImpl = fetch, sleep = sleep
     const stopNote = rate_limited
       ? `, stopped: runner rate-limited (${unreported} rate-limited brands not reported)`
       : stopped_early ? ", stopped at the wall-time budget" : "";
-    log(`searched ${searched}/${due.length} (${failed} failed reported${stopNote}); posted ${posted}`);
+    log(`searched ${brands_searched}/${due.length} brands, ${searched} searches (${failed} failed brands reported${stopNote}); posted ${posted}`);
   }
 
   for (const r of rejections) log(`REJECTED ${r}`);

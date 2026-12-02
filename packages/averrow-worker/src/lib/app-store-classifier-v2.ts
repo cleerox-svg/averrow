@@ -23,7 +23,9 @@
  *
  * Rules, first match wins (codes are stable; stored in rule_v2):
  *
- *   S0   brand not eligible for app-store monitoring            → suppressed
+ *   S0   brand not eligible for app-store monitoring (incl. a Tranco-
+ *        sourced brand with no sector, no official_apps and no owned
+ *        listing — a shadow label only, schedules are untouched) → suppressed
  *   S1o  bundle id / app id / developer_id on the brand's official_apps
  *        (staff / customer-entered, trusted whatever the names say) → official
  *   S1a  verified publisher: >= 3 listings older than 7 days, ANCHORED
@@ -43,25 +45,44 @@
  *   S1e  generic brand whose word is in the developer name: a different
  *        entity with the same word ("Sentry Credit Union")      → unrelated
  *   S2a  no whole-word brand token in the app name             → unrelated
- *   S2c  lure word or credential phrase: with a distinctive brand and a new,
- *        low-rated listing it AGGRAVATES (HIGH / CRITICAL); otherwise
- *        (old, well-rated or generic brand)                     → suspicious
+ *   S2c  lure word or credential phrase IN THE APP NAME: brand-led (the brand
+ *        leads or is the exact name) + new + low-rated AGGRAVATES (HIGH /
+ *        CRITICAL), generic brands included; not brand-led    → suspicious
+ *        A credential phrase only in the DESCRIPTION never aggravates; it
+ *        only keeps a nominative listing at suspicious (no third_party).
  *   S2b  nominative / fan / tutorial reference                 → third_party
- *   S2d  vendor-built event / conference / dealer app by an ESTABLISHED or
- *        anchored organisation, brand not the leading word     → third_party
+ *   S2n  nominative / companion (not the exact name, no name lure): exam or
+ *        certification prep, "for <brand>", a companion noun next to the
+ *        brand ("Docker Monitor", "Roku TV Remote"), or a description
+ *        disclaimer ("not affiliated with", "unofficial")      → third_party
+ *        Not for a crypto brand whose description asks about seed /
+ *        recovery phrases.
+ *   S2d  event / programme app ("2026", festival, summit, awards …) by an
+ *        organisation, no name lure, not the exact name; a new low-rated
+ *        one also needs a corroborated publisher             → third_party
+ *   S2o  seller on the brand's own label (any TLD) + an organisation, no
+ *        name lure: never ownership, never an alert           → suspicious
  *   S3e  brand word in the developer name of an anchored publisher or of
  *        an organisation with an established listing (not strict, so not
  *        ownership; not an impostor pattern either)            → third_party
  *   S3u  brand word in an unverified developer name: released <= 90 days
  *        + low ratings → impersonation HIGH, else               → suspicious
- *   S3g  generic brand: exact name + new + low ratings → suspicious, else
- *                                                               → unrelated
+ *   S3g  generic brand without context: brand-led + new + low ratings
+ *        → suspicious, else                                     → unrelated
  *   S3c  exact brand name + released <= 90 days + low ratings  → CRITICAL
- *   S3h  brand token + released <= 18 months + low ratings     → HIGH
+ *        (a generic brand also needs context, see below)
+ *   S3h  brand-led + released <= 18 months + low ratings + CONTEXT → HIGH;
+ *        without context or not brand-led                      → suspicious
  *   S3s  brand token + individual publisher + low ratings      → suspicious
  *   S3t  brand token, an organisation, not new                 → third_party
  *
- * A generic brand can never reach an impersonation tier. A regional
+ * Context (S3h, and S3c / S3h for a generic brand): >= 1 term of the
+ * brand's sector (SECTOR_CONTEXT_TERMS, >= 3 for a generic brand) in the
+ * description, the canonical domain in the description, or an "official
+ * app" claim by an individual developer.
+ *
+ * A generic brand reaches an impersonation tier only through a brand-led
+ * name lure (S2c) or brand-led + context (S3c / S3h). A regional
  * listing never counts low ratings as an aggravator — ratings come from the
  * US storefront only — so an alert-tier result is capped at `suspicious`.
  * Regional = a real country-code seller domain that is on the brand's own
@@ -83,8 +104,18 @@
  * distinctive single-word core of >= 5 characters; a split-only match
  * without a lure word or the exact name is capped at suspicious).
  * Ownership (strict developer match) never uses the skeleton.
+ *
+ * Genericness (v2): a brand core is generic by the curated lists, the
+ * developer-name data signal (M3), an English dictionary word (SCOWL <= 50,
+ * src/data/app-store-lexicon-en.ts), or data dispersion (>= 8 unrelated
+ * developers carry the word in app names across >= 5 primary categories;
+ * >= 5 developers for a <= 4-letter core or an all-common-word phrase).
+ * A DOMINANT brand (official_apps, or an owned listing >= 24 months old with
+ * >= 50K ratings from a strictly matching developer) is never generic.
+ * Genericness only raises the evidence bar; it never suppresses a brand.
  */
 
+import { EN_COMMON_WORDS_PACKED } from "../data/app-store-lexicon-en";
 import { registrableDomain } from "./domain-utils";
 import { isUnderSharedHosting, loadOfficialDomainMatches, resolveOfficialDomain } from "./safeDomains";
 
@@ -103,12 +134,12 @@ export type AppSeverityV2 = "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
 
 export type AppRuleV2 =
   | "S0" | "S1o" | "S1a" | "S1b" | "S1d" | "S1c" | "S1u" | "S1e"
-  | "S2a" | "S2b" | "S2c" | "S2d"
+  | "S2a" | "S2b" | "S2c" | "S2n" | "S2d" | "S2o"
   | "S3e" | "S3u" | "S3g" | "S3c" | "S3h" | "S3s" | "S3t";
 
 export const APP_RULES_V2: readonly AppRuleV2[] = [
   "S0", "S1o", "S1a", "S1b", "S1d", "S1c", "S1u", "S1e",
-  "S2a", "S2b", "S2c", "S2d",
+  "S2a", "S2b", "S2c", "S2n", "S2d", "S2o",
   "S3e", "S3u", "S3g", "S3c", "S3h", "S3s", "S3t",
 ];
 
@@ -128,6 +159,10 @@ export interface AppStoreBrandV2 {
   aliases: string[];
   brand_keywords: string[];
   official_apps: OfficialAppV2[];
+  /** brands.sector (keys SECTOR_CONTEXT_TERMS); null / absent = no sector context. */
+  sector?: string | null;
+  /** brands.source ("tranco", "curated", "manual", …); only S0's watchlist-hygiene check reads it. */
+  source?: string | null;
 }
 
 export interface AppListingV2 {
@@ -165,6 +200,10 @@ export interface PreparedAppStoreBrandV2 {
   brand: AppStoreBrandV2;
   core: string;
   generic: boolean;
+  /** Why the core is generic (null when it is not); "dominant" = forced distinctive. */
+  genericReason: GenericReasonV2 | null;
+  /** Dominant brand (official_apps, or an old 50K-rating owned listing): never generic. */
+  dominant: boolean;
   /** Tokens matched against app / developer names (skeleton form). */
   tokens: string[];
   /** Digit folding this brand allows in the skeleton. */
@@ -181,6 +220,7 @@ export interface PreparedAppStoreBrandV2 {
 export interface AppEvidenceV2 {
   brand_core: string;
   generic_brand: boolean;
+  generic_reason: GenericReasonV2 | null;
   app_tokens: string[];
   developer_tokens: string[];
   developer_strict: boolean;
@@ -197,7 +237,26 @@ export interface AppEvidenceV2 {
   regional: boolean;
   exact_name: boolean;
   individual_publisher: boolean;
+  /** A lure word or credential phrase in the app name OR a credential phrase in the description. */
   lure_or_credential: boolean;
+  /** A lure word or credential phrase in the app NAME (the only one that aggravates). */
+  name_lure: boolean;
+  /** A credential phrase in the description (never aggravates; blocks a third_party downgrade). */
+  description_credential: boolean;
+  /** The brand leads the app name or is the exact name. */
+  brand_led: boolean;
+  /** Distinct sector context terms found in the description (SECTOR_CONTEXT_TERMS). */
+  sector_terms: number;
+  /** The canonical domain appears in the description. */
+  canonical_in_description: boolean;
+  /** An "official app" claim by an individual developer. */
+  official_claim: boolean;
+  /** The S3c / S3h context gate passed. */
+  context: boolean;
+  /** Seller on the brand's own registrable label (any TLD). */
+  own_label_seller: boolean;
+  /** Which nominative / companion signal matched (S2n). */
+  nominative?: "exam" | "for_brand" | "companion" | "disclaimer";
   ineligible_reason?: string;
   /** The safety floor raised an unrelated / third_party verdict to suspicious. */
   safety_floor?: boolean;
@@ -241,6 +300,77 @@ export const VERIFIED_PUBLISHER_MIN_AGE_DAYS = 7;
  * accounts named after the brand to downgrade it.
  */
 export const GENERIC_TOKEN_MIN_DEVELOPERS = 12;
+
+/**
+ * Data dispersion (genericness v2): a core is generic when at least this many
+ * distinct unrelated developers (not anchored, not a strict match) carry it
+ * as a whole word in an APP name of an aged listing (first seen > 7 days ago),
+ * across at least DISPERSION_MIN_CATEGORIES primary store categories.
+ * Nominative / companion / lure app names do not count: they prove the brand
+ * is popular, not that its name is an ordinary word.
+ */
+export const DISPERSION_MIN_DEVELOPERS = 8;
+export const DISPERSION_MIN_CATEGORIES = 5;
+/** A short core (<= SHORT_CORE_MAX letters) or an all-common-word phrase needs only this many developers. */
+export const DISPERSION_MIN_DEVELOPERS_WEAK = 5;
+export const SHORT_CORE_MAX = 4;
+/** Dominance: an owned listing at least this old … */
+export const DOMINANT_MIN_AGE_MONTHS = 24;
+/** … with at least this many ratings, from a strictly matching developer. */
+export const DOMINANT_MIN_RATINGS = 50_000;
+
+export type GenericReasonV2 =
+  | "curated"
+  | "short"
+  | "developer_names"
+  | "lexical"
+  | "dispersion"
+  | "short_dispersion"
+  | "phrase_dispersion";
+
+/**
+ * Description terms that put a listing in its brand's sector (the S3h /
+ * generic S3c context gate), keyed by brands.sector. Only sectors whose
+ * customers are phished for money or credentials have a list; other sectors
+ * get context only from the canonical domain or an "official app" claim.
+ * Terms are compared as whole words / phrases of the normalised description.
+ */
+export const SECTOR_CONTEXT_TERMS: Readonly<Record<string, readonly string[]>> = (() => {
+  const crypto = [
+    "crypto", "cryptocurrency", "bitcoin", "btc", "ethereum", "eth", "token", "tokens", "defi", "staking",
+    "stake", "blockchain", "nft", "swap", "liquidity", "collateral", "lending", "yield", "coin", "coins",
+    "usdt", "usdc", "web3", "dex", "exchange", "trading",
+  ];
+  // Phrases where a lone word is everyday English ("card" game, file
+  // "transfer", "App Store").
+  const finance = [
+    "bank", "banking", "online banking", "mobile banking", "bank account", "account balance", "credit card",
+    "debit card", "wire transfer", "money transfer", "send money", "loan", "loans", "mortgage", "savings",
+    "deposit", "deposits", "iban", "atm", "routing number", "credit score", "overdraft", "brokerage",
+  ];
+  const insurance = [
+    "insurance", "insurer", "insured", "policyholder", "claim", "claims", "premium", "premiums", "coverage",
+    "deductible", "underwriting",
+  ];
+  const shopping = [
+    "shop", "shopping", "online store", "cart", "checkout", "coupon", "coupons", "discount", "discounts",
+    "deals", "sale", "sales", "fashion", "clothing", "apparel", "shoes", "grocery", "groceries",
+    "free shipping", "orders",
+  ];
+  return {
+    crypto, banking: finance, finance, fintech: finance, payments: finance,
+    insurance, ecommerce: shopping, retail: shopping,
+  };
+})();
+
+/** A generic brand needs at least this many distinct sector terms for context (1 for a distinctive brand). */
+export const GENERIC_SECTOR_TERMS_MIN = 3;
+
+/** The sector word appended to a generic brand's search term (lib/app-store-search-terms.ts). */
+export const SECTOR_SEARCH_WORD: Readonly<Record<string, string>> = {
+  crypto: "crypto", banking: "bank", finance: "finance", fintech: "payments", payments: "payments",
+  insurance: "insurance", ecommerce: "shopping", retail: "shopping",
+};
 
 /**
  * Brands not eligible for app-store monitoring: the brand name is an
@@ -327,11 +457,32 @@ const ORG_MARKER = wordRegex(
   "inc|llc|l\\.l\\.c|ltd|limited|corp|corporation|company|co|gmbh|ag|sa|s\\.a|sas|bv|b\\.v|pty|oy|ou|plc|se|tbk|berhad|association|university|bank|district|city|group|games|technologies|technology|software|solutions|systems|academy|services|foundation|school|hospital|council|government|authority|credit union|insurance|productions|trading",
   "iu",
 );
-const LURE_GENRE = wordRegex("codes?|free|generator|hack|robux|coins?|gems|giveaway|airdrop|bonus", "u");
+// "codes" (plural) or a promo / redeem / gift / reward / cheat code; a bare
+// "code" is not a lure ("Morse Code"), nor is "coins" without "free".
+const LURE_GENRE = wordRegex("codes|(?:promo|redeem|gift|reward|cheat) codes?|free|generator|hack|robux|free coins|gems|giveaway|airdrop|bonus", "u");
 const CREDENTIAL_PHRASE = wordRegex("login|log in|logon|sign in|signin|password|passcode|verify|verification|wallet|seed phrase|recovery phrase|private key", "u");
 const NOMINATIVE = wordRegex("learn|learning|tutorial|for|wallpapers?|guide|fan|edition|escape|news", "u");
 const TRANSACTIONAL = wordRegex("login|wallet|official|support|pay", "u");
-const VENDOR_EVENT = wordRegex("events?|conferences?|summits?|symposium|dealers?|dealership|expo", "u");
+const VENDOR_EVENT = wordRegex(
+  "events?|conferences?|summits?|symposium|dealers?|dealership|expo|20\\d\\d|festival|institute|convention|awards|fyc|alumni",
+  "u",
+);
+/** Exam / certification prep (S2n). EXAM_CODE runs on the lowercased RAW name ("AZ-900": normalising drops the hyphen). */
+const EXAM_CODE = /(?<![\p{L}\p{N}])[a-z]{2,5}-\d{2,4}(?![\p{L}\p{N}])/u;
+const EXAM_WORDS = wordRegex("exams?|prep|practice tests?|question bank|quiz|flashcards?|certification|study guide", "u");
+/** Companion nouns next to the brand (S2n): the app serves the brand's users, it does not claim to be the brand. */
+const COMPANION_NOUNS: ReadonlySet<string> = new Set([
+  "remote", "controller", "monitor", "manager", "client", "reader", "viewer", "backup", "tracker", "calculator",
+  "converter", "guide", "tips", "community", "owners", "stock", "forecast", "widget", "widgets", "wallpaper",
+  "wallpapers", "theme", "themes", "skins", "keyboard", "emulator", "deck", "clash", "maps", "notes", "preview",
+]);
+/** Words that make a name transactional: never a companion downgrade when the name carries one. */
+const NOT_COMPANION = wordRegex("login|log in|sign in|wallet|pay|support|official|account|card|store|rewards?", "u");
+/** How many words either side of the brand a companion noun may sit ("Roku TV Remote"). */
+const COMPANION_WINDOW = 2;
+const DISCLAIMER = wordRegex("not affiliated with|unofficial|independent (?:app|companion|client)", "u");
+const SEED_PHRASE = wordRegex("seed phrase|recovery phrase|secret phrase|mnemonic", "u");
+const OFFICIAL_CLAIM = wordRegex("official app|official application|app oficial|aplicativo oficial|aplicacion oficial|application officielle", "u");
 /** "<brand> <suffix>" counts as the exact brand name (compared in skeleton form, like the app name). */
 const EXACT_NAME_SUFFIXES = ["app", "official", "login", "wallet", "pro", "vip", "store", "shop", "mobile", "online", "plus", "lite"];
 
@@ -543,9 +694,105 @@ export function isGenericBrand(name: string): boolean {
   return brandCoreInfo(name).generic;
 }
 
+// ─── Genericness v2 ─────────────────────────────────────────────
+
+let enLexicon: Set<string> | null = null;
+
+/** Decode the front-coded word list once per isolate (src/data/app-store-lexicon-en.ts). */
+function englishLexicon(): Set<string> {
+  if (enLexicon) return enLexicon;
+  const out = new Set<string>();
+  let prev = "";
+  let i = 0;
+  const packed = EN_COMMON_WORDS_PACKED;
+  while (i < packed.length) {
+    const keep = parseInt(packed[i]!, 36);
+    let j = i + 1;
+    while (j < packed.length && packed[j]! >= "a" && packed[j]! <= "z") j++;
+    prev = prev.slice(0, keep) + packed.slice(i + 1, j);
+    out.add(prev);
+    i = j;
+  }
+  enLexicon = out;
+  return out;
+}
+
+/**
+ * An ordinary English word: a lowercase entry of the bundled SCOWL <= 50
+ * list, or a plain plural of one ("travelers", "windows"). Proper nouns are
+ * not in the list ("jupiter", "nissan").
+ */
+export function isCommonEnglishWord(word: string): boolean {
+  const w = word.toLowerCase();
+  if (!/^[a-z]+$/u.test(w)) return false;
+  const lx = englishLexicon();
+  if (lx.has(w)) return true;
+  if (w.length > 3 && w.endsWith("s") && lx.has(w.slice(0, -1))) return true;
+  return w.length > 4 && w.endsWith("es") && lx.has(w.slice(0, -2));
+}
+
+/** Lexical class of a brand core: one dictionary word, a short token, an all-common-word phrase, or none. */
+export function lexicalClass(core: string): "word" | "short" | "phrase" | null {
+  const words = core.split(" ").filter(Boolean);
+  if (words.length === 0) return null;
+  if (words.length === 1) {
+    if (isCommonEnglishWord(words[0]!)) return "word";
+    return compactText(words[0]!).length <= SHORT_CORE_MAX ? "short" : null;
+  }
+  return words.every((w) => isCommonEnglishWord(w) || /^\d+$/u.test(w)) ? "phrase" : null;
+}
+
+/** Per-brand evidence from its stored listings (loadBrandListingStatsV2 / computeBrandListingStatsV2). */
+export interface BrandListingStatsV2 {
+  /** Distinct unrelated developers with the core in an aged app name (nominative / lure names excluded). */
+  dispersionDevelopers: number;
+  /** Distinct primary categories of those listings. */
+  dispersionCategories: number;
+  /** An owned listing (strict developer) released >= 24 months ago with >= 50K ratings. */
+  dominant: boolean;
+  /** Any stored listing whose developer strictly matches the brand. */
+  ownedListing: boolean;
+}
+
+export const EMPTY_LISTING_STATS: BrandListingStatsV2 = Object.freeze({
+  dispersionDevelopers: 0, dispersionCategories: 0, dominant: false, ownedListing: false,
+});
+
+/**
+ * Genericness v2 of a brand: the curated lists and the developer-name data
+ * signal (brandCoreInfo), then a dictionary word, then data dispersion. A
+ * dominant brand (official_apps, or an old 50K-rating owned listing) is
+ * never generic. Generic only raises the evidence bar in classifyAppV2.
+ */
+export function genericnessV2(
+  brand: Pick<AppStoreBrandV2, "name" | "official_apps">,
+  dataGenericTokens: ReadonlySet<string> = new Set(),
+  stats: BrandListingStatsV2 = EMPTY_LISTING_STATS,
+): { core: string; generic: boolean; reason: GenericReasonV2 | null; dominant: boolean } {
+  const base = brandCoreInfo(brand.name, dataGenericTokens);
+  const core = base.core;
+  const dominant = brand.official_apps.length > 0 || stats.dominant;
+  if (dominant) return { core, generic: false, reason: null, dominant };
+  if (base.generic) {
+    const reason: GenericReasonV2 = compactText(core).length <= 3 ? "short"
+      : dataGenericTokens.has(core) ? "developer_names" : "curated";
+    return { core, generic: true, reason, dominant };
+  }
+  const lx = lexicalClass(core);
+  const generic = (reason: GenericReasonV2) => ({ core, generic: true, reason, dominant });
+  if (lx === "word") return generic("lexical");
+  if (lx === "short" && stats.dispersionDevelopers >= DISPERSION_MIN_DEVELOPERS_WEAK) return generic("short_dispersion");
+  if (lx === "phrase" && stats.dispersionDevelopers >= DISPERSION_MIN_DEVELOPERS_WEAK) return generic("phrase_dispersion");
+  if (stats.dispersionDevelopers >= DISPERSION_MIN_DEVELOPERS && stats.dispersionCategories >= DISPERSION_MIN_CATEGORIES) {
+    return generic("dispersion");
+  }
+  return { core, generic: false, reason: null, dominant };
+}
+
 /** Whether app-store monitoring makes sense for this brand at all (S0). Shadow only. */
 export function isAppStoreEligibleBrand(
-  brand: Pick<AppStoreBrandV2, "name" | "canonical_domain">,
+  brand: Pick<AppStoreBrandV2, "name" | "canonical_domain"> & Partial<Pick<AppStoreBrandV2, "source" | "sector" | "official_apps">>,
+  stats: BrandListingStatsV2 = EMPTY_LISTING_STATS,
 ): { eligible: boolean; reason: string | null } {
   const core = compactText(brandCore(brand.name));
   if (core.length === 0) return { eligible: false, reason: "empty_brand_name" };
@@ -553,6 +800,14 @@ export function isAppStoreEligibleBrand(
   const parts = (brand.canonical_domain ?? "").toLowerCase().replace(/\.$/, "").split(".").filter(Boolean);
   if (parts.length >= 2 && INFRA_TLDS.has(parts[parts.length - 1]!) && compactText(parts[0]!) === core) {
     return { eligible: false, reason: "infrastructure_hostname" };
+  }
+  // Watchlist hygiene (shadow label only — schedules are not touched): a
+  // brand that came in from the Tranco popularity list with nothing that says
+  // it is a consumer brand (no sector, no official apps, no listing of its
+  // own) is usually an infrastructure / ad-tech hostname.
+  if ((brand.source ?? "").toLowerCase() === "tranco" && !(brand.sector ?? "").trim() &&
+    (brand.official_apps ?? []).length === 0 && !stats.ownedListing) {
+    return { eligible: false, reason: "tranco_unprofiled" };
   }
   return { eligible: true, reason: null };
 }
@@ -598,8 +853,9 @@ export function brandTokenCandidates(brand: AppStoreBrandV2): string[] {
 export function prepareAppStoreBrandV2(
   brand: AppStoreBrandV2,
   dataGenericTokens: ReadonlySet<string> = new Set(),
+  stats: BrandListingStatsV2 = EMPTY_LISTING_STATS,
 ): PreparedAppStoreBrandV2 {
-  const { core, generic } = brandCoreInfo(brand.name, dataGenericTokens);
+  const { core, generic, reason, dominant } = genericnessV2(brand, dataGenericTokens, stats);
   const phrases = brandKeywordPhrases(brand, dataGenericTokens);
   const digitFold = digitFoldFor(core);
   const canonical = (brand.canonical_domain ?? "").toLowerCase().replace(/\.$/, "");
@@ -608,10 +864,12 @@ export function prepareAppStoreBrandV2(
     brand,
     core,
     generic,
+    genericReason: reason,
+    dominant,
     tokens: [...new Set([core, ...phrases].filter(Boolean).map((t) => confusableSkeleton(t, digitFold)))],
     digitFold,
     ownershipPhrases: [...new Set([...(generic ? [] : [core]), ...phrases].filter(Boolean))],
-    eligibility: isAppStoreEligibleBrand(brand),
+    eligibility: isAppStoreEligibleBrand(brand, stats),
     canonical,
     canonicalRegistered: canonical ? registeredDomain(`https://${canonical}`) : null,
     officialDeveloperIds: new Set(
@@ -761,7 +1019,9 @@ export function classifyAppV2(
   const leadingBrand = p.tokens.some((t) => appName.startsWith(`${t} `) || wordIn(t, appName.split(" ")[0] ?? ""));
   const devWords = devRaw.split(/\s+/u).filter(Boolean);
   const individual = devRaw.length > 0 && !ORG_MARKER.test(devRaw) && devWords.length <= 4;
-  const lureOrCredential = LURE_GENRE.test(appPlain) || CREDENTIAL_PHRASE.test(appPlain) || CREDENTIAL_PHRASE.test(description);
+  const nameLure = LURE_GENRE.test(appPlain) || CREDENTIAL_PHRASE.test(appPlain);
+  const descriptionCredential = CREDENTIAL_PHRASE.test(description);
+  const brandLed = leadingBrand || exactName;
 
   // Ratings are from the US storefront only, so a regional listing's low
   // count is not an aggravator. The only regional signal is a real
@@ -780,15 +1040,21 @@ export function classifyAppV2(
 
   // Strict developer match, in PLAIN form (no skeleton): the developer name
   // is an ownership phrase plus only geography / connectors.
-  const devStrict = p.ownershipPhrases.some((ph) => {
-    if (devStripped === ph) return true;
-    if (!wordIn(ph, devStripped)) return false;
-    return onlyGeographyAndConnectors(` ${devStripped} `.split(` ${ph} `).join(" ").split(" ").filter(Boolean));
-  });
+  const devStrict = strictDeveloperMatch(p.ownershipPhrases, devStripped);
+
+  // Context for the S3h / generic-S3c gate: the description is about the
+  // brand's business, names its domain, or an individual claims to be the
+  // official app.
+  const sectorKey = (p.brand.sector ?? "").trim().toLowerCase();
+  const sectorTerms = (SECTOR_CONTEXT_TERMS[sectorKey] ?? []).filter((t) => wordIn(t, description)).length;
+  const canonicalInDescription = p.canonical.length > 0 && wordIn(normalizeText(p.canonical), description);
+  const officialClaim = individual && (OFFICIAL_CLAIM.test(description) || OFFICIAL_CLAIM.test(appPlain));
+  const context = sectorTerms >= (generic ? GENERIC_SECTOR_TERMS_MIN : 1) || canonicalInDescription || officialClaim;
 
   const evidence: AppEvidenceV2 = {
     brand_core: core,
     generic_brand: generic,
+    generic_reason: p.genericReason,
     app_tokens: appTokens,
     developer_tokens: devTokens,
     developer_strict: devStrict,
@@ -805,7 +1071,15 @@ export function classifyAppV2(
     regional,
     exact_name: exactName,
     individual_publisher: individual,
-    lure_or_credential: lureOrCredential,
+    lure_or_credential: nameLure || descriptionCredential,
+    name_lure: nameLure,
+    description_credential: descriptionCredential,
+    brand_led: brandLed,
+    sector_terms: sectorTerms,
+    canonical_in_description: canonicalInDescription,
+    official_claim: officialClaim,
+    context,
+    own_label_seller: sameLabel,
     ...(splitOnly ? { split_name: true } : {}),
   };
   const result = (
@@ -821,6 +1095,9 @@ export function classifyAppV2(
    */
   const alertTier = (rule: AppRuleV2, severity: "HIGH" | "CRITICAL"): AppClassificationV2Result =>
     regional || publisherAnchored ? result("suspicious", rule, "MEDIUM") : result("impersonation", rule, severity);
+  /** A nominative verdict: third_party, or suspicious when the description asks for credentials. */
+  const nominative = (rule: AppRuleV2): AppClassificationV2Result =>
+    descriptionCredential ? result("suspicious", rule, "MEDIUM") : result("third_party", rule);
 
   // S0 — brand not eligible.
   if (!p.eligibility.eligible) {
@@ -865,24 +1142,40 @@ export function classifyAppV2(
       (!generic && coreCompact.length >= 8 && compactText(appName).includes(coreCompact));
     if (!hit) return result("unrelated", "S2a");
 
-    if (lureOrCredential) {
-      // A lure word or credential phrase AGGRAVATES a distinctive brand on a
-      // new, low-rated listing (a brand-named developer is S3u's call).
-      if (!generic && !devLoose && within18m && lowUs) {
+    if (nameLure) {
+      // A lure word or credential phrase IN THE NAME aggravates a brand-led
+      // listing that is new and low-rated — generic brands included ("Roblox
+      // Free Robux Generator", "Citizens Bank Login"). A brand-named
+      // developer is S3u's call.
+      if (brandLed && !devLoose && within18m && lowUs) {
         return alertTier("S2c", exactName && within90d ? "CRITICAL" : "HIGH");
       }
-      // Otherwise it reads as a lure-genre helper ("codes for Roblox") — but
-      // an exact-name or leading-brand listing is never downgraded here; it
-      // goes on to the S3 tiers (and the safety floor below).
-      if (!exactName && !leadingBrand) return result("suspicious", "S2c", "MEDIUM");
-    }
-    if (NOMINATIVE.test(appPlain) && !TRANSACTIONAL.test(appPlain) && !lureOrCredential) {
-      return result("third_party", "S2b");
-    }
-    // Vendor-built event / dealer app: only an established or anchored
-    // organisation, and never with the brand as the leading word.
-    if (!individual && devRaw.length > 0 && corroborated && !leadingBrand && VENDOR_EVENT.test(appPlain)) {
-      return result("third_party", "S2d");
+      // Not brand-led: a lure-genre helper ("Games Codes For Roblox").
+      // Brand-led but old / well-rated: on to S3 (and the safety floor).
+      if (!brandLed) return result("suspicious", "S2c", "MEDIUM");
+    } else {
+      // ── Nominative / companion (never with a name lure) ──
+      if (NOMINATIVE.test(appPlain) && !TRANSACTIONAL.test(appPlain)) return nominative("S2b");
+      const cryptoSeed = sectorKey === "crypto" && SEED_PHRASE.test(description);
+      if (!exactName && !cryptoSeed) {
+        const kind = nominativeKind(listing.app_name ?? "", appPlain, appName, p.tokens, description);
+        if (kind) {
+          evidence.nominative = kind;
+          return nominative("S2n");
+        }
+      }
+      // Event / programme app built by an organisation ("Chubb in Barcelona
+      // 2026", "Mozilla Festival"). A new, low-rated one also needs a
+      // corroborated publisher, or "PayPal Summit 2026" from a fresh
+      // "Summit Events LLC" would escape.
+      if (!individual && devRaw.length > 0 && !exactName && VENDOR_EVENT.test(appPlain) &&
+        (corroborated || !(within18m && lowUs))) {
+        return result("third_party", "S2d");
+      }
+      // A seller on the brand's own label (kroger.com, raymondjames.uk.com)
+      // from an organisation: a vendor build or a subsidiary. Never ownership
+      // (the seller URL is self-declared), never an alert either.
+      if (sameLabel && !individual && devRaw.length > 0) return result("suspicious", "S2o", "MEDIUM");
     }
 
     // ── S3 tiers ──
@@ -893,37 +1186,88 @@ export function classifyAppV2(
       if (publisherAnchored || (!individual && established)) return result("third_party", "S3e");
       return within90d && lowUs ? alertTier("S3u", "HIGH") : result("suspicious", "S3u", "MEDIUM");
     }
+    const newLow = within18m && lowUs;
     if (generic) {
-      return exactName && within18m && lowUs
-        ? result("suspicious", "S3g", "MEDIUM")
-        : result("unrelated", "S3g");
+      // A generic brand alerts only brand-led, new, low-rated AND in context
+      // (>= 3 sector terms, its domain, or an individual's "official" claim).
+      if (brandLed && newLow && context) {
+        return exactName && within90d ? alertTier("S3c", "CRITICAL") : alertTier("S3h", "HIGH");
+      }
+      return brandLed && newLow ? result("suspicious", "S3g", "MEDIUM") : result("unrelated", "S3g");
     }
+    // A distinctive exact name, new and low-rated, is CRITICAL with or
+    // without context.
     if (exactName && within90d && lowUs) return alertTier("S3c", "CRITICAL");
-    if (within18m && lowUs) return alertTier("S3h", "HIGH");
+    if (newLow) return brandLed && context ? alertTier("S3h", "HIGH") : result("suspicious", "S3h", "MEDIUM");
     if (individual && lowUs) return result("suspicious", "S3s", "MEDIUM");
     return result("third_party", "S3t");
   };
 
   const verdict = decide();
   // Safety floor, for every eligible brand (generic or not, whatever the
-  // data signal said): a lure / credential listing led by the brand, or an
+  // data signal said): a name-lure listing led by the brand, or an
   // exact-name listing that is new and low-rated from an unanchored
   // developer, is at least suspicious — never unrelated or third_party.
   // Also any brand-led listing that is new and low-rated from an unanchored
-  // developer ("<Brand> for Business", "<Brand> News" by a fresh "X Ltd").
-  const floor = (lureOrCredential && leadingBrand) ||
+  // developer ("<Brand> for Business", "<Brand> Monitor" by a fresh "X Ltd").
+  const floor = (nameLure && leadingBrand) ||
     (exactName && within18m && lowUs && !publisherAnchored) ||
     (leadingBrand && within18m && lowUs && !publisherAnchored);
   if (floor && (verdict.classification === "unrelated" || verdict.classification === "third_party")) {
     evidence.safety_floor = true;
     return result("suspicious", verdict.rule, "MEDIUM");
   }
-  // A split-name match ("Sun Run" for Sunrun) without a lure / credential
-  // word and without the exact name is evidence enough for review only.
-  if (splitOnly && !lureOrCredential && !exactName && verdict.classification === "impersonation") {
+  // A split-name match ("Sun Run" for Sunrun) without a name lure and
+  // without the exact name is evidence enough for review only.
+  if (splitOnly && !nameLure && !exactName && verdict.classification === "impersonation") {
     return result("suspicious", verdict.rule, "MEDIUM");
   }
   return verdict;
+}
+
+/**
+ * Nominative / companion signal of a non-exact app name (S2n): exam prep,
+ * "for <brand>", a companion noun within COMPANION_WINDOW words of the brand
+ * (never in a transactional name), or a disclaimer in the description.
+ */
+function nominativeKind(
+  rawName: string,
+  appPlain: string,
+  appSkeleton: string,
+  tokens: readonly string[],
+  description: string,
+): AppEvidenceV2["nominative"] | null {
+  if (EXAM_CODE.test(foldMarks(rawName).toLowerCase()) || EXAM_WORDS.test(appPlain)) return "exam";
+  if (tokens.some((t) => wordIn(`for ${t}`, appSkeleton))) return "for_brand";
+  if (!NOT_COMPANION.test(appPlain)) {
+    const words = appSkeleton.split(" ");
+    for (const t of tokens) {
+      const tw = t.split(" ");
+      for (let i = 0; i + tw.length <= words.length; i++) {
+        if (words.slice(i, i + tw.length).join(" ") !== t) continue;
+        const near = [
+          ...words.slice(Math.max(0, i - COMPANION_WINDOW), i),
+          ...words.slice(i + tw.length, i + tw.length + COMPANION_WINDOW),
+        ];
+        if (near.some((w) => COMPANION_NOUNS.has(w))) return "companion";
+      }
+    }
+  }
+  if (DISCLAIMER.test(description)) return "disclaimer";
+  return null;
+}
+
+/**
+ * Strict developer match (ownership), in PLAIN form (never the skeleton):
+ * the stripped developer name is an ownership phrase plus only geography /
+ * connector words.
+ */
+export function strictDeveloperMatch(phrases: readonly string[], devStripped: string): boolean {
+  return phrases.some((ph) => {
+    if (devStripped === ph) return true;
+    if (!wordIn(ph, devStripped)) return false;
+    return onlyGeographyAndConnectors(` ${devStripped} `.split(` ${ph} `).join(" ").split(" ").filter(Boolean));
+  });
 }
 
 // ─── Per-batch context (one grouped query each, bind-capped) ────
@@ -1020,6 +1364,108 @@ export async function loadBrandDevelopers(
   return out;
 }
 
+/**
+ * One stored-listing group of a brand (input to computeBrandListingStatsV2):
+ * one developer in one primary category.
+ */
+export interface BrandListingGroupV2 {
+  developer_id: string | null;
+  developer_name: string | null;
+  /** Primary store category ("" when unknown). */
+  category: string;
+  /** App names of the group's AGED listings (first seen > 7 days ago). */
+  aged_app_names: string[];
+  /** Highest rating count among its listings released >= 24 months ago (0 if none). */
+  old_max_ratings: number;
+}
+
+/**
+ * Dispersion, dominance and ownership evidence of one brand from its stored
+ * listing groups. Dispersion counts distinct developers that are neither
+ * anchored nor a strict match, whose aged app names carry the core as a whole
+ * word, excluding nominative / companion / lure names; dominance and
+ * ownership use the strict developer match against the core even when the
+ * core is generic.
+ */
+export function computeBrandListingStatsV2(
+  brand: AppStoreBrandV2,
+  groups: readonly BrandListingGroupV2[],
+  anchoredDeveloperIds: ReadonlySet<string> = new Set(),
+): BrandListingStatsV2 {
+  const core = brandCoreInfo(brand.name).core;
+  const phrases = [...new Set([core, ...keywordCandidates(brand)].filter(Boolean))];
+  const devs = new Set<string>();
+  const cats = new Set<string>();
+  let dominant = false;
+  let ownedListing = false;
+  for (const g of groups) {
+    const strict = strictDeveloperMatch(phrases, stripCompanySuffix(g.developer_name ?? ""));
+    if (strict) {
+      ownedListing = true;
+      if (g.old_max_ratings >= DOMINANT_MIN_RATINGS) dominant = true;
+      continue;
+    }
+    if (g.developer_id && anchoredDeveloperIds.has(g.developer_id)) continue;
+    const named = g.aged_app_names.some((n) => {
+      const plain = normalizeText(n);
+      if (!wordIn(core, plain)) return false;
+      return !NOMINATIVE.test(plain) && !LURE_GENRE.test(plain) && !CREDENTIAL_PHRASE.test(plain) &&
+        nominativeKind(n, plain, plain, [core], "") === null;
+    });
+    if (!named) continue;
+    devs.add(g.developer_id || normalizeText(g.developer_name ?? ""));
+    if (g.category) cats.add(g.category);
+  }
+  return { dispersionDevelopers: devs.size, dispersionCategories: cats.size, dominant, ownedListing };
+}
+
+/**
+ * Per-brand listing groups (one grouped, bind-capped query per 90 brands),
+ * reduced to BrandListingStatsV2. Aged = first seen > 7 days ago (a scan
+ * cannot make its own brand generic); "old" = released >= 24 months ago.
+ */
+export async function loadBrandListingStatsV2(
+  db: Pick<D1Database, "prepare">,
+  brands: ReadonlyMap<string, AppStoreBrandV2>,
+  anchoredByBrand: ReadonlyMap<string, ReadonlySet<string>>,
+  nowMs: number,
+): Promise<Map<string, BrandListingStatsV2>> {
+  const groups = new Map<string, BrandListingGroupV2[]>();
+  const ids = [...brands.keys()];
+  const agedCutoff = sqliteUtc(nowMs - VERIFIED_PUBLISHER_MIN_AGE_DAYS * 86_400_000);
+  const oldCutoff = new Date(monthsAgoUtc(nowMs, DOMINANT_MIN_AGE_MONTHS)).toISOString();
+  for (let i = 0; i < ids.length; i += V2_BRAND_CHUNK) {
+    const chunk = ids.slice(i, i + V2_BRAND_CHUNK);
+    const rows = await db.prepare(`
+      SELECT brand_id, NULLIF(developer_id, '') AS developer_id, MAX(developer_name) AS developer_name,
+             COALESCE(CASE WHEN json_valid(categories) THEN json_extract(categories, '$[0]') END, '') AS category,
+             GROUP_CONCAT(CASE WHEN first_seen <= ? THEN app_name END, char(30)) AS aged_app_names,
+             MAX(CASE WHEN release_date IS NOT NULL AND release_date <= ? THEN COALESCE(rating_count, 0) ELSE 0 END) AS old_max_ratings
+      FROM app_store_listings
+      WHERE brand_id IN (${chunk.map(() => "?").join(", ")})
+        AND developer_name IS NOT NULL AND developer_name <> ''
+      GROUP BY brand_id, COALESCE(NULLIF(developer_id, ''), developer_name), category
+    `).bind(agedCutoff, oldCutoff, ...chunk)
+      .all<{ brand_id: string; developer_id: string | null; developer_name: string | null; category: string | null; aged_app_names: string | null; old_max_ratings: number | null }>();
+    for (const r of rows.results ?? []) {
+      let list = groups.get(r.brand_id);
+      if (!list) groups.set(r.brand_id, (list = []));
+      list.push({
+        developer_id: r.developer_id,
+        developer_name: r.developer_name,
+        category: typeof r.category === "string" ? r.category : "",
+        aged_app_names: (r.aged_app_names ?? "").split(ROW_SEP).filter(Boolean),
+        old_max_ratings: Number(r.old_max_ratings ?? 0),
+      });
+    }
+  }
+  const out = new Map<string, BrandListingStatsV2>();
+  for (const [id, brand] of brands) {
+    out.set(id, computeBrandListingStatsV2(brand, groups.get(id) ?? [], anchoredByBrand.get(id) ?? new Set()));
+  }
+  return out;
+}
+
 /** Everything one batch needs: prepared brands, publisher evidence, trusted seller domains. */
 export interface AppStoreV2BatchContext {
   prepared: Map<string, PreparedAppStoreBrandV2>;
@@ -1038,12 +1484,16 @@ export async function loadAppStoreV2BatchContext(
   const ids = [...brands.keys()];
   const publishers = await loadPublisherEvidence(db, brands, nowMs);
   const developers = await loadBrandDevelopers(db, ids, nowMs);
+  const anchoredByBrand = new Map<string, Set<string>>();
+  for (const id of ids) {
+    anchoredByBrand.set(id, new Set([...(publishers.get(id) ?? new Map<string, PublisherEvidenceV2>())]
+      .filter(([, e]) => e.anchored).map(([d]) => d)));
+  }
+  const stats = await loadBrandListingStatsV2(db, brands, anchoredByBrand, nowMs);
   const prepared = new Map<string, PreparedAppStoreBrandV2>();
   for (const [id, brand] of brands) {
-    const anchored = new Set([...(publishers.get(id) ?? new Map<string, PublisherEvidenceV2>())]
-      .filter(([, e]) => e.anchored).map(([d]) => d));
-    const dataGeneric = genericTokensFromListings(brandTokenCandidates(brand), developers.get(id) ?? [], anchored);
-    prepared.set(id, prepareAppStoreBrandV2(brand, dataGeneric));
+    const dataGeneric = genericTokensFromListings(brandTokenCandidates(brand), developers.get(id) ?? [], anchoredByBrand.get(id));
+    prepared.set(id, prepareAppStoreBrandV2(brand, dataGeneric, stats.get(id) ?? EMPTY_LISTING_STATS));
   }
 
   // Seller hosts that are a TRUSTED official domain of the listing's brand:
@@ -1117,6 +1567,8 @@ export function toAppStoreBrandV2(row: {
   aliases: string | null;
   brand_keywords: string | null;
   official_apps: string | null;
+  sector?: string | null;
+  source?: string | null;
 }): AppStoreBrandV2 {
   return {
     name: row.name,
@@ -1124,5 +1576,7 @@ export function toAppStoreBrandV2(row: {
     aliases: parseJsonArray<string>(row.aliases),
     brand_keywords: parseJsonArray<string>(row.brand_keywords),
     official_apps: parseJsonArray<OfficialAppV2>(row.official_apps),
+    sector: row.sector ?? null,
+    source: row.source ?? null,
   };
 }

@@ -153,14 +153,17 @@ describe.skipIf(!hasSqlite())("app-store search endpoints (index.ts → real SQL
   });
 
   describe("GET due", () => {
-    it("returns only brand_id + term for due monitored brands, seeding missing schedules", async () => {
+    it("returns only brand_id + server-derived terms for due monitored brands, seeding missing schedules", async () => {
       raw.prepare("INSERT INTO monitored_brands (brand_id, added_by) VALUES ('b3', 'u1')").run(); // no schedule yet
       raw.prepare("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00' WHERE brand_id = 'b2'").run();
       const res = await call("GET", "/api/internal/app-store/due?limit=10", await token());
       expect(res.status).toBe(200);
       const body = await res.json() as { success: boolean; data: { brands: Array<Record<string, unknown>> } };
       expect(body.success).toBe(true);
-      expect(body.data.brands).toEqual([{ brand_id: "b1", term: "Acme" }, { brand_id: "b3", term: "Initech" }]);
+      expect(body.data.brands).toEqual([
+        { brand_id: "b1", term: "Acme", terms: ["Acme"] },
+        { brand_id: "b3", term: "Initech", terms: ["Initech"] },
+      ]);
     });
 
     it("validates limit", async () => {
@@ -255,7 +258,7 @@ describe.skipIf(!hasSqlite())("app-store search endpoints (index.ts → real SQL
         brands_processed: 1,
         rejected: [
           { brand_id: "nope", reason: "unknown, not monitored, or not due" },
-          { brand_id: "b2", reason: "term does not match the brand name" },
+          { brand_id: "b2", reason: "term is not one the server derived for this brand" },
         ],
       });
       expect(raw.prepare("SELECT COUNT(*) AS n FROM app_store_listings").get()).toEqual({ n: 1 });
@@ -281,6 +284,74 @@ describe.skipIf(!hasSqlite())("app-store search endpoints (index.ts → real SQL
       expect((await ingest([])).status).toBe(200);
       expect(store.has(APPSTORE_LAST_INGEST_KV_KEY)).toBe(true);
     });
+  });
+
+  describe("server-derived terms and same-name groups (2026-12-02)", () => {
+    const watch = (id: string, name: string, domain: string, extra: { tier?: string; tranco?: number | null; sector?: string | null } = {}) => {
+      raw.prepare("INSERT INTO brands (id, name, canonical_domain, tier, tranco_rank, sector) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(id, name, domain, extra.tier ?? "monitored", extra.tranco ?? null, extra.sector ?? null);
+      raw.prepare("INSERT INTO monitored_brands (brand_id, added_by) VALUES (?, 'u1')").run(id);
+      raw.prepare(`INSERT INTO brand_monitor_schedule (id, brand_id, monitor_type, platform, check_interval_hours, enabled, next_check)
+        VALUES (?, ?, 'appstore', 'ios', 24, 1, '2026-01-01 00:00:00')`).run(`s-${id}`, id);
+    };
+    const due = async (limit = 10) => {
+      const res = await call("GET", `/api/internal/app-store/due?limit=${limit}`, await token());
+      return (await res.json() as { data: { brands: Array<{ brand_id: string; terms: string[] }>; searches: number } }).data;
+    };
+
+    it("a generic brand gets sector / domain terms; a distinctive one its name", async () => {
+      raw.exec("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00'");
+      watch("c1", "Compound", "compound.finance", { sector: "crypto" });        // dictionary word, crypto sector
+      watch("c2", "State Street", "statestreet.com", { sector: "banking" });    // all-common phrase, but no dispersion: distinctive
+      watch("c3", "Checkpoint", "checkpoint.com");                             // dictionary word, no sector: probe (name)
+      watch("c4", "Crave", "crave.ca", { sector: "entertainment" });            // no context list, label = name: probe
+      const d = await due();
+      expect(Object.fromEntries(d.brands.map((b) => [b.brand_id, b.terms]))).toEqual({
+        c1: ["Compound crypto"], c2: ["State Street"], c3: ["Checkpoint"], c4: ["Crave"],
+      });
+      expect(d.searches).toBe(4);
+      // The ingest recomputes the allowed set: a derived term or the name passes, anything else is refused.
+      const res = await ingest([
+        { brand_id: "c1", searches: [{ term: "Compound crypto", status: "ok", apps: [] }] },
+        { brand_id: "c3", term: "Checkpoint", status: "ok", apps: [] },
+        { brand_id: "c4", searches: [{ term: "Crave", status: "ok", apps: [] }, { term: "crave casino free spins", status: "ok", apps: [] }] },
+      ]);
+      expect(res.status).toBe(200);
+      const body = await res.json() as { data: Record<string, unknown> };
+      expect(body.data).toMatchObject({
+        brands_processed: 2,
+        rejected: [{ brand_id: "c4", reason: "term is not one the server derived for this brand" }],
+      });
+    }, 60_000);
+
+    it("limit counts searches: a two-term brand that no longer fits is skipped", async () => {
+      raw.exec("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00'");
+      watch("g1", "Lemonade", "lemonade-insure.com", { sector: "insurance" }); // sector term + a domain label that is not the name
+      watch("g2", "Zentrix", "zentrix.example");
+      const d = await due(2);
+      expect(d.searches).toBeLessThanOrEqual(2);
+      const all = await due(10);
+      expect(all.brands.find((b) => b.brand_id === "g1")!.terms).toEqual(["Lemonade insurance", "lemonade-insure"]);
+      expect(d.brands.map((b) => b.brand_id)).toEqual(["g1"]);
+    });
+
+    it("same-name brands are one search on the primary row; siblings advance with it", async () => {
+      watch("a2", "Acme", "acme.org", { tier: "tracked", tranco: 50 });
+      watch("a3", "ACME ", "acme.net", { tier: "monitored", tranco: 900 });
+      raw.exec("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00' WHERE brand_id IN ('b1', 'b2')");
+      // b1 (monitored, no rank) and a3 (monitored, rank 900): the ranked row wins; a2 is tracked.
+      const d = await due();
+      expect(d.brands.map((b) => b.brand_id)).toEqual(["a3"]);
+      const refused = await ingest([{ brand_id: "a2", term: "Acme", status: "ok", apps: [] }]);
+      expect(refused.status).toBe(422);
+      expect(await refused.json()).toMatchObject({ rejected: [{ brand_id: "a2", reason: "not the primary brand of its name group" }] });
+      // The group is due through a2 even though a3 just ran → a3 is ingestable; every member advances.
+      const ok = await ingest([{ brand_id: "a3", term: "ACME ", status: "ok", apps: [rawApp()] }]);
+      expect(ok.status).toBe(200);
+      expect(raw.prepare("SELECT brand_id FROM app_store_listings").all()).toEqual([{ brand_id: "a3" }]);
+      for (const id of ["a2", "a3", "b1"]) expect(hoursUntil(scheduleRow(id).next_check), id).toBeGreaterThan(23);
+      expect(await due()).toMatchObject({ brands: [], searches: 0 });
+    }, 60_000);
   });
 
   describe("admin agent trigger cannot ingest (H1)", () => {

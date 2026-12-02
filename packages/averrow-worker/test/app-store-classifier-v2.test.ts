@@ -33,6 +33,7 @@ import {
   isAppStoreEligibleBrand,
   isGenericBrand,
   loadAppStoreV2BatchContext,
+  loadBrandListingStatsV2,
   loadPublisherEvidence,
   normalizeText,
   prepareAppStoreBrandV2,
@@ -50,7 +51,7 @@ import { buildAppStoreV2ShadowReport, handleAppStoreV2Shadow, parseV2BackfillPar
 import { OPEN_ALERT_STATUSES, OPEN_ALERT_STATUSES_SQL, TENANT_OPEN_ALERTS_COUNT_SQL } from "../src/lib/tenant-open-alerts";
 import type { ITunesApp } from "../src/feeds/itunes";
 import type { Env } from "../src/types";
-import { LABELLED_APP_ROWS, LABELLED_BRAND_KEYWORDS, LABELLED_NOW_MS, type LabelledAppRow } from "./fixtures/app-store-v2-labelled";
+import { LABELLED_APP_ROWS, LABELLED_BRAND_KEYWORDS, LABELLED_BRAND_PROFILE, LABELLED_DESCRIPTIONS, LABELLED_NOW_MS, type LabelledAppRow } from "./fixtures/app-store-v2-labelled";
 import { hasSqlite, openMigratedDb, d1FromSqlite, fakeKv, type SqliteDb, type StatementLogEntry } from "./sqlite-d1-harness";
 
 const alertTier = new Set<string>(APP_V2_ALERT_CLASSIFICATIONS);
@@ -62,7 +63,13 @@ const isoDaysAgo = (d: number, now = NOW) => new Date(now - d * DAY).toISOString
 
 function brandOf(row: LabelledAppRow): AppStoreBrandV2 {
   const kw = LABELLED_BRAND_KEYWORDS[row.brand];
-  return { name: row.brand, canonical_domain: row.domain, aliases: kw?.aliases ?? [], brand_keywords: kw?.brand_keywords ?? [], official_apps: [] };
+  const profile = LABELLED_BRAND_PROFILE[row.domain];
+  return {
+    name: row.brand, canonical_domain: row.domain, aliases: kw?.aliases ?? [], brand_keywords: kw?.brand_keywords ?? [],
+    // Roblox's real allowlist entry (prod brands.official_apps).
+    official_apps: row.brand === "Roblox" ? [{ platform: "ios", app_id: "431946152", developer_id: "431946155" }] : [],
+    sector: profile?.sector ?? null, source: profile?.source ?? null,
+  };
 }
 /** The brand's other labelled rows stand in for its stored listings (M3 data signal). */
 function preparedOf(row: LabelledAppRow) {
@@ -70,7 +77,8 @@ function preparedOf(row: LabelledAppRow) {
   const same = LABELLED_APP_ROWS.filter((x) => x.brand === row.brand);
   const devs = same.map((x) => ({ developer_id: x.developer_id, developer_name: x.developer_name, qualified: true }));
   const anchored = new Set(same.filter((x) => x.verified_publisher).map((x) => x.developer_id));
-  return prepareAppStoreBrandV2(brand, genericTokensFromListings(brandTokenCandidates(brand), devs, anchored));
+  return prepareAppStoreBrandV2(brand, genericTokensFromListings(brandTokenCandidates(brand), devs, anchored),
+    LABELLED_BRAND_PROFILE[row.domain]?.stats);
 }
 function classifyRow(row: LabelledAppRow) {
   // A verified publisher in the live query = >= 3 aged listings, anchored.
@@ -79,81 +87,97 @@ function classifyRow(row: LabelledAppRow) {
     store: "ios", app_id: `app-${row.app_name}`, bundle_id: null, app_name: row.app_name,
     developer_name: row.developer_name, developer_id: row.developer_id, seller_url: row.seller_url,
     rating_count: row.rating_count, release_date: row.release_date,
+    description: LABELLED_DESCRIPTIONS[`${row.app_name}|${row.developer_name}`] ?? null,
   }, { publishers, trustedSellerDomains: new Set(), nowMs: NOW });
 }
 
 /**
- * Rows where v2 deliberately differs from the prototype after code review
- * (index → [classification, severity, rule]). Reasons:
- *   - S1a returns legitimate (official is reserved for the allowlist, S1o)
- *     and needs a STRICT developer match: brand + legal form / geography
- *     only ("Samsung Electronics", "Starbucks Coffee", "Banco Santander" are
- *     not strict). Anchored non-strict publishers → S3e third_party.
- *   - Generic brands (SAP, NTT, Oracle, Stanford, Regions, Standard Bank,
- *     Progressive) never own via the bare core: S1e unrelated, or S1b with
- *     the canonical seller domain.
- *   - A strict brand-named publisher without corroboration → S1u
- *     suspicious; a non-strict one → S3u suspicious (not new enough for
- *     HIGH).
- *   - A self-declared seller_url only adds to corroborated evidence
- *     (Salesforce Spiff → S3t).
- *   - CRITICAL needs a release <= 90 days (New Balance → HIGH); a real
- *     country-code seller domain caps at suspicious (XYZShareFile, .com.cn).
- *   - S2d (vendor event apps) needs an established / anchored organisation
- *     ("Events by Siemens Energy" → S3u suspicious).
- *   - Safety floor: an exact-name or brand-led, new, low-rated listing from
- *     an unanchored developer is at least suspicious ("NEX.O" for Nexo,
- *     "Oxford University Sports" by an unanchored vendor).
- *   - A ccTLD seller is only regional on the brand's own label or with a
- *     corroborated publisher, so XYZShareFile (Q, xyztech.com.cn) alerts again.
- * Still: no O or U row reaches an alert tier; all 3 F rows alert.
+ * Rows where v2 deliberately differs from the prototype (index →
+ * [classification, severity, rule]; the bracket gives the brand's
+ * genericness reason / dominance). Reasons:
+ *   - Code review (round 1-3): S1a returns legitimate (official is the
+ *     allowlist only, S1o) and needs a STRICT developer match; generic brands
+ *     never own via the bare core (S1e, or S1b with the canonical seller);
+ *     a strict brand-named publisher without corroboration is S1u; a seller
+ *     URL only adds to corroborated evidence; CRITICAL needs <= 90 days;
+ *     the safety floor keeps a new brand-led listing at suspicious.
+ *   - Alert precision (2026-12-02): genericness v2 — an English dictionary
+ *     word (Prudential), dispersion (Samsung, Nexo, and the short cores Absa /
+ *     NTT / SAP / MSC / Php) — and dominance (Adobe, Netflix, Nissan, Roku,
+ *     Stripe, Progressive, Nationwide, Sofi: never generic, so their owners
+ *     keep S1a and same-word organisations reach S3s / S3t / S3u review
+ *     instead of S1e / S3g unrelated); the own-label seller rule S2o (MSC,
+ *     OCBC Macau, Salesforce Spiff: never legitimate, never an alert); the
+ *     S3h context gate (XYZShareFile: no description, no context → review);
+ *     and the watchlist-hygiene S0 (a Tranco brand with no sector, no
+ *     official apps and no owned listing: Php, Speedtest, Stanford, Mysql,
+ *     Steamcommunity — and the Statista fake, see the confusion matrix).
+ * Still: no O or U row reaches an alert tier.
  */
 const REVIEWED_DIVERGENCES: Record<number, [string, string, string]> = {
-  4: ["third_party", "LOW", "S3e"], // O Absa / Spark By Absa Uganda / Absa Bank Limited (prototype S1a official)
-  5: ["suspicious", "MEDIUM", "S3u"], // O Absa / Spark by Absa Mauritius / Absa Bank Mauritius Limited (prototype S1c legitimate)
-  6: ["legitimate", "LOW", "S1a"], // O Adobe / Adobe Life / Adobe Inc. (prototype S1a official)
-  7: ["legitimate", "LOW", "S1a"], // O Adobe / Adobe Life / Adobe Inc. (prototype S1a official)
-  8: ["legitimate", "LOW", "S1a"], // O Adobe / Adobe Life / Adobe Inc. (prototype S1a official)
-  10: ["suspicious", "MEDIUM", "S3u"], // O Mizuho / Mizuho - Token Digital / Banco Mizuho do Brasil SA (prototype S1c legitimate)
-  12: ["unrelated", "LOW", "S1e"], // O NTT / NTT DATA Open Innovation Week / NTT DATA Inc (prototype S1a official)
-  13: ["unrelated", "LOW", "S1e"], // O NTT / Mirai 2026: NTT DATA, Inc. / NTT DATA Inc (prototype S1a official)
-  14: ["impersonation", "HIGH", "S3h"], // F New Balance / new balance store / Ahmed kouza (prototype S3c impersonation)
-  18: ["unrelated", "LOW", "S2a"], // O Nissan / NissanConnect Rogue PHEV / NISSAN MOTOR CO., LTD. (prototype S1c legitimate)
-  19: ["legitimate", "LOW", "S1a"], // O Nissan / Nissan Intelligent Dash Cam / Nissan North America Inc. (prototype S1a official)
-  20: ["legitimate", "LOW", "S1a"], // O Northern Trust / Northern Trust Alumni / Northern Trust Corporation (prototype S1a official)
-  21: ["suspicious", "MEDIUM", "S3u"], // O OCBC Bank / OCBC OneCollect / OCBC BANK MALAYSIA BERHAD (prototype S1c legitimate)
-  22: ["suspicious", "MEDIUM", "S3u"], // O OCBC Bank / OCBC Macau / OCBC Bank (Macau) Limited (prototype S1c legitimate)
-  36: ["legitimate", "LOW", "S1b"], // O Oracle / Oracle Health Patient Portal / Oracle America, Inc. (prototype S1a official)
-  37: ["legitimate", "LOW", "S1b"], // O Oracle / Oracle Primavera Cloud / Oracle America, Inc. (prototype S1a official)
-  38: ["unrelated", "LOW", "S1e"], // O Oracle / Oracle AI World / Oracle America, Inc. (prototype S1a official)
-  39: ["legitimate", "LOW", "S1b"], // O Oracle / Oracle Public Safety Wearable / Oracle America, Inc. (prototype S1a official)
-  41: ["suspicious", "MEDIUM", "S3g"], // O Oxford University / Oxford University Sports / Delcom Productions b.v. (prototype S3g unrelated)
-  46: ["suspicious", "MEDIUM", "S1u"], // O Progressive / The Progressive Art Collection / Progressive Insurance (prototype S1c legitimate)
-  48: ["third_party", "LOW", "S3e"], // O Prudential / Prudential MyBenefits / PRUDENTIAL FINANCIAL, INC (prototype S1a official)
-  53: ["unrelated", "LOW", "S2a"], // O Regions Bank / Regions iTreasury Mobile / Regions Financial (prototype S1a official)
-  54: ["legitimate", "LOW", "S1a"], // O Roku / Roku App (Official) / ROKU INC (prototype S1a official)
-  58: ["unrelated", "LOW", "S1e"], // O SAP / SAP Maintenance Assistant / SAP SE (prototype S1a official)
-  59: ["legitimate", "LOW", "S1b"], // O SAP / SAP Timesheet / SAP SE (prototype S1a official)
-  60: ["legitimate", "LOW", "S1b"], // O SAP / SAP Team One / SAP SE (prototype S1a official)
-  61: ["third_party", "LOW", "S3t"], // O Salesforce / Salesforce Spiff / Spiff, Inc. (prototype S1b legitimate)
-  62: ["third_party", "LOW", "S3e"], // O Samsung / Samsung Sound / Samsung Electronics Co., Ltd. (prototype S1a official)
-  63: ["third_party", "LOW", "S3e"], // O Sanofi / Sanofi Events / Sanofi Winthrop Industrie (prototype S1a official)
-  64: ["suspicious", "MEDIUM", "S3u"], // O Santander UK / Santander Empresas / Banco Santander Brasil SA (prototype S1c legitimate)
-  65: ["suspicious", "MEDIUM", "S3u"], // O Santander UK / Santander Shareholder Investor / Banco Santander SA (prototype S1c legitimate)
-  66: ["suspicious", "MEDIUM", "S3u"], // O Santander UK / Santander International / Santander Financial Services PLC (prototype S1c legitimate)
-  77: ["suspicious", "MEDIUM", "S3u"], // O Siemens / Events by Siemens Energy / Siemens Energy AG (prototype S1c legitimate)
-  79: ["third_party", "LOW", "S3e"], // O Sobeys / Sobeys: Canada's Grocery Store / Sobeys Capital Incorporated (prototype S1a official)
-  84: ["unrelated", "LOW", "S1e"], // O Standard Bank / Standard Bank Namibia App / Standard Bank Namibia Limited (prototype S1c legitimate)
-  85: ["unrelated", "LOW", "S1e"], // O Stanford / Stanford OB Emergency Manual / Stanford University (prototype S1a official)
-  87: ["third_party", "LOW", "S3e"], // O Starbucks / Starbucks UAE / Starbucks Coffee Company (prototype S1a official)
-  110: ["suspicious", "MEDIUM", "S2a"], // U Nexo / NEX.O / NEW ENTITY X, INC. (prototype S2a unrelated)
-  112: ["unrelated", "LOW", "S2a"], // O Sobeys / FreshCo:Grocery Deals & Flyers / Sobeys Capital Incorporated (prototype S1a official)
-  116: ["legitimate", "LOW", "S1a"], // O Netflix / Too Hot To Handle 3 NETFLIX / Netflix, Inc. (prototype S1a official)
-  121: ["legitimate", "LOW", "S1a"], // O Netflix / Single's Inferno NETFLIX / Netflix, Inc. (prototype S1a official)
-  123: ["unrelated", "LOW", "S2a"], // O Siemens / ExpertGuidance / Siemens Healthineers AG (prototype S1a official)
-  132: ["legitimate", "LOW", "S1a"], // O Stripe / Stripe Terminal / Stripe, LLC (prototype S1a official)
-  137: ["legitimate", "LOW", "S1a"], // O Netflix / Dead Cells: Netflix Edition / Netflix, Inc. (prototype S1a official)
-  147: ["legitimate", "LOW", "S1a"], // O Netflix / Into the Breach / Netflix, Inc. (prototype S1a official)
+  4: ["unrelated", "LOW", "S1e"], // O Absa / Spark By Absa Uganda / Absa Bank Limited (prototype S1a official) [short_dispersion]
+  5: ["unrelated", "LOW", "S1e"], // O Absa / Spark by Absa Mauritius / Absa Bank Mauritius Limited (prototype S1c legitimate) [short_dispersion]
+  6: ["legitimate", "LOW", "S1a"], // O Adobe / Adobe Life / Adobe Inc. (prototype S1a official) [- dominant]
+  7: ["legitimate", "LOW", "S1a"], // O Adobe / Adobe Life / Adobe Inc. (prototype S1a official) [- dominant]
+  8: ["legitimate", "LOW", "S1a"], // O Adobe / Adobe Life / Adobe Inc. (prototype S1a official) [- dominant]
+  9: ["suspicious", "MEDIUM", "S2o"], // U MSC / msc / Medicare Supply Chain Limited (prototype S3g suspicious) [short]
+  10: ["suspicious", "MEDIUM", "S3u"], // O Mizuho / Mizuho - Token Digital / Banco Mizuho do Brasil SA (prototype S1c legitimate) [-]
+  12: ["unrelated", "LOW", "S1e"], // O NTT / NTT DATA Open Innovation Week / NTT DATA Inc (prototype S1a official) [short]
+  13: ["unrelated", "LOW", "S1e"], // O NTT / Mirai 2026: NTT DATA, Inc. / NTT DATA Inc (prototype S1a official) [short]
+  14: ["impersonation", "HIGH", "S3h"], // F New Balance / new balance store / Ahmed kouza (prototype S3c impersonation) [-]
+  18: ["unrelated", "LOW", "S2a"], // O Nissan / NissanConnect Rogue PHEV / NISSAN MOTOR CO., LTD. (prototype S1c legitimate) [- dominant]
+  19: ["legitimate", "LOW", "S1a"], // O Nissan / Nissan Intelligent Dash Cam / Nissan North America Inc. (prototype S1a official) [- dominant]
+  20: ["legitimate", "LOW", "S1a"], // O Northern Trust / Northern Trust Alumni / Northern Trust Corporation (prototype S1a official) [-]
+  21: ["suspicious", "MEDIUM", "S3u"], // O OCBC Bank / OCBC OneCollect / OCBC BANK MALAYSIA BERHAD (prototype S1c legitimate) [-]
+  22: ["suspicious", "MEDIUM", "S2o"], // O OCBC Bank / OCBC Macau / OCBC Bank (Macau) Limited (prototype S1c legitimate) [-]
+  36: ["legitimate", "LOW", "S1b"], // O Oracle / Oracle Health Patient Portal / Oracle America, Inc. (prototype S1a official) [curated]
+  37: ["legitimate", "LOW", "S1b"], // O Oracle / Oracle Primavera Cloud / Oracle America, Inc. (prototype S1a official) [curated]
+  38: ["unrelated", "LOW", "S1e"], // O Oracle / Oracle AI World / Oracle America, Inc. (prototype S1a official) [curated]
+  39: ["legitimate", "LOW", "S1b"], // O Oracle / Oracle Public Safety Wearable / Oracle America, Inc. (prototype S1a official) [curated]
+  41: ["suspicious", "MEDIUM", "S3g"], // O Oxford University / Oxford University Sports / Delcom Productions b.v. (prototype S3g unrelated) [curated]
+  43: ["suppressed", "LOW", "S0"], // U Php / PHPTek Conference App / PHP Architect, LLC (prototype S1e unrelated) [short]
+  45: ["suspicious", "MEDIUM", "S3s"], // U Progressive / TNN Progressive / David Clark (prototype S3g unrelated) [- dominant]
+  46: ["suspicious", "MEDIUM", "S1u"], // O Progressive / The Progressive Art Collection / Progressive Insurance (prototype S1c legitimate) [- dominant]
+  47: ["suspicious", "MEDIUM", "S3u"], // U Progressive / Progressive Martial Arts / Progressive Martial Arts of New York, Inc (prototype S1e unrelated) [- dominant]
+  48: ["unrelated", "LOW", "S1e"], // O Prudential / Prudential MyBenefits / PRUDENTIAL FINANCIAL, INC (prototype S1a official) [lexical]
+  53: ["unrelated", "LOW", "S2a"], // O Regions Bank / Regions iTreasury Mobile / Regions Financial (prototype S1a official) [curated]
+  54: ["legitimate", "LOW", "S1a"], // O Roku / Roku App (Official) / ROKU INC (prototype S1a official) [- dominant]
+  58: ["unrelated", "LOW", "S1e"], // O SAP / SAP Maintenance Assistant / SAP SE (prototype S1a official) [short]
+  59: ["legitimate", "LOW", "S1b"], // O SAP / SAP Timesheet / SAP SE (prototype S1a official) [short]
+  60: ["legitimate", "LOW", "S1b"], // O SAP / SAP Team One / SAP SE (prototype S1a official) [short]
+  61: ["suspicious", "MEDIUM", "S2o"], // O Salesforce / Salesforce Spiff / Spiff, Inc. (prototype S1b legitimate) [-]
+  62: ["unrelated", "LOW", "S1e"], // O Samsung / Samsung Sound / Samsung Electronics Co., Ltd. (prototype S1a official) [dispersion]
+  63: ["third_party", "LOW", "S3e"], // O Sanofi / Sanofi Events / Sanofi Winthrop Industrie (prototype S1a official) [-]
+  64: ["suspicious", "MEDIUM", "S3u"], // O Santander UK / Santander Empresas / Banco Santander Brasil SA (prototype S1c legitimate) [-]
+  65: ["suspicious", "MEDIUM", "S3u"], // O Santander UK / Santander Shareholder Investor / Banco Santander SA (prototype S1c legitimate) [-]
+  66: ["suspicious", "MEDIUM", "S3u"], // O Santander UK / Santander International / Santander Financial Services PLC (prototype S1c legitimate) [-]
+  75: ["suspicious", "MEDIUM", "S3h"], // Q ShareFile / XYZShareFile / Dalian Xinyuzhi Software Development Co., Ltd. (prototype S3h impersonation) [-]
+  77: ["suspicious", "MEDIUM", "S3u"], // O Siemens / Events by Siemens Energy / Siemens Energy AG (prototype S1c legitimate) [-]
+  79: ["third_party", "LOW", "S3e"], // O Sobeys / Sobeys: Canada's Grocery Store / Sobeys Capital Incorporated (prototype S1a official) [-]
+  80: ["third_party", "LOW", "S3t"], // U Sofi / Sofi / Dogmelon Pty Ltd (prototype S3g unrelated) [- dominant]
+  83: ["suppressed", "LOW", "S0"], // U Speedtest / Speedtest VIP / MyCloudVIP Corporation (prototype S3g unrelated) [curated]
+  84: ["unrelated", "LOW", "S1e"], // O Standard Bank / Standard Bank Namibia App / Standard Bank Namibia Limited (prototype S1c legitimate) [curated]
+  85: ["suppressed", "LOW", "S0"], // O Stanford / Stanford OB Emergency Manual / Stanford University (prototype S1a official) [curated]
+  86: ["suppressed", "LOW", "S0"], // U Stanford / Stanford WAYZ / INMAPZ INC. (prototype S3g unrelated) [curated]
+  87: ["third_party", "LOW", "S3e"], // O Starbucks / Starbucks UAE / Starbucks Coffee Company (prototype S1a official) [-]
+  88: ["suppressed", "LOW", "S0"], // F Statista / Statista / IMPERIOPAY LTD (prototype S3c impersonation) [-]
+  94: ["suppressed", "LOW", "S0"], // U Mysql / Learn MySQL Database / Muhammad Mubeen (prototype S2b third_party) [curated]
+  108: ["suppressed", "LOW", "S0"], // U Speedtest / Speed Test - WiFi Analyzer + / HK MobiUnity Technology Limited (prototype S2a unrelated) [curated]
+  110: ["suspicious", "MEDIUM", "S2a"], // U Nexo / NEX.O / NEW ENTITY X, INC. (prototype S2a unrelated) [short_dispersion]
+  112: ["unrelated", "LOW", "S2a"], // O Sobeys / FreshCo:Grocery Deals & Flyers / Sobeys Capital Incorporated (prototype S1a official) [-]
+  116: ["legitimate", "LOW", "S1a"], // O Netflix / Too Hot To Handle 3 NETFLIX / Netflix, Inc. (prototype S1a official) [- dominant]
+  121: ["legitimate", "LOW", "S1a"], // O Netflix / Single's Inferno NETFLIX / Netflix, Inc. (prototype S1a official) [- dominant]
+  122: ["suppressed", "LOW", "S0"], // U Php / PHP programming tutorial / rahul baweja (prototype S2b third_party) [short]
+  123: ["unrelated", "LOW", "S2a"], // O Siemens / ExpertGuidance / Siemens Healthineers AG (prototype S1a official) [-]
+  129: ["suppressed", "LOW", "S0"], // U Php / Learn Laravel & PHP Offline / Shahbaz Khan (prototype S2b third_party) [short]
+  130: ["suppressed", "LOW", "S0"], // U Speedtest / XCAL Speed Test / Innowireless Co.,Ltd. (prototype S2a unrelated) [curated]
+  132: ["legitimate", "LOW", "S1a"], // O Stripe / Stripe Terminal / Stripe, LLC (prototype S1a official) [- dominant]
+  133: ["unrelated", "LOW", "S2a"], // U Nationwide / BurnhamEYE / Burnham Nationwide, Inc. (prototype S1e unrelated) [- dominant]
+  134: ["third_party", "LOW", "S3t"], // U Nationwide / Nationwide Semaglutide / Noble Bodybuilding, LLC (prototype S3g unrelated) [- dominant]
+  137: ["legitimate", "LOW", "S1a"], // O Netflix / Dead Cells: Netflix Edition / Netflix, Inc. (prototype S1a official) [- dominant]
+  138: ["suppressed", "LOW", "S0"], // U Php / Learning PHP DLA / Airton Siqueira de Freitas (prototype S2b third_party) [short]
+  145: ["suppressed", "LOW", "S0"], // U Steamcommunity / Modern Community / Magic Tavern, Inc. (prototype S2a unrelated) [curated]
+  147: ["legitimate", "LOW", "S1a"], // O Netflix / Into the Breach / Netflix, Inc. (prototype S1a official) [- dominant]
 };
 
 describe("classifyAppV2 — the 148 labelled rows", () => {
@@ -173,19 +197,30 @@ describe("classifyAppV2 — the 148 labelled rows", () => {
     });
   }
 
-  it("confusion matrix: every F alerts, no O and no U alerts", () => {
+  it("confusion matrix: no O and no U alerts; every F alerts except the S0-suppressed Statista", () => {
     const bucket = (r: LabelledAppRow) => {
       const c = classifyRow(r).classification;
       return alertTier.has(c) ? "ALERT" : c === "suspicious" ? "REVIEW" : "CLEAR";
     };
     const cm: Record<string, number> = {};
     for (const r of LABELLED_APP_ROWS) cm[`${r.label} ${bucket(r)}`] = (cm[`${r.label} ${bucket(r)}`] ?? 0) + 1;
+    // The Statista fake (F) is suppressed by the watchlist-hygiene S0:
+    // statista.com came in from Tranco with no sector, no official apps and
+    // no listing of its own. Without that label it is S3c CRITICAL (below).
     expect(cm).toEqual({
-      "F ALERT": 3,
+      "F ALERT": 2, "F CLEAR": 1,
       "O CLEAR": 35, "O REVIEW": 11,
-      "U CLEAR": 91, "U REVIEW": 5,
-      "Q ALERT": 1, "Q CLEAR": 1, "Q REVIEW": 1,
+      "U CLEAR": 89, "U REVIEW": 7,
+      "Q CLEAR": 1, "Q REVIEW": 2,
     });
+    const statista = LABELLED_APP_ROWS.find((r) => r.brand === "Statista")!;
+    expect(classifyRow(statista).evidence.ineligible_reason).toBe("tranco_unprofiled");
+    const profiled = classifyAppV2(prepareAppStoreBrandV2({ ...brandOf(statista), source: "curated" }), {
+      store: "ios", app_id: "x", bundle_id: null, app_name: statista.app_name, developer_name: statista.developer_name,
+      developer_id: statista.developer_id, seller_url: statista.seller_url, rating_count: statista.rating_count,
+      release_date: statista.release_date,
+    }, ctx());
+    expect([profiled.classification, profiled.severity, profiled.rule]).toEqual(["impersonation", "CRITICAL", "S3c"]);
     // v1 alerted 93 of these rows with 3 genuine fakes (3.2%).
     const v1Alerts = LABELLED_APP_ROWS.filter((r) => r.v1 === "impersonation");
     expect(v1Alerts).toHaveLength(93);
@@ -212,7 +247,11 @@ const v = (brand: AppStoreBrandV2, listing: AppListingV2, c: AppClassifyV2Contex
   const r = classifyAppV2(brand, listing, c);
   return [r.classification, r.severity, r.rule].join(" ");
 };
-const PAYPAL = B("PayPal", "paypal.com");
+const PAYPAL = B("PayPal", "paypal.com", { sector: "fintech" });
+/** A description in PayPal's sector: context for the S3h gate. */
+const PAY_DESC = { description: "Send money from your bank account or credit card." };
+/** A real allowlisted app: the brand is dominant, so never generic (Adobe, Google are dictionary words). */
+const DOMINANT: Partial<AppStoreBrandV2> = { official_apps: [{ platform: "ios", app_id: "allowlisted" }] };
 
 describe("code-review probes (regressions)", () => {
   it("H1: a brand-named impostor publishing 3 apps is never official or legitimate", () => {
@@ -297,26 +336,39 @@ describe("code-review probes (regressions)", () => {
     }
   });
 
-  it("M4 / N3: S2d is for established vendors only, never a leading brand, never new + unrated", () => {
+  it("M4 / N3: S2d is for organisations; a new, low-rated one needs a corroborated publisher", () => {
     const est = { release_date: isoDaysAgo(1500), rating_count: 5000 };
     expect(v(B("Nissan", "nissan.com"), L("Metro Nissan Dealer", "VBI Group LLC", est))).toBe("third_party LOW S2d");
     expect(v(B("Nissan", "nissan.com"), L("Metro Nissan Dealer", "VBI Group LLC"), ctx({ publishers: pub(2, true) }))).toBe("third_party LOW S2d");
-    expect(v(B("Nissan", "nissan.com"), L("Metro Nissan Dealer", "VBI Group LLC"))).toBe("impersonation HIGH S3h");
-    // Brand as the leading word: never S2d, even for an established vendor.
-    expect(v(B("Salesforce", "salesforce.com"), L("Salesforce Connections 2026", "Cvent, Inc."))).toBe("impersonation HIGH S3h");
-    expect(v(B("Salesforce", "salesforce.com"), L("Salesforce Summit", "Cvent, Inc."), ctx({ publishers: pub(4, true) }))).toBe("suspicious MEDIUM S3h");
-    expect(v(B("Salesforce", "salesforce.com"), L("Salesforce Summit 2026", "John Smith"))).toMatch(/^impersonation/);
+    // New, unanchored and not brand-led: the S3h gate → review only.
+    expect(v(B("Nissan", "nissan.com"), L("Metro Nissan Dealer", "VBI Group LLC"))).toBe("suspicious MEDIUM S3h");
+    // A leading brand no longer blocks S2d (widened 2026-12-02) …
+    expect(v(B("Salesforce", "salesforce.com"), L("Salesforce Summit", "Cvent, Inc."), ctx({ publishers: pub(4, true) }))).toBe("third_party LOW S2d");
+    expect(v(B("Salesforce", "salesforce.com"), L("Salesforce Connections 2026", "Cvent, Inc.", est))).toBe("third_party LOW S2d");
+    expect(v(B("Chubb", "chubb.com"), L("Chubb in Barcelona 2026", "Encore Marketing Consultancy Limited", { release_date: isoDaysAgo(700) }))).toBe("third_party LOW S2d");
+    // … but a new, unrated one from an unanchored organisation still goes to S3 (and alerts with context).
+    const sfCtx = { description: "The salesforce.com events app." };
+    expect(v(B("Salesforce", "salesforce.com"), L("Salesforce Connections 2026", "Cvent, Inc.", sfCtx))).toBe("impersonation HIGH S3h");
+    expect(v(B("Salesforce", "salesforce.com"), L("Salesforce Connections 2026", "Cvent, Inc."))).toBe("suspicious MEDIUM S3h");
+    expect(v(B("Salesforce", "salesforce.com"), L("Salesforce Summit 2026", "John Smith", sfCtx))).toMatch(/^impersonation/);
+    // Never for an individual, a name lure or the exact name.
+    expect(v(B("Salesforce", "salesforce.com"), L("Salesforce Summit 2026", "John Smith", est))).not.toBe("third_party LOW S2d");
+    expect(v(PAYPAL, L("PayPal Login 2026", "Summit Events LLC", est))).not.toBe("third_party LOW S2d");
   });
 
   it("M5: release-window tiers, regional ratings, and the null-date fail-safe", () => {
     const st = B("Statista", "statista.com");
     expect(v(st, L("Statista", "IMPERIOPAY LTD", { release_date: isoDaysAgo(60) }))).toBe("impersonation CRITICAL S3c");
-    expect(v(st, L("Statista", "IMPERIOPAY LTD", { release_date: isoDaysAgo(200) }))).toBe("impersonation HIGH S3h");
+    // S3h (not the 90-day exact-name CRITICAL) needs context: here the canonical domain.
+    expect(v(st, L("Statista", "IMPERIOPAY LTD", { release_date: isoDaysAgo(200), description: "Data from statista.com" }))).toBe("impersonation HIGH S3h");
+    expect(v(st, L("Statista", "IMPERIOPAY LTD", { release_date: isoDaysAgo(200) }))).toBe("suspicious MEDIUM S3h");
     expect(v(st, L("Statista", "IMPERIOPAY LTD", { release_date: isoDaysAgo(700) }))).not.toMatch(/^impersonation/);
     // Regional: only a real country-code seller domain (not the name or description).
-    expect(v(st, L("Statista", "IMPERIOPAY LTD", { seller_url: "https://statista.com.cn/" }))).toBe("suspicious MEDIUM S3c");
+    // statista.com.cn is on the brand's own label: an organisation there is S2o (review), never an alert.
+    expect(v(st, L("Statista", "IMPERIOPAY LTD", { seller_url: "https://statista.com.cn/" }))).toBe("suspicious MEDIUM S2o");
+    expect(v(st, L("Statista", "Jane Doe", { seller_url: "https://statista.com.cn/" }))).toBe("impersonation CRITICAL S3c");
     expect(v(st, L("Statista", "IMPERIOPAY LTD", { seller_url: "https://imperio.com.cn/" }))).toBe("impersonation CRITICAL S3c");
-    expect(v(st, L("Statista Kenya", "IMPERIOPAY LTD"))).toBe("impersonation HIGH S3h");
+    expect(v(st, L("Statista Kenya", "IMPERIOPAY LTD", { description: "statista.com for Kenya" }))).toBe("impersonation HIGH S3h");
     expect(v(st, L("Statista", "IMPERIOPAY LTD", { description: "Market data for Nigeria" }))).toBe("impersonation CRITICAL S3c");
     expect(v(st, L("Statista", "IMPERIOPAY LTD", { seller_url: "https://imperio.io/" }))).toBe("impersonation CRITICAL S3c");
     // No release date (or no ratings): never an alert tier.
@@ -331,9 +383,9 @@ describe("code-review probes (regressions)", () => {
     expect(wordIn("paypal", "paypal钱包")).toBe(true);
     expect(wordIn("paypal", "我的paypal")).toBe(true);
     expect(wordIn("ross", "rossmann pl")).toBe(false);
-    expect(v(PAYPAL, L("PayPal钱包", "张三"))).toBe("impersonation HIGH S3h");
-    expect(v(B("Nestlé", "nestle.com"), L("Nestlé Rewards", "John Smith"))).toBe("impersonation HIGH S3h");
-    expect(v(B("Nestlé", "nestle.com"), L("Nestlé Rewards", "John Smith"))).toBe("impersonation HIGH S3h");
+    expect(v(PAYPAL, L("PayPal钱包", "张三", PAY_DESC))).toBe("impersonation HIGH S3h");
+    expect(v(B("Nestlé", "nestle.com", DOMINANT), L("Nestlé Rewards", "John Smith", { description: "Points at nestle.com" }))).toBe("impersonation HIGH S3h");
+    expect(v(B("Nestlé", "nestle.com", DOMINANT), L("Nestlé Rewards", "John Smith", { description: "Points at nestle.com" }))).toBe("impersonation HIGH S3h");
     expect(confusableSkeleton("рaypal")).toBe("paypal");
     // Cyrillic Р in app AND developer: relevant, but never a strict (ownership) match.
     expect(v(PAYPAL, L("РayPal Login", "РayPal Inc"), ctx({ publishers: pub(5, true) }))).not.toMatch(/^(official|legitimate)/);
@@ -341,13 +393,23 @@ describe("code-review probes (regressions)", () => {
     expect(v(PAYPAL, L("РayPal", "John Smith"))).toBe("impersonation CRITICAL S3c");
   });
 
-  it("L2 + QA: lure words and credential phrases aggravate a distinctive brand", () => {
+  it("L2 + QA: a name lure aggravates a brand-led listing; a description credential never aggravates", () => {
     expect(v(PAYPAL, L("PayPal Free Money", "John Smith"))).toBe("impersonation HIGH S2c");
-    const adobe = B("Adobe", "adobe.com");
+    const adobe = B("Adobe", "adobe.com", DOMINANT);
     const cred = { rating_count: 3, description: "Login with your Adobe password" };
     expect(v(adobe, L("Adobe Free Credits", "John Smith", cred))).toBe("impersonation HIGH S2c");
-    expect(v(adobe, L("Adobe Photo Tools", "John Smith", cred))).toBe("impersonation HIGH S2c");
-    expect(v(adobe, L("Adobe", "John Smith", cred))).toBe("impersonation CRITICAL S2c");
+    // Credential phrase in the description only: on to the S3 tiers (no context → review).
+    expect(v(adobe, L("Adobe Photo Tools", "John Smith", cred))).toBe("suspicious MEDIUM S3h");
+    expect(v(adobe, L("Adobe Photo Tools", "John Smith", { ...cred, description: "Login with your adobe.com password" }))).toBe("impersonation HIGH S3h");
+    expect(v(adobe, L("Adobe", "John Smith", cred))).toBe("impersonation CRITICAL S3c");
+    // A lure that is not brand-led is a helper: review only.
+    expect(v(PAYPAL, L("Free PayPal Money", "John Smith"))).toBe("suspicious MEDIUM S2c");
+    expect(v(PAYPAL, L("Login to PayPal", "John Smith"))).toBe("suspicious MEDIUM S2c");
+    // Lure vocabulary: plural / promo codes and "free coins", never a bare "code" or "coins".
+    expect(v(PAYPAL, L("PayPal Promo Codes", "John Smith"))).toBe("impersonation HIGH S2c");
+    expect(v(PAYPAL, L("PayPal Free Coins", "John Smith"))).toBe("impersonation HIGH S2c");
+    expect(classifyAppV2(PAYPAL, L("PayPal Code Coins", "John Smith"), ctx()).evidence.name_lure).toBe(false);
+    expect(classifyAppV2(B("Telegraph", "telegraph.co.uk"), L("Telegraph Morse Code Messenger", "JogWheel Digital, LLC"), ctx()).evidence.name_lure).toBe(false);
     expect(v(adobe, L("Adobe Wallet", "Jane Doe"))).toBe("impersonation CRITICAL S2c"); // "<brand> wallet" is an exact-name form
     expect(v(adobe, L("Adobe Wallet", "Jane Doe", { release_date: isoDaysAgo(200) }))).toBe("impersonation HIGH S2c");
     // Old / well-rated helper apps stay suspicious; leading-brand old apps go on to S3.
@@ -357,7 +419,7 @@ describe("code-review probes (regressions)", () => {
   });
 
   it("QA: a clearly different established organisation carrying the brand word is third_party", () => {
-    const adobe = B("Adobe", "adobe.com");
+    const adobe = B("Adobe", "adobe.com", DOMINANT);
     expect(v(adobe, L("Adobe Creek Members", "Adobe Creek Cooperative Ltd", { release_date: isoDaysAgo(400), rating_count: 12 }))).toBe("suspicious MEDIUM S3u");
     expect(v(adobe, L("Adobe Creek Members", "Adobe Creek Cooperative Ltd", { release_date: isoDaysAgo(1500), rating_count: 4000 }))).toBe("third_party LOW S3e");
     expect(v(adobe, L("Adobe Creek Members", "Adobe Creek Cooperative Ltd"), ctx({ publishers: pub(4, true) }))).toBe("third_party LOW S3e");
@@ -392,13 +454,14 @@ describe("code re-review round 2 probes (regressions)", () => {
 
   it("N2(c) / N4: the safety floor — a leading-brand lure or a new exact name is at least suspicious, even if generic", () => {
     const forced = new Set(["roblox"]);
-    expect(vg(ROBLOX, L("Roblox Free Robux Generator", "John Smith"), forced)).toBe("suspicious MEDIUM S3g");
+    // A brand-led name lure aggravates even a generic brand.
+    expect(vg(ROBLOX, L("Roblox Free Robux Generator", "John Smith"), forced)).toBe("impersonation HIGH S2c");
     expect(vg(ROBLOX, L("Roblox", "John Smith"), forced)).toBe("suspicious MEDIUM S3g");
     const gen = (name: string, app: string) => v(B(name, "x.com"), L(app, "John Smith"));
-    expect(gen("Nationwide", "Nationwide Login")).toBe("suspicious MEDIUM S3g");
-    expect(gen("Regions", "Regions Bank Wallet Login")).toBe("suspicious MEDIUM S3g");
+    expect(gen("Nationwide", "Nationwide Login")).toBe("impersonation CRITICAL S2c");
+    expect(gen("Regions", "Regions Bank Wallet Login")).toBe("impersonation HIGH S2c");
     expect(gen("SoFi", "SoFi")).toBe("suspicious MEDIUM S3g");
-    expect(gen("Citizens Bank", "Citizens Bank Login")).toBe("suspicious MEDIUM S3g");
+    expect(gen("Citizens Bank", "Citizens Bank Login")).toBe("impersonation CRITICAL S2c");
     expect(gen("Citizens Bank", "Citizens Bank")).toBe("suspicious MEDIUM S3g");
     // Not for an anchored developer, and not for an old, well-rated exact name.
     expect(v(B("Sofi", "sofi.com"), L("Sofi", "Dogmelon Pty Ltd", { release_date: "2014-06-01T00:00:00Z" }))).toBe("unrelated LOW S3g");
@@ -413,12 +476,15 @@ describe("code re-review round 2 probes (regressions)", () => {
     }
   });
 
-  it("N3: event / year / connect names from unestablished organisations still alert", () => {
+  it("N3: event / year / connect names from unestablished organisations still alert (with context)", () => {
     for (const [app, dev] of [
       ["PayPal Summit 2026", "Summit Events LLC"], ["PayPal Summit 2026", "John Smith Studio"], ["PayPal Connect", "Pay Apps Ltd"],
-      ["PayPal 2026", "X Ltd"],
+      ["PayPal 2026", "X Ltd"], ["PayPal Festival", "Fest Org Ltd"], ["PayPal Awards 2026", "X Ltd"],
     ] as const) {
-      expect(v(PAYPAL, L(app, dev)), `${app} / ${dev}`).toBe("impersonation HIGH S3h");
+      // The widened S2d needs a corroborated publisher for a new, low-rated listing, so these never escape to third_party …
+      expect(v(PAYPAL, L(app, dev, PAY_DESC)), `${app} / ${dev}`).toBe("impersonation HIGH S3h");
+      // … and without context they stay at review (S3h gate), never third_party.
+      expect(v(PAYPAL, L(app, dev)), `${app} / ${dev}`).toBe("suspicious MEDIUM S3h");
     }
     expect(v(PAYPAL, L("PayPal Login 2026", "X Ltd"))).toBe("impersonation HIGH S2c");
     expect(v(PAYPAL, L("PayPal Wallet 2026", "X Ltd"))).toBe("impersonation HIGH S2c");
@@ -438,7 +504,7 @@ describe("code re-review round 2 probes (regressions)", () => {
     expect(v(PAYPAL, L("PayPal Login", "PayPal Ltd", { seller_url: "https://www.paypal.com/" }))).toBe("suspicious MEDIUM S1u");
     expect(v(PAYPAL, L("PayPal", "PayPal Ltd", { seller_url: "https://paypal.me" }), ctx({ trustedSellerDomains: new Set(["paypal.me"]) }))).toBe("suspicious MEDIUM S1u");
     expect(v(PAYPAL, L("PayPal", "John Smith", { seller_url: "https://paypal.me" }), ctx({ trustedSellerDomains: new Set(["paypal.me"]) }))).toBe("impersonation CRITICAL S3c");
-    const google = B("Google", "google.com");
+    const google = B("Google", "google.com", DOMINANT);
     expect(v(google, L("Google Wallet Login", "Google LLC", { seller_url: "https://sites.google.com/view/x" }))).toBe("suspicious MEDIUM S1u");
     const est = { release_date: isoDaysAgo(1500), rating_count: 9000 };
     // Corroborated: the shared-hosting seller is ignored (no S1b), S1c decides.
@@ -455,13 +521,14 @@ describe("code re-review round 2 probes (regressions)", () => {
   it("N5: the description and name are not regional signals; ccTLD never shields an exact-name individual", () => {
     expect(v(PAYPAL, L("PayPal Login", "John Smith", { description: "Best wallet in Nigeria" }))).toBe("impersonation CRITICAL S2c");
     expect(v(PAYPAL, L("PayPal", "John Smith", { description: "Not available in France" }))).toBe("impersonation CRITICAL S3c");
-    expect(v(PAYPAL, L("PayPal Kenya", "John Smith"))).toBe("impersonation HIGH S3h");
+    expect(v(PAYPAL, L("PayPal Kenya", "John Smith", PAY_DESC))).toBe("impersonation HIGH S3h");
     expect(v(PAYPAL, L("PayPal", "John Smith", { seller_url: "https://paypal-help.ng" }))).toBe("impersonation CRITICAL S3c");
     expect(v(PAYPAL, L("PayPal", "John Smith", { description: "made by chad in georgia" }))).toBe("impersonation CRITICAL S3c");
-    // A ccTLD seller still caps an organisation's non-exact listing.
-    // A ccTLD seller caps an organisation's listing only on the brand's own label (or when corroborated).
-    expect(v(PAYPAL, L("PayPal Tips Kenya", "Nairobi Media Ltd", { seller_url: "https://paypal.co.ke" }))).toBe("suspicious MEDIUM S3h");
-    expect(v(PAYPAL, L("PayPal Tips Kenya", "Nairobi Media Ltd", { seller_url: "https://nmedia.co.ke" }))).toBe("impersonation HIGH S3h");
+    // A ccTLD seller caps a listing only on the brand's own label (or when corroborated); an
+    // organisation on the brand's own label is S2o (review) before any tier.
+    expect(v(PAYPAL, L("PayPal Cash Kenya", "Nairobi Media Ltd", { seller_url: "https://paypal.co.ke", ...PAY_DESC }))).toBe("suspicious MEDIUM S2o");
+    expect(v(PAYPAL, L("PayPal Cash Kenya", "Jane Doe", { seller_url: "https://paypal.co.ke", ...PAY_DESC }))).toBe("suspicious MEDIUM S3h");
+    expect(v(PAYPAL, L("PayPal Cash Kenya", "Nairobi Media Ltd", { seller_url: "https://nmedia.co.ke", ...PAY_DESC }))).toBe("impersonation HIGH S3h");
   });
 
   it("S1o: an allowlisted developer_id is official whatever its name", () => {
@@ -545,17 +612,19 @@ describe("code re-review round 3 probes (regressions)", () => {
     expect(g).toEqual(new Set());
     const prepared = prepareAppStoreBrandV2(PAYPAL, g);
     for (const app of ["PayPal", "PayPal Login", "PayPal Rewards", "PayPal Cash Back"]) {
-      expect(alertTier.has(classifyAppV2(prepared, L(app, "John Smith"), ctx()).classification), app).toBe(true);
-      expect(alertTier.has(classifyAppV2(prepared, L(app, "PayPal Rewards Hub LLC"), ctx()).classification), app).toBe(true);
+      expect(alertTier.has(classifyAppV2(prepared, L(app, "John Smith", PAY_DESC), ctx()).classification), app).toBe(true);
+      expect(alertTier.has(classifyAppV2(prepared, L(app, "PayPal Rewards Hub LLC", PAY_DESC), ctx()).classification), app).toBe(true);
     }
   });
 
   it("M3: a cheap ccTLD does not buy the regional cap", () => {
-    ok(PAYPAL, "PayPal Rewards", "John Smith", "impersonation HIGH S3h", { seller_url: "https://paypal-rewards.com.ng" });
+    ok(PAYPAL, "PayPal Rewards", "John Smith", "impersonation HIGH S3h", { seller_url: "https://paypal-rewards.com.ng", ...PAY_DESC });
     ok(PAYPAL, "PayPal Login", "PayPal Help Ltd", "impersonation HIGH S3u", { seller_url: "https://x.ng" });
     ok(PAYPAL, "PayPal Login", "John Smith", "impersonation CRITICAL S2c", { seller_url: "https://x.ng" });
     // The brand's own label on a ccTLD (absa.co.ug for absa.co.za) is regional.
-    ok(B("Absa", "absa.co.za"), "Absa Uganda Tips", "Kampala Fintech Ltd", "suspicious MEDIUM S3h", { seller_url: "https://www.absa.co.ug/" });
+    ok(B("Absa", "absa.co.za", { sector: "banking" }), "Absa Uganda Cash", "Kampala Fintech Ltd", "suspicious MEDIUM S2o", { seller_url: "https://www.absa.co.ug/" });
+    ok(B("Absa", "absa.co.za", { sector: "banking" }), "Absa Uganda Cash", "Jane Doe", "suspicious MEDIUM S3h", { seller_url: "https://www.absa.co.ug/", description: "Mobile banking" });
+    ok(B("Absa", "absa.co.za", { sector: "banking" }), "Absa Uganda Cash", "Jane Doe", "impersonation HIGH S3h", { seller_url: "https://absa-ug.com/", description: "Mobile banking" });
   });
 
   it("split names: two adjacent words that join to the core", () => {
@@ -567,7 +636,9 @@ describe("code re-review round 3 probes (regressions)", () => {
     ok(PAYPAL, "P ayPal Login", "John Smith", "unrelated LOW S2a"); // a part of 1 character is not a split
     expect(classifyAppV2(PAYPAL, L("Pay Pal Wallet", "John Smith"), ctx()).evidence.split_name).toBe(true);
     // Split-only without a lure or the exact name: review only (Sunrun vs "Sun Run").
-    ok(B("Sunrun", "sunrun.com"), "Sun Run Tracker", "John Smith", "suspicious MEDIUM S3h");
+    ok(B("Sunrun", "sunrun.com"), "Sun Run Solar", "John Smith", "suspicious MEDIUM S3h", { description: "Quotes from sunrun.com" });
+    ok(B("Sunrun", "sunrun.com"), "Sunrun Solar", "John Smith", "impersonation HIGH S3h", { description: "Quotes from sunrun.com" });
+    ok(B("Sunrun", "sunrun.com"), "Sun Run Tracker", "John Smith", "suspicious MEDIUM S2n"); // companion noun, floored
     ok(B("Sunrun", "sunrun.com"), "Sun Run", "John Smith", "impersonation CRITICAL S3c");
     // Not for short, generic or multi-word cores.
     ok(B("Ebay", "ebay.com"), "E Bay Deals", "John Smith", "unrelated LOW S2a");
@@ -598,7 +669,9 @@ describe("helpers", () => {
   });
   it("toAppStoreBrandV2 parses the JSON columns, bad JSON → []", () => {
     expect(toAppStoreBrandV2({ name: "A", canonical_domain: null, aliases: '["x"]', brand_keywords: "nope", official_apps: null }))
-      .toEqual({ name: "A", canonical_domain: null, aliases: ["x"], brand_keywords: [], official_apps: [] });
+      .toEqual({ name: "A", canonical_domain: null, aliases: ["x"], brand_keywords: [], official_apps: [], sector: null, source: null });
+    expect(toAppStoreBrandV2({ name: "A", canonical_domain: null, aliases: null, brand_keywords: null, official_apps: null, sector: "crypto", source: "tranco" }))
+      .toMatchObject({ sector: "crypto", source: "tranco" });
   });
   it("one shared open-alert status list", () => {
     expect(OPEN_ALERT_STATUSES).toEqual(["new", "acknowledged", "investigating"]);
@@ -637,7 +710,9 @@ describe.skipIf(!hasSqlite())("D1: batch context, listing-id fix, backfill, repo
     raw.prepare(`INSERT INTO app_store_listings (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`)
       .run(...(Object.values(row) as Array<string | number | null>));
   };
-  const acmeRow: BrandRow = { id: "b1", name: "Acme", domain: "acme.example", aliases: null, brand_keywords: null, official_apps: null };
+  // "acme" is a dictionary word: the allowlisted app makes Acme dominant (never generic), as a real brand with an official app is.
+  const ACME_OFFICIAL = JSON.stringify([{ platform: "ios", app_id: "acme-official" }]);
+  const acmeRow: BrandRow = { id: "b1", name: "Acme", domain: "acme.example", aliases: null, brand_keywords: null, official_apps: ACME_OFFICIAL };
 
   beforeEach(async () => {
     createAlert.mockClear();
@@ -652,7 +727,7 @@ describe.skipIf(!hasSqlite())("D1: batch context, listing-id fix, backfill, repo
       AVERROW_INTERNAL_SECRET: "s3cret", DB: d1FromSqlite(raw, { log }), AUDIT_DB: d1FromSqlite(audit),
       CACHE: fakeKv(), AI_MODE: "rules_only",
     } as unknown as Env;
-    raw.prepare("INSERT INTO brands (id, name, canonical_domain, tier) VALUES ('b1', 'Acme', 'acme.example', 'monitored')").run();
+    raw.prepare("INSERT INTO brands (id, name, canonical_domain, tier, official_apps) VALUES ('b1', 'Acme', 'acme.example', 'monitored', ?)").run(ACME_OFFICIAL);
     raw.prepare("INSERT INTO brands (id, name, canonical_domain, tier) VALUES ('b2', 'Globex', 'globex.example', 'monitored')").run();
   });
 
@@ -696,6 +771,39 @@ describe.skipIf(!hasSqlite())("D1: batch context, listing-id fix, backfill, repo
     expect(batch.prepared.get("b2")!.generic).toBe(false);
     expect(batch.trustedSellerDomains.get("b2")).toEqual(new Set(["globex.co.uk", "shop.globex.net"]));
     expect(batch.trustedSellerDomains.get("b1")).toEqual(new Set(["globex.de"]));
+  });
+
+  it("listing stats: dispersion over aged app names (nominative / lure excluded), dominance and ownership by a strict developer", async () => {
+    const nowMs = Date.now();
+    const cats = ["Games", "Finance", "Music", "Travel", "Food & Drink", "Health & Fitness", "Education", "Business"];
+    // 8 unrelated developers with "Zentrix" in an aged app name, across 8 primary categories.
+    cats.forEach((c, i) => insertListing(`z${i}`, "b2", `z${i}`, `zd${i}`, {
+      app_name: `Zentrix ${["Run", "Budget", "Beats", "Trips", "Menu", "Fit", "Class", "Desk"][i]}`, developer_name: `Studio ${i} LLC`,
+      categories: JSON.stringify([c, "Utilities"]),
+    }));
+    // Not counted: a companion / nominative / lure name, a fresh listing, an anchored developer.
+    insertListing("zx1", "b2", "zx1", "zx1", { app_name: "Zentrix Remote", developer_name: "Remote Co", categories: '["Utilities"]' });
+    insertListing("zx2", "b2", "zx2", "zx2", { app_name: "Free Zentrix Coins", developer_name: "Lure Co", categories: '["Games"]' });
+    insertListing("zx3", "b2", "zx3", "zx3", { app_name: "Zentrix Mail", developer_name: "Fresh Co", categories: '["Lifestyle"]',
+      first_seen: new Date(nowMs).toISOString().slice(0, 19).replace("T", " ") });
+    insertListing("zx4", "b2", "zx4", "zx4", { app_name: "Zentrix Atlas", developer_name: "Anchored Co", categories: "not json" });
+    // b1: an owned listing (strict developer), 3 years old with 60K ratings → dominant.
+    insertListing("own", "b1", "own", "acme-inc", { app_name: "Acme", developer_name: "Acme, Inc.", release_date: "2022-01-01T00:00:00Z", rating_count: 60_000 });
+    const brands = new Map<string, AppStoreBrandV2>([["b1", B("Acme", "acme.example")], ["b2", B("Zentrix", "zentrix.example")]]);
+    log.length = 0;
+    const stats = await loadBrandListingStatsV2(env.DB, brands, new Map([["b2", new Set(["zx4"])]]), nowMs);
+    expect(stats.get("b2")).toEqual({ dispersionDevelopers: 8, dispersionCategories: 8, dominant: false, ownedListing: false });
+    expect(stats.get("b1")).toEqual({ dispersionDevelopers: 0, dispersionCategories: 0, dominant: true, ownedListing: true });
+    expect(log).toHaveLength(1);
+    // Wired into the batch context: Zentrix is generic by dispersion, Acme (a dictionary word) is dominant.
+    const batch = await loadAppStoreV2BatchContext(env.DB, brands, [], nowMs);
+    expect([batch.prepared.get("b2")!.generic, batch.prepared.get("b2")!.genericReason]).toEqual([true, "dispersion"]);
+    expect([batch.prepared.get("b1")!.generic, batch.prepared.get("b1")!.dominant]).toEqual([false, true]);
+    // An old listing with fewer ratings, or a non-strict developer, is not dominance.
+    raw.prepare("UPDATE app_store_listings SET rating_count = 49999 WHERE id = 'own'").run();
+    expect((await loadBrandListingStatsV2(env.DB, brands, new Map(), nowMs)).get("b1")!.dominant).toBe(false);
+    raw.prepare("UPDATE app_store_listings SET rating_count = 90000, developer_name = 'Acme Rockets Ltd' WHERE id = 'own'").run();
+    expect((await loadBrandListingStatsV2(env.DB, brands, new Map(), nowMs)).get("b1")).toMatchObject({ dominant: false, ownedListing: false });
   });
 
   it("alerts and results reference the STORED listing id, on insert and on re-ingest (bug #4)", async () => {
@@ -765,7 +873,7 @@ describe.skipIf(!hasSqlite())("D1: batch context, listing-id fix, backfill, repo
 
   it("backfill: dry run by default, pages by cursor, skips manual rows, audits applied calls, 400 on a long cursor", async () => {
     insertListing("L1", "b1", "a1", "dev-a", { app_name: "Acme", developer_name: "Acme Corp" });       // strict, uncorroborated → S1u
-    insertListing("L2", "b1", "a2", "dev-x", { app_name: "Acme Pay", developer_name: "John Smith" });  // S3h impersonation
+    insertListing("L2", "b1", "a2", "dev-x", { app_name: "Acme Pay", developer_name: "John Smith", description: "Pay at acme.example" }); // S3h impersonation (context: domain)
     insertListing("L3", "b1", "a3", "dev-y", { app_name: "Weather", developer_name: "Weather Co" });   // S2a
     insertListing("L4", "b1", "a4", "dev-z", { classified_by: "manual" });
 
@@ -792,7 +900,7 @@ describe.skipIf(!hasSqlite())("D1: batch context, listing-id fix, backfill, repo
 
   it("report: v1 × v2 confusion and open alerts v2 would dismiss, matched by source_id or details", async () => {
     insertListing("L1", "b1", "a1", "dev-a", { app_name: "Acme", developer_name: "Acme Corp" });
-    insertListing("L2", "b1", "a2", "dev-x", { app_name: "Acme Pay", developer_name: "John Smith" });
+    insertListing("L2", "b1", "a2", "dev-x", { app_name: "Acme Pay", developer_name: "John Smith", description: "Pay at acme.example" });
     insertListing("L3", "b1", "a3", "dev-y", { app_name: "Weather", developer_name: "Weather Co", classification: "suspicious" });
     await post("?dry_run=0");
     const alert = (id: string, sourceId: string, details: string, status = "new") =>

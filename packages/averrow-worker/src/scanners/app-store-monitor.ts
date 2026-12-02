@@ -23,6 +23,12 @@ import { HOT_PATH_HAIKU } from "../lib/ai-models";
 import { computeBrandExposureScore } from "../lib/brand-scoring";
 import { store } from "../lib/db-registry";
 import {
+  allowedAppStoreSearchTerms,
+  appStoreSearchTerms,
+  brandNameGroupKey,
+  primaryBrandOf,
+} from "../lib/app-store-search-terms";
+import {
   classifyWithBatchContext,
   loadAppStoreV2BatchContext,
   parseJsonArray,
@@ -243,6 +249,11 @@ export interface BrandRow {
   aliases: string | null;         // JSON array
   brand_keywords: string | null;  // JSON array
   official_apps: string | null;   // JSON array of OfficialApp
+  /** brands.sector / source / tier / tranco_rank: v2 shadow context, search terms, duplicate-name grouping. */
+  sector?: string | null;
+  source?: string | null;
+  tier?: string | null;
+  tranco_rank?: number | null;
 }
 
 export interface AppStoreScanResult {
@@ -966,10 +977,16 @@ export type AppStoreMonitorBatchStats = {
   search_failure_status_counts: Record<string, number>;
 };
 
-/** One brand's validated search result as posted by the off-platform runner (ids only — never brand data). */
+/**
+ * One brand's validated search results as posted by the off-platform runner
+ * (ids and terms only — never brand data). `search` is the merge of the
+ * brand's 1-2 term searches: ok when any term answered (apps de-duplicated by
+ * app id), failed only when every term failed.
+ */
 export interface AppStoreSearchResultInput {
   brand_id: string;
-  term: string;
+  /** The terms searched, each checked against allowedAppStoreSearchTerms(brand row). */
+  terms: string[];
   search: PrefetchedAppStoreSearch;
 }
 
@@ -977,6 +994,8 @@ export interface AppStoreSearchResultInput {
 export interface AppStoreIngestItem {
   brand: BrandRow;
   search: PrefetchedAppStoreSearch;
+  /** Same-name monitored brands searched through this (primary) row: their schedules advance with it. */
+  sibling_ids?: string[];
 }
 
 export interface AppStoreBrandOutcome {
@@ -1042,7 +1061,8 @@ export async function selectDueAppStoreBrands(env: Env, nowIso: string, limit: n
   const capped = Math.max(1, Math.min(APPSTORE_DUE_MAX_LIMIT, Math.floor(limit)));
   const rows = await store(env, "core").prepare(`
     SELECT b.id, b.name, b.canonical_domain AS domain,
-           b.aliases, b.brand_keywords, b.official_apps
+           b.aliases, b.brand_keywords, b.official_apps,
+           b.sector, b.source, b.tier, b.tranco_rank
     FROM brand_monitor_schedule bms
     INNER JOIN brands b ON b.id = bms.brand_id
     WHERE ${APPSTORE_DUE_SQL}
@@ -1071,32 +1091,221 @@ export async function anyAppStoreBrandDue(env: Env, nowIso: string): Promise<boo
 /** Max brands per ingest request (keeps the IN list far under D1's 100-bind cap). */
 export const APPSTORE_INGEST_MAX_BRANDS = 50;
 
+/** Brand names per grouped name-sibling statement (+1 bind for the due cut-off; D1 caps at 100). */
+const NAME_GROUP_CHUNK = 90;
+
+/** A monitored brand with an enabled app-store schedule, as a member of a same-name group. */
+export interface AppStoreNameGroupMember {
+  id: string;
+  name: string;
+  tier: string | null;
+  tranco_rank: number | null;
+  /** This member's own schedule is due now. */
+  due: boolean;
+}
+
 /**
- * The subset of `brandIds` that is monitored AND due right now — the only
- * brands an ingest may write for. Caller enforces ≤ APPSTORE_INGEST_MAX_BRANDS.
+ * Every monitored brand with an enabled app-store schedule whose
+ * `lower(trim(name))` is one of `names`. Driven from the ~800 app-store
+ * schedule rows (CROSS JOIN keeps brand_monitor_schedule the outer loop, so
+ * brands is read by primary key, never scanned for the unindexed name
+ * expression).
  */
-export async function loadIngestableAppStoreBrands(
+export async function loadAppStoreNameGroups(
+  env: Env,
+  names: readonly string[],
+  nowIso: string,
+): Promise<Map<string, AppStoreNameGroupMember[]>> {
+  const keys = [...new Set(names.map(brandNameGroupKey))].filter(Boolean);
+  const out = new Map<string, AppStoreNameGroupMember[]>();
+  for (let i = 0; i < keys.length; i += NAME_GROUP_CHUNK) {
+    const chunk = keys.slice(i, i + NAME_GROUP_CHUNK);
+    const rows = await store(env, "core").prepare(`
+      SELECT b.id, b.name, b.tier, b.tranco_rank,
+             MAX(CASE WHEN bms.next_check IS NULL OR bms.next_check <= ? THEN 1 ELSE 0 END) AS due
+      FROM brand_monitor_schedule bms
+      CROSS JOIN brands b
+      WHERE b.id = bms.brand_id
+        AND bms.monitor_type = 'appstore' AND bms.platform = 'ios' AND bms.enabled = 1
+        AND lower(trim(b.name)) IN (${chunk.map(() => "?").join(", ")})
+        AND EXISTS (SELECT 1 FROM monitored_brands mb WHERE mb.brand_id = b.id)
+      GROUP BY b.id
+    `).bind(toSqliteUtc(nowIso), ...chunk)
+      .all<{ id: string; name: string; tier: string | null; tranco_rank: number | null; due: number }>();
+    for (const r of rows.results ?? []) {
+      const key = brandNameGroupKey(r.name);
+      let list = out.get(key);
+      if (!list) out.set(key, (list = []));
+      list.push({ id: r.id, name: r.name, tier: r.tier ?? null, tranco_rank: r.tranco_rank ?? null, due: Number(r.due) === 1 });
+    }
+  }
+  return out;
+}
+
+async function loadBrandRowsById(env: Env, ids: readonly string[]): Promise<BrandRow[]> {
+  const out: BrandRow[] = [];
+  for (let i = 0; i < ids.length; i += NAME_GROUP_CHUNK) {
+    const chunk = ids.slice(i, i + NAME_GROUP_CHUNK);
+    const rows = await store(env, "core").prepare(`
+      SELECT b.id, b.name, b.canonical_domain AS domain,
+             b.aliases, b.brand_keywords, b.official_apps,
+             b.sector, b.source, b.tier, b.tranco_rank
+      FROM brands b
+      WHERE b.id IN (${chunk.map(() => "?").join(", ")})
+    `).bind(...chunk).all<BrandRow>();
+    out.push(...(rows.results ?? []));
+  }
+  return out;
+}
+
+/** One due search for the runner: the group's primary row, its 1-2 terms, its same-name siblings. */
+export interface DueAppStoreSearch {
+  brand: BrandRow;
+  terms: string[];
+  sibling_ids: string[];
+}
+
+/**
+ * The due searches for one runner call, oldest next_check first. `limit`
+ * counts SEARCHES (a generic brand may need 2), so the daily budget
+ * (~1,000 searches) holds whatever the term mix. Same-name brands are one
+ * search on the group's primary row (customer > monitored > best Tranco
+ * rank). Terms come from the v2 brand profile (lib/app-store-search-terms.ts):
+ * the name for a distinctive brand, sector / domain terms for a generic one.
+ */
+export async function selectDueAppStoreSearches(env: Env, nowIso: string, limit: number): Promise<DueAppStoreSearch[]> {
+  const budget = Math.max(1, Math.min(APPSTORE_DUE_MAX_LIMIT, Math.floor(limit)));
+  const due = await selectDueAppStoreBrands(env, nowIso, budget);
+  if (due.length === 0) return [];
+  const groups = await loadAppStoreNameGroups(env, due.map((b) => b.name), nowIso);
+
+  // One entry per name group, in due order, on the group's primary row.
+  const byId = new Map(due.map((b) => [b.id, b]));
+  const picked: Array<{ primaryId: string; siblings: string[] }> = [];
+  const seen = new Set<string>();
+  for (const b of due) {
+    const key = brandNameGroupKey(b.name);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const members = groups.get(key) ?? [];
+    const all = members.some((m) => m.id === b.id)
+      ? members
+      : [...members, { id: b.id, name: b.name, tier: b.tier ?? null, tranco_rank: b.tranco_rank ?? null, due: true }];
+    const primary = primaryBrandOf(all);
+    picked.push({ primaryId: primary.id, siblings: all.filter((m) => m.id !== primary.id).map((m) => m.id) });
+  }
+  const missing = picked.map((p) => p.primaryId).filter((id) => !byId.has(id));
+  for (const row of await loadBrandRowsById(env, missing)) byId.set(row.id, row);
+
+  const primaries = picked.map((p) => byId.get(p.primaryId)).filter((b): b is BrandRow => b !== undefined);
+  const batch = await loadAppStoreV2BatchContext(
+    store(env, "core"),
+    new Map(primaries.map((b) => [b.id, toAppStoreBrandV2({ ...b, canonical_domain: b.domain })])),
+    [],
+    Date.parse(nowIso),
+  );
+
+  const out: DueAppStoreSearch[] = [];
+  let searches = 0;
+  for (const p of picked) {
+    const brand = byId.get(p.primaryId);
+    const prepared = batch.prepared.get(p.primaryId);
+    if (!brand || !prepared) continue;
+    const terms = appStoreSearchTerms(prepared);
+    if (searches + terms.length > budget) continue; // a 2-term brand that no longer fits; a 1-term one may
+    searches += terms.length;
+    out.push({ brand, terms, sibling_ids: p.siblings });
+  }
+  return out;
+}
+
+/** A brand an ingest may write for, with the same-name siblings whose schedules move with it. */
+export type IngestableAppStoreBrand = BrandRow & { sibling_ids: string[] };
+
+/**
+ * Which of `brandIds` an ingest may write for, and why the rest may not.
+ * Ingestable = monitored, the PRIMARY row of its same-name group, and the
+ * group is due (the row or a sibling). Caller enforces ≤ APPSTORE_INGEST_MAX_BRANDS.
+ */
+export async function resolveIngestableAppStoreBrands(
   env: Env,
   brandIds: string[],
   nowIso: string,
-): Promise<BrandRow[]> {
-  if (brandIds.length === 0) return [];
+): Promise<{ brands: IngestableAppStoreBrand[]; rejected: Map<string, string> }> {
+  const rejected = new Map<string, string>();
+  if (brandIds.length === 0) return { brands: [], rejected };
   if (brandIds.length > APPSTORE_INGEST_MAX_BRANDS) {
     throw new Error(`at most ${APPSTORE_INGEST_MAX_BRANDS} brands per ingest`);
   }
   const placeholders = brandIds.map(() => "?").join(", ");
-  const rows = await store(env, "core").prepare(`
+  const rows = (await store(env, "core").prepare(`
     SELECT b.id, b.name, b.canonical_domain AS domain,
-           b.aliases, b.brand_keywords, b.official_apps
+           b.aliases, b.brand_keywords, b.official_apps,
+           b.sector, b.source, b.tier, b.tranco_rank
     FROM brands b
     WHERE b.id IN (${placeholders})
       AND EXISTS (SELECT 1 FROM monitored_brands mb WHERE mb.brand_id = b.id)
-      AND EXISTS (
-        SELECT 1 FROM brand_monitor_schedule bms
-        WHERE bms.brand_id = b.id AND ${APPSTORE_DUE_SQL}
-      )
-  `).bind(...brandIds, toSqliteUtc(nowIso)).all<BrandRow>();
-  return rows.results;
+  `).bind(...brandIds).all<BrandRow>()).results ?? [];
+  const groups = await loadAppStoreNameGroups(env, rows.map((b) => b.name), nowIso);
+
+  const brands: IngestableAppStoreBrand[] = [];
+  const found = new Set<string>();
+  for (const b of rows) {
+    found.add(b.id);
+    const members = groups.get(brandNameGroupKey(b.name)) ?? [];
+    if (!members.some((m) => m.due)) {
+      rejected.set(b.id, "unknown, not monitored, or not due");
+      continue;
+    }
+    const all = members.some((m) => m.id === b.id)
+      ? members
+      : [...members, { id: b.id, name: b.name, tier: b.tier ?? null, tranco_rank: b.tranco_rank ?? null, due: false }];
+    if (primaryBrandOf(all).id !== b.id) {
+      rejected.set(b.id, "not the primary brand of its name group");
+      continue;
+    }
+    brands.push({ ...b, sibling_ids: all.filter((m) => m.id !== b.id).map((m) => m.id) });
+  }
+  for (const id of brandIds) if (!found.has(id)) rejected.set(id, "unknown, not monitored, or not due");
+  return { brands, rejected };
+}
+
+/** The ingestable subset of `brandIds` (see resolveIngestableAppStoreBrands). */
+export async function loadIngestableAppStoreBrands(
+  env: Env,
+  brandIds: string[],
+  nowIso: string,
+): Promise<IngestableAppStoreBrand[]> {
+  return (await resolveIngestableAppStoreBrands(env, brandIds, nowIso)).brands;
+}
+
+/** Why an ingest result may not be written for this brand row, or null when its terms are allowed. */
+export function appStoreIngestTermRejection(brand: BrandRow, terms: readonly string[]): string | null {
+  const allowed = allowedAppStoreSearchTerms({ name: brand.name, sector: brand.sector ?? null, canonical_domain: brand.domain });
+  return terms.length > 0 && terms.every((t) => allowed.has(t)) ? null : "term is not one the server derived for this brand";
+}
+
+/**
+ * Move the schedules of a primary's same-name siblings with it (they were
+ * searched through the primary). Best-effort: a failed write only leaves a
+ * sibling due, and the next due call folds it into its group again.
+ */
+async function syncSiblingSchedules(
+  env: Env,
+  siblingIds: readonly string[],
+  now: string,
+  opts: { checked: boolean; delayHours?: number | null },
+): Promise<void> {
+  for (const id of siblingIds) {
+    try {
+      await updateAppStoreSchedule(env, id, now, opts);
+    } catch (err) {
+      logger.warn("app_store_monitor_sibling_schedule_write_error", {
+        brand_id: id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
 }
 
 /**
@@ -1118,7 +1327,7 @@ export async function ingestAppStoreSearchResults(
   };
   const outcomes: AppStoreBrandOutcome[] = [];
 
-  for (const { brand, search: prefetched } of items) {
+  for (const { brand, search: prefetched, sibling_ids: siblings = [] } of items) {
     stats.searches_attempted++;
 
     let scan: AppStoreBrandScan;
@@ -1133,6 +1342,7 @@ export async function ingestAppStoreSearchResults(
       });
       // Still advance the schedule so one broken brand doesn't block the queue.
       await updateAppStoreSchedule(env, brand.id, now, { checked: true }).catch(() => {});
+      await syncSiblingSchedules(env, siblings, now, { checked: true });
       stats.brands_errored++;
       outcomes.push({ brand_id: brand.id, outcome: "error", rows_upserted: 0, alerts_created: 0 });
       continue;
@@ -1157,6 +1367,7 @@ export async function ingestAppStoreSearchResults(
         const backoff = await applySearchFailureBackoff(env, brand.id, now);
         outcome.consecutive_failures = backoff.consecutive_failures;
         outcome.retry_hours = backoff.retry_hours;
+        await syncSiblingSchedules(env, siblings, now, { checked: false, delayHours: backoff.retry_hours });
       } catch (err) {
         logger.warn("app_store_monitor_backoff_write_error", {
           brand_id: brand.id,
@@ -1180,6 +1391,7 @@ export async function ingestAppStoreSearchResults(
     });
 
     await clearAppStoreSearchFailures(env, brand.id);
+    await syncSiblingSchedules(env, siblings, now, { checked: true });
     try {
       await updateAppStoreSchedule(env, brand.id, now, { checked: true });
     } catch (err) {
