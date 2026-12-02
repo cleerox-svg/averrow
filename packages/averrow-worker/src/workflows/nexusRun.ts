@@ -20,7 +20,69 @@ import { telemetryStore } from "../lib/db-route";
 
 type NexusWorkflowParams = {
   forceRefresh?: boolean;
+  /** Skip the cron-window start deferral (see nexusDeferredStartAt). */
+  immediate?: boolean;
 };
+
+// ─── D1 overload pacing (2026-12-02) ──────────────────────────────────
+//
+// Prod, 24h to 2026-12-02 01:00 UTC: core D1 overload rejections spiked on
+// every NEXUS hour (00:106, 04:64, 08:113, 12:82, 16:79, 20:63 vs 0–35
+// elsewhere) and nexus_run was the top overload source (208/24h, ~1.96M
+// rows, ~1,000 statements per run). The workflow was dispatched at the top
+// of the `7 * * * *` orchestrator tick and ran its lanes back-to-back while
+// the 10-min feed pool, analyst, the :08 enricher, the :09 cartographer and
+// the :16–:23 hourly crons (ct_monitor :18, greynoise :19 on every NEXUS
+// hour, seclookup :21, lookalike :22, trademark :23; brand_scores at 00:16)
+// were all hitting core. Three changes:
+//
+//   1. Deferred start. A cron-dispatched run (created at hour % 4 === 0,
+//      before HH:NEXUS_CRON_START_MINUTE) first sleeps until
+//      HH:NEXUS_CRON_START_MINUTE. :34 is the quietest stretch of a NEXUS
+//      hour: after the feed pool / enrichment loop (≤ :19), the :09
+//      cartographer (≤ :17), the :16–:23 crons and Navigator's :25 phase D;
+//      after the :29 nrd_hagezi start (45 s processing budget); before the
+//      00:41 observer and the :47 cube_healer (00 / 12). Only the 00/12
+//      daily_snapshots (:28, chunked with 500 ms pauses, ≤ 8 min) can still
+//      be finishing. An instance created any other time (the on-demand
+//      /api/internal/agents/nexus/workflow route, a late tick) or with
+//      `immediate: true` starts at once. The sleep is a Workflow sleep (no
+//      CPU, no D1) computed from event.timestamp, so a replay resolves to
+//      the same instant. Supervision is unaffected: the dispatch KV stamp
+//      and the `workflow_dispatched` row are written at create time, and
+//      FC's stall clock for nexus (360 min, last workflow event) and the
+//      12 h dispatch-silence alert dwarf a ~27-minute wait.
+//   2. Pacing. A NEXUS_PACE sleep after every heavy step (each lane scan,
+//      the retire pass, component grouping) lets D1's rolling 10 s window
+//      drain before the next burst.
+//   3. Step retries back off ≥ 15 s (15 s, 30 s) so a retry never lands
+//      inside the same overload window; the lane writes themselves are
+//      batched and retried with the overload backoff
+//      (lib/nexus-threat-lanes.ts applyLaneWrites) and their surviving
+//      failures / retries are reported in batch_complete.
+
+/** Minute of the hour a cron-dispatched NEXUS run starts its heavy work. */
+export const NEXUS_CRON_START_MINUTE = 34;
+/** Pause between heavy steps — past D1's rolling 10 s overload window. */
+export const NEXUS_PACE = '12 seconds';
+/** Step retry policy: exponential from 15 s, never inside the overload window. */
+export const NEXUS_STEP_CONFIG = {
+  retries: { limit: 2, delay: '15 seconds', backoff: 'exponential' },
+  timeout: '10 minutes',
+} as const;
+
+/**
+ * When a run created at `createdAt` should start its heavy work, or null to
+ * start at once. Only an instance created by the orchestrator's NEXUS tick
+ * (UTC hour % 4 === 0, before HH:NEXUS_CRON_START_MINUTE) is deferred.
+ */
+export function nexusDeferredStartAt(createdAt: Date): Date | null {
+  if (createdAt.getUTCHours() % 4 !== 0) return null;
+  if (createdAt.getUTCMinutes() >= NEXUS_CRON_START_MINUTE) return null;
+  const at = new Date(createdAt.getTime());
+  at.setUTCMinutes(NEXUS_CRON_START_MINUTE, 0, 0);
+  return at;
+}
 
 export class NexusWorkflow extends WorkflowEntrypoint<Env, NexusWorkflowParams> {
   /**
@@ -77,6 +139,10 @@ export class NexusWorkflow extends WorkflowEntrypoint<Env, NexusWorkflowParams> 
   }
 
   private async execute(event: WorkflowEvent<NexusWorkflowParams>, step: WorkflowStep) {
+    // Step 0: de-stack from the :07–:23 burst (see the header above).
+    const deferUntil = event.payload?.immediate ? null : nexusDeferredStartAt(new Date(event.timestamp));
+    if (deferUntil) await step.sleepUntil('defer-start', deferUntil);
+
     // Step 1: Count (non-retired) clusters before run
     const before = await step.do('count-before', async () => {
       const result = await this.env.DB.prepare(
@@ -106,27 +172,33 @@ export class NexusWorkflow extends WorkflowEntrypoint<Env, NexusWorkflowParams> 
     // test/nexus-lane-parity.test.ts. Each step is retry-idempotent:
     // deterministic ids + ON CONFLICT DO UPDATE + the cluster_id IS NULL
     // stamp. Pure SQL, no AI.
-    const laneRetries = { retries: { limit: 2, delay: '5 seconds' } } as const;
+    const laneRetries = NEXUS_STEP_CONFIG;
+    const pace = (after: string) => step.sleep(`pace-after-${after}`, NEXUS_PACE);
     const certSerialLane = await step.do('cert-serial-correlation', laneRetries, async () => {
       const r = await runCertSerialLane(this.env.DB);
-      return { clustersWritten: r.clustersWritten, serialsAnalyzed: r.analyzed };
+      return { clustersWritten: r.clustersWritten, serialsAnalyzed: r.analyzed, writeErrors: r.writeErrors, writeRetries: r.writeRetries };
     });
+    await pace('cert-serial');
     const certSanLane = await step.do('cert-san-correlation', laneRetries, async () => {
       const r = await runCertSanLane(this.env.DB);
-      return { clustersWritten: r.clustersWritten, sanSetsAnalyzed: r.analyzed };
+      return { clustersWritten: r.clustersWritten, sanSetsAnalyzed: r.analyzed, writeErrors: r.writeErrors, writeRetries: r.writeRetries };
     });
+    await pace('cert-san');
     const perIpLane = await step.do('per-ip-correlation', laneRetries, async () => {
       const r = await runPerIpLane(this.env.DB);
-      return { clustersWritten: r.clustersWritten, ipsAnalyzed: r.analyzed };
+      return { clustersWritten: r.clustersWritten, ipsAnalyzed: r.analyzed, writeErrors: r.writeErrors, writeRetries: r.writeRetries };
     });
+    await pace('per-ip');
     const subnetLane = await step.do('subnet24-correlation', laneRetries, async () => {
       const r = await runSubnetLane(this.env.DB);
-      return { clustersWritten: r.clustersWritten, subnetsAnalyzed: r.analyzed };
+      return { clustersWritten: r.clustersWritten, subnetsAnalyzed: r.analyzed, writeErrors: r.writeErrors, writeRetries: r.writeRetries };
     });
+    await pace('subnet24');
     const registrarLane = await step.do('registrar-correlation', laneRetries, async () => {
       const r = await runRegistrarLane(this.env.DB);
-      return { clustersWritten: r.clustersWritten, registrarsAnalyzed: r.analyzed };
+      return { clustersWritten: r.clustersWritten, registrarsAnalyzed: r.analyzed, writeErrors: r.writeErrors, writeRetries: r.writeRetries };
     });
+    await pace('registrar');
 
     // Step 2: ASN correlation (RUNS LAST — mops up only unclaimed threats;
     // emits dormancy pivot_detected → Observer). The per-cluster detail the
@@ -139,8 +211,11 @@ export class NexusWorkflow extends WorkflowEntrypoint<Env, NexusWorkflowParams> 
         pivotsDetected: r.pivotsDetected,
         accelerating: r.accelerating,
         asnsAnalyzed: r.analyzed,
+        writeErrors: r.writeErrors,
+        writeRetries: r.writeRetries,
       };
     });
+    await pace('asn');
 
     // Step 2a: retire ASN / per-IP rows the reworked lanes no longer emit
     // (shared-infra ASN-only, IP-reputation, hub IPs, malformed-ASN keys) so
@@ -149,6 +224,7 @@ export class NexusWorkflow extends WorkflowEntrypoint<Env, NexusWorkflowParams> 
     const retired = await step.do('retire-non-operational', laneRetries, async () => {
       return await retireNonOperationalLaneClusters(this.env.DB);
     });
+    await pace('retire');
 
     // Step 2b: Connected-components grouping post-pass (S2.4 / D5a).
     // Runs AFTER every per-key stamping lane above so it groups the
@@ -163,9 +239,10 @@ export class NexusWorkflow extends WorkflowEntrypoint<Env, NexusWorkflowParams> 
     // in both paths so component_id never diverges by dispatch source.
     // Retry-idempotent: diff-writes only, a rerun over unchanged data
     // writes 0 rows. Pure SQL/deterministic, no AI.
-    const components = await step.do('component-grouping', { retries: { limit: 2, delay: '5 seconds' } }, async () => {
+    const components = await step.do('component-grouping', NEXUS_STEP_CONFIG, async () => {
       return await groupClusterComponents(this.env.DB);
     });
+    await pace('components');
 
     // Step 2c: Infrastructure-movement pivot trigger (S2.4 / D5b). Additive
     // SECOND `pivot_detected` trigger alongside the ASN-lane DORMANCY pivot
@@ -179,7 +256,7 @@ export class NexusWorkflow extends WorkflowEntrypoint<Env, NexusWorkflowParams> 
     // (lib/cluster-infra-movement.detectClusterInfraMovement) is called
     // identically in both paths so movement never diverges by dispatch
     // source. Idempotent diff, no AI.
-    const movement = await step.do('infra-movement', { retries: { limit: 2, delay: '5 seconds' } }, async () => {
+    const movement = await step.do('infra-movement', NEXUS_STEP_CONFIG, async () => {
       return await detectClusterInfraMovement(this.env.DB, Date.now(), {}, await telemetryStore(this.env));
     });
 
@@ -211,6 +288,29 @@ export class NexusWorkflow extends WorkflowEntrypoint<Env, NexusWorkflowParams> 
       };
     });
 
+    // Per-lane write failures that survived the retries, and retries spent.
+    // A non-zero write_errors means clusters / stamps were really lost this
+    // run (before 2026-12-02 overload rejections were dropped silently).
+    const { writeErrors: asnWriteErrors, writeRetries: asnWriteRetries, ...asnCounts } = correlation;
+    const writeErrors = {
+      cert_serial: certSerialLane.writeErrors,
+      cert_san: certSanLane.writeErrors,
+      per_ip: perIpLane.writeErrors,
+      subnet24: subnetLane.writeErrors,
+      registrar: registrarLane.writeErrors,
+      asn: asnWriteErrors,
+    };
+    const writeRetries = {
+      cert_serial: certSerialLane.writeRetries,
+      cert_san: certSanLane.writeRetries,
+      per_ip: perIpLane.writeRetries,
+      subnet24: subnetLane.writeRetries,
+      registrar: registrarLane.writeRetries,
+      asn: asnWriteRetries,
+    };
+    const writeErrorsTotal = Object.values(writeErrors).reduce((a, b) => a + b, 0);
+    const writeRetriesTotal = Object.values(writeRetries).reduce((a, b) => a + b, 0);
+
     // Aggregate cluster counts across all lanes for the completion log.
     const laneMeta = {
       cert_serial_clusters: certSerialLane.clustersWritten,
@@ -241,6 +341,10 @@ export class NexusWorkflow extends WorkflowEntrypoint<Env, NexusWorkflowParams> 
       infra_movement_over_cap_skipped: movement.overCapSkipped,
       infra_movement_capped_out: movement.cappedOut,
       infra_movement_fingerprints_written: movement.fingerprintsWritten,
+      write_errors: writeErrors,
+      write_errors_total: writeErrorsTotal,
+      write_retries: writeRetries,
+      write_retries_total: writeRetriesTotal,
     };
     const totalClustersWritten =
       correlation.clustersWritten + certSerialLane.clustersWritten +
@@ -251,11 +355,12 @@ export class NexusWorkflow extends WorkflowEntrypoint<Env, NexusWorkflowParams> 
     await step.do('log-complete', async () => {
       await (await telemetryStore(this.env)).prepare(`
         INSERT INTO agent_activity_log (id, agent_id, event_type, message, metadata_json, severity)
-        VALUES (?, 'nexus', 'batch_complete', ?, ?, 'info')
+        VALUES (?, 'nexus', 'batch_complete', ?, ?, ?)
       `).bind(
         crypto.randomUUID(),
-        `NEXUS complete — ${totalClustersWritten} clusters written (${certSerialLane.clustersWritten} cert-serial, ${certSanLane.clustersWritten} cert-SAN, ${perIpLane.clustersWritten} per-IP, ${correlation.clustersWritten} ASN, ${subnetLane.clustersWritten} /24, ${registrarLane.clustersWritten} registrar), ${components.componentsFormed} components (${components.clustersGrouped} clusters grouped), ${correlation.pivotsDetected} dormancy pivots, ${movement.emitted} infra-movement pivots, ${providers.providers_updated} providers updated, ${providers.providers_zeroed} providers zeroed`,
-        JSON.stringify({ ...correlation, ...laneMeta, ...providers })
+        `NEXUS complete — ${totalClustersWritten} clusters written (${certSerialLane.clustersWritten} cert-serial, ${certSanLane.clustersWritten} cert-SAN, ${perIpLane.clustersWritten} per-IP, ${correlation.clustersWritten} ASN, ${subnetLane.clustersWritten} /24, ${registrarLane.clustersWritten} registrar), ${components.componentsFormed} components (${components.clustersGrouped} clusters grouped), ${correlation.pivotsDetected} dormancy pivots, ${movement.emitted} infra-movement pivots, ${providers.providers_updated} providers updated, ${providers.providers_zeroed} providers zeroed, ${writeErrorsTotal} lane write errors (${writeRetriesTotal} retries)`,
+        JSON.stringify({ ...asnCounts, ...laneMeta, ...providers }),
+        writeErrorsTotal > 0 ? 'warning' : 'info',
       ).run();
 
       await (await telemetryStore(this.env)).prepare(`
@@ -263,10 +368,10 @@ export class NexusWorkflow extends WorkflowEntrypoint<Env, NexusWorkflowParams> 
         VALUES (?, 'nexus_complete', 'nexus', ?, 2, 'pending')
       `).bind(
         crypto.randomUUID(),
-        JSON.stringify({ ...correlation, ...laneMeta, ...providers })
+        JSON.stringify({ ...asnCounts, ...laneMeta, ...providers })
       ).run();
     });
 
-    return { ...correlation, ...laneMeta, ...providers };
+    return { ...asnCounts, ...laneMeta, ...providers };
   }
 }

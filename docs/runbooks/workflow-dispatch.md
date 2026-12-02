@@ -34,6 +34,15 @@ through `dispatchWorkflow()` after PR-B lands.
 | `cartographer-backfill` | 1h (post-sentinel, when totalNew > 0) | 3h |
 | `nexus-run` | 4h (cron at hour%4===0) | 12h |
 
+`nexus-run` instances created by the `:07` orchestrator tick sleep until
+HH:34 before their first D1 step (2026-12-02, D1 overload de-stacking —
+`NEXUS_CRON_START_MINUTE` in `workflows/nexusRun.ts`). The dispatch stamp
+and `workflow_dispatched` row are written at create time, so expect
+`batch_complete` ~30 min after `workflow_dispatched`; an instance in
+`waiting` state between :07 and :34 is normal. The on-demand
+`/api/internal/agents/nexus/workflow` route starts at once (outside that
+window) or with `params.immediate: true`.
+
 Alert template: `renderPlatformWorkflowDispatchSilent` in
 `lib/platform-templates.ts`. Group key:
 `platform_workflow_dispatch_silent:<workflow>`.
