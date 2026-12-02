@@ -20,6 +20,7 @@ import {
   EMPTY_LISTING_STATS,
   SECTOR_CONTEXT_TERMS,
   classifyAppV2,
+  sellerIsDeveloper,
   computeBrandListingStatsV2,
   digitFoldFor,
   genericnessV2,
@@ -669,7 +670,7 @@ describe("round 5 rules", () => {
       .toBe("impersonation CRITICAL S3c");
   });
 
-  it("R3 exempts an exact-name squat with no seller website of its own: an individual, or new + low-rated", () => {
+  it("R3 exempts an exact-name squat: an individual unless the seller site is their own, or a new + low-rated organisation with no seller site", () => {
     const coinbase = B("Coinbase", "coinbase.com", { sector: "crypto" });
     const games = { categories: ["Games"], rating_count: 3, release_date: new Date(NOW - 12 * DAY).toISOString() };
     const capOf = (dev: string, over: Partial<AppListingV2> = {}) =>
@@ -691,7 +692,16 @@ describe("round 5 rules", () => {
     const hire = { categories: ["Travel"], rating_count: 0, release_date: new Date(NOW - 27 * DAY).toISOString(), seller_url: "https://tutahire.com" };
     expect(v(tuta, L("Tuta", "Tuta Hire", hire))).toBe("suspicious MEDIUM S3u");
     expect(classifyAppV2(tuta, L("Tuta", "Tuta Hire", hire), ctx()).evidence.precision_cap).toBe("category_mismatch");
-    expect(capOf("John Smith", { seller_url: "https://coinbase-games.example" })).toBe("category_mismatch");
+    // An individual's seller site lifts the exemption only when it is their OWN (the
+    // label spells the developer name); a brand-carrying domain never does.
+    expect(v(coinbase, L("Coinbase", "John Smith", { ...games, seller_url: "https://coinbase-games.example" }))).toBe("impersonation CRITICAL S3c");
+    expect(capOf("John Smith", { seller_url: "https://johnsmith.dev" })).toBe("category_mismatch");
+    expect(v(coinbase, L("Coinbase", "Coinbase Fan", { ...games, seller_url: "https://coinbasefanclub.example" }))).toMatch(/^impersonation/);
+    expect(sellerIsDeveloper("tutahire.com", "tuta hire", ["tuta"])).toBe(true);
+    expect(sellerIsDeveloper("coinbasegames.example", "coinbase games studio", ["coinbase"])).toBe(false);
+    expect(sellerIsDeveloper("smithapps.com", "smith apps studio", ["coinbase"])).toBe(true);
+    expect(sellerIsDeveloper("abc.com", "abc", [])).toBe(false); // < 4 characters
+    expect(sellerIsDeveloper(null, "john smith", [])).toBe(false);
     expect(v(tuta, L("Tuta", "Tuta Hire", { ...hire, seller_url: null }))).toMatch(/^impersonation/);
     // A non-exact name is still capped.
     const quest = { ...games, description: "Buy bitcoin and crypto in your wallet." };

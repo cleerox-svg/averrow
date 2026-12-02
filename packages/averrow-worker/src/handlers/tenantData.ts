@@ -23,6 +23,17 @@ function isOrgAdmin(ctx: AuthContext): boolean {
   return (ORG_ROLE_HIERARCHY[ctx.orgRole ?? ""] ?? 0) >= 3;
 }
 
+
+/**
+ * Notes starting "auto:" are reserved for automation: the official-app
+ * auto-fill (lib/app-store-official-autofill.ts) and the app-store cleanup
+ * read an `auto:` resolution note as "no human touched this alert", so a
+ * customer note must never look like one.
+ */
+const AUTOMATION_NOTE_ERROR = 'Notes may not start with "auto:" (reserved for automated notes)';
+function isAutomationNote(notes: unknown): boolean {
+  return typeof notes === "string" && notes.trim().toLowerCase().startsWith("auto:");
+}
 /** Assignee label a customer sees while Averrow staff are handling an alert. */
 export const AVERROW_SOC_LABEL = "Averrow SOC";
 
@@ -791,6 +802,9 @@ export async function handleTenantUpdateAlert(
 
   try {
     const body = await request.json() as { status?: string; notes?: string; assigned_to?: string | null };
+    if (isAutomationNote(body.notes)) {
+      return json({ success: false, error: AUTOMATION_NOTE_ERROR }, 400, origin);
+    }
     const hasStatus = typeof body.status === "string";
     const hasAssignee = Object.prototype.hasOwnProperty.call(body, "assigned_to");
 
@@ -925,6 +939,9 @@ export async function handleTenantBulkUpdateAlerts(
       ? [...new Set(body.alert_ids.filter((x): x is string => typeof x === "string" && x.length > 0))]
       : [];
     if (ids.length === 0) return json({ success: false, error: "alert_ids required" }, 400, origin);
+    if (isAutomationNote(body.notes)) {
+      return json({ success: false, error: AUTOMATION_NOTE_ERROR }, 400, origin);
+    }
     // D1 100-bind limit: SELECT binds 2 + ids, UPDATE up to 7 + ids.
     if (ids.length > TENANT_BULK_MAX_IDS) {
       return json({ success: false, error: `Too many alerts (max ${TENANT_BULK_MAX_IDS} per call)` }, 400, origin);

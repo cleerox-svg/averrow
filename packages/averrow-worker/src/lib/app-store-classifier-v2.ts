@@ -1483,15 +1483,22 @@ export function classifyAppV2(
       !individual && devRaw.length > 0 && !nameLure && !exactName) {
       return cap("own_domain_seller", "S2o");
     }
-    // R3: every store category is implausible for the brand's sector. Not
-    // for the exact brand name with no seller website of its own, from an
-    // individual or new (<= 90 days) and low-rated: "Coinbase" by a person,
-    // 12 days old, filed under Games is a squatted name, and the category is
-    // the impostor's choice. A publisher that names its own website ("Tuta"
-    // by BAYALINK or "Tuta Hire", tutahire.com, a courier app) is the
-    // namesake business R3 exists for, however new.
+    // R3: every store category is implausible for the brand's sector. Never
+    // for an exact-name squat: "Coinbase" filed under Games is a squatted
+    // name, and the category is the impostor's choice.
+    //   - an individual is a squatter unless the seller site is their OWN
+    //     (sellerIsDeveloper: the domain label spells the developer name —
+    //     "Tuta Hire" at tutahire.com). Any other seller domain, including
+    //     one carrying the brand ("John Smith" at coinbase-games.example),
+    //     does not lift it;
+    //   - an organisation new (<= 90 days) and low-rated is a squatter only
+    //     with no seller site at all: one naming a site ("Tuta" by BAYALINK
+    //     at tutahire.com, a courier app) is the namesake business R3 exists
+    //     for, however new.
     const plausible = SECTOR_PLAUSIBLE_CATEGORIES[sectorKey];
-    const exactNameSquat = exactName && sellerDomain === null && (individual || (within90d && lowUs));
+    const exactNameSquat = exactName && (
+      (individual && !sellerIsDeveloper(sellerDomain, devStripped, p.tokens)) ||
+      (!individual && within90d && lowUs && sellerDomain === null));
     if (plausible && categories.length > 0 && !nameLure && !canonicalInDescription && !exactNameSquat &&
       categories.every((k) => !NEUTRAL_STORE_CATEGORIES.has(k) && !plausible.includes(k))) {
       return cap("category_mismatch");
@@ -1514,6 +1521,24 @@ export function classifyAppV2(
     }
     return verdict;
   }
+}
+
+/**
+ * The seller's registrable domain is the developer's own site: its first
+ * label (letters and digits only) equals the developer name with spaces and
+ * punctuation removed ("tutahire" ~ "Tuta Hire"), or — for a label with no
+ * brand token in it — one is a prefix of the other with >= 4 characters.
+ */
+export function sellerIsDeveloper(sellerDomain: string | null, developerStripped: string, brandTokens: readonly string[] = []): boolean {
+  if (!sellerDomain) return false;
+  const label = compactText(sellerDomain.split(".")[0] ?? "");
+  const dev = compactText(developerStripped);
+  if (label.length < 4 || dev.length < 4) return false;
+  if (label === dev) return true;
+  // A label carrying a brand token counts only as an exact spelling of the
+  // developer name, never by prefix ("coinbasegames" for "Coinbase Games Studio").
+  if (brandTokens.some((t) => { const c = compactText(t); return c.length > 0 && label.includes(c); })) return false;
+  return dev.startsWith(label) || label.startsWith(dev);
 }
 
 /** Store categories of a listing (array or stored JSON text), strings only. */
