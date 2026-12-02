@@ -99,11 +99,36 @@
  * new and low-rated from an unanchored developer, is at least `suspicious`,
  * never `unrelated` / `third_party`.
  *
+ * Round-5 precision caps (2026-12-02), applied after the rules and the
+ * floors to an alert-tier verdict only, first match wins; each holds it at
+ * suspicious MEDIUM and records evidence.precision_cap:
+ *   FN1  (raises, runs first) the exact name, released <= 18 months, low
+ *        ratings, unanchored, not a strict developer, not generic, and a
+ *        bundle id that names neither the brand nor the app → S3c HIGH
+ *        (evidence.bundle_mismatch); the caps below still apply
+ *   R1   S3u alerts only brand-led AND (exact name, context, a name lure, or
+ *        a developer that is the brand plus generic app / legal-form words)
+ *   R2   seller on the brand's exact registrable domain + organisation, not
+ *        the exact name, no name lure                         → S2o
+ *   R3   every store category implausible for the sector
+ *        (SECTOR_PLAUSIBLE_CATEGORIES; NEUTRAL_STORE_CATEGORIES never count),
+ *        no name lure, the canonical domain not in the description
+ *   R5   not the exact name, no lure: a legal disclaimer ("not affiliated
+ *        with") AND an informational / reseller word in the description
+ *   R6   bridge name "<brand> to|2 <x>" / "<x> to|2 <brand>", not exact, no lure
+ *   R7   publisher is a licensed firm of the brand's sector (insurance
+ *        company; bank / credit union / broking / securities …), not an
+ *        individual, not the exact name, no lure
+ * R3 needs the listing's categories (AppListingV2.categories); without them
+ * it never fires.
+ *
  * Matching: names are NFKD-folded with marks and format characters
  * stripped; brand tokens are matched in a skeleton form (Cyrillic / Greek
- * lookalikes; a capital I after a lowercase letter reads as l; a single
- * digit in a word reads as l / o only for single-word cores of >= 5
- * characters; lowercase i is never folded), next to CJK / Thai characters
+ * lookalikes; a capital I after a lowercase letter reads as l, but the
+ * name is matched with and without that fold so "LinkedIn" still reads as
+ * LinkedIn; a single digit in a word reads as l / o only for single-word
+ * cores of >= 5 characters that do not contain that digit themselves;
+ * lowercase i is never folded), next to CJK / Thai characters
  * too, and as a split name ("Pay Pal": two adjacent words joining to a
  * distinctive single-word core of >= 5 characters; a split-only match
  * without a lure word or the exact name is capped at suspicious).
@@ -193,6 +218,11 @@ export interface AppListingV2 {
   rating_count: number | null;
   release_date: string | null;
   description?: string | null;
+  /**
+   * Store categories, primary first (iTunes `genres`): an array, or the
+   * stored JSON-array text. Absent / empty = unknown (R3 then never fires).
+   */
+  categories?: readonly string[] | string | null;
 }
 
 /** Aged-listing evidence for one developer of one brand (first_seen > 7 days ago). */
@@ -281,7 +311,23 @@ export interface AppEvidenceV2 {
   hygiene_override?: boolean;
   /** The brand was matched only as two adjacent words ("Pay Pal"). */
   split_name?: boolean;
+  /** FN1 raised an exact-name listing whose bundle id names neither the brand nor the app. */
+  bundle_mismatch?: boolean;
+  /** Which round-5 precision cap held an alert-tier verdict at suspicious. */
+  precision_cap?: PrecisionCapV2;
 }
+
+/**
+ * Round-5 precision caps (2026-12-02): each holds an alert-tier verdict at
+ * `suspicious` MEDIUM; first match wins, in this order.
+ */
+export type PrecisionCapV2 =
+  | "namesake_developer" // R1: the S3u developer is a distinct business that carries the brand word
+  | "own_domain_seller" // R2: seller on the brand's exact registrable domain (rule becomes S2o)
+  | "category_mismatch" // R3: every store category implausible for the brand's sector
+  | "informational_disclaimer" // R5: legal disclaimer + informational / reseller description
+  | "bridge_name" // R6: "<brand> to <x>" / "<x> to <brand>"
+  | "regulated_publisher"; // R7: the publisher is a licensed firm of the brand's own sector
 
 export interface AppClassificationV2Result {
   classification: AppClassificationV2;
@@ -391,6 +437,67 @@ export const SECTOR_CONTEXT_TERMS: Readonly<Record<string, readonly string[]>> =
   };
 })();
 
+/**
+ * R3: store categories a listing of the brand's sector plausibly carries
+ * (iTunes genre names), keyed by brands.sector. A listing whose EVERY
+ * category is neither plausible nor neutral (NEUTRAL_STORE_CATEGORIES) is
+ * not the brand's app (a restaurant in Food & Drink for an e-commerce
+ * brand). Sectors without a list never trigger R3.
+ */
+export const SECTOR_PLAUSIBLE_CATEGORIES: Readonly<Record<string, readonly string[]>> = (() => {
+  const fin = ["Finance", "Business"];
+  return {
+    banking: fin, finance: fin, fintech: fin, payments: fin, crypto: fin,
+    insurance: [...fin, "Medical", "Health & Fitness", "Navigation"],
+    ecommerce: ["Shopping", "Finance"],
+    retail: ["Shopping", "Finance", "Food & Drink"],
+    tech: [
+      "Productivity", "Utilities", "Business", "Social Networking", "Developer Tools", "Graphics & Design",
+      "Photo & Video", "Entertainment",
+    ],
+    automotive: ["Navigation", "Travel", "Utilities"],
+  };
+})();
+
+/** R3: categories any brand's app may carry (never a mismatch). */
+export const NEUTRAL_STORE_CATEGORIES: ReadonlySet<string> = new Set(["Utilities", "Productivity", "Business", "Lifestyle"]);
+
+/**
+ * R1: words a brand-named developer account may add to the brand and still
+ * read as the brand's own app account ("PayPal Wallet Tools"): anything
+ * else is a distinct business ("Tesla Stropkov", "Vanguard Protection").
+ */
+const APPISH_DEVELOPER_WORDS: ReadonlySet<string> = new Set([
+  "app", "apps", "mobile", "wallet", "wallets", "tools", "tool", "pay", "secure", "security", "official", "support",
+  "digital", "online", "tech", "soft", "software", "studio", "studios", "dev", "labs", "lab", "services", "service",
+  "solutions", "systems", "web", "net", "cloud", "global", "international", "hub", "plus", "pro", "vip",
+  // Game-studio words: "Roblox Games Ltd" reads as the brand's own account.
+  "game", "games", "gaming",
+]);
+
+/** R1: legal-form words that may remain inside a developer name after suffix stripping. */
+const LEGAL_FORM_WORDS: ReadonlySet<string> = new Set([
+  "akciova", "spolocnost", "a", "s", "sro", "sl", "private", "pvt", "llp", "ltda", "eirl", "sarl", "kft", "zrt",
+  "doo", "d", "o", "jsc", "ooo", "pjsc", "sdn", "bhd", "inc", "ltd", "llc", "limited", "co", "company", "corp",
+]);
+
+/** R5: a legal disclaimer naming the brand … */
+const LEGAL_DISCLAIMER = wordRegex("not (?:affiliated|associated) with", "u");
+/** … in an informational / reseller description. */
+const INFORMATIONAL = wordRegex(
+  "guides?|educational|informational|independent service|reshipping|forwarding service|ordering service|we place the order",
+  "u",
+);
+/** R7: a licensed firm of the brand's own sector (raw developer name). */
+const REGULATED_PUBLISHER: Readonly<Record<string, RegExp>> = (() => {
+  const bank = wordRegex("bank|bancorp|credit union|broking|securities|building society", "iu");
+  return {
+    insurance: wordRegex("(?:insurance|assurance|reinsurance) (?:company|co|corporation|corp)", "iu"),
+    banking: bank,
+    finance: bank,
+  };
+})();
+
 /** A generic brand needs at least this many distinct sector terms for context (1 for a distinctive brand). */
 export const GENERIC_SECTOR_TERMS_MIN = 3;
 
@@ -478,11 +585,13 @@ const GEO_PHRASES: readonly string[] = `
 const VANITY_CCTLDS: ReadonlySet<string> = new Set(["us", "io", "co", "me", "tv", "ai", "ly", "gg", "fm", "to", "cc", "ws", "la", "sh", "so", "is", "it", "am", "im", "gl", "vc", "nu"]);
 
 /** Legal-form suffixes stripped (repeatedly) from the end of a developer name. */
-const COMPANY_SUFFIX = /\s(?:inc|incorporated|corp|corporation|ltd|limited|llc|l l c|co|company|plc|gmbh|ag|sa|s a|s a s|sas|srl|bv|b v|nv|pty|oy|kk|se|pte|tbk|pt|berhad|bhd|as|ab|spa|ou|gbr|sp z o o)$/u;
+const COMPANY_SUFFIX = /\s(?:inc|incorporated|corp|corporation|ltd|limited|llc|l l c|co|company|plc|gmbh|ag|sa|s a|s a s|sas|srl|bv|b v|nv|pty|oy|kk|se|pte|tbk|pt|berhad|bhd|sdn|as|ab|spa|ou|gbr|sp z o o|sl|s l|private|pvt|akciova spolocnost|a s|s r o|sro|kft|zrt|doo|d o o|ooo|llp|ltda|sarl|eirl|jsc|pjsc)$/u;
 
 /** Organisation markers: a developer name without any reads as an individual. */
 const ORG_MARKER = wordRegex(
-  "inc|llc|l\\.l\\.c|ltd|limited|corp|corporation|company|co|gmbh|ag|sa|s\\.a|sas|bv|b\\.v|pty|oy|ou|plc|se|tbk|berhad|association|university|bank|district|city|group|games|technologies|technology|software|solutions|systems|academy|services|foundation|school|hospital|council|government|authority|credit union|insurance|productions|trading",
+  "inc|llc|l\\.l\\.c|ltd|limited|corp|corporation|company|co|gmbh|ag|sa|s\\.a|sas|bv|b\\.v|pty|oy|ou|plc|se|tbk|berhad|sdn|" +
+  "sl|s\\.l|pvt|private limited|akciova spolocnost|akciová společnost|a\\.s|s\\.r\\.o|sro|kft|zrt|doo|d\\.o\\.o|ooo|llp|ltda|sarl|eirl|jsc|pjsc|" +
+  "association|university|bank|district|city|group|games|technologies|technology|software|solutions|systems|academy|services|foundation|school|hospital|council|government|authority|credit union|insurance|productions|trading",
   "iu",
 );
 // "codes" (plural) or a promo / redeem / gift / reward / cheat code; a bare
@@ -587,12 +696,13 @@ export const SPLIT_NAME_MIN_CORE = 5;
 /**
  * Digit folding allowed for a brand core: only a single word of at least
  * DIGIT_FOLD_MIN_CORE characters ("Ally" vs "A11y" never matches), and not
- * for a class the core itself starts with ("1Password").
+ * for a digit the core itself contains ("1Password" keeps its 1). A leading
+ * letter folds like any other ("0utlook", "1inkedIn"; round 5).
  */
 export function digitFoldFor(core: string): DigitFold {
   const c = compactText(core);
   if (core.includes(" ") || c.length < DIGIT_FOLD_MIN_CORE) return NO_DIGIT_FOLD;
-  return { one: !/^[l1]/u.test(c), zero: !/^[o0]/u.test(c) };
+  return { one: !c.includes("1"), zero: !c.includes("0") };
 }
 
 /**
@@ -627,6 +737,19 @@ export function confusableSkeleton(s: string, fold: DigitFold = NO_DIGIT_FOLD): 
 }
 
 const EXACT_NAME_SUFFIXES_SKELETON = EXACT_NAME_SUFFIXES.join("|");
+
+/**
+ * Skeleton of a raw (cased) app / developer name for relevance matching:
+ * the capital-I-folded form when a brand token matches it (or neither form
+ * matches), else the unfolded form — so "PayPaI" reads as PayPal and the
+ * genuine "LinkedIn" still reads as LinkedIn.
+ */
+export function matchingSkeleton(raw: string, tokens: readonly string[], fold: DigitFold = NO_DIGIT_FOLD): string {
+  const folded = confusableSkeleton(normalizeText(foldCapitalI(raw)), fold);
+  const unfolded = confusableSkeleton(normalizeText(raw), fold);
+  if (folded === unfolded || tokens.some((t) => wordIn(t, folded))) return folded;
+  return tokens.some((t) => wordIn(t, unfolded)) ? unfolded : folded;
+}
 
 /**
  * `needle` occurs in the normalized `haystack` as a whole word: bounded by
@@ -1013,10 +1136,13 @@ export function classifyAppV2(
   // uses the plain stripped form only.
   const fold = p.digitFold;
   const appPlain = normalizeText(listing.app_name ?? "");
-  let appName = confusableSkeleton(normalizeText(foldCapitalI(listing.app_name ?? "")), fold);
+  // A capital I after a lowercase letter reads as l ("PayPaI"), but a brand
+  // spelled with one ("LinkedIn", "BitInfo") must still match its own name:
+  // the name is matched both with and without that fold (round 5).
+  let appName = matchingSkeleton(listing.app_name ?? "", p.tokens, fold);
   const description = normalizeText(listing.description ?? "");
   const devRaw = (listing.developer_name ?? "").trim();
-  const devMatch = confusableSkeleton(normalizeText(foldCapitalI(devRaw)), fold);
+  const devMatch = matchingSkeleton(devRaw, p.tokens, fold);
   const coreSkeleton = confusableSkeleton(core, fold);
 
   // Split name ("Pay Pal", "Pay-Pal"): two adjacent app words that join to
@@ -1089,6 +1215,7 @@ export function classifyAppV2(
   // official app.
   const sectorKey = (p.brand.sector ?? "").trim().toLowerCase();
   const sectorTerms = (SECTOR_CONTEXT_TERMS[sectorKey] ?? []).filter((t) => wordIn(t, description)).length;
+  const categories = listingCategories(listing.categories);
   const canonicalInDescription = p.canonical.length > 0 && wordIn(normalizeText(p.canonical), description);
   const officialClaim = individual && (OFFICIAL_CLAIM.test(description) || OFFICIAL_CLAIM.test(appPlain));
   const context = sectorTerms >= (generic ? GENERIC_SECTOR_TERMS_MIN : 1) || canonicalInDescription || officialClaim;
@@ -1262,7 +1389,7 @@ export function classifyAppV2(
     return result("third_party", "S3t");
   };
 
-  const final = applyFloors(decide());
+  const final = applyPrecisionCaps(applyBundleMismatch(applyFloors(decide())));
   // Watchlist hygiene (S0 "tranco_unprofiled") suppresses everything EXCEPT
   // a listing that reaches the exact-name tier (S3c, alerting or capped) or
   // any CRITICAL: an unprofiled brand can still be impersonated outright
@@ -1298,6 +1425,90 @@ export function classifyAppV2(
   }
   return verdict;
   }
+
+  /**
+   * FN1 (round 5): the exact brand name, released within 18 months, low-rated,
+   * from an unanchored publisher, whose bundle id names neither the brand
+   * nor the app ("NorthernTrust" shipped as com.WTS.WheelmarkTreasureSpoor):
+   * a squatted name on a recycled build. Alerts HIGH as S3c (the exact-name
+   * tier). Never for a generic brand (it still needs a lure or context),
+   * never over an ownership verdict. The R3 category cap runs after it.
+   */
+  function applyBundleMismatch(verdict: AppClassificationV2Result): AppClassificationV2Result {
+    if (verdict.classification === "impersonation" || verdict.classification === "official" ||
+      verdict.classification === "legitimate") return verdict;
+    // A strictly matching developer (S1u) is held for review instead: an
+    // agency-built first app of the brand itself has a vendor bundle id too.
+    if (generic || devStrict || !exactName || !within18m || !lowUs || publisherAnchored) return verdict;
+    const bundle = compactText(listing.bundle_id ?? "");
+    if (!bundle) return verdict;
+    const names = [compactText(core), compactText(coreSkeleton), compactText(appPlain)].filter((n) => n.length > 0);
+    if (names.some((n) => bundle.includes(n))) return verdict;
+    evidence.bundle_mismatch = true;
+    return alertTier("S3c", "HIGH");
+  }
+
+  /**
+   * Round-5 precision caps: an alert-tier verdict that matches one of these
+   * patterns of a legitimate namesake, vendor build or reseller is held at
+   * suspicious MEDIUM for review (first match wins). Every cap leaves a name
+   * lure alerting, except R1, which reads the lure as brand evidence.
+   */
+  function applyPrecisionCaps(verdict: AppClassificationV2Result): AppClassificationV2Result {
+    if (verdict.classification !== "impersonation") return verdict;
+    const cap = (kind: PrecisionCapV2, rule: AppRuleV2 = verdict.rule): AppClassificationV2Result => {
+      evidence.precision_cap = kind;
+      return result("suspicious", rule, "MEDIUM");
+    };
+    // R1: a brand-named developer (S3u) alerts only when the app name leads
+    // with the brand and the listing claims to be it — the exact name, sector
+    // context, a name lure, or a developer that is the brand plus generic app
+    // words only. "Tesla Stropkov, akciova spolocnost" (an intercom maker) or
+    // "Vanguard Protection" (a security company) is a distinct business.
+    if (verdict.rule === "S3u") {
+      const devTokenWords = new Set(devTokens.flatMap((t) => t.split(" ")));
+      const residual = confusableSkeleton(stripCompanySuffix(foldCapitalI(devRaw)), fold).split(" ")
+        .filter((w) => w && !devTokenWords.has(w) && !LEGAL_FORM_WORDS.has(w));
+      const appish = residual.every((w) => APPISH_DEVELOPER_WORDS.has(w));
+      if (!(brandLed && (exactName || context || nameLure || appish))) return cap("namesake_developer");
+    }
+    // R2: a seller on the brand's exact registrable domain from an
+    // organisation, not the bare exact name, no lure: a vendor or partner
+    // build (S2o). "PayPal" from paypal.xyz is not the brand's domain.
+    if (sellerDomain !== null && p.canonicalRegistered !== null && sellerDomain === p.canonicalRegistered &&
+      !individual && devRaw.length > 0 && !nameLure && !exactName) {
+      return cap("own_domain_seller", "S2o");
+    }
+    // R3: every store category is implausible for the brand's sector.
+    const plausible = SECTOR_PLAUSIBLE_CATEGORIES[sectorKey];
+    if (plausible && categories.length > 0 && !nameLure && !canonicalInDescription &&
+      categories.every((k) => !NEUTRAL_STORE_CATEGORIES.has(k) && !plausible.includes(k))) {
+      return cap("category_mismatch");
+    }
+    // R5: an informational / reseller description with a legal disclaimer.
+    if (!nameLure && !exactName && LEGAL_DISCLAIMER.test(description) && INFORMATIONAL.test(description)) {
+      return cap("informational_disclaimer");
+    }
+    // R6: a bridge name ("Zelle to BTC", "Cash 2 Zelle").
+    if (!nameLure && !exactName && p.tokens.some((t) => {
+      const b = escapeRegex(t);
+      return new RegExp(`^(?:${b} (?:to|2) \\S+|\\S+ (?:to|2) ${b})$`, "u").test(appName);
+    })) {
+      return cap("bridge_name");
+    }
+    // R7: the publisher is a licensed firm of the brand's own sector.
+    const regulated = REGULATED_PUBLISHER[sectorKey];
+    if (regulated && !individual && !exactName && !nameLure && regulated.test(devRaw)) {
+      return cap("regulated_publisher");
+    }
+    return verdict;
+  }
+}
+
+/** Store categories of a listing (array or stored JSON text), strings only. */
+function listingCategories(raw: AppListingV2["categories"]): string[] {
+  const list: readonly unknown[] = typeof raw === "string" ? parseJsonArray<unknown>(raw) : raw ?? [];
+  return list.filter((c): c is string => typeof c === "string" && c.trim().length > 0).map((c) => c.trim());
 }
 
 /**

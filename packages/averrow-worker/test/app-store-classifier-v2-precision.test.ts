@@ -21,10 +21,12 @@ import {
   SECTOR_CONTEXT_TERMS,
   classifyAppV2,
   computeBrandListingStatsV2,
+  digitFoldFor,
   genericnessV2,
   isAppStoreEligibleBrand,
   isCommonEnglishWord,
   lexicalClass,
+  matchingSkeleton,
   prepareAppStoreBrandV2,
   type AppClassifyV2Context,
   type AppListingV2,
@@ -43,6 +45,7 @@ import {
 import { EN_COMMON_WORDS_COUNT, EN_COMMON_WORDS_PACKED } from "../src/data/app-store-lexicon-en";
 import { ALERT_LABELLED_BRANDS, ALERT_LABELLED_NOW_MS, ALERT_LABELLED_ROWS, type AlertLabelledRow } from "./fixtures/app-store-v2-alerts-labelled";
 import { IMPOSTOR_CASES, IMPOSTOR_NOW_MS } from "./fixtures/app-store-v2-impostors";
+import { PROD19_NOW_MS, PROD19_ROWS, type Prod19Row } from "./fixtures/app-store-v2-prod19-labelled";
 
 const alertTier = new Set<string>(APP_V2_ALERT_CLASSIFICATIONS);
 const DAY = 86_400_000;
@@ -60,7 +63,7 @@ function classifyLabelled(row: AlertLabelledRow, opts: { withoutWatchlistHygiene
   return classifyAppV2(prepareAppStoreBrandV2(brand, new Set(), b.stats), {
     store: "ios", app_id: row.app_id, bundle_id: row.bundle_id, app_name: row.app_name, developer_name: row.developer_name,
     developer_id: row.developer_id, seller_url: row.seller_url, rating_count: row.rating_count, release_date: row.release_date,
-    description: row.description,
+    description: row.description, categories: row.categories,
   }, { publishers: new Map(), trustedSellerDomains: new Set(), nowMs: NOW });
 }
 
@@ -75,19 +78,26 @@ describe("the analyst's 146 labelled alert-tier rows (prod 2026-12-02)", () => {
     expect(ALERT_LABELLED_ROWS.every((r) => /HIGH|CRITICAL/.test(r.prod_v2))).toBe(true);
   });
 
-  it("alerts on 6 rows, all 3 fakes; the hygiene S0 never hides the exact-name Statista fake", () => {
+  it("alerts on 4 rows, all 3 fakes; the hygiene S0 never hides the exact-name Statista fake", () => {
     const alerts = ALERT_LABELLED_ROWS.filter((r) => alertTier.has(classifyLabelled(r).classification));
     expect(alerts.map((r) => `${r.label} ${r.app_name} / ${r.developer_name}`).sort()).toEqual([
       "F Aave Pro / Aave Autoteenindus OU",
       "F Statista / IMPERIOPAY LTD",
       "F new balance store / Ahmed kouza",
-      // A disclaimer no longer downgrades a new, low-rated listing from an
-      // uncorroborated publisher (review finding 9): these two fan / reseller
-      // apps reach S3h on their sector terms / the canonical domain.
-      "N Shein Orders / Adel Rawass",
-      "N Social Security Retirement / Doha Tarek",
-      "P Deutsche Bank Institute / Eventogy Ltd", // vendor-built, new + unrated: S2d needs a corroborated publisher
+      // Round 5 FN1: the exact name on a recycled build (bundle
+      // com.WTS.WheelmarkTreasureSpoor), new, unrated, unanchored. The
+      // analyst labelled it unclear (Q) but wants it alerting.
+      "Q NorthernTrust / THE CANADIAN MENTAL HEALTH ASSOCIATION OTTAWA BRANCH",
+      // No longer alerting (round 5): "Shein Orders" and "Social Security
+      // Retirement" (R5: legal disclaimer + reseller / guide description) and
+      // "Deutsche Bank Institute" (R3: Education / News for a bank) are review.
     ]);
+    const capOf = (name: string) => classifyLabelled(ALERT_LABELLED_ROWS.find((r) => r.app_name === name)!).evidence.precision_cap;
+    expect(capOf("Shein Orders")).toBe("informational_disclaimer");
+    expect(capOf("Social Security Retirement")).toBe("informational_disclaimer");
+    expect(capOf("Deutsche Bank Institute")).toBe("category_mismatch");
+    const nt = classifyLabelled(ALERT_LABELLED_ROWS.find((r) => r.app_name === "NorthernTrust")!);
+    expect([nt.classification, nt.severity, nt.rule, nt.evidence.bundle_mismatch]).toEqual(["impersonation", "HIGH", "S3c", true]);
     const statista = ALERT_LABELLED_ROWS.find((r) => r.label === "F" && r.app_name === "Statista")!;
     const v = classifyLabelled(statista);
     expect([v.classification, v.severity, v.rule]).toEqual(["impersonation", "CRITICAL", "S3c"]);
@@ -107,9 +117,9 @@ describe("the analyst's 146 labelled alert-tier rows (prod 2026-12-02)", () => {
       "F ALERT": 3,
       "O REVIEW": 2, "O SUPPRESSED": 1,
       "U CLEAR": 9, "U REVIEW": 63, "U SUPPRESSED": 13,
-      "N ALERT": 2, "N CLEAR": 9, "N REVIEW": 23, "N SUPPRESSED": 2,
-      "P ALERT": 1, "P CLEAR": 2, "P REVIEW": 14,
-      "Q REVIEW": 2,
+      "N CLEAR": 9, "N REVIEW": 25, "N SUPPRESSED": 2,
+      "P CLEAR": 2, "P REVIEW": 15,
+      "Q ALERT": 1, "Q REVIEW": 1,
     });
   });
 });
@@ -124,13 +134,19 @@ describe("synthetic impostors keep alerting", () => {
       store: "ios", app_id: "x", bundle_id: null, app_name: c.app_name, developer_name: c.developer_name, developer_id: "d",
       seller_url: c.seller_url ?? null, rating_count: c.rating_count ?? 0,
       release_date: new Date(IMPOSTOR_NOW_MS - (c.release_days ?? 30) * DAY).toISOString(), description: c.description ?? null,
+      categories: c.categories ?? null,
     }, { publishers: new Map(), trustedSellerDomains: new Set(), nowMs: IMPOSTOR_NOW_MS });
   };
 
   it(">= 30 cases across generic and distinctive brands; all but the documented gaps alert", () => {
     expect(IMPOSTOR_CASES.length).toBeGreaterThanOrEqual(30);
     const alerting = IMPOSTOR_CASES.filter((c) => alertTier.has(run(c).classification));
-    expect(alerting.length).toBeGreaterThanOrEqual(IMPOSTOR_CASES.length - 2);
+    // Round 5 added a third documented gap (R3 on an exact name in an implausible category).
+    const gaps = IMPOSTOR_CASES.filter((c) => c.known_gap).length;
+    expect(gaps).toBe(3);
+    expect(alerting.length).toBe(IMPOSTOR_CASES.length - gaps);
+    // Every case with a plausible (or neutral) category keeps alerting.
+    expect(IMPOSTOR_CASES.filter((c) => c.categories && !c.known_gap).length).toBeGreaterThanOrEqual(15);
     expect(IMPOSTOR_CASES.filter((c) => run(c).evidence.generic_brand).length).toBeGreaterThanOrEqual(8);
   });
 
@@ -235,8 +251,13 @@ describe("S2d events, S2o own-label seller", () => {
     expect(v(kroger, L("Kroger Wellness Shop", "Patchboard, LLC", { seller_url: "https://www.kroger.com/f/x", description: "shopping deals and coupons", ...aged })))
       .toBe("suspicious MEDIUM S2o");
     expect(v(kroger, L("Kroger Wellness Shop", "Patchboard, LLC", { seller_url: "https://kroger.de/", description: "shopping deals", ...aged }))).toBe("suspicious MEDIUM S2o");
-    // New + low-rated: S2o needs a corroborated publisher, so the tiers decide.
+    // New + low-rated: S2o needs a corroborated publisher, so the tiers decide —
+    // but since round 5 (R2) a seller on the brand's EXACT registrable domain
+    // from an organisation, not the exact name, no lure, is capped at S2o; a
+    // seller on another TLD of the label still reaches the tiers.
     expect(v(kroger, L("Kroger Wellness Shop", "Patchboard, LLC", { seller_url: "https://www.kroger.com/f/x", description: "shopping deals and coupons" })))
+      .toBe("suspicious MEDIUM S2o");
+    expect(v(kroger, L("Kroger Wellness Shop", "Patchboard, LLC", { seller_url: "https://kroger.de/", description: "shopping deals and coupons" })))
       .toBe("impersonation HIGH S3h");
     expect(v(kroger, L("Kroger Wellness Shop", "Patchboard, LLC", { seller_url: "https://kroger.de/", description: "shopping deals and coupons" }),
       ctx({ publishers: new Map([["d1", { listings: 2, anchored: true }]]) }))).toBe("suspicious MEDIUM S2o");
@@ -495,5 +516,210 @@ describe("server-derived search terms", () => {
     expect(primaryBrandOf(groups.get("brand_mozilla_com")!).id).toBe("brand_mozilla_org");
     expect(groups.get("brand_aaa_mozilla")!.map((x) => x.id)).toEqual(["brand_aaa_mozilla"]);
     expect(groups.get("brand_org_mozilla")!.map((x) => x.id)).toEqual(["brand_org_mozilla"]);
+  });
+});
+
+// ─── Round 5 (2026-12-02): the 19 prod rows still alerting ──────
+
+function classifyProd19(row: Prod19Row) {
+  const { stats, ...b } = row.brand;
+  return classifyAppV2(prepareAppStoreBrandV2({ ...b, official_apps: [] }, new Set(), stats), {
+    store: "ios", app_id: row.id8, bundle_id: row.bundle_id, app_name: row.app_name, developer_name: row.developer_name,
+    developer_id: row.developer_id, seller_url: row.seller_url, rating_count: row.rating_count, release_date: row.release_date,
+    description: row.description, categories: row.categories,
+  }, { publishers: new Map(), trustedSellerDomains: new Set(), nowMs: PROD19_NOW_MS });
+}
+
+describe("round 5: the analyst's 19 prod rows v2 still rated impersonation", () => {
+  it("has the 19 rows (3 F, 7 U, 3 N, 6 P)", () => {
+    const by: Record<string, number> = {};
+    for (const r of PROD19_ROWS) by[r.label] = (by[r.label] ?? 0) + 1;
+    expect(PROD19_ROWS).toHaveLength(19);
+    expect(by).toEqual({ F: 3, U: 7, N: 3, P: 6 });
+  });
+
+  it("alerts on 4: the 3 fakes and Chubb (a known residual vendor-build false positive)", () => {
+    const alerts = PROD19_ROWS.filter((r) => alertTier.has(classifyProd19(r).classification));
+    expect(alerts.map((r) => `${r.label} ${r.app_name}`).sort()).toEqual([
+      "F Aave Pro", "F Statista", "F new balance store", "P Chubb Home Snap",
+    ]);
+  });
+
+  it("every row gets the analyst's verdict, through the cap the analyst proposed", () => {
+    const cap: Record<string, string | undefined> = {
+      "Ali Baba Mediterranean Grill": "category_mismatch", "Chubb Home Snap": undefined,
+      "Coles for Business Credit": "own_domain_seller", "Deutsche Bank Institute": "category_mismatch",
+      "new balance store": undefined, "Aave Pro": undefined, "AAVE LINGO": "category_mismatch",
+      "Shein Orders": "informational_disclaimer", "Social Security Retirement": "informational_disclaimer",
+      "State Street Grill To Go": "category_mismatch", "Statista": undefined, "AIG Medical Indemnity": "own_domain_seller",
+      "TESLA HOME": "namesake_developer", "Grand Cru Travelers": "namesake_developer", "Tuta": "category_mismatch",
+      "Vanguard Overwatch": "namesake_developer", "Allstate Health Solutions": "regulated_publisher",
+      "Zelle to BTC": "bridge_name", "JioBlackRock - Trade & Invest": "namesake_developer",
+    };
+    for (const r of PROD19_ROWS) {
+      const got = classifyProd19(r);
+      const [cls, sev] = r.expected.split(" ");
+      expect(`${got.classification} ${got.severity}`, r.app_name).toBe(`${cls} ${sev}`);
+      if (r.expected.includes("(S2o)")) expect(got.rule, r.app_name).toBe("S2o");
+      expect(got.evidence.precision_cap, r.app_name).toBe(cap[r.app_name]);
+    }
+  });
+});
+
+describe("round 5 rules", () => {
+  const OUTLOOK = B("Outlook", "outlook.com", { sector: "tech" });
+  const LINKEDIN = B("LinkedIn", "linkedin.com", { sector: "tech" });
+
+  it("capital I: the name is matched with and without the fold", () => {
+    expect(v(LINKEDIN, L("LinkedIn", "John Smith"))).toBe("impersonation CRITICAL S3c");
+    expect(v(LINKEDIN, L("LinkedIn Login", "John Smith"))).toBe("impersonation CRITICAL S2c");
+    expect(v(B("BitInfo", "bitinfo.com"), L("BitInfo Wallet", "John Smith"))).toBe("impersonation CRITICAL S2c");
+    expect(v(LINKEDIN, L("LinkedIn", "LinkedIn Tools"))).toBe("impersonation HIGH S3u"); // developer side too
+    expect(v(PAYPAL, L("PayPaI", "John Smith"))).toBe("impersonation CRITICAL S3c"); // the fold still works
+    expect(matchingSkeleton("LinkedIn", ["linkedin"])).toBe("linkedin");
+    expect(matchingSkeleton("PayPaI", ["paypal"])).toBe("paypal");
+    expect(matchingSkeleton("Mail AI", ["paypal"])).toBe("mail ai"); // no lowercase letter before the I: no fold
+    expect(matchingSkeleton("ChatGPT MaiI", ["paypal"])).toBe("chatgpt mail"); // neither matches: the folded form
+  });
+
+  it("leading digits fold unless the core contains that digit", () => {
+    expect(digitFoldFor("outlook")).toEqual({ one: true, zero: true });
+    expect(digitFoldFor("linkedin")).toEqual({ one: true, zero: true });
+    expect(digitFoldFor("1password")).toEqual({ one: false, zero: true });
+    expect(v(OUTLOOK, L("0utlook Mail Login", "Jane Doe"))).toBe("impersonation HIGH S2c");
+    expect(v(LINKEDIN, L("1inkedIn Login", "Jane Doe"))).toBe("impersonation CRITICAL S2c");
+    expect(v(B("Oracle", "oracle.com"), L("0racle Cloud", "Jane Doe"))).toBe("suspicious MEDIUM S3g");
+    expect(v(B("Opera", "opera.com"), L("0pera GX", "Jane Doe"))).toBe("suspicious MEDIUM S3g");
+    const onePw = B("1Password", "1password.com");
+    expect(v(onePw, L("1Password Login", "Jane Doe"))).toBe("impersonation CRITICAL S2c");
+    expect(v(onePw, L("lPassword", "Jane Doe"))).toBe("unrelated LOW S2a");
+    expect(v(B("Ally", "ally.com"), L("A11y", "Jane Doe"))).toBe("unrelated LOW S2a");
+    expect(v(B("Google", "google.com"), L("G00gle Login", "Jane Doe"))).toBe("unrelated LOW S2a");
+    expect(v(OUTLOOK, L("00utlook", "Jane Doe"))).toBe("unrelated LOW S2a"); // one digit per word only
+  });
+
+  it("legal forms: these publishers are organisations and their suffix is stripped", () => {
+    const ev = (dev: string) => classifyAppV2(PAYPAL, L("Something Else", dev), ctx()).evidence;
+    for (const [dev, stripped] of [
+      ["GRAND CRU TRAVELERS SL", "grand cru travelers"], ["Tesla Stropkov, akciova spolocnost", "tesla stropkov"],
+      ["Jio Blackrock Broking Private Limited", "jio blackrock broking"], ["Acme Pvt Ltd", "acme"],
+      ["Acme s.r.o.", "acme"], ["Acme a.s.", "acme"], ["Acme Kft.", "acme"], ["Acme d.o.o.", "acme"], ["Acme OOO", "acme"],
+      ["Acme LLP", "acme"], ["Acme Ltda", "acme"], ["Acme SARL", "acme"], ["Acme Sdn Bhd", "acme"],
+    ] as const) {
+      expect(ev(dev).individual_publisher, dev).toBe(false);
+      expect(ev(dev).developer_stripped, dev).toBe(stripped);
+    }
+    expect(ev("Jane Doe").individual_publisher).toBe(true);
+  });
+
+  it("R1: a brand-named developer alerts only brand-led with the exact name, context, a lure or app words", () => {
+    const tesla = B("Tesla", "tesla.com", { sector: "automotive" });
+    const cap = (app: string, dev: string) => classifyAppV2(tesla, L(app, dev), ctx()).evidence.precision_cap;
+    expect(v(tesla, L("TESLA HOME", "Tesla Stropkov, akciova spolocnost"))).toBe("suspicious MEDIUM S3u");
+    expect(cap("TESLA HOME", "Tesla Stropkov, akciova spolocnost")).toBe("namesake_developer");
+    expect(v(tesla, L("Tesla", "Tesla Stropkov, akciova spolocnost"))).toBe("impersonation HIGH S3u"); // exact name
+    expect(v(tesla, L("Tesla Charge Login", "Tesla Stropkov"))).toBe("impersonation HIGH S3u"); // name lure
+    expect(v(tesla, L("Tesla Home", "Tesla Apps LLC"))).toBe("impersonation HIGH S3u"); // app words only
+    expect(v(tesla, L("Tesla Home", "Tesla Games Ltd"))).toBe("impersonation HIGH S3u");
+    expect(v(tesla, L("Home for Tesla Owners", "Tesla Apps LLC"))).toBe("suspicious MEDIUM S3u"); // not brand-led
+    expect(v(PAYPAL, L("PayPal Cash", "PayPal Wallet Tools", { description: "Send money from your bank account." })))
+      .toBe("impersonation HIGH S3u");
+  });
+
+  it("R2: an organisation selling from the brand's exact registrable domain is S2o; not the exact name, an individual or a lure", () => {
+    const coles = B("Coles", "coles.com.au", { sector: "retail" });
+    const card = { seller_url: "https://businesscredit.coles.com.au/", description: "Shop and pay with your card at checkout." };
+    expect(v(coles, L("Coles Business Credit", "ARCHA PTY. LTD.", card))).toBe("suspicious MEDIUM S2o");
+    expect(classifyAppV2(coles, L("Coles Business Credit", "ARCHA PTY. LTD.", card), ctx()).evidence.precision_cap).toBe("own_domain_seller");
+    expect(v(coles, L("Coles Business Credit", "Jane Doe", card))).toBe("impersonation HIGH S3h");
+    expect(v(coles, L("Coles", "ARCHA PTY. LTD.", card))).toBe("impersonation CRITICAL S3c");
+    expect(v(coles, L("Coles Free Vouchers", "ARCHA PTY. LTD.", card))).toBe("impersonation HIGH S2c");
+    expect(v(coles, L("Coles Business Credit", "ARCHA PTY. LTD.", { ...card, seller_url: "https://coles.shop/" })))
+      .toBe("impersonation HIGH S3h"); // the label on another TLD is not the brand's domain
+  });
+
+  it("R3: every category implausible for the sector caps at review; plausible / neutral / lure / domain do not", () => {
+    const ali = B("Alibaba", "alibaba.com", { sector: "ecommerce" });
+    const grill = (categories: AppListingV2["categories"], description = "Order online, checkout and coupons.") =>
+      classifyAppV2(ali, L("Alibaba Grill", "Grill House Inc", { categories, description }), ctx());
+    const s = (r: ReturnType<typeof grill>) => `${r.classification} ${r.severity} ${r.rule}`;
+    expect(s(grill(["Food & Drink"]))).toBe("suspicious MEDIUM S3h");
+    expect(grill(["Food & Drink"]).evidence.precision_cap).toBe("category_mismatch");
+    expect(s(grill('["Food & Drink"]'))).toBe("suspicious MEDIUM S3h"); // stored JSON text
+    expect(s(grill(["Shopping"]))).toBe("impersonation HIGH S3h");
+    expect(s(grill(["Food & Drink", "Lifestyle"]))).toBe("impersonation HIGH S3h"); // neutral category
+    expect(s(grill([]))).toBe("impersonation HIGH S3h");
+    expect(s(grill(null))).toBe("impersonation HIGH S3h");
+    expect(s(grill("not json"))).toBe("impersonation HIGH S3h");
+    expect(s(grill(["Food & Drink"], "Order on alibaba.com with checkout and coupons."))).toBe("impersonation HIGH S3h");
+    expect(v(ali, L("Alibaba Login", "Jane Doe", { categories: ["Food & Drink"] }))).toBe("impersonation CRITICAL S2c");
+    // A sector without a plausible-category list never caps.
+    expect(v(B("Netflix", "netflix.com", { sector: "entertainment" }), L("Netflix", "Jane Doe", { categories: ["Food & Drink"] })))
+      .toBe("impersonation CRITICAL S3c");
+  });
+
+  it("R5: a legal disclaimer in an informational / reseller description caps a non-exact name", () => {
+    const shein = B("Shein", "shein.com", { sector: "ecommerce" });
+    const reseller = "We place the order on SHEIN for you and ship it home. Not affiliated with, endorsed by, or sponsored by SHEIN. Fashion and clothing.";
+    expect(v(shein, L("Shein Orders", "Adel Rawass", { description: reseller }))).toBe("suspicious MEDIUM S3h");
+    expect(classifyAppV2(shein, L("Shein Orders", "Adel Rawass", { description: reseller }), ctx()).evidence.precision_cap)
+      .toBe("informational_disclaimer");
+    // The disclaimer alone, or the informational word alone, is not enough.
+    expect(v(shein, L("Shein Orders", "Adel Rawass", { description: "Not affiliated with SHEIN. Fashion and clothing deals." })))
+      .toBe("impersonation HIGH S3h");
+    expect(v(shein, L("Shein Orders", "Adel Rawass", { description: "Your guide to fashion and clothing deals." })))
+      .toBe("impersonation HIGH S3h");
+    expect(v(shein, L("Shein", "Adel Rawass", { description: reseller }))).toBe("impersonation CRITICAL S3c"); // exact name
+  });
+
+  it("R6: a bridge name without a lure caps at review", () => {
+    const zelle = B("Zelle", "zellepay.com", { sector: "banking" });
+    const d = { description: "Send money from your bank account." };
+    expect(v(zelle, L("Zelle to BTC", "Kerber Association", d))).toBe("suspicious MEDIUM S3h");
+    expect(classifyAppV2(zelle, L("Zelle to BTC", "Kerber Association", d), ctx()).evidence.precision_cap).toBe("bridge_name");
+    expect(v(zelle, L("Cash 2 Zelle", "Jane Doe", d))).toBe("suspicious MEDIUM S3h");
+    expect(v(zelle, L("Zelle to BTC Free", "Kerber Association", d))).toBe("impersonation HIGH S2c");
+    expect(v(zelle, L("Zelle Transfer to Bank", "Jane Doe", d))).toBe("impersonation HIGH S3h");
+  });
+
+  it("R7: a licensed firm of the brand's own sector caps a non-exact name (raw developer name)", () => {
+    const allstate = B("Allstate", "allstate.com", { sector: "insurance" });
+    const d = { description: "Check your insurance coverage and file a claim." };
+    expect(v(allstate, L("Allstate Health Solutions", "National Health Insurance Company", d))).toBe("suspicious MEDIUM S3h");
+    expect(classifyAppV2(allstate, L("Allstate Health Solutions", "National Health Insurance Company", d), ctx()).evidence.precision_cap)
+      .toBe("regulated_publisher");
+    expect(v(allstate, L("Allstate Health Solutions", "Health Apps Inc", d))).toBe("impersonation HIGH S3h");
+    expect(v(allstate, L("Allstate", "National Health Insurance Company", d))).toBe("impersonation CRITICAL S3c");
+    const monzo = B("Monzo", "monzo.com", { sector: "banking" });
+    const b = { description: "Mobile banking and savings." };
+    expect(v(monzo, L("Monzo Savings", "First Community Bank", b))).toBe("suspicious MEDIUM S3h");
+    expect(v(monzo, L("Monzo Savings", "Acme Securities Ltd", b))).toBe("suspicious MEDIUM S3h");
+    expect(v(monzo, L("Monzo Savings Login", "First Community Bank", b))).toBe("impersonation HIGH S2c");
+    // Not for another sector's licensed firm.
+    expect(v(B("Chubb", "chubb.com", { sector: "insurance" }), L("Chubb Claims", "First Community Bank", d))).toBe("impersonation HIGH S3h");
+  });
+
+  it("FN1: the exact name on a bundle naming neither the brand nor the app alerts HIGH (S3c), then R3", () => {
+    const nt = B("Northern Trust", "northerntrust.com", { sector: "banking" });
+    const squat = { bundle_id: "com.WTS.WheelmarkTreasureSpoor", release_date: new Date(NOW - 200 * DAY).toISOString(),
+      description: "Expense recording, periodic scheduling and event organization." };
+    const r = classifyAppV2(nt, L("NorthernTrust", "Some Association", squat), ctx());
+    expect([r.classification, r.severity, r.rule, r.evidence.bundle_mismatch]).toEqual(["impersonation", "HIGH", "S3c", true]);
+    expect(v(nt, L("NorthernTrust", "Some Association", { ...squat, bundle_id: "com.northerntrust.mobile" }))).toBe("suspicious MEDIUM S3h");
+    expect(v(nt, L("NorthernTrust", "Some Association", { ...squat, bundle_id: null }))).toBe("suspicious MEDIUM S3h");
+    expect(v(nt, L("NorthernTrust", "Some Association", { ...squat, rating_count: 500 }))).toBe("third_party LOW S3t");
+    expect(v(nt, L("NorthernTrust", "Some Association", { ...squat, release_date: new Date(NOW - 900 * DAY).toISOString() })))
+      .not.toMatch(/^impersonation/);
+    expect(v(nt, L("NorthernTrust", "Some Association", squat), ctx({ publishers: new Map([["d1", { listings: 1, anchored: true }]]) })))
+      .not.toMatch(/^impersonation/);
+    // A strictly matching developer stays at S1u review (an agency-built first app).
+    expect(v(nt, L("Northern Trust", "Northern Trust Corporation", squat))).toBe("suspicious MEDIUM S1u");
+    // Not a non-exact name, and not a generic brand (it still needs a lure or context).
+    expect(v(nt, L("NorthernTrust Expenses", "Some Association", squat))).toBe("suspicious MEDIUM S3h");
+    expect(v(B("Citizens Bank", "citizensbank.com", { sector: "banking" }), L("Citizens Bank", "Some Association", squat)))
+      .toBe("suspicious MEDIUM S3g");
+    // R3 runs after FN1.
+    const games = classifyAppV2(nt, L("NorthernTrust", "Some Association", { ...squat, categories: ["Games"] }), ctx());
+    expect([games.classification, games.rule, games.evidence.precision_cap]).toEqual(["suspicious", "S3c", "category_mismatch"]);
   });
 });

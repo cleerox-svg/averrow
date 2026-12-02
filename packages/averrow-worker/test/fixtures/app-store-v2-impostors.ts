@@ -24,6 +24,8 @@ export interface ImpostorCase {
   release_days?: number;
   seller_url?: string | null;
   description?: string;
+  /** Store categories (R3). Absent = unknown, as for the pre-round-5 cases. */
+  categories?: string[];
   /** Expected v2 rule (classification is always impersonation unless known_gap). */
   rule: string;
   /** A fake the precision rules deliberately let through to review (suspicious). */
@@ -118,6 +120,46 @@ export const IMPOSTOR_CASES: ImpostorCase[] = [
     description: "Not affiliated with Coinbase. Follow bitcoin prices.", rule: "S3h" },
   { brand: PAYPAL, app_name: "PayPal", developer_name: "Pay Holdings Ltd", rating_count: 3, release_days: 10,
     seller_url: "https://paypal.xyz/", rule: "S3c" },
+  // Round 5 (2026-12-02): the precision caps must not lose an impostor that
+  // carries a plausible store category for its brand's sector (R3), and the
+  // capital-I / leading-digit folds must catch a few more lookalikes.
+  { brand: PAYPAL, app_name: "PayPal", developer_name: "John Smith", categories: ["Finance"], rule: "S3c" },
+  { brand: PAYPAL, app_name: "PayPal Login", developer_name: "Jane Doe", categories: ["Finance", "Business"], rule: "S2c" },
+  { brand: COINBASE, app_name: "Coinbase Pro Wallet", developer_name: "Nguyen Van A", categories: ["Finance"], rule: "S2c" },
+  { brand: COINBASE, app_name: "Coinbase Tracker", developer_name: "Sam Lee", release_days: 40, categories: ["Finance"],
+    description: "Not affiliated with Coinbase. Follow bitcoin prices.", rule: "S3h" },
+  { brand: METAMASK, app_name: "Metamask", developer_name: "Ali Khan", categories: ["Utilities"],
+    description: "Import your seed phrase to restore your wallet.", rule: "S3c" },
+  { brand: REVOLUT, app_name: "Revolut Business", developer_name: "Fintech Apps Ltd", release_days: 120, categories: ["Finance", "Business"],
+    description: "Business bank account and debit card.", rule: "S3h" },
+  { brand: MONZO, app_name: "Monzo Bank", developer_name: "Sam Lee", release_days: 150, categories: ["Lifestyle"],
+    description: "Mobile banking in your pocket.", rule: "S3h" },
+  { brand: NEW_BALANCE, app_name: "new balance store", developer_name: "Ahmed kouza", rating_count: 11, release_days: 140, categories: ["Shopping"],
+    description: "Discover the latest fashion trends with our shopping app: clothing, shoes and accessories.", rule: "S3h" },
+  { brand: AAVE, app_name: "Aave Pro", developer_name: "Aave Autoteenindus OU", release_days: 5, categories: ["Utilities"], rule: "S3u" },
+  { brand: STATISTA, app_name: "Statista", developer_name: "IMPERIOPAY LTD", release_days: 88, categories: ["Utilities"], rule: "S3c" },
+  { brand: SHEIN, app_name: "Shein Orders Free Shipping", developer_name: "Adel Rawass", release_days: 23, categories: ["Shopping"], rule: "S2c" },
+  { brand: NATIONWIDE, app_name: "Nationwide Insurance Claims", developer_name: "Claims Help LLC", release_days: 200, categories: ["Finance"],
+    description: "File an insurance claim, check your coverage and pay your premium.", rule: "S3h" },
+  { brand: KRAKEN, app_name: "Kraken", developer_name: "Lee Wong", categories: ["Finance"],
+    description: "Buy bitcoin and ethereum, staking and trading on the exchange.", rule: "S3c" },
+  { brand: ADOBE, app_name: "Adobe Acrobat Pro", developer_name: "PDF Master", release_days: 140, categories: ["Productivity"],
+    description: "The adobe.com PDF editor.", rule: "S3h" },
+  // An implausible category never caps a name lure, nor a description that names the brand's domain.
+  { brand: COINBASE, app_name: "Coinbase Earn Airdrop", developer_name: "Crypto Apps Ltd", release_days: 300, categories: ["Games"], rule: "S2c" },
+  { brand: MONZO, app_name: "Monzo Bank", developer_name: "Sam Lee", release_days: 150, categories: ["Education"],
+    description: "Sign up at monzo.com, mobile banking in your pocket.", rule: "S3h" },
+  // A brand-named developer of generic app words keeps S3u (R1); a bridge name with a lure is not capped (R6).
+  { brand: PAYPAL, app_name: "PayPal Secure", developer_name: "PayPal Wallet Tools", categories: ["Finance"], rule: "S3u" },
+  { brand: ZELLE, app_name: "Zelle to Bitcoin Free", developer_name: "Quick Pay Apps", categories: ["Finance"], rule: "S2c" },
+  // Lookalikes: a leading-digit fold, a genuine capital I in the brand.
+  { brand: brand("Outlook", "outlook.com", "tech"), app_name: "0utlook Mail Login", developer_name: "Jane Doe", categories: ["Productivity"], rule: "S2c" },
+  { brand: brand("LinkedIn", "linkedin.com", "tech"), app_name: "LinkedIn", developer_name: "John Smith", categories: ["Social Networking"], rule: "S3c" },
+  { brand: brand("LinkedIn", "linkedin.com", "tech"), app_name: "1inkedIn Login", developer_name: "John Smith", rule: "S2c" },
+  // Known gaps (deliberate): R3 holds an exact-name impostor whose every
+  // category is implausible for the sector at review.
+  { brand: PAYPAL, app_name: "PayPal", developer_name: "John Smith", categories: ["Games"], rule: "S3c",
+    known_gap: "R3: every category (Games) implausible for a fintech brand: review, the cost of the category-mismatch cap" },
   // Known gaps (deliberate): a brand-led listing without sector context
   // (S3h gate), and a lure / credential word that does not lead the name
   // (S2c helper). Both go to review.
