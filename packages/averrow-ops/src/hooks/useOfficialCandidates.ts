@@ -1,6 +1,6 @@
 // Staff review of App Store official-app candidates
 // (GET /api/admin/app-store/official-candidates, POST .../:id/approve|reject).
-import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query';
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api';
 import type { CandidateStatus } from '@/lib/official-candidates';
 
@@ -37,35 +37,42 @@ const PAGE = 200; // server max
 const MAX_PAGES = 5;
 
 /** Loads every row for a status (up to 1000) so brand filtering and grouping are exact. */
-export function useOfficialCandidates(status: CandidateStatus | '') {
+export function useOfficialCandidates(status: CandidateStatus | '', brandId = '') {
   return useQuery({
-    queryKey: ['official-candidates', status],
+    queryKey: ['official-candidates', status, brandId],
     queryFn: async (): Promise<OfficialCandidatesResult> => {
-      const rows: OfficialCandidate[] = [];
+      const byId = new Map<string, OfficialCandidate>();
       let total = 0;
       for (let page = 0; page < MAX_PAGES; page++) {
         const qs = new URLSearchParams({ limit: String(PAGE), offset: String(page * PAGE) });
         if (status) qs.set('status', status);
+        if (brandId) qs.set('brand_id', brandId);
         const res = await api.get<OfficialCandidate[]>(`/api/admin/app-store/official-candidates?${qs.toString()}`);
         if (!res.success) throw new Error(res.error ?? 'Could not load official-app candidates');
         const batch = res.data ?? [];
-        rows.push(...batch);
-        total = res.total ?? rows.length;
-        if (batch.length < PAGE || rows.length >= total) break;
+        for (const r of batch) byId.set(r.id, r);
+        total = res.total ?? byId.size;
+        if (batch.length < PAGE || byId.size >= total) break;
       }
+      const rows = [...byId.values()];
       return { rows, total, truncated: rows.length < total };
     },
-    placeholderData: keepPreviousData,
+    // Keep the previous rows while only the brand changes; never show another
+    // status's rows (they would carry live buttons for the wrong list).
+    placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === status ? prev : undefined),
   });
 }
 
 /** Failure of a decision call, carrying the HTTP status (403 / 409 are handled by the UI). */
 export class CandidateDecisionError extends Error {
   readonly status: number;
-  constructor(message: string, status: number) {
+  /** Machine code from the response body, e.g. 'merge_conflict'. */
+  readonly code: string | null;
+  constructor(message: string, status: number, code: string | null = null) {
     super(message);
     this.name = 'CandidateDecisionError';
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -96,14 +103,20 @@ export function useDecideOfficialCandidate() {
         `/api/admin/app-store/official-candidates/${encodeURIComponent(vars.id)}/${vars.decision}`,
       );
       if (!res.success) {
-        throw new CandidateDecisionError(res.error ?? `Request failed: ${res.status ?? 'error'}`, res.status ?? 0);
+        const code = (res as { code?: unknown }).code;
+        throw new CandidateDecisionError(
+          res.error ?? `Request failed: ${res.status ?? 'error'}`,
+          res.status ?? 0,
+          typeof code === 'string' ? code : null,
+        );
       }
       return res.data ?? null;
     },
     onSuccess: (_d, vars) => refresh(vars.brandId),
     // 409 means someone else decided it: the list is stale, so refresh it too.
     onError: (err, vars) => {
-      if (err instanceof CandidateDecisionError && err.status === 409) refresh(vars.brandId);
+      // A merge conflict leaves the candidate pending: nothing is stale, the user retries.
+      if (err instanceof CandidateDecisionError && err.status === 409 && err.code !== 'merge_conflict') refresh(vars.brandId);
     },
   });
 }

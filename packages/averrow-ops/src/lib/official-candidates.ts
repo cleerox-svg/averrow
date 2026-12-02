@@ -57,6 +57,20 @@ export function safeHttpUrl(raw: unknown): string | null {
   }
 }
 
+const STORE_HOSTS = new Set(['apps.apple.com', 'itunes.apple.com', 'play.google.com']);
+
+/** An https URL on a known app-store host (apple / google play), else null. */
+export function safeStoreUrl(raw: unknown): string | null {
+  const u = safeHttpUrl(raw);
+  if (!u) return null;
+  try {
+    const url = new URL(u);
+    return url.protocol === 'https:' && STORE_HOSTS.has(url.hostname.toLowerCase()) ? u : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Host of a validated http(s) URL (for display as text), else null. */
 export function hostOf(raw: unknown): string | null {
   const u = safeHttpUrl(raw);
@@ -73,13 +87,13 @@ function asRecord(v: unknown): Record<string, unknown> | null {
 }
 
 /**
- * Link to the store listing: the row's `app_url` when it is a valid http(s) URL,
- * else `evidence.app_url`, else built from the numeric store-issued app id (iOS). Anything else: null.
+ * Link to the store listing: the row's `app_url` when it is a https URL on apps.apple.com / itunes.apple.com / play.google.com,
+ * else `evidence.app_url` (same rule), else built from the numeric store-issued app id (iOS). Anything else: null.
  */
 export function listingUrl(platform: string, appId: string, evidence: unknown, appUrl?: unknown): string | null {
-  const fromRow = safeHttpUrl(appUrl);
+  const fromRow = safeStoreUrl(appUrl);
   if (fromRow) return fromRow;
-  const fromEvidence = safeHttpUrl(asRecord(evidence)?.app_url);
+  const fromEvidence = safeStoreUrl(asRecord(evidence)?.app_url);
   if (fromEvidence) return fromEvidence;
   if (platform.toLowerCase() === 'ios' && /^\d{1,15}$/.test(appId)) {
     return `https://apps.apple.com/app/id${appId}`;

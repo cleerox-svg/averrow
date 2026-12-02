@@ -50,6 +50,13 @@ describe('listingUrl', () => {
     expect(listingUrl('ios', '"><script>', null)).toBeNull();
     expect(listingUrl('google_play', '123', null)).toBeNull();
   });
+  it('only accepts apple / google play hosts for app_url', () => {
+    expect(listingUrl('ios', 'x', null, 'https://itunes.apple.com/us/app/id1')).toBe('https://itunes.apple.com/us/app/id1');
+    expect(listingUrl('ios', 'x', null, 'https://apps.apple.com.evil.com/id1')).toBeNull();
+    expect(listingUrl('ios', 'x', null, 'http://apps.apple.com/id1')).toBeNull();
+    expect(listingUrl('ios', '5', null, 'https://evil.com/')).toBe('https://apps.apple.com/app/id5');
+    expect(listingUrl('ios', 'x', { app_url: 'https://evil.com/' })).toBeNull();
+  });
   it('prefers a valid evidence app_url and ignores an unsafe one', () => {
     expect(listingUrl('ios', '1', { app_url: 'https://apps.apple.com/us/app/x/id1' })).toBe('https://apps.apple.com/us/app/x/id1');
     expect(listingUrl('google_play', '1', { app_url: 'javascript:alert(1)' })).toBeNull();

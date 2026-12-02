@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
@@ -96,6 +96,104 @@ describe('OfficialAppsReview list', () => {
     mocks.get.mockRejectedValue(new Error('boom'));
     renderWithProviders(<OfficialAppsReview />);
     expect(await screen.findByText("Couldn't load candidates")).toBeInTheDocument();
+  });
+});
+
+describe('OfficialAppsReview round 3', () => {
+  afterEach(() => { window.history.pushState({}, '', '/'); });
+
+  it('stacks the selects full-width on narrow screens and caps them on wide ones', async () => {
+    listing([cand()]);
+    renderWithProviders(<OfficialAppsReview />);
+    await screen.findByText('Acme Pay');
+    for (const name of ['Filter by brand', 'Sort brands']) {
+      const sel = screen.getByLabelText(name);
+      expect(sel.className).toMatch(/(^| )w-full( |$)/);
+      expect(sel.className).toContain('min-w-0');
+      expect(sel.className).toContain('max-w-full');
+      expect(sel.className).toContain('truncate');
+      expect(sel.className).toContain('sm:max-w-[16rem]');
+    }
+  });
+
+  it('dedupes rows by id and sends brand_id to the server', async () => {
+    window.history.pushState({}, '', '/?brand_id=b1');
+    listing([cand(), cand()]);
+    renderWithProviders(<OfficialAppsReview />);
+    await screen.findByText('Acme Pay');
+    expect(screen.getAllByText('Acme Pay')).toHaveLength(1);
+    expect(mocks.get.mock.calls.some(([u]) => String(u).includes('brand_id=b1'))).toBe(true);
+  });
+
+  it('keeps the deep-linked brand across a status change', async () => {
+    window.history.pushState({}, '', '/?brand_id=b1');
+    listing([cand()]);
+    renderWithProviders(<OfficialAppsReview />);
+    await screen.findByText('Acme Pay');
+    await userEvent.click(screen.getByRole('button', { name: 'Rejected' }));
+    await waitFor(() => expect(mocks.get.mock.calls.some(([u]) => /status=rejected/.test(String(u)) && /brand_id=b1/.test(String(u)))).toBe(true));
+    expect(screen.getByLabelText('Filter by brand')).toHaveValue('b1');
+  });
+
+  it('does not show the previous status rows (with live buttons) after a status change', async () => {
+    mocks.get.mockImplementation((u: string) => String(u).includes('status=pending')
+      ? Promise.resolve({ success: true, data: [cand()], total: 1 })
+      : new Promise(() => {}));
+    renderWithProviders(<OfficialAppsReview />);
+    await screen.findByText('Acme Pay');
+    await userEvent.click(screen.getByRole('button', { name: 'Rejected' }));
+    await waitFor(() => expect(screen.queryByText('Acme Pay')).toBeNull());
+    expect(screen.queryByRole('button', { name: /Approve Acme Pay/ })).toBeNull();
+  });
+
+  it('counts only brands with rows in the Brands tile, not the injected deep-link option', async () => {
+    window.history.pushState({}, '', '/?brand_id=b9');
+    listing([cand(), cand({ id: 'c2', brand_id: 'b2', brand_name: 'Zed' })]);
+    renderWithProviders(<OfficialAppsReview />);
+    const label = await screen.findByText('Brands');
+    const tileText = () => {
+      let el: HTMLElement | null = label;
+      for (let i = 0; i < 4 && el && !/\d/.test(el.textContent ?? ''); i++) el = el.parentElement;
+      return el?.textContent ?? '';
+    };
+    await waitFor(() => expect(tileText()).toMatch(/Brands\s*2$/));
+    expect(screen.getByRole('option', { name: 'b9' })).toBeInTheDocument();
+  });
+
+  it('truncation banner points at status / brand filters, not search', async () => {
+    mocks.get.mockImplementation(() => Promise.resolve({ success: true, data: [cand()], total: 5000 }));
+    renderWithProviders(<OfficialAppsReview />);
+    expect(await screen.findByText(/Filter by status or brand to see the rest/)).toBeInTheDocument();
+    expect(screen.queryByText(/search to see/)).toBeNull();
+  });
+
+  it('only links allow-listed store hosts; others fall back to the numeric id or no link', async () => {
+    listing([
+      cand({ id: 'c1', app_id: 'abc', app_url: 'https://evil.example/x' }),
+      cand({ id: 'c2', app_id: '222', app_name: 'Second', app_url: 'https://evil.example/y' }),
+      cand({ id: 'c3', app_id: 'xyz', app_name: 'Third', platform: 'google_play', app_url: 'https://play.google.com/store/apps/details?id=a.b' }),
+    ]);
+    renderWithProviders(<OfficialAppsReview />);
+    await screen.findByText('Acme Pay');
+    const links = screen.getAllByRole('link', { name: /View App Store listing/ });
+    expect(links.map((l) => l.getAttribute('href'))).toEqual([
+      'https://apps.apple.com/app/id222',
+      'https://play.google.com/store/apps/details?id=a.b',
+    ]);
+    expect(screen.getAllByText('No store link')).toHaveLength(1);
+  });
+
+  it('merge_conflict 409 keeps the dialog open with a retry message and does not refetch', async () => {
+    listing([cand()]);
+    mocks.post.mockResolvedValue({ success: false, status: 409, code: 'merge_conflict', error: 'conflict' });
+    renderWithProviders(<OfficialAppsReview />);
+    await userEvent.click(await screen.findByRole('button', { name: /Approve Acme Pay/ }));
+    const dialog = await screen.findByRole('dialog');
+    const before = mocks.get.mock.calls.length;
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Approve and add developer' }));
+    expect(await screen.findByText(/official list changed at the same time/)).toBeInTheDocument();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(mocks.get.mock.calls.length).toBe(before);
   });
 });
 
