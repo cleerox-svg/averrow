@@ -93,6 +93,19 @@ describe.skipIf(!hasSqlite())("official-candidate review routes", () => {
     expect((await call(env, "GET", "/api/admin/app-store/official-candidates?status=bogus", "u_admin", "admin")).status).toBe(400);
   });
 
+  it("list: returns the candidate listing's app_url, http(s) only, else null", async () => {
+    const { raw, env } = setup();
+    raw.exec("UPDATE app_store_official_candidates SET listing_id = 'l1' WHERE id = 'c1'");
+    raw.prepare(`INSERT INTO app_store_listings (id, brand_id, store, app_id, app_name, app_url)
+      VALUES ('l2', 'b1', 'ios', '102', 'Acme B', 'javascript:alert(1)')`).run();
+    raw.exec("UPDATE app_store_official_candidates SET listing_id = 'l2' WHERE id = 'c2'");
+    raw.exec("UPDATE app_store_listings SET app_url = 'https://apps.apple.com/app/id101' WHERE id = 'l1'");
+    const res = await call(env, "GET", "/api/admin/app-store/official-candidates", "u_admin", "admin");
+    const body = await res.json<{ data: Array<{ id: string; app_url: string | null }> }>();
+    const byId = Object.fromEntries(body.data.map((d) => [d.id, d.app_url]));
+    expect(byId).toEqual({ c1: "https://apps.apple.com/app/id101", c2: null, c3: null });
+  });
+
   it("approve/reject: auditor and client are refused and nothing changes", async () => {
     const { raw, env } = setup();
     for (const [sub, role] of [["u_auditor", "auditor"], ["u_client", "client"]] as const) {

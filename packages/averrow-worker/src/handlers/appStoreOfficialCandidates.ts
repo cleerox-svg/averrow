@@ -26,6 +26,7 @@ import {
   parseAutofillParams,
   retryD1,
   runOfficialAutofill,
+  safeSellerUrl,
   type AutofillProgress,
   type AutofillResult,
   type CandidateStatus,
@@ -127,6 +128,8 @@ interface CandidateRow {
   decided_by: string | null;
   decided_at: string | null;
   created_at: string;
+  /** app_store_listings.app_url of the candidate's listing (raw; validated before it is returned). */
+  app_url: string | null;
 }
 
 function parseEvidence(raw: string | null): unknown {
@@ -163,9 +166,10 @@ export async function handleListOfficialCandidates(request: Request, env: Env): 
       db.prepare(`
         SELECT c.id, c.brand_id, b.name AS brand_name, c.listing_id, c.platform, c.app_id, c.bundle_id,
                c.app_name, c.developer_name, c.developer_id, c.reason, c.evidence, c.status,
-               c.decided_by, c.decided_at, c.created_at
+               c.decided_by, c.decided_at, c.created_at, l.app_url
         FROM app_store_official_candidates c
         LEFT JOIN brands b ON b.id = c.brand_id
+        LEFT JOIN app_store_listings l ON l.id = c.listing_id
         ${whereSql}
         ORDER BY c.created_at DESC, c.id
         LIMIT ? OFFSET ?
@@ -173,7 +177,8 @@ export async function handleListOfficialCandidates(request: Request, env: Env): 
       db.prepare(`SELECT COUNT(*) AS n FROM app_store_official_candidates c ${whereSql}`)
         .bind(...binds).first<{ n: number }>(),
     ]);
-    const data = (rows.results ?? []).map((r) => ({ ...r, evidence: parseEvidence(r.evidence) }));
+    // app_url: the listing's store page, absolute http(s) only, else null.
+    const data = (rows.results ?? []).map((r) => ({ ...r, evidence: parseEvidence(r.evidence), app_url: safeSellerUrl(r.app_url) }));
     return json({ success: true, data, total: Number(total?.n ?? 0) }, 200, origin);
   } catch {
     return json({ success: false, error: "An internal error occurred" }, 500, origin);
