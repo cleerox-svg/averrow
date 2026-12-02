@@ -389,7 +389,7 @@ const UPSERT_LISTING_SQL = `
         severity              = excluded.severity,
         last_checked          = datetime('now'),
         updated_at            = datetime('now')
-      RETURNING id, classified_by, classification
+      RETURNING id, classified_by, classification, status
     `;
 
 /**
@@ -434,7 +434,7 @@ const UPSERT_LISTING_V2_ONLY_SQL = `
         description       = excluded.description,
         last_checked      = datetime('now'),
         updated_at        = datetime('now')
-      RETURNING id, classified_by, classification
+      RETURNING id, classified_by, classification, status
     `;
 
 /** v1 columns of an app stored for the v2 shadow only: a non-finding. */
@@ -454,9 +454,16 @@ const OPEN_ALERT_SOURCE_CHUNK = 90;
 /**
  * Listing ids that already have an app_store_impersonation alert a human has
  * not RESOLVED: open (new / acknowledged / investigating) or closed as
- * handled (false_positive, dismissed — the same "already alerted" rule as
- * the claim-time backfill's primeDedup, lib/alert-backfill.ts). Only a
- * `resolved` alert lets a later scan alert again (the impostor came back).
+ * handled (false_positive, dismissed). Only a `resolved` alert lets a later
+ * live scan alert again (the impostor came back).
+ *
+ * Known, deliberate difference from the claim-time backfill's primeDedup
+ * (lib/alert-backfill.ts): primeDedup dedupes on an alert of ANY status, so
+ * the backfill never re-alerts a listing, while the live scan re-alerts after
+ * `resolved`. And the live scan never alerts a listing staff classified
+ * (classified_by 'manual') or one whose stored status is not 'active'; the
+ * backfill gates on status 'active' but not on classified_by, so it may
+ * alert a manual-classified active listing.
  * One read per 90 ids, served by idx_alerts_source (source_type, source_id).
  */
 export async function handledAppStoreAlertSourceIds(env: Env, listingIds: readonly string[]): Promise<Set<string>> {
@@ -557,7 +564,7 @@ export async function scanAppStoreForBrand(
       app.version, JSON.stringify(app.categories), description,
       verdict.classification, verdict.confidence, verdict.reason,
       verdict.impersonation_score, JSON.stringify(verdict.signals), verdict.severity,
-    ).first<{ id: string; classified_by: string | null; classification: string | null }>();
+    ).first<{ id: string; classified_by: string | null; classification: string | null; status: string | null }>();
     if (!upserted?.id) {
       // Without the stored id there is nothing to alert on or report; skip
       // this app only, the rest of the brand's results still go through.
@@ -568,11 +575,14 @@ export async function scanAppStoreForBrand(
     written.push({ id: listingId, app });
     if (shadowOnly) continue;
 
-    // A human's classification of the stored row wins: no alert for a listing
-    // staff marked (classified_by 'manual' — the upsert preserves it).
+    // A human's decision on the stored row wins: no alert for a listing staff
+    // classified (classified_by 'manual') or whose status is not 'active'
+    // (false_positive / resolved / … — the upserts never change status). The
+    // status gate matches the claim-time backfill (lib/alert-backfill.ts).
     const humanClassified = upserted.classified_by === "manual";
+    const listingActive = upserted.status === "active";
     if ((verdict.severity === "HIGH" || verdict.severity === "CRITICAL") && verdict.classification === "impersonation" &&
-      alertUserId && !humanClassified) {
+      alertUserId && !humanClassified && listingActive) {
       candidates.push({ index: results.length, listingId, app, verdict });
     }
     results.push({
