@@ -120,7 +120,8 @@
  *        company; bank / credit union / broking / securities …), not an
  *        individual, not the exact name, no lure
  * R3 needs the listing's categories (AppListingV2.categories); without them
- * it never fires.
+ * it never fires. Both callers pass them: the scanner (iTunes genres,
+ * v2ListingFromITunesApp) and the shadow backfill (stored JSON text).
  *
  * Matching: names are NFKD-folded with marks and format characters
  * stripped; brand tokens are matched in a skeleton form (Cyrillic / Greek

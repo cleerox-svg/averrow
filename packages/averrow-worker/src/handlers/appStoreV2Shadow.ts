@@ -78,6 +78,8 @@ interface ListingRow {
   rating_count: number | null;
   release_date: string | null;
   description: string | null;
+  /** Stored JSON-array text (iTunes genres); the classifier parses it (R3). */
+  categories: string | null;
   classification: string | null;
   severity: string | null;
   classification_v2: string | null;
@@ -128,7 +130,7 @@ export async function runAppStoreV2ShadowBackfill(
   const db = store(env, "core");
   const rows = (await db.prepare(`
     SELECT id, brand_id, store, app_id, bundle_id, app_name, developer_name, developer_id,
-           seller_url, rating_count, release_date, description, classification, severity,
+           seller_url, rating_count, release_date, description, categories, classification, severity,
            classification_v2, rule_v2
     FROM app_store_listings
     WHERE classified_by IN ('system', 'v2_shadow') AND id > ?

@@ -36,6 +36,7 @@ import {
   parseJsonArray,
   shadowUpdateStatement,
   toAppStoreBrandV2,
+  type AppListingV2,
 } from "../lib/app-store-classifier-v2";
 import type { Env } from "../types";
 
@@ -723,6 +724,27 @@ export async function scanAppStoreForBrand(
 const V2_SHADOW_BATCH = 50;
 
 /**
+ * The v2 classifier input for a scanned iOS app. `categories` (iTunes
+ * `genres`, primary first) feeds round 5's R3 category-mismatch cap; without
+ * it R3 never fires.
+ */
+export function v2ListingFromITunesApp(app: ITunesApp): AppListingV2 {
+  return {
+    store: STORE_IOS,
+    app_id: app.app_id,
+    bundle_id: app.bundle_id,
+    app_name: app.app_name,
+    developer_name: app.developer_name,
+    developer_id: app.developer_id,
+    seller_url: app.seller_url,
+    rating_count: app.rating_count,
+    release_date: app.release_date,
+    description: app.description,
+    categories: app.categories,
+  };
+}
+
+/**
  * Compute v2 for the listings one brand scan just wrote and store it in the
  * shadow columns. Batch context (publisher evidence, data-driven generic
  * tokens, trusted seller domains) is one set of grouped reads per scan;
@@ -743,18 +765,7 @@ async function writeAppStoreV2Shadow(
   );
   const stmts: D1PreparedStatement[] = [];
   for (const { id, app } of written) {
-    const v2 = classifyWithBatchContext(batch, brand.id, {
-      store: STORE_IOS,
-      app_id: app.app_id,
-      bundle_id: app.bundle_id,
-      app_name: app.app_name,
-      developer_name: app.developer_name,
-      developer_id: app.developer_id,
-      seller_url: app.seller_url,
-      rating_count: app.rating_count,
-      release_date: app.release_date,
-      description: app.description,
-    });
+    const v2 = classifyWithBatchContext(batch, brand.id, v2ListingFromITunesApp(app));
     if (v2) stmts.push(shadowUpdateStatement(db, id, v2));
   }
   for (let i = 0; i < stmts.length; i += V2_SHADOW_BATCH) {
