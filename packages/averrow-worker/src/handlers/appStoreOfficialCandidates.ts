@@ -31,6 +31,7 @@ import {
   type CandidateStatus,
 } from "../lib/app-store-official-autofill";
 import { assertBrandAccess, reclassifyAllowlistedListings } from "./appStoreMonitor";
+import { defaultAasaDeps, lookupAasa } from "../lib/apple-app-site-association";
 import type { Env } from "../types";
 
 // ─── Internal: auto-fill run ────────────────────────────────────
@@ -45,7 +46,7 @@ export async function handleOfficialAutofill(request: Request, env: Env, url: UR
   const params = parsed.value;
   // Filled as entries are added, so the audit row lists them even when the
   // run throws part-way.
-  const progress: AutofillProgress = { added: [] };
+  const progress: AutofillProgress = { added: [], errors: [] };
   let result: AutofillResult | null = null;
   let failure: string | null = null;
   try {
@@ -55,6 +56,7 @@ export async function handleOfficialAutofill(request: Request, env: Env, url: UR
       (brandId, entries) => reclassifyAllowlistedListings(env, brandId, entries),
       Date.now(),
       progress,
+      { aasa: (canonical) => lookupAasa(canonical, defaultAasaDeps(env.CACHE)) },
     );
   } catch (err) {
     failure = err instanceof Error ? err.message : String(err);
@@ -86,6 +88,7 @@ export async function handleOfficialAutofill(request: Request, env: Env, url: UR
             done: result?.done ?? null,
             added: progress.added.slice(0, AUTOFILL_AUDIT_ADDED_CAP).map((a) => ({ brand_id: a.brand_id, app_id: a.app_id })),
             added_truncated: progress.added.length > AUTOFILL_AUDIT_ADDED_CAP,
+            apply_errors: progress.errors.slice(0, 50),
           },
           request,
         });
@@ -204,12 +207,25 @@ export async function handleDecideOfficialCandidate(
     const newStatus = decision === "approve" ? "approved" : "rejected";
     // Claim the decision first (guarded on 'pending'), so two concurrent
     // decisions cannot both apply.
-    const claim = await retryD1(() => db.prepare(`
-      UPDATE app_store_official_candidates
-      SET status = ?, decided_by = ?, decided_at = datetime('now')
-      WHERE id = ? AND status = 'pending'
-    `).bind(newStatus, userId, candidateId).run(), "official_candidates.decide");
-    if ((claim.meta?.changes ?? 0) === 0) {
+    let attempts = 0;
+    const claim = await retryD1(() => {
+      attempts++;
+      return db.prepare(`
+        UPDATE app_store_official_candidates
+        SET status = ?, decided_by = ?, decided_at = datetime('now')
+        WHERE id = ? AND status = 'pending'
+      `).bind(newStatus, userId, candidateId).run();
+    }, "official_candidates.decide");
+    let claimed = (claim.meta?.changes ?? 0) > 0;
+    if (!claimed && attempts > 1) {
+      // The first attempt may have committed and lost its response: read the
+      // row back and treat our own decision as ours.
+      const back = await retryD1(() => db.prepare(
+        "SELECT status, decided_by FROM app_store_official_candidates WHERE id = ?",
+      ).bind(candidateId).first<{ status: string; decided_by: string | null }>(), "official_candidates.decide_read");
+      claimed = back?.status === newStatus && back.decided_by === userId;
+    }
+    if (!claimed) {
       return json({ success: false, error: "Candidate was decided concurrently" }, 409, origin);
     }
 
@@ -225,9 +241,10 @@ export async function handleDecideOfficialCandidate(
     let added = 0;
     if (decision === "approve") {
       // Store-issued ids only — never developer_name (lib/app-store-official-autofill.ts header).
+      // A staff approve may add developer_id; auto-fill never does.
       const entry = entryForListing({
         store: cand.platform, app_id: cand.app_id, bundle_id: cand.bundle_id, developer_id: cand.developer_id,
-      });
+      }, { includeDeveloperId: true });
       const merge = await mergeIntoBrandOfficialApps(db, cand.brand_id, [entry]);
       if (!merge.ok) {
         // Release the claim so the decision can be retried.

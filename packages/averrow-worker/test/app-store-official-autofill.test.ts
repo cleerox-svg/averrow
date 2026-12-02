@@ -21,6 +21,7 @@ import {
   runOfficialAutofill,
   type CandidateListing,
   type DecisionInput,
+  type AutofillDeps,
   type AutofillProgress,
   type OfficialAppEntry,
 } from "../src/lib/app-store-official-autofill";
@@ -59,17 +60,17 @@ describe("established-developer guard", () => {
   const cutoff = new Date(monthsAgoMs(NOW, 24)).toISOString();
 
   it("accepts an oldest listing released exactly 24 months ago with exactly 1,000 ratings", () => {
-    expect(isEstablishedDeveloper({ app_id: "x", release_date: cutoff, rating_count: AUTOFILL_MIN_OLDEST_RATINGS }, NOW)).toBe(true);
+    expect(isEstablishedDeveloper({ app_id: "x", release_date: cutoff, rating_count: AUTOFILL_MIN_OLDEST_RATINGS }, NOW, undefined, DEPS)).toBe(true);
   });
   it("rejects one released a second too recently", () => {
     const late = new Date(monthsAgoMs(NOW, 24) + 1000).toISOString();
-    expect(isEstablishedDeveloper({ app_id: "x", release_date: late, rating_count: 5000 }, NOW)).toBe(false);
+    expect(isEstablishedDeveloper({ app_id: "x", release_date: late, rating_count: 5000 }, NOW, undefined, DEPS)).toBe(false);
   });
   it("rejects 999 ratings, null ratings, an unparseable date and no listing", () => {
-    expect(isEstablishedDeveloper({ app_id: "x", release_date: cutoff, rating_count: 999 }, NOW)).toBe(false);
-    expect(isEstablishedDeveloper({ app_id: "x", release_date: cutoff, rating_count: null }, NOW)).toBe(false);
-    expect(isEstablishedDeveloper({ app_id: "x", release_date: "not a date", rating_count: 5000 }, NOW)).toBe(false);
-    expect(isEstablishedDeveloper(null, NOW)).toBe(false);
+    expect(isEstablishedDeveloper({ app_id: "x", release_date: cutoff, rating_count: 999 }, NOW, undefined, DEPS)).toBe(false);
+    expect(isEstablishedDeveloper({ app_id: "x", release_date: cutoff, rating_count: null }, NOW, undefined, DEPS)).toBe(false);
+    expect(isEstablishedDeveloper({ app_id: "x", release_date: "not a date", rating_count: 5000 }, NOW, undefined, DEPS)).toBe(false);
+    expect(isEstablishedDeveloper(null, NOW, undefined, DEPS)).toBe(false);
   });
 });
 
@@ -190,11 +191,13 @@ describe("official_apps merge", () => {
     expect(isOnOfficialApps([{ platform: "android", bundle_id: "com.acme.app" }], { platform: "ios", bundle_id: "com.acme.app" })).toBe(false);
   });
 
-  it("automation writes store-issued ids only, never developer_name", () => {
+  it("automation writes platform + app_id + bundle_id only; developer_id only for a staff approve", () => {
     const e = entryForListing({ store: " IOS ", app_id: "111", bundle_id: "com.acme.app", developer_id: "dev1" });
-    expect(e).toEqual({ platform: "ios", app_id: "111", bundle_id: "com.acme.app", developer_id: "dev1" });
-    // Even when handed a full listing row, developer_name is not copied.
-    expect(entryForListing(listing())).not.toHaveProperty("developer_name");
+    expect(e).toEqual({ platform: "ios", app_id: "111", bundle_id: "com.acme.app" });
+    expect(entryForListing({ store: "ios", app_id: "111", bundle_id: null, developer_id: "dev1" }, { includeDeveloperId: true }))
+      .toEqual({ platform: "ios", app_id: "111", developer_id: "dev1" });
+    // Even when handed a full listing row, developer_name is never copied.
+    expect(entryForListing(listing(), { includeDeveloperId: true })).not.toHaveProperty("developer_name");
   });
 
   it("safeSellerUrl keeps http(s) URLs only", () => {
@@ -218,6 +221,10 @@ describe("params", () => {
 });
 
 // ─── Run against the migration-derived schema ───────────────────
+
+/** AASA stub: every seeded bundle id is vouched for by its brand's domain. */
+const AASA_IDS = ["com.acme.main", "com.acme.pay", "com.acme.app", "com.imp", "com.phish", "com.acmegroup"].map((b) => `TEAM123.${b}`);
+const DEPS: AutofillDeps = { aasa: async () => ({ ok: true, appIds: AASA_IDS, url: "https://acme.com/.well-known/apple-app-site-association" }) };
 
 const TABLES = ["brands", "app_store_listings", "app_store_official_candidates", "alerts", "takedown_requests"];
 
@@ -278,7 +285,7 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
     seed(raw);
     const reclassified: string[] = [];
     const res = await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: true },
-      async (b) => { reclassified.push(b); }, NOW);
+      async (b) => { reclassified.push(b); }, NOW, undefined, DEPS);
     expect(res.brands_scanned).toBe(3); // b_acme, b_imp, b_phish (tracked excluded)
     expect(res.auto_fill).toBe(2); // a1, a2 (developer established through a1)
     expect(res.review).toBe(3); // a3, p1, i1
@@ -298,7 +305,7 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
     const db = d1FromSqlite(raw);
     const reclassified: Array<[string, number]> = [];
     const res = await runOfficialAutofill(db, { limit: 50, cursor: null, dryRun: false },
-      async (b, e) => { reclassified.push([b, e.length]); }, NOW);
+      async (b, e) => { reclassified.push([b, e.length]); }, NOW, undefined, DEPS);
     expect(res.official_apps_added).toBe(2);
     expect(res.brands_updated).toBe(1);
     expect(res.candidates_written).toBe(5);
@@ -321,7 +328,7 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
 
     // A staff rejection survives a re-run, and nothing is added twice.
     raw.exec("UPDATE app_store_official_candidates SET status = 'rejected' WHERE app_id = '103'");
-    const again = await runOfficialAutofill(db, { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW);
+    const again = await runOfficialAutofill(db, { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW, undefined, DEPS);
     expect(again.official_apps_added).toBe(0);
     expect(again.candidates_written).toBe(0);
     expect(raw.prepare("SELECT status FROM app_store_official_candidates WHERE app_id = '103'").all()[0]).toEqual({ status: "rejected" });
@@ -330,7 +337,7 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
 
   it("only a v2 or staff impersonation verdict blocks; a scanner v1 verdict does not (owner decision 2026-12-02)", async () => {
     const decisionFor401 = async (raw: SqliteDb): Promise<string | undefined> => {
-      const res = await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: true }, async () => {}, NOW);
+      const res = await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: true }, async () => {}, NOW, undefined, DEPS);
       return res.sample.find((x) => x.app_id === "401")?.reason;
     };
     // v1-only impersonation written by the scanner (classified_by 'ai'), v2 not impersonation → auto.
@@ -354,11 +361,11 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
   it("writes store-issued ids only (no developer_name) to official_apps", async () => {
     const raw = openDerivedDb(TABLES);
     seed(raw);
-    await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW);
+    await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW, undefined, DEPS);
     const added = (officialApps(raw, "b_acme") as Array<Record<string, string>>).slice(1);
     expect(added).toEqual([
-      { platform: "ios", app_id: "101", bundle_id: "com.acme.main", developer_id: "devA" },
-      { platform: "ios", app_id: "102", bundle_id: "com.acme.pay", developer_id: "devA" },
+      { platform: "ios", app_id: "101", bundle_id: "com.acme.main" },
+      { platform: "ios", app_id: "102", bundle_id: "com.acme.pay" },
     ]);
   });
 
@@ -367,7 +374,7 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
     seed(raw);
     raw.exec("UPDATE app_store_listings SET seller_url = 'https://acme-apps.net' WHERE id = 'a1'");
     raw.exec("UPDATE app_store_listings SET seller_url = 'javascript:alert(1)' WHERE id = 'a2'");
-    const res = await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW);
+    const res = await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW, undefined, DEPS);
     expect(res.official_apps_added).toBe(0);
     const rows = raw.prepare("SELECT app_id, status, reason, evidence FROM app_store_official_candidates WHERE app_id IN ('101','102') ORDER BY app_id")
       .all() as Array<{ app_id: string; status: string; reason: string; evidence: string }>;
@@ -378,7 +385,7 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
     expect(JSON.parse(rows[1]!.evidence).seller_url).toBeNull();
   });
 
-  it("only a human-touched impersonation alert, or a submitted takedown, on the developer's listings blocks auto-fill", async () => {
+  it("only a human-touched impersonation alert, or a human-requested / submitted takedown, on the developer's listings blocks auto-fill", async () => {
     const reasonFor101 = async (mutate: (raw: SqliteDb) => void): Promise<string | undefined> => {
       const raw = openDerivedDb(TABLES);
       seed(raw);
@@ -386,17 +393,26 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
       raw.prepare(`INSERT INTO app_store_listings (id, brand_id, store, app_id, app_name, developer_name, developer_id, classification)
         VALUES ('a9', 'b_acme', 'ios', '109', 'Acme Lite', 'Acme Inc.', 'devA', 'suspicious')`).run();
       mutate(raw);
-      const res = await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: true }, async () => {}, NOW);
+      const res = await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: true }, async () => {}, NOW, undefined, DEPS);
       return res.sample.find((x) => x.app_id === "101")?.reason;
     };
     const AUTO = "established_strict_developer";
     expect(await reasonFor101(() => {})).toBe(AUTO);
-    // Untouched alerts are v1 artifacts, open or closed: not blocking.
-    for (const status of ["new", "acknowledged", "investigating", "false_positive", "resolved"]) {
-      expect(await reasonFor101((r) => alert(r, "al1", "a9", { status })), status).toBe(AUTO);
+    // Untouched v1 alerts: still 'new', or closed by automation (an `auto:` note).
+    expect(await reasonFor101((r) => alert(r, "al1", "a9", { status: "new" }))).toBe(AUTO);
+    for (const status of ["false_positive", "resolved"]) {
+      expect(await reasonFor101((r) => alert(r, "al1", "a9", { status, resolution_notes: "auto: matches the brand's own app" })), status)
+        .toBe(AUTO);
     }
-    expect(await reasonFor101((r) => alert(r, "al1", "a9", { status: "resolved", resolution_notes: "auto: matches the brand's own app" })))
-      .toBe(AUTO);
+    // A status moved off 'new' without an `auto:` note was a human.
+    for (const status of ["acknowledged", "investigating", "dismissed", "resolved"]) {
+      expect(await reasonFor101((r) => alert(r, "al1", "a9", { status })), status).toBe("impersonation_alert");
+    }
+    // acknowledged_at is set only by the staff / tenant alert routes.
+    expect(await reasonFor101((r) => {
+      alert(r, "al1", "a9", { status: "false_positive", resolution_notes: "auto: x" });
+      r.exec("UPDATE alerts SET acknowledged_at = '2026-11-01 00:00:00' WHERE id = 'al1'");
+    })).toBe("impersonation_alert");
     // Touched by a human, whatever the status.
     expect(await reasonFor101((r) => alert(r, "al1", "a9", { status: "resolved", resolution_notes: "Confirmed fake, reported" })))
       .toBe("impersonation_alert");
@@ -412,12 +428,18 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
     const takedown = (r: SqliteDb, sourceType: string, sourceId: string, status: string, submittedAt: string | null = null) =>
       r.prepare(`INSERT INTO takedown_requests (id, brand_id, target_type, target_value, evidence_summary, source_type, source_id, status, submitted_at)
         VALUES ('td1', 'b_acme', 'mobile_app', 'x', 'e', ?, ?, ?, ?)`).run(sourceType, sourceId, status, submittedAt);
-    for (const status of ["draft", "requested", "failed", "expired"]) {
+    // A Sparrow draft nobody requested, or a never-submitted failed / expired row: not blocking.
+    for (const status of ["draft", "failed", "expired"]) {
       expect(await reasonFor101((r) => takedown(r, "app_store", "a9", status)), status).toBe(AUTO);
     }
-    for (const status of ["submitted", "pending_response", "taken_down"]) {
+    // Requested by a human (status or requested_by), or submitted and beyond.
+    for (const status of ["requested", "submitted", "pending_response", "taken_down"]) {
       expect(await reasonFor101((r) => takedown(r, "app_store", "a9", status)), status).toBe("takedown_history");
     }
+    expect(await reasonFor101((r) => {
+      takedown(r, "app_store", "a9", "draft");
+      r.exec("UPDATE takedown_requests SET requested_by = 'u_cust' WHERE id = 'td1'");
+    })).toBe("takedown_history");
     expect(await reasonFor101((r) => takedown(r, "app_store_listing", "a9", "failed", "2026-11-01 10:00:00"))).toBe("takedown_history");
     expect(await reasonFor101((r) => {
       alert(r, "al1", "a9", { status: "resolved", resolution_notes: "auto: x" });
@@ -427,6 +449,109 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
     // Another developer's touched alert / submitted takedown does not block devA.
     expect(await reasonFor101((r) => { alert(r, "al1", "a5", { staff_notes: "x" }); takedown(r, "app_store", "a5", "submitted", "2026-11-01"); }))
       .toBe(AUTO);
+  });
+
+  it("auto-fill needs the bundle id in the canonical domain's AASA file; the matched appID goes in evidence", async () => {
+    const run = async (deps: AutofillDeps, dryRun = false) => {
+      const raw = openDerivedDb(TABLES);
+      seed(raw);
+      const res = await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun }, async () => {}, NOW, undefined, deps);
+      return { raw, res };
+    };
+    // No lookup wired, a failed fetch, a lookup that throws, or a file not naming the bundle → review.
+    for (const deps of [{}, { aasa: async () => ({ ok: false as const, reason: "http_404" }) },
+      { aasa: async () => { throw new Error("boom"); } },
+      { aasa: async () => ({ ok: true as const, appIds: ["TEAM123.com.acme.other", "com.acme.main"], url: "u" }) }] as AutofillDeps[]) {
+      const { res } = await run(deps, true);
+      expect(res.by_reason.no_domain_association).toBe(2);
+      expect(res.auto_fill).toBe(0);
+    }
+    // Case-insensitive bundle compare; only 101's bundle is vouched for.
+    const calls: string[] = [];
+    const { raw, res } = await run({ aasa: async (c) => { calls.push(c); return { ok: true, appIds: ["ABCDE12345.COM.ACME.MAIN"], url: "u" }; } });
+    expect(res.auto_fill).toBe(1);
+    expect(res.by_reason.no_domain_association).toBe(1);
+    expect(calls).toEqual(["acme.com"]); // once per brand, only for brands with a would-be auto-fill
+    const ev = JSON.parse((raw.prepare("SELECT evidence FROM app_store_official_candidates WHERE app_id = '101'").all()[0] as { evidence: string }).evidence);
+    expect(ev.domain_association).toBe("ABCDE12345.COM.ACME.MAIN");
+    const r102 = raw.prepare("SELECT status, reason FROM app_store_official_candidates WHERE app_id = '102'").all();
+    expect(r102).toEqual([{ status: "pending", reason: "no_domain_association" }]);
+  });
+
+  it("a rejected / removed app's developer sends the developer's other apps for the brand to review", async () => {
+    const raw = openDerivedDb(TABLES);
+    seed(raw);
+    raw.exec(`INSERT INTO app_store_official_candidates (id, brand_id, platform, app_id, developer_id, reason, status)
+              VALUES ('cx', 'b_acme', 'ios', '777', 'devA', 'removed_from_official_apps', 'rejected')`);
+    const res = await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: true }, async () => {}, NOW, undefined, DEPS);
+    expect(res.sample.filter((x) => x.brand_id === "b_acme" && ["101", "102"].includes(x.app_id)).map((x) => x.reason))
+      .toEqual(["developer_rejected", "developer_rejected"]);
+    // Another brand, or another developer, is unaffected.
+    raw.exec("UPDATE app_store_official_candidates SET developer_id = 'devZ' WHERE id = 'cx'");
+    const res2 = await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: true }, async () => {}, NOW, undefined, DEPS);
+    expect(res2.auto_fill).toBe(2);
+  });
+
+  it("a merge that throws releases the claims and records the error; the run continues", async () => {
+    const raw = openDerivedDb(TABLES);
+    seed(raw);
+    const inner = d1FromSqlite(raw);
+    const db = new Proxy(inner, {
+      get(target, prop, recv) {
+        if (prop === "prepare") {
+          return (sql: string) => {
+            if (/^\s*UPDATE brands SET official_apps/.test(sql)) throw new Error("D1_ERROR: no such table: boom");
+            return target.prepare(sql);
+          };
+        }
+        return Reflect.get(target, prop, recv) as unknown;
+      },
+    });
+    const progress: AutofillProgress = { added: [], errors: [] };
+    const res = await runOfficialAutofill(db, { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW, progress, DEPS);
+    expect(progress.errors).toEqual([{ brand_id: "b_acme", error: "D1_ERROR: no such table: boom" }]);
+    expect(res.brand_errors).toEqual([{ brand_id: "b_acme", error: "merge_threw" }]);
+    expect(raw.prepare("SELECT app_id, status FROM app_store_official_candidates WHERE app_id IN ('101','102') ORDER BY app_id").all())
+      .toEqual([{ app_id: "101", status: "pending" }, { app_id: "102", status: "pending" }]);
+    expect(progress.added).toEqual([]);
+  });
+
+  it("a lost-response merge (committed, then retried) still audits and reclassifies its entries", async () => {
+    const raw = openDerivedDb(TABLES);
+    seed(raw);
+    const inner = d1FromSqlite(raw);
+    let lost = false;
+    const db = new Proxy(inner, {
+      get(target, prop, recv) {
+        if (prop === "prepare") {
+          return (sql: string) => {
+            const stmt = target.prepare(sql);
+            if (!/^\s*UPDATE brands SET official_apps/.test(sql)) return stmt;
+            const wrap = (s: D1PreparedStatement): D1PreparedStatement => new Proxy(s, {
+              get(t, p2, r2) {
+                if (p2 === "bind") return (...a: unknown[]) => wrap(t.bind(...a));
+                if (p2 === "run") return async () => {
+                  const out = await t.run();
+                  if (!lost) { lost = true; throw new Error("Network connection lost"); }
+                  return out;
+                };
+                return Reflect.get(t, p2, r2) as unknown;
+              },
+            });
+            return wrap(stmt);
+          };
+        }
+        return Reflect.get(target, prop, recv) as unknown;
+      },
+    });
+    const progress: AutofillProgress = { added: [], errors: [] };
+    const reclassified: string[] = [];
+    await runOfficialAutofill(db, { limit: 50, cursor: null, dryRun: false }, async (_b, e) => { reclassified.push(...e.map((x) => x.app_id ?? "")); },
+      NOW, progress, DEPS);
+    expect(lost).toBe(true);
+    expect(progress.added.map((a) => a.app_id)).toEqual(["101", "102"]);
+    expect(reclassified).toEqual(["101", "102"]);
+    expect((officialApps(raw, "b_acme") as Array<Record<string, string>>).map((a) => a.app_id)).toEqual(["900", "101", "102"]);
   });
 
   it("claim-then-merge: a concurrent staff reject wins; only claimed rows are merged", async () => {
@@ -448,8 +573,8 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
         return Reflect.get(target, prop, recv) as unknown;
       },
     });
-    const progress: AutofillProgress = { added: [] };
-    const res = await runOfficialAutofill(db, { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW, progress);
+    const progress: AutofillProgress = { added: [], errors: [] };
+    const res = await runOfficialAutofill(db, { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW, progress, DEPS);
     expect(res.claims_lost).toBe(1);
     expect(res.official_apps_added).toBe(1);
     expect((officialApps(raw, "b_acme") as Array<Record<string, string>>).map((a) => a.app_id)).toEqual(["900", "102"]);
@@ -462,7 +587,7 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
     const raw = openDerivedDb(TABLES);
     seed(raw);
     raw.exec(`UPDATE brands SET official_apps = '{"legacy":true}' WHERE id = 'b_acme'`);
-    await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW);
+    await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW, undefined, DEPS);
     expect(raw.prepare("SELECT app_id, status, decided_by FROM app_store_official_candidates WHERE app_id IN ('101','102') ORDER BY app_id").all())
       .toEqual([{ app_id: "101", status: "pending", decided_by: null }, { app_id: "102", status: "pending", decided_by: null }]);
   });
@@ -470,9 +595,9 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
   it("a run that throws part-way leaves what it added in progress", async () => {
     const raw = openDerivedDb(TABLES);
     seed(raw);
-    const progress: AutofillProgress = { added: [] };
+    const progress: AutofillProgress = { added: [], errors: [] };
     await expect(runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: false },
-      async () => { throw new Error("reclassify failed"); }, NOW, progress)).rejects.toThrow("reclassify failed");
+      async () => { throw new Error("reclassify failed"); }, NOW, progress, DEPS)).rejects.toThrow("reclassify failed");
     expect(progress.added.map((a) => a.app_id)).toEqual(["101", "102"]);
   });
 
@@ -481,7 +606,7 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
     seed(raw);
     raw.exec(`INSERT INTO app_store_official_candidates (id, brand_id, platform, app_id, reason, status)
               VALUES ('c0', 'b_acme', 'ios', '101', 'developer_not_established', 'pending')`);
-    await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW);
+    await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW, undefined, DEPS);
     expect(raw.prepare("SELECT id, status, decided_by FROM app_store_official_candidates WHERE app_id = '101'").all())
       .toEqual([{ id: "c0", status: "auto_filled", decided_by: "system:autofill" }]);
   });
@@ -490,7 +615,7 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
     const raw = openDerivedDb(TABLES);
     seed(raw);
     raw.exec(`UPDATE brands SET official_apps = '{"legacy":true}' WHERE id = 'b_acme'`);
-    const res = await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW);
+    const res = await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: false }, async () => {}, NOW, undefined, DEPS);
     expect(res.brand_errors).toEqual([{ brand_id: "b_acme", error: "invalid_json" }]);
     const row = raw.prepare("SELECT official_apps FROM brands WHERE id = 'b_acme'").all()[0];
     expect(row).toEqual({ official_apps: '{"legacy":true}' });
@@ -501,11 +626,11 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
     const raw = openDerivedDb(TABLES);
     seed(raw);
     const db = d1FromSqlite(raw);
-    const p1 = await runOfficialAutofill(db, { limit: 2, cursor: null, dryRun: true }, async () => {}, NOW);
+    const p1 = await runOfficialAutofill(db, { limit: 2, cursor: null, dryRun: true }, async () => {}, NOW, undefined, DEPS);
     expect(p1.brands_scanned).toBe(2);
     expect(p1.next_cursor).toBe("b_imp");
     expect(p1.done).toBe(false);
-    const p2 = await runOfficialAutofill(db, { limit: 2, cursor: p1.next_cursor, dryRun: true }, async () => {}, NOW);
+    const p2 = await runOfficialAutofill(db, { limit: 2, cursor: p1.next_cursor, dryRun: true }, async () => {}, NOW, undefined, DEPS);
     expect(p2.brands_scanned).toBe(1);
     expect(p2.done).toBe(true);
     expect(p2.next_cursor).toBeNull();

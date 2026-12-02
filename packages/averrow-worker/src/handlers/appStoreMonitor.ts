@@ -369,7 +369,7 @@ export async function reclassifyAllowlistedListings(
             severity = 'LOW',
             impersonation_score = 0,
             updated_at = datetime('now')
-        WHERE brand_id = ? AND store = ? AND bundle_id = ? AND classified_by != 'manual'
+        WHERE brand_id = ? AND store = ? AND LOWER(bundle_id) = LOWER(?) AND classified_by != 'manual'
       `).bind(brandId, entry.platform, entry.bundle_id).run();
     }
     if (entry.app_id) {
@@ -466,20 +466,30 @@ export async function handleUpdateOfficialApps(
     }
 
     // Removal memory: entries staff take OFF the list become 'rejected'
-    // candidates so the official-app auto-fill never re-adds them.
+    // candidates so the official-app auto-fill never re-adds them. Written
+    // BEFORE the list changes, so no auto-fill run can see the entry gone
+    // without its rejection.
     const before = await store(env, "core").prepare("SELECT official_apps FROM brands WHERE id = ?")
       .bind(brandId).first<{ official_apps: string | null }>();
-    const removed = removedOfficialAppEntries(parseOfficialApps(before?.official_apps) ?? [], cleaned);
-
-    // `brands` has no `updated_at` column (prod + migrations) — naming it
-    // made every call throw "no such column" and return 500 (2026-11-30).
-    await env.DB.prepare(
-      "UPDATE brands SET official_apps = ? WHERE id = ?",
-    ).bind(JSON.stringify(cleaned), brandId).run();
-
+    if (!before) return json({ success: false, error: "Brand not found" }, 404, origin);
+    const removed = removedOfficialAppEntries(parseOfficialApps(before.official_apps) ?? [], cleaned);
     const rejectedWritten = removed.length > 0
       ? await rememberRemovedOfficialApps(store(env, "core"), brandId, removed, userId)
       : 0;
+
+    // Compare-and-set on the JSON read above: a concurrent edit (another
+    // staff PATCH, an auto-fill merge) makes this 409 instead of being lost.
+    // `brands` has no `updated_at` column (prod + migrations) — naming it
+    // made every call throw "no such column" and return 500 (2026-11-30).
+    const write = await env.DB.prepare(
+      "UPDATE brands SET official_apps = ? WHERE id = ? AND COALESCE(official_apps, '') = ?",
+    ).bind(JSON.stringify(cleaned), brandId, before.official_apps ?? "").run();
+    if ((write.meta?.changes ?? 0) === 0) {
+      return json({
+        success: false,
+        error: "official_apps changed since it was read; reload and retry",
+      }, 409, origin);
+    }
 
     await reclassifyAllowlistedListings(env, brandId, cleaned);
 

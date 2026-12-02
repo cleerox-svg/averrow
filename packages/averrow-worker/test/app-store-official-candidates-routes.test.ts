@@ -46,7 +46,13 @@ function setup(): { raw: SqliteDb; auditRaw: SqliteDb; env: Env } {
     JWT_SECRET: SECRET,
     DB: d1FromSqlite(raw),
     AUDIT_DB: d1FromSqlite(auditRaw),
-    CACHE: fakeKv(),
+    // The auto-fill's AASA lookup reads this cache first, so no test reaches the network.
+    CACHE: fakeKv({
+      "aasa:v1:acme.com": JSON.stringify({
+        ok: true, url: "https://acme.com/.well-known/apple-app-site-association",
+        appIds: ["TEAM1.com.acme.a2", "TEAM1.com.acme.z", "TEAM1.com.acme.y"],
+      }),
+    }),
   } as unknown as Env;
   return { raw, auditRaw, env };
 }
@@ -226,5 +232,81 @@ describe.skipIf(!hasSqlite())("official-apps removal memory + auto-fill audit", 
     const frow = auditRaw.prepare("SELECT details FROM audit_log WHERE action = 'app_store_official_autofill'").all()[0] as { details: string };
     expect(JSON.parse(frow.details)).toMatchObject({ outcome: "failed", official_apps_added: 1, added: [{ brand_id: "b1", app_id: "301" }] });
     expect(apps(raw, "b1").map((a) => a.app_id)).toEqual(["900", "300", "301"]);
+  });
+});
+
+describe.skipIf(!hasSqlite())("official-apps review fixes", () => {
+  it("PATCH is a compare-and-set: a concurrent change is 409 and nothing is overwritten", async () => {
+    const { raw, env } = setup();
+    const inner = env.DB;
+    // Another writer changes official_apps between the PATCH's read and its UPDATE.
+    (env as unknown as { DB: D1Database }).DB = new Proxy(inner, {
+      get(t, p, r) {
+        if (p === "prepare") return (sql: string) => {
+          if (/^\s*UPDATE brands SET official_apps/.test(sql)) raw.exec(`UPDATE brands SET official_apps = '[{"platform":"ios","app_id":"999"}]' WHERE id = 'b1'`);
+          return t.prepare(sql);
+        };
+        return Reflect.get(t, p, r) as unknown;
+      },
+    });
+    const res = await call(env, "PATCH", "/api/brands/b1/official-apps", "u_admin", "admin", { official_apps: [{ platform: "ios", app_id: "555" }] });
+    expect(res.status).toBe(409);
+    expect(apps(raw, "b1")).toEqual([{ platform: "ios", app_id: "999" }]);
+  });
+
+  it("PATCH writes the removal memory before the list changes, with the listing's developer_id", async () => {
+    const { raw, env } = setup();
+    raw.prepare(`INSERT INTO app_store_listings (id, brand_id, store, app_id, app_name, developer_id, classification)
+      VALUES ('l900', 'b1', 'ios', '900', 'Acme Old', 'devOld', 'official')`).run();
+    const order: string[] = [];
+    const inner = env.DB;
+    (env as unknown as { DB: D1Database }).DB = new Proxy(inner, {
+      get(t, p, r) {
+        if (p === "prepare") return (sql: string) => {
+          if (/^\s*UPDATE brands SET official_apps/.test(sql)) order.push("update");
+          return t.prepare(sql);
+        };
+        if (p === "batch") return async (stmts: D1PreparedStatement[]) => { order.push("memory"); return t.batch(stmts); };
+        return Reflect.get(t, p, r) as unknown;
+      },
+    });
+    expect((await call(env, "PATCH", "/api/brands/b1/official-apps", "u_admin", "admin", { official_apps: [] })).status).toBe(200);
+    expect(order).toEqual(["memory", "update"]);
+    expect(raw.prepare("SELECT status, developer_id FROM app_store_official_candidates WHERE brand_id = 'b1' AND app_id = '900'").all())
+      .toEqual([{ status: "rejected", developer_id: "devOld" }]);
+  });
+
+  it("re-classify matches an allowlisted bundle id case-insensitively", async () => {
+    const { raw, env } = setup();
+    await call(env, "PATCH", "/api/brands/b1/official-apps", "u_admin", "admin",
+      { official_apps: [{ platform: "ios", app_id: "900" }, { platform: "ios", bundle_id: "COM.ACME.A" }] });
+    expect(raw.prepare("SELECT classification FROM app_store_listings WHERE id = 'l1'").all()).toEqual([{ classification: "official" }]);
+  });
+
+  it("decide: a claim whose first response was lost (committed, retried) still succeeds for its caller", async () => {
+    const { raw, env } = setup();
+    const inner = env.DB;
+    let lost = false;
+    (env as unknown as { DB: D1Database }).DB = new Proxy(inner, {
+      get(t, p, r) {
+        if (p === "prepare") return (sql: string) => {
+          const stmt = t.prepare(sql);
+          if (!/SET status = \?, decided_by = \?/.test(sql)) return stmt;
+          const wrap = (st: D1PreparedStatement): D1PreparedStatement => new Proxy(st, {
+            get(x, q, y) {
+              if (q === "bind") return (...a: unknown[]) => wrap(x.bind(...a));
+              if (q === "run") return async () => { const out = await x.run(); if (!lost) { lost = true; throw new Error("Network connection lost"); } return out; };
+              return Reflect.get(x, q, y) as unknown;
+            },
+          });
+          return wrap(stmt);
+        };
+        return Reflect.get(t, p, r) as unknown;
+      },
+    });
+    const res = await call(env, "POST", "/api/admin/app-store/official-candidates/c2/reject", "u_admin", "admin");
+    expect(lost).toBe(true);
+    expect(res.status).toBe(200);
+    expect(status(raw, "c2")).toBe("rejected");
   });
 });

@@ -15,38 +15,46 @@
  * with the first failing check as its reason):
  *   1. the brand's canonical domain is trusted (TRUSTED_BRAND_CANONICAL_SQL,
  *      which also excludes the ai_attributed / public_assess / self_service
- *      sources);
+ *      sources) — `untrusted_brand`;
  *   2. none of the developer's listings for THIS brand carries a BLOCKING
  *      impersonation verdict (BLOCKING_IMPERSONATION_SQL): a v2
  *      `classification_v2 = 'impersonation'`, or a staff classification
- *      (`classified_by = 'manual'`) of `impersonation`. Owner decision
- *      2026-12-02: an old-classifier (v1) `impersonation` verdict set by the
- *      scanner no longer blocks — v1's false-positive rate is what v2
- *      replaces;
- *   3. the v2 evidence says the developer name is a STRICT match for the
- *      brand AND the publisher is ANCHORED (the classifier's own ownership
- *      bar; a seller-domain-only S1b or a v1-only `official` row has no such
- *      evidence and goes to review);
- *   4. the developer is ESTABLISHED: its oldest listing in app_store_listings
+ *      (`classified_by = 'manual'`) of `impersonation` — `impersonation_history`.
+ *      Owner decision 2026-12-02: an old-classifier (v1) `impersonation`
+ *      verdict set by the scanner does not block;
+ *   3. none of the developer's listings for THIS brand has an
+ *      app_store_impersonation alert a HUMAN touched (BLOCKING_ALERT_SQL:
+ *      assigned_to / staff_assigned_to / staff_notes / acknowledged_at set,
+ *      resolution_notes not written by automation — `auto:` prefix — or a
+ *      status moved off 'new' without an `auto:` note) — `impersonation_alert`;
+ *      nor a takedown_requests row a human initiated or that went out
+ *      (BLOCKING_TAKEDOWN_SQL: submitted_at, requested_by, or status
+ *      requested / submitted / pending_response / taken_down; by listing id or
+ *      via such an alert) — `takedown_history`. Untouched alerts and Sparrow
+ *      drafts nobody requested are v1 artifacts and do not block;
+ *   4. staff have not rejected (or removed from official_apps) another app of
+ *      the same developer for this brand — `developer_rejected`;
+ *   5. the v2 evidence says the developer name is a STRICT match for the
+ *      brand AND the publisher is ANCHORED — `not_strict_anchored`;
+ *   6. the developer is ESTABLISHED: its oldest listing in app_store_listings
  *      (same store, any brand, by release_date) was released >= 2 years ago
- *      and has >= 1,000 ratings;
- *   5. the listing's seller URL (http(s) only) is on the brand's canonical
- *      domain or a subdomain of it, and that canonical domain is not shared
- *      hosting.
- * Blocking checks 2b / 2c (review): any of the developer's listings for THIS
- * brand has an app_store_impersonation alert a human touched, whatever its
- * status (assigned_to, staff_assigned_to, staff_notes, or resolution_notes
- * not written by automation — `auto:` prefix), or a takedown_requests row
- * that was actually submitted (submitted_at, or status submitted /
- * pending_response / taken_down; by listing id, or via such an alert).
- * Untouched alerts and never-submitted Sparrow drafts are v1 artifacts and
- * do not block (owner decision 2026-12-02 to discount v1 verdicts).
+ *      and has >= 1,000 ratings — `developer_not_established`;
+ *   7. the listing's seller URL (http(s)) is on the brand's canonical domain
+ *      or a subdomain, canonical not shared hosting — `seller_not_canonical`.
+ *      The seller URL is publisher-declared and unverified by the store, so
+ *      this is defence in depth only, NOT proof of ownership;
+ *   8. DOMAIN-CONTROLLED PROOF: the bundle id appears as "<TEAMID>.<bundle>"
+ *      in the canonical domain's Apple App Site Association file
+ *      (lib/apple-app-site-association.ts; SSRF-guarded https fetch, KV-cached)
+ *      — `no_domain_association`. The matched appID is stored in the
+ *      candidate's evidence. Fetched only for a candidate that passed 1–7,
+ *      at most once per brand per run.
  *
- * Only store-issued ids are written to official_apps (platform, app_id,
- * bundle_id, developer_id) — never developer_name: v1's scanner and triage
- * rule B treat a matching developer_name as legitimate, so a display name an
- * impostor can reuse must never be allowlisted by automation. Entries staff
- * type into PATCH /api/brands/:id/official-apps are unchanged.
+ * Automation writes only `platform`, `app_id` and `bundle_id` to
+ * official_apps — never developer_name (v1's scanner and triage rule B treat
+ * a matching developer_name as legitimate) and never developer_id (an
+ * allowlisted developer id whitelists every app of that account; only a
+ * staff approve or a hand-edited PATCH may add one).
  *
  * A candidate staff already decided (approved / rejected — also written
  * when staff REMOVE an entry from official_apps, so it is never re-added) is
@@ -54,8 +62,9 @@
  * later run. Apply is claim-then-merge: each auto candidate is first moved
  * to `auto_filled` with a guarded upsert (new, or still `pending`), and only
  * rows that upsert actually changed are merged, so a concurrent staff
- * reject wins. Merging never removes or rewrites an existing official_apps
- * entry; new entries are deduped by platform + app_id (and bundle_id,
+ * reject wins; a failed or throwing merge releases the claims to `pending`.
+ * Merging never removes or rewrites an existing official_apps entry; new
+ * entries are deduped by platform + app_id (and bundle_id,
  * case-insensitively, on the same platform). The write is a compare-and-set
  * on the JSON read, so a concurrent staff edit is never lost. Writes retry
  * D1 overload with the overload backoff (lib/d1-retry.ts).
@@ -66,6 +75,7 @@ import { D1_OVERLOAD_RETRY_BASE_MS, withD1Retry } from "./d1-retry";
 import { MONITORED_BRAND_PREDICATE_SQL } from "./monitored-brands";
 import { isUnderSharedHosting, normalizeHost, TRUSTED_BRAND_CANONICAL_SQL } from "./safeDomains";
 import { resolvedListingIdSql } from "./app-store-alert-match";
+import { matchAasaAppId, type AasaResult } from "./apple-app-site-association";
 
 // ─── Tunables ───────────────────────────────────────────────────
 
@@ -103,9 +113,11 @@ export type ReviewReason =
   | "impersonation_history"
   | "impersonation_alert"
   | "takedown_history"
+  | "developer_rejected"
   | "not_strict_anchored"
   | "developer_not_established"
-  | "seller_not_canonical";
+  | "seller_not_canonical"
+  | "no_domain_association";
 
 export type AutofillDecision =
   | { action: "skip"; reason: "already_official" | "already_decided" }
@@ -152,8 +164,16 @@ export interface DecisionInput {
    * alert a human touched (BLOCKING_ALERT_SQL), whatever its status.
    */
   impersonationAlert: boolean;
-  /** The developer has a listing for this brand with a submitted takedown (BLOCKING_TAKEDOWN_SQL). */
+  /** The developer has a listing for this brand with a human-initiated or submitted takedown (BLOCKING_TAKEDOWN_SQL). */
   takedownHistory: boolean;
+  /** Staff rejected / removed another app of this developer for this brand. */
+  developerRejected: boolean;
+  /**
+   * The AASA appID naming this listing's bundle id on the canonical domain;
+   * null = none / fetch failed. Undefined = not looked up yet (the run
+   * fetches only for a listing that passes every other check).
+   */
+  domainAssociation?: string | null;
   /** Oldest listing of (store, developer_id), any brand; null when unknown. */
   oldest: OldestListing | null;
   /** Existing candidate status for (brand, platform, app_id), if any. */
@@ -212,16 +232,19 @@ export function mergeOfficialApps(
 }
 
 /**
- * The official_apps entry automation writes for a listing (auto-fill and
- * candidate approval): store-issued ids only — never developer_name (see the
- * module header).
+ * The official_apps entry for a listing: platform + app_id + bundle_id —
+ * never developer_name. Auto-fill never writes developer_id (see the module
+ * header); a staff approve passes `includeDeveloperId`.
  */
-export function entryForListing(l: Pick<CandidateListing, "store" | "app_id" | "bundle_id" | "developer_id">): OfficialAppEntry {
+export function entryForListing(
+  l: Pick<CandidateListing, "store" | "app_id" | "bundle_id"> & { developer_id?: string | null },
+  opts: { includeDeveloperId?: boolean } = {},
+): OfficialAppEntry {
   const e: OfficialAppEntry = { platform: l.store.trim().toLowerCase(), app_id: l.app_id.trim() };
   const bundle = str(l.bundle_id);
   if (bundle) e.bundle_id = bundle;
   const di = str(l.developer_id);
-  if (di) e.developer_id = di;
+  if (opts.includeDeveloperId && di) e.developer_id = di;
   return e;
 }
 
@@ -304,6 +327,7 @@ export function decideOfficialCandidate(input: DecisionInput): AutofillDecision 
   if (input.impersonationHistory) return { action: "review", reason: "impersonation_history" };
   if (input.impersonationAlert) return { action: "review", reason: "impersonation_alert" };
   if (input.takedownHistory) return { action: "review", reason: "takedown_history" };
+  if (input.developerRejected) return { action: "review", reason: "developer_rejected" };
   const sa = strictAnchored(listing.evidence_v2);
   if (!sa.strict || !sa.anchored || !str(listing.developer_id)) {
     return { action: "review", reason: "not_strict_anchored" };
@@ -314,6 +338,8 @@ export function decideOfficialCandidate(input: DecisionInput): AutofillDecision 
   if (!sellerOnCanonical(listing.seller_url, input.brandCanonical)) {
     return { action: "review", reason: "seller_not_canonical" };
   }
+  if (input.domainAssociation === undefined) return { action: "auto", reason: "established_strict_developer" };
+  if (!input.domainAssociation) return { action: "review", reason: "no_domain_association" };
   return { action: "auto", reason: "established_strict_developer" };
 }
 
@@ -330,6 +356,8 @@ export function candidateEvidence(input: DecisionInput, decision: AutofillDecisi
     impersonation_history: input.impersonationHistory,
     impersonation_alert: input.impersonationAlert,
     takedown_history: input.takedownHistory,
+    developer_rejected: input.developerRejected,
+    domain_association: input.domainAssociation ?? null,
     oldest_listing: input.oldest,
     established: isEstablishedDeveloper(input.oldest, input.nowMs),
     seller_on_canonical: sellerOnCanonical(input.listing.seller_url, input.brandCanonical),
@@ -377,27 +405,32 @@ export const BLOCKING_IMPERSONATION_SQL =
 /**
  * An app_store_impersonation alert (alias `a`) that blocks auto-fill for its
  * listing's developer: one a human touched, whatever its status — an
- * assignee (customer or staff), resolution notes not written by automation
- * (`auto:` prefix), or staff notes. An untouched alert, open or not, is a
- * v1 scanner artifact (owner decision 2026-12-02 to discount v1 verdicts)
- * and does not block.
+ * assignee (customer or staff), staff notes, resolution notes not written by
+ * automation (`auto:` prefix), acknowledged_at (only the staff / tenant alert
+ * routes set it), or a status moved off 'new' without an `auto:` note (every
+ * automated status change — triage, AI judge, the app-store cleanup — writes
+ * an `auto:` note). An untouched alert is a v1 scanner artifact (owner
+ * decision 2026-12-02 to discount v1 verdicts) and does not block.
  */
 export const BLOCKING_ALERT_SQL = `(COALESCE(a.assigned_to, '') <> ''
   OR COALESCE(a.staff_assigned_to, '') <> ''
   OR (COALESCE(a.resolution_notes, '') <> '' AND a.resolution_notes NOT LIKE 'auto:%')
-  OR COALESCE(a.staff_notes, '') <> '')`;
+  OR COALESCE(a.staff_notes, '') <> ''
+  OR a.acknowledged_at IS NOT NULL
+  OR (COALESCE(a.status, 'new') <> 'new' AND COALESCE(a.resolution_notes, '') NOT LIKE 'auto:%'))`;
 
 /**
  * Takedown statuses (takedown_requests flow: draft -> requested -> submitted
- * -> pending_response -> taken_down -> failed | expired) that mean the
- * request actually went out. A row blocks auto-fill when it has
- * submitted_at or one of these statuses; a Sparrow `draft`, a `requested`
- * row awaiting submission, or a `failed` / `expired` row that was never
- * submitted (no submitted_at) is not a human signal and does not block.
+ * -> pending_response -> taken_down -> failed | expired) that mean a human
+ * asked for it or it went out. A row blocks auto-fill when it has
+ * submitted_at, a requested_by (a customer or staff member initiated it —
+ * Sparrow drafts carry NULL), or one of these statuses. A Sparrow `draft`
+ * nobody requested, or a `failed` / `expired` row never submitted, does not
+ * block.
  */
-export const SUBMITTED_TAKEDOWN_STATUSES = ["submitted", "pending_response", "taken_down"] as const;
+export const BLOCKING_TAKEDOWN_STATUSES = ["requested", "submitted", "pending_response", "taken_down"] as const;
 export const BLOCKING_TAKEDOWN_SQL =
-  `(tr.submitted_at IS NOT NULL OR tr.status IN (${SUBMITTED_TAKEDOWN_STATUSES.map((x) => `'${x}'`).join(", ")}))`;
+  `(tr.submitted_at IS NOT NULL OR COALESCE(tr.requested_by, '') <> '' OR tr.status IN (${BLOCKING_TAKEDOWN_STATUSES.map((x) => `'${x}'`).join(", ")}))`;
 
 const CANDIDATE_FILTER_SQL = `(l.classification = 'official'
   OR (l.classification_v2 = 'legitimate' AND l.rule_v2 IN (${OWNERSHIP_RULES_V2.map((r) => `'${r}'`).join(", ")})))`;
@@ -434,7 +467,15 @@ export async function mergeIntoBrandOfficialApps(
   db: StoreDb,
   brandId: string,
   additions: readonly OfficialAppEntry[],
-): Promise<{ ok: true; added: OfficialAppEntry[] } | { ok: false; error: "not_found" | "invalid_json" | "conflict" }> {
+): Promise<
+  | { ok: true; added: OfficialAppEntry[]; present: OfficialAppEntry[] }
+  | { ok: false; error: "not_found" | "invalid_json" | "conflict" }
+> {
+  // `present` = the requested entries the stored list carries after the
+  // merge: an UPDATE whose response was lost (committed, then retried) reads
+  // back as "nothing added", yet its entries still need the audit and the
+  // allowlist re-classify.
+  const presentIn = (list: readonly unknown[]) => additions.filter((a) => isOnOfficialApps(list, a));
   for (let attempt = 0; attempt < 2; attempt++) {
     const row = await retryD1(() => db.prepare("SELECT official_apps FROM brands WHERE id = ?")
       .bind(brandId).first<{ official_apps: string | null }>(), "official_apps.read");
@@ -442,11 +483,11 @@ export async function mergeIntoBrandOfficialApps(
     const existing = parseOfficialApps(row.official_apps);
     if (!existing) return { ok: false, error: "invalid_json" };
     const { merged, added } = mergeOfficialApps(existing, additions);
-    if (added.length === 0) return { ok: true, added };
+    if (added.length === 0) return { ok: true, added, present: presentIn(existing) };
     const res = await retryD1(() => db.prepare(
       "UPDATE brands SET official_apps = ? WHERE id = ? AND COALESCE(official_apps, '') = ?",
     ).bind(JSON.stringify(merged), brandId, row.official_apps ?? "").run(), "official_apps.merge");
-    if ((res.meta?.changes ?? 0) > 0) return { ok: true, added };
+    if ((res.meta?.changes ?? 0) > 0) return { ok: true, added, present: presentIn(merged) };
   }
   return { ok: false, error: "conflict" };
 }
@@ -484,6 +525,16 @@ export interface AutofillResult {
  */
 export interface AutofillProgress {
   added: Array<{ brand_id: string; platform: string; app_id: string }>;
+  /** Brands whose apply step threw (claims released); the run continues. */
+  errors: Array<{ brand_id: string; error: string }>;
+}
+
+/** AASA lookup for a brand's canonical domain (lib/apple-app-site-association.ts). */
+export type AasaLookupFn = (canonical: string) => Promise<AasaResult>;
+
+export interface AutofillDeps {
+  /** Absent → every candidate fails the domain-association check (fail closed). */
+  aasa?: AasaLookupFn;
 }
 
 /** New / re-applied official entries need the allowlist re-classify path (handlers/appStoreMonitor.ts). */
@@ -494,7 +545,8 @@ export async function runOfficialAutofill(
   params: AutofillParams,
   reclassify: ReclassifyFn,
   nowMs: number = Date.now(),
-  progress: AutofillProgress = { added: [] },
+  progress: AutofillProgress = { added: [], errors: [] },
+  deps: AutofillDeps = {},
 ): Promise<AutofillResult> {
   const brandIds = ((await db.prepare(`
     SELECT DISTINCT l.brand_id AS id
@@ -534,6 +586,7 @@ export async function runOfficialAutofill(
   const impersonation = new Set<string>();
   const blockingAlert = new Set<string>();
   const takedown = new Set<string>();
+  const rejectedDev = new Set<string>();
   const existing = new Map<string, CandidateStatus>();
   for (const chunk of chunks(brandIds)) {
     const ph = placeholders(chunk.length);
@@ -585,9 +638,12 @@ export async function runOfficialAutofill(
       takedown.add(devKey(r.brand_id, r.store, r.developer_id));
     }
     for (const r of (await db.prepare(`
-      SELECT brand_id, platform, app_id, status FROM app_store_official_candidates WHERE brand_id IN (${ph})
-    `).bind(...chunk).all<{ brand_id: string; platform: string; app_id: string; status: CandidateStatus }>()).results ?? []) {
+      SELECT brand_id, platform, app_id, status, developer_id FROM app_store_official_candidates WHERE brand_id IN (${ph})
+    `).bind(...chunk).all<{ brand_id: string; platform: string; app_id: string; status: CandidateStatus; developer_id: string | null }>()).results ?? []) {
       existing.set(`${r.brand_id}\u0000${r.platform}\u0000${r.app_id}`, r.status);
+      // Developer-level memory: a rejected / removed app sends the same
+      // developer's other apps for this brand to review.
+      if (r.status === "rejected" && r.developer_id) rejectedDev.add(devKey(r.brand_id, r.platform.toLowerCase(), r.developer_id));
     }
   }
 
@@ -606,6 +662,19 @@ export async function runOfficialAutofill(
       oldest.set(`${r.store}\u0000${r.developer_id}`, { app_id: r.app_id, release_date: r.release_date, rating_count: r.rating_count });
     }
   }
+
+  const aasaByBrand = new Map<string, Promise<AasaResult>>();
+  const brandAasa = (brand: BrandRow): Promise<AasaResult> => {
+    let p = aasaByBrand.get(brand.id);
+    if (!p) {
+      const canonical = brand.canonical_domain ?? "";
+      p = deps.aasa && canonical
+        ? deps.aasa(canonical).catch((e: unknown) => ({ ok: false as const, reason: e instanceof Error ? e.message : "error" }))
+        : Promise.resolve({ ok: false as const, reason: "no_lookup" });
+      aasaByBrand.set(brand.id, p);
+    }
+    return p;
+  };
 
   result.listings_scanned = listings.length;
   type Item = { listing: CandidateListing; evidence: Record<string, unknown> };
@@ -626,11 +695,19 @@ export async function runOfficialAutofill(
       impersonationHistory: dk !== null && impersonation.has(dk),
       impersonationAlert: dk !== null && blockingAlert.has(dk),
       takedownHistory: dk !== null && takedown.has(dk),
+      developerRejected: listing.developer_id !== null
+        && rejectedDev.has(devKey(listing.brand_id, listing.store.toLowerCase(), listing.developer_id)),
       oldest: listing.developer_id ? oldest.get(`${listing.store}\u0000${listing.developer_id}`) ?? null : null,
       existingStatus: existing.get(key) ?? null,
       nowMs,
     };
-    const decision = decideOfficialCandidate(input);
+    let decision = decideOfficialCandidate(input);
+    if (decision.action === "auto") {
+      // Last gate: domain-controlled proof (AASA), one lookup per brand per run.
+      const aasa = await brandAasa(brand);
+      input.domainAssociation = aasa.ok ? matchAasaAppId(aasa.appIds, listing.bundle_id) : null;
+      decision = decideOfficialCandidate(input);
+    }
     result.by_reason[decision.reason] = (result.by_reason[decision.reason] ?? 0) + 1;
     if (decision.action === "skip") {
       if (decision.reason === "already_official") result.skipped_already_official++;
@@ -674,25 +751,36 @@ export async function runOfficialAutofill(
     const claimed = await claimAutoCandidates(db, brandId, bucket.auto, claimId);
     result.claims_lost += bucket.auto.length - claimed.length;
     if (claimed.length === 0) continue;
-    result.candidates_written += claimed.length;
 
-    const merge = await mergeIntoBrandOfficialApps(db, brandId, claimed.map((l) => entryForListing(l)));
+    const release = () => retryD1(() => db.prepare(`
+      UPDATE app_store_official_candidates
+      SET status = 'pending', decided_by = NULL, decided_at = NULL
+      WHERE brand_id = ? AND status = 'auto_filled' AND json_extract(evidence, '$.claim_id') = ?
+    `).bind(brandId, claimId).run(), "official_candidates.release");
+
+    let merge: Awaited<ReturnType<typeof mergeIntoBrandOfficialApps>>;
+    try {
+      merge = await mergeIntoBrandOfficialApps(db, brandId, claimed.map((l) => entryForListing(l)));
+    } catch (err) {
+      // Same as a failed merge: release the claims and move on to the next brand.
+      const error = err instanceof Error ? err.message : String(err);
+      progress.errors.push({ brand_id: brandId, error });
+      result.brand_errors.push({ brand_id: brandId, error: "merge_threw" });
+      try { await release(); } catch { /* left auto_filled; recorded in progress.errors */ }
+      continue;
+    }
     if (!merge.ok) {
       result.brand_errors.push({ brand_id: brandId, error: merge.error });
       // Release the claims so a later run (or staff) can decide them.
-      await retryD1(() => db.prepare(`
-        UPDATE app_store_official_candidates
-        SET status = 'pending', decided_by = NULL, decided_at = NULL
-        WHERE brand_id = ? AND status = 'auto_filled' AND json_extract(evidence, '$.claim_id') = ?
-      `).bind(brandId, claimId).run(), "official_candidates.release");
-      result.candidates_written -= claimed.length;
+      await release();
       continue;
     }
-    if (merge.added.length > 0) {
-      for (const e of merge.added) progress.added.push({ brand_id: brandId, platform: e.platform, app_id: e.app_id ?? "" });
+    result.candidates_written += claimed.length;
+    if (merge.present.length > 0) {
+      for (const e of merge.present) progress.added.push({ brand_id: brandId, platform: e.platform, app_id: e.app_id ?? "" });
       result.official_apps_added += merge.added.length;
-      result.brands_updated++;
-      await reclassify(brandId, merge.added);
+      if (merge.added.length > 0) result.brands_updated++;
+      await reclassify(brandId, merge.present);
     }
   }
   return result;
@@ -773,14 +861,21 @@ export async function rememberRemovedOfficialApps(
   userId: string,
 ): Promise<number> {
   let written = 0;
+  // developer_id: the entry's own, else the brand's listing for that app, so
+  // the developer-level memory (`developer_rejected`) works for an entry
+  // automation wrote with ids only; an existing row's developer_id is kept.
   const stmts = removed.map((r) => db.prepare(`
     INSERT INTO app_store_official_candidates
       (id, brand_id, platform, app_id, bundle_id, developer_id, reason, evidence, status, decided_by, decided_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'rejected', ?, datetime('now'))
+    VALUES (?, ?, ?, ?, ?,
+      COALESCE(?, (SELECT developer_id FROM app_store_listings WHERE brand_id = ? AND store = ? AND app_id = ?)),
+      ?, ?, 'rejected', ?, datetime('now'))
     ON CONFLICT (brand_id, platform, app_id) DO UPDATE SET
-      status = 'rejected', reason = excluded.reason, decided_by = excluded.decided_by, decided_at = excluded.decided_at
+      status = 'rejected', reason = excluded.reason, decided_by = excluded.decided_by, decided_at = excluded.decided_at,
+      developer_id = COALESCE(app_store_official_candidates.developer_id, excluded.developer_id)
   `).bind(
-    crypto.randomUUID(), brandId, r.platform, r.app_id, r.bundle_id ?? null, r.developer_id ?? null,
+    crypto.randomUUID(), brandId, r.platform, r.app_id, r.bundle_id ?? null,
+    r.developer_id ?? null, brandId, r.platform, r.app_id,
     REMOVED_FROM_OFFICIAL_APPS_REASON, JSON.stringify({ removed_from_official_apps: true }), userId,
   ));
   for (const batch of chunks(stmts, 50)) {

@@ -1484,14 +1484,14 @@ export function classifyAppV2(
       return cap("own_domain_seller", "S2o");
     }
     // R3: every store category is implausible for the brand's sector. Not
-    // for the exact brand name from an individual, or new (<= 90 days) and
-    // low-rated with no seller website of its own: "Coinbase" by a person,
+    // for the exact brand name with no seller website of its own, from an
+    // individual or new (<= 90 days) and low-rated: "Coinbase" by a person,
     // 12 days old, filed under Games is a squatted name, and the category is
-    // the impostor's choice. An organisation that names its own website
-    // ("Tuta" by BAYALINK, tutahire.com, a courier app) is the namesake
-    // business R3 exists for, however new.
+    // the impostor's choice. A publisher that names its own website ("Tuta"
+    // by BAYALINK or "Tuta Hire", tutahire.com, a courier app) is the
+    // namesake business R3 exists for, however new.
     const plausible = SECTOR_PLAUSIBLE_CATEGORIES[sectorKey];
-    const exactNameSquat = exactName && (individual || (within90d && lowUs && sellerDomain === null));
+    const exactNameSquat = exactName && sellerDomain === null && (individual || (within90d && lowUs));
     if (plausible && categories.length > 0 && !nameLure && !canonicalInDescription && !exactNameSquat &&
       categories.every((k) => !NEUTRAL_STORE_CATEGORIES.has(k) && !plausible.includes(k))) {
       return cap("category_mismatch");

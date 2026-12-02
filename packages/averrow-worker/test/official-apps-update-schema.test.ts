@@ -50,7 +50,10 @@ describe("official-apps UPDATE matches the brands schema", () => {
     const db = openDerivedDb(["brands"]);
     db.exec("INSERT INTO brands (id, name, canonical_domain) VALUES ('b1', 'Acme', 'acme.example')");
     for (const sql of brandUpdateStatements(handlerSrc)) {
-      const binds = (sql.match(/\?/g) ?? []).map((_, i, all) => (i === all.length - 1 ? "b1" : "[]"));
+      // `id = ?` → the row id; a compare-and-set `… official_apps, '') = ?`
+      // → the stored value (NULL reads as ''); any other placeholder → "[]".
+      const binds = [...sql.matchAll(/(\bid\s*=\s*|official_apps,\s*''\)\s*=\s*)?\?/g)].map((m) =>
+        m[1]?.startsWith("id") ? "b1" : m[1] ? "" : "[]");
       expect(() => db.prepare(sql).run(...binds)).not.toThrow();
     }
     const row = db.prepare("SELECT official_apps FROM brands WHERE id = 'b1'").all()[0] as { official_apps: string };

@@ -669,7 +669,7 @@ describe("round 5 rules", () => {
       .toBe("impersonation CRITICAL S3c");
   });
 
-  it("R3 exempts an exact-name squat: an individual, or new + low-rated with no seller website of its own", () => {
+  it("R3 exempts an exact-name squat with no seller website of its own: an individual, or new + low-rated", () => {
     const coinbase = B("Coinbase", "coinbase.com", { sector: "crypto" });
     const games = { categories: ["Games"], rating_count: 3, release_date: new Date(NOW - 12 * DAY).toISOString() };
     const capOf = (dev: string, over: Partial<AppListingV2> = {}) =>
@@ -685,6 +685,14 @@ describe("round 5 rules", () => {
       .toBe("suspicious MEDIUM S3c");
     expect(v(coinbase, L("Coinbase", "Crypto Apps LLC", { ...games, release_date: new Date(NOW - 120 * DAY).toISOString() })))
       .not.toMatch(/^impersonation/);
+    // Any publisher naming its own seller website is the namesake business R3 is for,
+    // an individual included: "Tuta" by "Tuta Hire" (tutahire.com, a courier app).
+    const tuta = B("Tuta", "tuta.com", { sector: "tech" });
+    const hire = { categories: ["Travel"], rating_count: 0, release_date: new Date(NOW - 27 * DAY).toISOString(), seller_url: "https://tutahire.com" };
+    expect(v(tuta, L("Tuta", "Tuta Hire", hire))).toBe("suspicious MEDIUM S3u");
+    expect(classifyAppV2(tuta, L("Tuta", "Tuta Hire", hire), ctx()).evidence.precision_cap).toBe("category_mismatch");
+    expect(capOf("John Smith", { seller_url: "https://coinbase-games.example" })).toBe("category_mismatch");
+    expect(v(tuta, L("Tuta", "Tuta Hire", { ...hire, seller_url: null }))).toMatch(/^impersonation/);
     // A non-exact name is still capped.
     const quest = { ...games, description: "Buy bitcoin and crypto in your wallet." };
     expect(v(coinbase, L("Coinbase Quest", "John Smith", { ...quest, categories: [] }))).toMatch(/^impersonation/);
