@@ -12,7 +12,7 @@ import { createNotification } from "../lib/notifications";
 import { evaluateCampaignSignificance } from "../lib/campaign-significance";
 import { createBrandAlertsForCampaign } from "../lib/alert-fanout";
 import { withIndexHintFallback } from "../lib/indexed-by-fallback";
-import { withOverloadRetry, isTransientD1Failure } from "../lib/d1-retry";
+import { withOverloadRetry, isTransientD1Failure, isD1RetryDeadlineGiveUp } from "../lib/d1-retry";
 
 /**
  * Per-run wall-clock budget guard.
@@ -20,15 +20,18 @@ import { withOverloadRetry, isTransientD1Failure } from "../lib/d1-retry";
  * Strategist issues up to ~35 SEQUENTIAL Haiku calls per run (20 IP-cluster
  * names + 10 registrar-cluster names + 5 retroactive renames), each with a
  * multi-second gateway round-trip, on top of heavy GROUP BY scans over the active-threats table. On slow-gateway ticks the
- * cumulative run exceeded the Worker's ~300s cpu_ms budget (wrangler.toml
- * cpu_ms=300000), so CF killed the invocation BEFORE agentRunner's completion
- * write could land — leaving `agent_runs` at status='partial',
+ * run was killed BEFORE agentRunner's completion write could land (the
+ * original diagnosis blamed the ~300 s cpu_ms budget, wrangler.toml
+ * cpu_ms=300000; note that awaiting the gateway or D1 is wall time, not CPU
+ * time — this guard measures wall time) — leaving `agent_runs` at status='partial',
  * completed_at=NULL, later reaped by flight_control as an orphan.
  *
  * This is the same failure class documented for greynoise/seclookup, which got
  * a per-run wall-clock guard (see src/feeds/greynoise.ts `BUDGET_MS`). Strategist
- * never got one. 210s (~3.5 min) sits safely under the ~300s cpu budget and the
- * 45-min orphan-reap floor (flightControl.ts:2140-2143). When the guard trips,
+ * never got one. 210 s (~3.5 min) of wall time keeps the run far inside the
+ * scheduled invocation's 15-min wall limit (and so inside the 300 s CPU
+ * budget, which can only be smaller than elapsed wall time) and the 45-min
+ * orphan-reap floor (flightControl.ts:2140-2143). When the guard trips,
  * the AI-driven loops stop cleanly and the tail (bounded by TAIL_DEADLINE_MS
  * below) still runs so the run finishes and writes completion; residual clusters (unlinked threats stay
  * `campaign_id IS NULL`) are naturally picked up on the next tick.
@@ -36,13 +39,18 @@ import { withOverloadRetry, isTransientD1Failure } from "../lib/d1-retry";
 export const RUN_BUDGET_MS = 210_000;
 
 /**
- * Tail deadline, ms after run start (2026-12): the dormant sweep, rename
- * reads/updates and the count refreshes never START work (a chunk, a retry
- * sleep) that would end past it, leaving headroom for executeAgent's
- * finalize. The head reads' overload retries are bounded by RUN_BUDGET_MS.
- * Strategist runs on its own `10 *\/6 * * *` cron invocation (executeAgent,
- * trigger 'scheduled'), cpu_ms 300 s; before this deadline the unbounded
- * full count UPDATE ran 96–853 s and failed or orphaned most 00:10 runs.
+ * Tail deadline, WALL-clock ms after run start (2026-12): the dormant
+ * sweep, rename reads/updates and the count refreshes never START work (a
+ * chunk, a retry sleep) that would end past it, leaving headroom for
+ * executeAgent's finalize. The head reads' overload retries are bounded by
+ * RUN_BUDGET_MS (also wall clock). Strategist runs on its own
+ * `10 *\/6 * * *` cron invocation (executeAgent, trigger 'scheduled'). Two
+ * different Worker limits apply there: CPU time (cpu_ms = 300 s, which time
+ * spent awaiting D1 / the AI gateway does NOT consume) and the scheduled
+ * invocation's wall-clock limit (15 min). This deadline is wall time, so it
+ * bounds the run well inside the wall limit; it is not a CPU measure. Before
+ * it, the unbounded full count statement ran 96–853 s of wall time and failed or
+ * orphaned most 00:10 runs.
  */
 export const TAIL_DEADLINE_MS = 270_000;
 
@@ -128,32 +136,38 @@ export async function loadCampaignIdsByKey(
 }
 
 /**
- * Both counts from ONE correlated subquery (row-value SET, 2026-11-23). The
- * old statement had one subquery per column, so every campaign's threats
- * were walked twice on idx_threats_campaign (prod sampled top queries
- * 2026-11-23: ~753K rows read per full refresh). COUNT(DISTINCT x) skips
- * NULLs and an aggregate with no GROUP BY returns 0 on an empty campaign, so
- * the dropped `x IS NOT NULL` filters and COALESCE(…, 0) change no value
- * (pinned against the old statement in test/strategist-d1-reads.test.ts).
+ * All three counts from ONE correlated subquery (row-value SET; 2026-11-23
+ * for brand/provider, threat_count added 2026-12 — same index walk, no extra
+ * rows read). The old statement had one subquery per column, so every
+ * campaign's threats were walked twice on idx_threats_campaign (prod sampled
+ * top queries 2026-11-23: ~753K rows read per full refresh). COUNT(DISTINCT x)
+ * skips NULLs and an aggregate with no GROUP BY returns 0 on an empty
+ * campaign, so the dropped `x IS NOT NULL` filters and COALESCE(…, 0) change
+ * no value (pinned against the old statement in
+ * test/strategist-d1-reads.test.ts). `threat_count` = COUNT(*) over every
+ * linked threat, any status — exactly what the cluster loops' own
+ * `threat_count = (SELECT COUNT(*) FROM threats WHERE campaign_id = ?)`
+ * writes; strategist is its only writer. Keeping it current is what makes the
+ * full sweep's chunk sizing (which reads it) trustworthy.
  */
 export const CAMPAIGN_COUNTS_SET_SQL = `UPDATE campaigns SET
-        (brand_count, provider_count) = (
-          SELECT COUNT(DISTINCT target_brand_id), COUNT(DISTINCT hosting_provider_id)
+        (brand_count, provider_count, threat_count) = (
+          SELECT COUNT(DISTINCT target_brand_id), COUNT(DISTINCT hosting_provider_id), COUNT(*)
             FROM threats WHERE campaign_id = campaigns.id
         )`;
 
 /**
- * Recompute `campaigns.brand_count` / `provider_count` for the campaigns this
- * run created or grew (seeks campaigns by PK and each campaign's threats via
- * idx_threats_campaign). ≤30 ids per run in practice (20 IP + 10 registrar
- * clusters); chunked under D1's 100-bind cap regardless. `run` wraps each
- * statement (strategist passes its overload-retry wrapper).
+ * Recompute `campaigns.brand_count` / `provider_count` / `threat_count` for
+ * the campaigns this run created or grew (seeks campaigns by PK and each
+ * campaign's threats via idx_threats_campaign). ≤30 ids per run in practice
+ * (20 IP + 10 registrar clusters); chunked under D1's 100-bind cap regardless.
+ * `run` wraps each statement (strategist passes its overload-retry wrapper).
  *
- * Every campaign is recomputed by the chunked full pass instead
- * (runFullCountRefreshPass) — there is no single-statement "all" path any
- * more: the one correlated UPDATE over every campaign (~6,600 campaigns,
- * ~343K linked threats) ran for minutes with no deadline and failed or
- * orphaned most 00:10 runs (2026-11).
+ * Every campaign is recomputed by the chunked rolling sweep instead
+ * (runCountSweep) — there is no single-statement "all" path any more: the one
+ * correlated count statement over every campaign (~6,600 campaigns, ~343K linked
+ * threats) ran for minutes with no deadline and failed or orphaned most 00:10
+ * runs (2026-11).
  */
 export async function refreshCampaignCounts(
   db: D1Database,
@@ -167,89 +181,126 @@ export async function refreshCampaignCounts(
   }
 }
 
-// ─── Chunked full count refresh ─────────────────────────────────────────
+// ─── Rolling count sweep ────────────────────────────────────────────────
 //
-// Every campaign's brand/provider counts are recomputed once per UTC day,
-// because other writers move the inputs of untouched campaigns: analyst links
-// threats to geopolitical campaigns and enrichment later sets target_brand_id
-// / hosting_provider_id on threats already in a campaign. The pass walks
-// campaigns by id keyset and recomputes them in chunks of ≤ ~20K linked
-// threats (by the stored campaigns.threat_count — possibly stale, which only
-// affects chunk sizing, never the values written) and ≤ 90 ids, each chunk
-// its own statement under the overload retry, with a pause between chunks.
-// A KV cursor (last completed id) lets a run that hits its deadline or is
-// killed resume where it stopped; the day stamp is written only after the
-// last chunk.
+// Every campaign's counts are recomputed about once a day, because other
+// writers move the inputs of untouched campaigns: analyst links threats to
+// geopolitical campaigns and enrichment later sets target_brand_id /
+// hosting_provider_id on threats already in a campaign.
 //
-// Schedule: only the 06:10 and 18:10 UTC runs (hour-only gate on the run's
-// UTC hour; 6 % 4 and 18 % 4 ≠ 0, so neither overlaps NEXUS's hour % 4 === 0
-// workflow), once per UTC day via the stamp. 18:10 resumes a pass 06:10 did
-// not finish; the next day's 06:10 resumes yesterday's unfinished pass
-// before starting a new one. No minute gate (CLAUDE.md cron-audit rule).
+// ONE rolling cursor (KV `strategist:campaign_counts_sweep`, not day-keyed):
+// the sweep walks campaigns by id keyset and recomputes them in chunks of
+// ≤ ~20K linked threats (by campaigns.threat_count, which every chunk itself
+// keeps current — a campaign that grew since its last refresh only makes the
+// next sweep's chunk that holds it bigger, never changes a value written) and
+// ≤ 90 ids, each chunk its own statement under the overload retry, with a
+// pause between chunks. The cursor advances after each chunk and wraps to the
+// start when the end is reached, stamping `lastCompletedAt`. A run that hits
+// its deadline or is killed leaves the cursor where it was, so nothing is ever
+// abandoned; a chunk that fails on COUNT_REFRESH_SKIP_AFTER_FAILURES
+// consecutive attempts is skipped (cursor moved past it, recorded in the run
+// output) so one bad chunk can't stall the sweep.
+//
+// Schedule: only the 06:10 and 18:10 UTC runs advance it (hour-only gate on
+// the run's UTC hour; 6 % 4 and 18 % 4 ≠ 0, so neither overlaps NEXUS's
+// hour % 4 === 0 workflow; no minute gate), and only while no sweep completed
+// within COUNT_SWEEP_MIN_INTERVAL_MS — so a sweep finished at 06:1x is not
+// redone at 18:10, while the next day's 06:10 starts a new one. The old
+// day-keyed keys (`strategist:campaign_counts_full:<day>`,
+// `strategist:campaign_counts_cursor:<day>`) are ignored and expire on their
+// 2-day TTL.
 
-/** Max linked threats (by campaigns.threat_count) per full-refresh UPDATE. A bigger campaign stands alone. */
+/** Max linked threats (by campaigns.threat_count) per sweep UPDATE. A bigger campaign stands alone. */
 export const COUNT_REFRESH_MAX_THREATS = 20_000;
 /** Max campaign ids per count UPDATE (D1's 100-bind cap). */
 export const COUNT_REFRESH_MAX_IDS = 90;
-/** Campaigns read per keyset page of the full pass. */
+/** Campaigns read per keyset page of the sweep. */
 export const COUNT_REFRESH_PAGE_SIZE = 500;
-/** Pause between full-refresh chunks, so the pass never fills D1's 10 s window on its own. */
+/** Pause between sweep chunks, so the sweep never fills D1's 10 s window on its own. */
 export const COUNT_REFRESH_PAUSE_MS = 1_500;
-/** A chunk (or page read) is not started with less than this left before the deadline. */
+/**
+ * A chunk (or page read) is not started with less than this much WALL time
+ * left before the deadline: a D1 statement can't be cancelled once sent, so
+ * this is the room a started chunk gets to finish before the tail deadline.
+ */
 export const COUNT_REFRESH_START_MARGIN_MS = 15_000;
-/** UTC hours whose run does the full pass. */
+/** Consecutive failed attempts (across runs) after which a chunk is skipped. */
+export const COUNT_REFRESH_SKIP_AFTER_FAILURES = 3;
+/** A sweep that completed less than this ago is not restarted (≈ once a day on the 06/18 grid). */
+export const COUNT_SWEEP_MIN_INTERVAL_MS = 20 * 3_600_000;
+/** Counts older than this (no completed sweep) degrade the run. */
+export const COUNT_SWEEP_STALE_MS = 36 * 3_600_000;
+/** UTC hours whose run advances the sweep. */
 export const FULL_COUNT_REFRESH_HOURS: readonly number[] = [6, 18];
-const KV_DAY_TTL_S = 2 * 86_400;
+export const COUNT_SWEEP_KEY = "strategist:campaign_counts_sweep";
+const COUNT_SWEEP_TTL_S = 30 * 86_400;
 
 /** Hour-only gate: true on the 06:xx and 18:xx UTC runs. */
 export function isFullCountRefreshHour(hour: number): boolean {
   return FULL_COUNT_REFRESH_HOURS.includes(hour);
 }
 
-function utcDay(d: Date): string {
-  return d.toISOString().slice(0, 10);
-}
-
-/** KV stamp: the full brand/provider count pass that started on this UTC day finished. */
-export function fullCountRefreshKey(day: Date | string): string {
-  return `strategist:campaign_counts_full:${typeof day === "string" ? day : utcDay(day)}`;
-}
-
-/** KV cursor: last campaign id the pass that started on `day` completed. */
-export function countRefreshCursorKey(day: string): string {
-  return `strategist:campaign_counts_cursor:${day}`;
-}
-
-export interface FullCountRefreshPass {
-  /** UTC day the pass started on (its stamp + cursor keys). */
-  day: string;
+export interface CountSweepState {
   /** Resume after this campaign id ("" = from the start). */
-  after: string;
+  cursor: string;
+  /** ISO time the in-progress sweep started (null = none in progress). */
+  sweepStartedAt: string | null;
+  /** ISO time the last sweep reached the end (null = never, under this key). */
+  lastCompletedAt: string | null;
+  /** Cursor at which the current failing chunk starts, and its consecutive failures. */
+  failAfter: string | null;
+  failCount: number;
 }
 
-async function kvGet(kv: KVNamespace, key: string): Promise<string | null> {
+function freshSweepState(): CountSweepState {
+  return { cursor: "", sweepStartedAt: null, lastCompletedAt: null, failAfter: null, failCount: 0 };
+}
+
+function parseSweepState(raw: string | null): CountSweepState {
+  if (!raw) return freshSweepState();
   try {
-    return await kv.get(key);
+    const v = JSON.parse(raw) as Partial<CountSweepState>;
+    const str = (x: unknown): string | null => (typeof x === "string" ? x : null);
+    return {
+      cursor: typeof v.cursor === "string" ? v.cursor : "",
+      sweepStartedAt: str(v.sweepStartedAt),
+      lastCompletedAt: str(v.lastCompletedAt),
+      failAfter: str(v.failAfter),
+      failCount: typeof v.failCount === "number" && v.failCount > 0 ? v.failCount : 0,
+    };
   } catch {
-    return null;
+    return freshSweepState();
   }
 }
 
-/**
- * Which full pass, if any, this run should work on: yesterday's unfinished
- * pass (cursor present, not stamped) first, else today's unless stamped.
- * A KV read error reads as "absent" (fails open to a pass, bounded by the
- * run's deadline, as before).
- */
-export async function pickFullCountRefreshPass(kv: KVNamespace, now: Date): Promise<FullCountRefreshPass | null> {
-  const today = utcDay(now);
-  const yesterday = utcDay(new Date(now.getTime() - 86_400_000));
-  const yCursor = await kvGet(kv, countRefreshCursorKey(yesterday));
-  if (yCursor !== null && (await kvGet(kv, fullCountRefreshKey(yesterday))) === null) {
-    return { day: yesterday, after: yCursor };
+/** Read the sweep state. Missing, unparsable or a KV error → a fresh sweep from the start. */
+export async function loadCountSweepState(kv: KVNamespace): Promise<CountSweepState> {
+  try {
+    return parseSweepState(await kv.get(COUNT_SWEEP_KEY));
+  } catch {
+    return freshSweepState();
   }
-  if ((await kvGet(kv, fullCountRefreshKey(today))) !== null) return null;
-  return { day: today, after: (await kvGet(kv, countRefreshCursorKey(today))) ?? "" };
+}
+
+async function saveCountSweepState(kv: KVNamespace, state: CountSweepState): Promise<void> {
+  try {
+    await kv.put(COUNT_SWEEP_KEY, JSON.stringify(state), { expirationTtl: COUNT_SWEEP_TTL_S });
+  } catch {
+    // Lost write → the next run redoes some chunks; harmless.
+  }
+}
+
+/** True unless a sweep completed less than COUNT_SWEEP_MIN_INTERVAL_MS ago and none is in progress. */
+export function isCountSweepDue(state: CountSweepState, nowMs: number): boolean {
+  if (state.sweepStartedAt !== null) return true; // finish what was started
+  if (state.lastCompletedAt === null) return true;
+  return nowMs - Date.parse(state.lastCompletedAt) >= COUNT_SWEEP_MIN_INTERVAL_MS;
+}
+
+/** Age (ms) of the stored counts: since the last completed sweep, else since the in-progress sweep began. */
+export function countSweepAgeMs(state: CountSweepState, nowMs: number): number | null {
+  const ref = state.lastCompletedAt ?? state.sweepStartedAt;
+  return ref === null ? null : nowMs - Date.parse(ref);
 }
 
 export interface CountRefreshCampaign {
@@ -258,7 +309,7 @@ export interface CountRefreshCampaign {
 }
 
 /**
- * Group an id-ordered page into UPDATE chunks: consecutive campaigns while the
+ * Group an id-ordered page into count-statement chunks: consecutive campaigns while the
  * summed threat_count stays ≤ maxThreats and the chunk holds ≤ maxIds. A
  * campaign over maxThreats on its own forms a chunk alone. NULL/negative
  * threat_count counts as 0. Order is preserved, so a chunk's last id is the
@@ -286,31 +337,49 @@ export function groupCampaignsForCountRefresh(
   return out;
 }
 
-export interface FullCountRefreshResult {
-  day: string;
+export interface SkippedCountChunk {
+  after: string;
+  first: string;
+  last: string;
+  campaigns: number;
+  error: string;
+}
+
+export interface CountSweepResult {
   complete: boolean;
-  /** Why an incomplete pass stopped. */
+  /** Why an incomplete sweep stopped: out of time (expected, resumes) or a failing statement. */
   stopReason?: "deadline" | "error";
   error?: string;
   chunks: number;
   campaigns: number;
-  /** Last completed id (the stored cursor). */
+  /** Cursor after this run. */
   cursor: string;
+  /** Chunks skipped this run after COUNT_REFRESH_SKIP_AFTER_FAILURES consecutive failures. */
+  skipped: SkippedCountChunk[];
+  sweepStartedAt: string | null;
+  lastCompletedAt: string | null;
 }
 
 const COUNT_REFRESH_PAGE_SQL = `SELECT id, threat_count FROM campaigns WHERE id > ? ORDER BY id LIMIT ?`;
 
 /**
- * Work on one full pass until it finishes or `deadline` nears. Each statement
- * goes through `run` (strategist's overload retry). A transient D1 error that
- * survives the retries stops the pass (`stopReason: 'error'`, cursor kept);
- * any other error re-throws. The day stamp is written, and the cursor
- * deleted, only after the last chunk.
+ * Advance the rolling sweep until it wraps or `deadline` nears. Each statement
+ * goes through `run` (strategist's overload retry).
+ *
+ * - Out of time (no room for the next chunk, or withD1Retry gave up because
+ *   its next sleep would pass the deadline): stopReason 'deadline', cursor kept.
+ * - A chunk statement that fails otherwise: its consecutive-failure count (keyed
+ *   by the cursor it starts at) is bumped; at COUNT_REFRESH_SKIP_AFTER_FAILURES
+ *   the chunk is skipped (cursor moved past it, listed in `skipped`) and the
+ *   run stops 'error'. Below that, a transient error stops 'error' and any
+ *   other error re-throws (loud, after being counted).
+ * - A page read: transient → stops 'error'; anything else re-throws.
+ * On reaching the end, `lastCompletedAt` is stamped and the cursor wraps to "".
  */
-export async function runFullCountRefreshPass(
+export async function runCountSweep(
   db: D1Database,
   kv: KVNamespace,
-  pass: FullCountRefreshPass,
+  state: CountSweepState,
   opts: {
     deadline: number;
     run?: <T>(fn: () => Promise<T>) => Promise<T>;
@@ -318,52 +387,86 @@ export async function runFullCountRefreshPass(
     pauseMs?: number;
     now?: () => number;
   },
-): Promise<FullCountRefreshResult> {
+): Promise<CountSweepResult> {
   const run = opts.run ?? ((fn) => fn());
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const pauseMs = opts.pauseMs ?? COUNT_REFRESH_PAUSE_MS;
   const now = opts.now ?? Date.now;
-  const res: FullCountRefreshResult = { day: pass.day, complete: false, chunks: 0, campaigns: 0, cursor: pass.after };
+  const st: CountSweepState = { ...state };
+  if (st.sweepStartedAt === null) st.sweepStartedAt = new Date(now()).toISOString();
+  const res: CountSweepResult = {
+    complete: false, chunks: 0, campaigns: 0, cursor: st.cursor, skipped: [],
+    sweepStartedAt: st.sweepStartedAt, lastCompletedAt: st.lastCompletedAt,
+  };
+  const finish = async (stop?: { reason: "deadline" | "error"; error?: string }): Promise<CountSweepResult> => {
+    if (stop) {
+      res.stopReason = stop.reason;
+      if (stop.error) res.error = stop.error;
+    }
+    res.cursor = st.cursor;
+    res.sweepStartedAt = st.sweepStartedAt;
+    res.lastCompletedAt = st.lastCompletedAt;
+    await saveCountSweepState(kv, st);
+    return res;
+  };
   const tooLate = () => now() + COUNT_REFRESH_START_MARGIN_MS > opts.deadline;
+  let attempted = 0;
 
-  try {
-    for (;;) {
-      if (tooLate()) { res.stopReason = "deadline"; return res; }
-      const page = (await run(() =>
-        db.prepare(COUNT_REFRESH_PAGE_SQL).bind(res.cursor, COUNT_REFRESH_PAGE_SIZE).all<CountRefreshCampaign>(),
+  for (;;) {
+    if (tooLate()) return finish({ reason: "deadline" });
+    let page: CountRefreshCampaign[];
+    try {
+      page = (await run(() =>
+        db.prepare(COUNT_REFRESH_PAGE_SQL).bind(st.cursor, COUNT_REFRESH_PAGE_SIZE).all<CountRefreshCampaign>(),
       )).results;
-      for (const ids of groupCampaignsForCountRefresh(page)) {
-        if (res.chunks > 0) await sleep(pauseMs);
-        if (tooLate()) { res.stopReason = "deadline"; return res; }
+    } catch (err) {
+      if (isD1RetryDeadlineGiveUp(err)) return finish({ reason: "deadline" });
+      if (!isTransientD1Failure(err)) throw err;
+      return finish({ reason: "error", error: errText(err) });
+    }
+    for (const ids of groupCampaignsForCountRefresh(page)) {
+      if (attempted > 0) await sleep(pauseMs);
+      if (tooLate()) return finish({ reason: "deadline" });
+      attempted++;
+      const startedAt = st.cursor;
+      const last = ids[ids.length - 1]!;
+      try {
         await run(() =>
           db.prepare(`${CAMPAIGN_COUNTS_SET_SQL} WHERE id IN (${ids.map(() => "?").join(",")})`).bind(...ids).run(),
         );
-        res.chunks++;
-        res.campaigns += ids.length;
-        res.cursor = ids[ids.length - 1]!;
-        try {
-          await kv.put(countRefreshCursorKey(pass.day), res.cursor, { expirationTtl: KV_DAY_TTL_S });
-        } catch {
-          // Cursor lost → a resumed pass redoes some chunks; harmless.
+      } catch (err) {
+        if (isD1RetryDeadlineGiveUp(err)) return finish({ reason: "deadline" });
+        const msg = errText(err);
+        st.failCount = st.failAfter === startedAt ? st.failCount + 1 : 1;
+        st.failAfter = startedAt;
+        if (st.failCount >= COUNT_REFRESH_SKIP_AFTER_FAILURES) {
+          res.skipped.push({ after: startedAt, first: ids[0]!, last, campaigns: ids.length, error: msg });
+          st.cursor = last;
+          st.failAfter = null;
+          st.failCount = 0;
+          return finish({ reason: "error", error: msg });
         }
+        if (!isTransientD1Failure(err)) {
+          await saveCountSweepState(kv, st);
+          throw err;
+        }
+        return finish({ reason: "error", error: msg });
       }
-      if (page.length < COUNT_REFRESH_PAGE_SIZE) break;
+      res.chunks++;
+      res.campaigns += ids.length;
+      st.cursor = last;
+      if (st.failAfter === startedAt) { st.failAfter = null; st.failCount = 0; }
+      await saveCountSweepState(kv, st);
     }
-  } catch (err) {
-    if (!isTransientD1Failure(err)) throw err;
-    res.stopReason = "error";
-    res.error = (err instanceof Error ? err.message : String(err)).slice(0, 300);
-    return res;
+    if (page.length < COUNT_REFRESH_PAGE_SIZE) break;
   }
 
+  // Reached the end: stamp completion and wrap.
   res.complete = true;
-  try {
-    await kv.put(fullCountRefreshKey(pass.day), "1", { expirationTtl: KV_DAY_TTL_S });
-    await kv.delete(countRefreshCursorKey(pass.day));
-  } catch {
-    // Stamp lost → the next eligible run repeats the pass; harmless.
-  }
-  return res;
+  st.lastCompletedAt = new Date(now()).toISOString();
+  st.sweepStartedAt = null;
+  st.cursor = "";
+  return finish();
 }
 
 export const strategistAgent: AgentModule = {
@@ -374,8 +477,9 @@ export const strategistAgent: AgentModule = {
   trigger: "scheduled",
   requiresApproval: false,
   // NOT a per-run runtime ceiling. A CF Worker can't run 8h — the real
-  // wall-clock ceiling is the ~300s cpu_ms budget, enforced in-run by the
-  // RUN_BUDGET_MS guard above; a killed run is reaped by flight_control at
+  // ceilings are the invocation's 15-min wall limit and 300 s CPU budget;
+  // the run bounds its own wall time with RUN_BUDGET_MS / TAIL_DEADLINE_MS
+  // above; a killed run is reaped by flight_control at
   // the fixed 45-min orphan floor (flightControl.ts:2140-2143) regardless of
   // this value, and by agent-runs-reaper at stallThresholdMinutes + buffer.
   // Kept high (like geoip-refresh/observer) purely so the age-based stall
@@ -913,8 +1017,9 @@ export const strategistAgent: AgentModule = {
       });
     }
 
-    // Mark stale campaigns as dormant. Best-effort: a late rejection must
-    // not fail a run that already did its clustering work.
+    // Mark stale campaigns as dormant. Best-effort for transient D1 errors:
+    // a late overload rejection must not fail a run that already did its
+    // clustering work. Anything else (schema / syntax) still fails the run.
     try {
       await d1(() => env.DB.prepare(`
       UPDATE campaigns SET status = 'dormant'
@@ -922,6 +1027,7 @@ export const strategistAgent: AgentModule = {
         AND last_seen < datetime('now', '-30 days')
     `).run(), "dormant sweep", tailDeadline);
     } catch (e) {
+      if (!isTransientD1Failure(e)) throw e;
       tailFailures.push(`dormant sweep: ${errText(e)}`);
     }
 
@@ -1071,22 +1177,39 @@ export const strategistAgent: AgentModule = {
       }
     }
 
-    // Every campaign, chunked, on the 06:xx / 18:xx UTC runs only (hour-only
-    // gate on the run's start hour; see runFullCountRefreshPass). Last in the
-    // run so it gets whatever time is left before the tail deadline; an
-    // unfinished pass resumes from its KV cursor on the next eligible run.
-    let fullPass: FullCountRefreshResult | null = null;
-    let fullPassStatus: "not_scheduled_hour" | "done_today" | "complete" | "incomplete" = "not_scheduled_hour";
+    // Every campaign, chunked: the rolling sweep advances on the 06:xx /
+    // 18:xx UTC runs only (hour-only gate on the run's start hour; see
+    // runCountSweep), unless a sweep completed < 20h ago. Last in the run so
+    // it gets whatever time is left before the tail deadline; an unfinished
+    // sweep resumes from its cursor on the next eligible run.
+    let sweep: CountSweepResult | null = null;
+    let sweepStatus: "not_scheduled_hour" | "recently_completed" | "complete" | "incomplete" = "not_scheduled_hour";
+    let sweepStale = false;
     if (isFullCountRefreshHour(new Date(runStart).getUTCHours())) {
-      const pass = await pickFullCountRefreshPass(env.CACHE, new Date(runStart));
-      if (!pass) {
-        fullPassStatus = "done_today";
+      const state = await loadCountSweepState(env.CACHE);
+      if (!isCountSweepDue(state, Date.now())) {
+        sweepStatus = "recently_completed";
       } else {
-        fullPass = await runFullCountRefreshPass(env.DB, env.CACHE, pass, {
+        sweep = await runCountSweep(env.DB, env.CACHE, state, {
           deadline: tailDeadline,
-          run: (fn) => d1(fn, "full counts", tailDeadline),
+          run: (fn) => d1(fn, "count sweep", tailDeadline),
         });
-        fullPassStatus = fullPass.complete ? "complete" : "incomplete";
+        sweepStatus = sweep.complete ? "complete" : "incomplete";
+        if (!sweep.complete) {
+          const age = countSweepAgeMs(
+            { ...state, sweepStartedAt: sweep.sweepStartedAt, lastCompletedAt: sweep.lastCompletedAt },
+            Date.now(),
+          );
+          sweepStale = age !== null && age > COUNT_SWEEP_STALE_MS;
+        }
+        if (sweep.skipped.length > 0) {
+          outputs.push({
+            type: "diagnostic",
+            summary: `Strategist count sweep skipped ${sweep.skipped.reduce((n, c) => n + c.campaigns, 0)} campaign(s) after ${COUNT_REFRESH_SKIP_AFTER_FAILURES} consecutive failures`,
+            severity: "high",
+            details: { skipped_chunks: sweep.skipped },
+          });
+        }
       }
     }
 
@@ -1110,7 +1233,10 @@ export const strategistAgent: AgentModule = {
       );
     }
     if (touchedCountsFailed) degradedReasons.push("touched_campaign_counts_failed");
-    if (fullPass && !fullPass.complete) degradedReasons.push("campaign_counts_incomplete");
+    // A deadline stop is expected (the sweep resumes on the next eligible
+    // run) and does not degrade; a failing chunk or counts > 36h old do.
+    if (sweep?.stopReason === "error") degradedReasons.push("campaign_counts_incomplete");
+    else if (sweepStale) degradedReasons.push("campaign_counts_stale");
 
     // Coordination detection: the former Haiku "are these campaigns
     // coordinated?" call was removed in AI Strategy Phase 1 (#8,
@@ -1134,12 +1260,15 @@ export const strategistAgent: AgentModule = {
         clusterErrors: clusterErrors.length,
         // Touched campaigns recomputed this run.
         campaignCountsRefreshed: touchedCountsFailed ? 0 : touchedCampaignIds.size,
-        // The chunked every-campaign pass (06/18 UTC runs only).
-        campaignCountsFull: fullPass
-          ? { status: fullPassStatus, day: fullPass.day, chunks: fullPass.chunks, campaigns: fullPass.campaigns,
-              cursor: fullPass.cursor, ...(fullPass.stopReason ? { stop_reason: fullPass.stopReason } : {}),
-              ...(fullPass.error ? { error: fullPass.error } : {}) }
-          : { status: fullPassStatus },
+        // The rolling every-campaign sweep (06/18 UTC runs only).
+        campaignCountsFull: sweep
+          ? { status: sweepStatus, chunks: sweep.chunks, campaigns: sweep.campaigns, cursor: sweep.cursor,
+              last_completed_at: sweep.lastCompletedAt,
+              ...(sweep.stopReason ? { stop_reason: sweep.stopReason } : {}),
+              ...(sweep.error ? { error: sweep.error } : {}),
+              ...(sweep.skipped.length > 0 ? { skipped: sweep.skipped } : {}),
+              ...(sweepStale ? { stale: true } : {}) }
+          : { status: sweepStatus },
         tailFailures: tailFailures.length,
       },
       agentOutputs: outputs,
