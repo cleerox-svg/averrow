@@ -17,23 +17,37 @@
  *              store only. Any status. Run FIRST: the live scanner dedupes on
  *              source_id, so an orphaned open alert does not stop it from
  *              re-alerting the same listing.
- *   collapse — per listing (resolved like the shadow report), when several
- *              alerts are open (new / acknowledged / investigating), keep the
- *              oldest (created_at, then id) and close the others as
- *              'resolved' with resolution_notes 'auto: duplicate of <id>' —
- *              the shared column auto-triage writes its 'auto:' reasons into
- *              (lib/alerts.ts). Only an UNTOUCHED duplicate is closed: status
- *              'new', no assigned_to / staff_assigned_to, empty
- *              resolution_notes; and only while the kept alert is still open.
- *              Paged by listing id.
+ *   collapse — per listing (unambiguousListingIdSql: the shadow report's
+ *              match minus relink's ambiguous-store case), when several
+ *              alerts are open (new / acknowledged / investigating), keep ONE
+ *              (pickKeptAlert: human-touched first, then the one whose
+ *              source_id is the listing, then highest severity, then oldest
+ *              created_at, then id) and close the others as 'resolved' with
+ *              resolution_notes 'auto: duplicate of <id>' — the shared column
+ *              auto-triage writes its 'auto:' reasons into (lib/alerts.ts).
+ *              Only an UNTOUCHED duplicate is closed: status 'new', no
+ *              assigned_to / staff_assigned_to, empty resolution_notes; and
+ *              only while the kept alert is still open. Paged by listing id.
  *   retriage — dismiss open, untouched alerts whose listing's v2 verdict is
  *              not an alert tier (APP_V2_ALERT_CLASSIFICATIONS) as
- *              'false_positive', 'auto: v2 <rule_v2>'. REFUSED
- *              (AppStoreV2NotPromotedError) while APP_STORE_V2_PROMOTED is
- *              false — built and tested, not runnable until v2 is promoted.
+ *              'false_positive' with a short customer-safe reason per rule
+ *              (retriageNoteFor — resolution_notes is customer-visible).
+ *              REFUSED (AppStoreV2NotPromotedError) while
+ *              APP_STORE_V2_PROMOTED is false — built and tested, not
+ *              runnable until v2 is promoted.
  *   undo     — reverse one run_at (any step), only where the alert still
- *              holds exactly what that run wrote; stamps undone_at. Undo
- *              runs newest first when one alert was touched by two runs.
+ *              holds exactly what that run wrote (for a status change: the
+ *              status, the notes AND updated_at = the run's stamp); stamps
+ *              undone_at. Undo runs newest first when one alert was touched
+ *              by two runs.
+ *
+ * One timestamp per applied call: run_at (ISO-8601 ms) keys the log, and its
+ * SQLite form (runStamp) is written to resolved_at / updated_at and logged as
+ * new_updated_at, so undo can tell "still as this run left it" from a later
+ * edit. Each write batch goes through withD1Retry with the overload backoff
+ * (the guarded pairs are idempotent). A batch that still fails ends the call
+ * with AppStoreAlertCleanupApplyError, which carries run_at and the rows
+ * applied so far (the handler audits it as a failure and returns them).
  *
  * Writes never emit alert.created / webhooks (closures, like auto-triage
  * dismissals). Ops alert KV caches (alerts_triage: / alerts_stats:) expire
@@ -46,9 +60,10 @@ import {
   listingByDetailsSql,
   listingBySourceSql,
   listingsAnyStoreCountSql,
-  resolvedListingIdSql,
+  unambiguousListingIdSql,
 } from "./app-store-alert-match";
 import { APP_STORE_V2_PROMOTED, APP_V2_ALERT_CLASSIFICATIONS } from "./app-store-classifier-v2";
+import { D1_OVERLOAD_RETRY_BASE_MS, withD1Retry } from "./d1-retry";
 import { OPEN_ALERT_STATUSES_SQL } from "./tenant-open-alerts";
 import type { StoreDb } from "./db-registry";
 
@@ -71,12 +86,63 @@ const SAMPLE_SIZE = 20;
 const RUN_AT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
 export const DUPLICATE_NOTE_PREFIX = "auto: duplicate of ";
-export const V2_RETRIAGE_NOTE_PREFIX = "auto: v2 ";
+
+/**
+ * Retriage resolution_notes by v2 rule. resolution_notes is the shared,
+ * customer-visible column, so these are short plain sentences — never a rule
+ * code or classifier internals. Unlisted rules (and alert-tier rules capped
+ * to suspicious) read as "not confirmed".
+ */
+export const RETRIAGE_NOTES: Readonly<Record<string, string>> = {
+  S0: "auto: outside this brand's app-store monitoring",
+  S1o: "auto: matches the brand's own app",
+  S1a: "auto: published by the brand's own developer account",
+  S1b: "auto: published from the brand's own website",
+  S1d: "auto: published from one of the brand's official websites",
+  S1c: "auto: published by the brand's own company",
+  S1e: "auto: a different company with a similar name",
+  S2a: "auto: unrelated app with a similar name",
+  S2b: "auto: fan, guide or reference app",
+  S2n: "auto: companion app for the brand's product, not the brand",
+  S2d: "auto: event or programme app by another organisation",
+  S2o: "auto: partner or vendor app",
+  S3e: "auto: app by an established organisation with a similar name",
+  S3g: "auto: unrelated app with a similar name",
+  S3t: "auto: app by an established organisation with a similar name",
+};
+export const RETRIAGE_NOTE_DEFAULT = "auto: not confirmed as impersonation";
+
+export function retriageNoteFor(rule: string | null): string {
+  return (rule && RETRIAGE_NOTES[rule]) || RETRIAGE_NOTE_DEFAULT;
+}
+
+/** SQLite datetime form (ms precision) of a run_at, written to resolved_at / updated_at. */
+export function runStamp(runAt: string): string {
+  return `${runAt.slice(0, 10)} ${runAt.slice(11, 23)}`;
+}
+
+/** Alert severity rank for picking the kept alert (higher = more severe). */
+const SEVERITY_RANK: Readonly<Record<string, number>> = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
 
 export class AppStoreV2NotPromotedError extends Error {
   constructor() {
     super("retriage refused: app-store classifier v2 is not promoted (APP_STORE_V2_PROMOTED = false)");
     this.name = "AppStoreV2NotPromotedError";
+  }
+}
+
+/**
+ * A write batch failed (after retries) part-way through an applied call.
+ * `result.run_at` / `result.applied` say what landed: undo with that run_at
+ * reverses it; re-running the step picks up the rest.
+ */
+export class AppStoreAlertCleanupApplyError extends Error {
+  readonly result: CleanupResult;
+  constructor(result: CleanupResult, cause: unknown) {
+    const msg = cause instanceof Error ? cause.message : String(cause);
+    super(`${result.step} failed after ${result.applied} applied row(s) (run_at ${result.run_at ?? result.undone_at ?? "n/a"}): ${msg}`);
+    this.name = "AppStoreAlertCleanupApplyError";
+    this.result = result;
   }
 }
 
@@ -133,6 +199,8 @@ export interface CleanupResult {
   applied: number;
   /** Rows left alone, by reason. */
   skipped: Record<string, number>;
+  /** undo only: the undone_at this applied call stamped on the log rows it reversed (null on a dry run). */
+  undone_at?: string | null;
   sample: Array<Record<string, string | null>>;
 }
 
@@ -148,16 +216,28 @@ function newResult(params: CleanupParams, runAt: string | null): CleanupResult {
   };
 }
 
-/** Runs `pairs` (log write, alert write) in batches; returns how many alert writes changed a row. */
-async function applyPairs(db: Db, pairs: Array<[Stmt, Stmt]>): Promise<number> {
-  let changed = 0;
+/** Retry for one write batch: transient errors, overload backs off past D1's 10 s window (3 s / 6 s / 12 s). */
+const WRITE_RETRY = { retries: 3, overloadBaseMs: D1_OVERLOAD_RETRY_BASE_MS } as const;
+
+/**
+ * Runs `pairs` (log write, alert write) in batches, adding each batch's
+ * changed alert rows to `result.applied`. Each batch is retried (the guarded
+ * pairs are idempotent: a re-run after a lost commit changes nothing). A
+ * batch that still fails throws AppStoreAlertCleanupApplyError carrying the
+ * result so far.
+ */
+async function applyPairs(db: Db, pairs: Array<[Stmt, Stmt]>, result: CleanupResult): Promise<void> {
   const perBatch = Math.max(1, Math.floor(CLEANUP_WRITE_BATCH / 2));
   for (let i = 0; i < pairs.length; i += perBatch) {
-    const chunk = pairs.slice(i, i + perBatch);
-    const res = await db.batch(chunk.flat());
-    for (let j = 1; j < res.length; j += 2) changed += res[j]?.meta?.changes ?? 0;
+    const chunk = pairs.slice(i, i + perBatch).flat();
+    let res: D1Result[];
+    try {
+      res = await withD1Retry(() => db.batch(chunk), WRITE_RETRY);
+    } catch (err) {
+      throw new AppStoreAlertCleanupApplyError(result, err);
+    }
+    for (let j = 1; j < res.length; j += 2) result.applied += res[j]?.meta?.changes ?? 0;
   }
-  return changed;
 }
 
 /** An open alert no human has touched — the only kind collapse / retriage close. */
@@ -183,10 +263,14 @@ export const RELINK_PAGE_SQL = `
   ORDER BY a.id
   LIMIT ?`;
 
-/** Guard shared by the log INSERT and the UPDATE: source_id unchanged, still orphaned, target still exists. Binds: (id, old_source_id, new_listing_id). */
+/**
+ * Guard shared by the log INSERT and the UPDATE: source_id unchanged, still
+ * names no listing of the alert's brand, target still exists for that brand.
+ * Binds: (id, old_source_id, new_listing_id).
+ */
 const RELINK_GUARD = (a: string) => `${a}.id = ? AND ${a}.source_id IS ?
-  AND NOT EXISTS (SELECT 1 FROM app_store_listings l WHERE l.id = ${a}.source_id)
-  AND EXISTS (SELECT 1 FROM app_store_listings l WHERE l.id = ?)`;
+  AND NOT EXISTS (SELECT 1 FROM app_store_listings l WHERE l.id = ${a}.source_id AND l.brand_id = ${a}.brand_id)
+  AND EXISTS (SELECT 1 FROM app_store_listings l WHERE l.id = ? AND l.brand_id = ${a}.brand_id)`;
 
 export const RELINK_LOG_SQL = `INSERT INTO app_store_alert_cleanup_log (run_at, alert_id, step, old_source_id, new_source_id)
   SELECT ?, a.id, 'relink', a.source_id, ? FROM alerts a WHERE ${RELINK_GUARD("a")}
@@ -220,7 +304,7 @@ async function runRelink(db: Db, params: CleanupParams, runAt: string | null): P
       ]);
     }
   }
-  if (runAt) result.applied = await applyPairs(db, pairs);
+  if (runAt) await applyPairs(db, pairs, result);
   return result;
 }
 
@@ -229,8 +313,8 @@ async function runRelink(db: Db, params: CleanupParams, runAt: string | null): P
 /** Open alerts of the next `limit` listings (by id after cursor) that hold more than one. Binds: (cursor, limit). */
 export const COLLAPSE_PAGE_SQL = `
   WITH r AS (
-    SELECT a.id, a.created_at, a.status, a.assigned_to, a.staff_assigned_to, a.resolution_notes,
-           ${resolvedListingIdSql("a")} AS lid
+    SELECT a.id, a.source_id, a.severity, a.created_at, a.status, a.assigned_to, a.staff_assigned_to, a.resolution_notes,
+           ${unambiguousListingIdSql("a")} AS lid
     FROM alerts a
     WHERE a.alert_type = 'app_store_impersonation' AND a.status IN ${OPEN_ALERT_STATUSES_SQL}
   ),
@@ -239,7 +323,7 @@ export const COLLAPSE_PAGE_SQL = `
     GROUP BY lid HAVING COUNT(*) > 1
     ORDER BY lid LIMIT ?
   )
-  SELECT r.id, r.lid, r.created_at, r.status, r.assigned_to, r.staff_assigned_to, r.resolution_notes
+  SELECT r.id, r.lid, r.source_id, r.severity, r.created_at, r.status, r.assigned_to, r.staff_assigned_to, r.resolution_notes
   FROM r JOIN g ON g.lid = r.lid
   ORDER BY r.lid, r.created_at, r.id`;
 
@@ -247,20 +331,43 @@ export const COLLAPSE_PAGE_SQL = `
 const COLLAPSE_GUARD = (a: string) => `${a}.id = ? AND ${UNTOUCHED_SQL(a)}
   AND EXISTS (SELECT 1 FROM alerts k WHERE k.id = ? AND k.status IN ${OPEN_ALERT_STATUSES_SQL})`;
 
+/** Binds: (run_at, note, stamp, kept_id, id, kept_id). */
 export const COLLAPSE_LOG_SQL = `INSERT INTO app_store_alert_cleanup_log
     (run_at, alert_id, step, old_source_id, new_source_id, old_status, new_status, old_resolved_at,
-     old_resolution_notes, new_resolution_notes, old_updated_at, kept_alert_id)
+     old_resolution_notes, new_resolution_notes, old_updated_at, new_updated_at, kept_alert_id)
   SELECT ?, a.id, 'collapse', a.source_id, a.source_id, a.status, 'resolved', a.resolved_at,
-         a.resolution_notes, ?, a.updated_at, ?
+         a.resolution_notes, ?, a.updated_at, ?, ?
   FROM alerts a WHERE ${COLLAPSE_GUARD("a")}
   ON CONFLICT (run_at, alert_id) DO NOTHING`;
+/** Binds: (note, stamp, stamp, id, kept_id). */
 export const COLLAPSE_UPDATE_SQL = `UPDATE alerts
-  SET status = 'resolved', resolved_at = datetime('now'), resolution_notes = ?, updated_at = datetime('now')
+  SET status = 'resolved', resolved_at = ?, resolution_notes = ?, updated_at = ?
   WHERE ${COLLAPSE_GUARD("alerts")}`;
 
 interface CollapseRow {
-  id: string; lid: string; created_at: string | null; status: string | null;
+  id: string; lid: string; source_id: string | null; severity: string | null; created_at: string | null; status: string | null;
   assigned_to: string | null; staff_assigned_to: string | null; resolution_notes: string | null;
+}
+
+/**
+ * The alert a collapse keeps for one listing: a human-touched alert first
+ * (someone is working it), then the one whose source_id IS the listing
+ * (what the live scanner dedupes on), then the highest severity, then the
+ * oldest created_at, then the smallest id. Pure; exported for tests.
+ */
+export function pickKeptAlert<T extends Omit<CollapseRow, "lid">>(group: readonly T[], listingId: string): T {
+  const key = (r: T) => [
+    isUntouched(r) ? 1 : 0,
+    r.source_id === listingId ? 0 : 1,
+    -(SEVERITY_RANK[(r.severity ?? "").toLowerCase()] ?? -1),
+  ] as const;
+  return [...group].sort((x, y) => {
+    const a = key(x);
+    const b = key(y);
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i]! - b[i]!;
+    const c = (x.created_at ?? "").localeCompare(y.created_at ?? "");
+    return c !== 0 ? c : x.id.localeCompare(y.id);
+  })[0]!;
 }
 
 async function runCollapse(db: Db, params: CleanupParams, runAt: string | null): Promise<CleanupResult> {
@@ -278,22 +385,24 @@ async function runCollapse(db: Db, params: CleanupParams, runAt: string | null):
   result.next_cursor = result.done ? null : listingIds[listingIds.length - 1]!;
 
   const pairs: Array<[Stmt, Stmt]> = [];
+  const stamp = runAt ? runStamp(runAt) : null;
   for (const [lid, group] of groups) {
-    const kept = group[0]!;
-    for (const dup of group.slice(1)) {
+    const kept = pickKeptAlert(group, lid);
+    for (const dup of group) {
+      if (dup === kept) continue;
       if (!isUntouched(dup)) { bump(result.skipped, "human_touched"); continue; }
       const note = `${DUPLICATE_NOTE_PREFIX}${kept.id}`;
       result.eligible++;
       if (result.sample.length < SAMPLE_SIZE) result.sample.push({ listing_id: lid, alert_id: dup.id, kept_alert_id: kept.id });
-      if (runAt) {
+      if (runAt && stamp) {
         pairs.push([
-          db.prepare(COLLAPSE_LOG_SQL).bind(runAt, note, kept.id, dup.id, kept.id),
-          db.prepare(COLLAPSE_UPDATE_SQL).bind(note, dup.id, kept.id),
+          db.prepare(COLLAPSE_LOG_SQL).bind(runAt, note, stamp, kept.id, dup.id, kept.id),
+          db.prepare(COLLAPSE_UPDATE_SQL).bind(stamp, note, stamp, dup.id, kept.id),
         ]);
       }
     }
   }
-  if (runAt) result.applied = await applyPairs(db, pairs);
+  if (runAt) await applyPairs(db, pairs, result);
   return result;
 }
 
@@ -305,7 +414,7 @@ export const RETRIAGE_PAGE_SQL = `
          l.classification_v2, l.rule_v2
   FROM (
     SELECT a.id, a.status, a.assigned_to, a.staff_assigned_to, a.resolution_notes,
-           ${resolvedListingIdSql("a")} AS lid
+           ${unambiguousListingIdSql("a")} AS lid
     FROM alerts a
     WHERE a.alert_type = 'app_store_impersonation' AND a.status IN ${OPEN_ALERT_STATUSES_SQL} AND a.id > ?
     ORDER BY a.id
@@ -318,15 +427,17 @@ export const RETRIAGE_PAGE_SQL = `
 const RETRIAGE_GUARD = (a: string) => `${a}.id = ? AND ${UNTOUCHED_SQL(a)}
   AND EXISTS (SELECT 1 FROM app_store_listings l WHERE l.id = ? AND l.classification_v2 = ? AND l.rule_v2 IS ?)`;
 
+/** Binds: (run_at, note, stamp, id, listing_id, classification_v2, rule_v2). */
 export const RETRIAGE_LOG_SQL = `INSERT INTO app_store_alert_cleanup_log
     (run_at, alert_id, step, old_source_id, new_source_id, old_status, new_status, old_resolved_at,
-     old_resolution_notes, new_resolution_notes, old_updated_at)
+     old_resolution_notes, new_resolution_notes, old_updated_at, new_updated_at)
   SELECT ?, a.id, 'retriage', a.source_id, a.source_id, a.status, 'false_positive', a.resolved_at,
-         a.resolution_notes, ?, a.updated_at
+         a.resolution_notes, ?, a.updated_at, ?
   FROM alerts a WHERE ${RETRIAGE_GUARD("a")}
   ON CONFLICT (run_at, alert_id) DO NOTHING`;
+/** Binds: (stamp, note, stamp, id, listing_id, classification_v2, rule_v2). */
 export const RETRIAGE_UPDATE_SQL = `UPDATE alerts
-  SET status = 'false_positive', resolved_at = datetime('now'), resolution_notes = ?, updated_at = datetime('now')
+  SET status = 'false_positive', resolved_at = ?, resolution_notes = ?, updated_at = ?
   WHERE ${RETRIAGE_GUARD("alerts")}`;
 
 interface RetriageRow {
@@ -343,24 +454,25 @@ async function runRetriage(db: Db, params: CleanupParams, runAt: string | null):
   const alertTier = new Set<string>(APP_V2_ALERT_CLASSIFICATIONS);
 
   const pairs: Array<[Stmt, Stmt]> = [];
+  const stamp = runAt ? runStamp(runAt) : null;
   for (const r of rows) {
     if (!r.lid) { bump(result.skipped, "no_listing"); continue; }
     if (!r.classification_v2) { bump(result.skipped, "v2_not_computed"); continue; }
     if (alertTier.has(r.classification_v2)) { bump(result.skipped, "v2_keeps"); continue; }
     if (!isUntouched(r)) { bump(result.skipped, "human_touched"); continue; }
-    const note = `${V2_RETRIAGE_NOTE_PREFIX}${r.rule_v2 ?? "(none)"}`;
+    const note = retriageNoteFor(r.rule_v2);
     result.eligible++;
     if (result.sample.length < SAMPLE_SIZE) {
       result.sample.push({ alert_id: r.id, listing_id: r.lid, classification_v2: r.classification_v2, rule_v2: r.rule_v2 });
     }
-    if (runAt) {
+    if (runAt && stamp) {
       pairs.push([
-        db.prepare(RETRIAGE_LOG_SQL).bind(runAt, note, r.id, r.lid, r.classification_v2, r.rule_v2),
-        db.prepare(RETRIAGE_UPDATE_SQL).bind(note, r.id, r.lid, r.classification_v2, r.rule_v2),
+        db.prepare(RETRIAGE_LOG_SQL).bind(runAt, note, stamp, r.id, r.lid, r.classification_v2, r.rule_v2),
+        db.prepare(RETRIAGE_UPDATE_SQL).bind(stamp, note, stamp, r.id, r.lid, r.classification_v2, r.rule_v2),
       ]);
     }
   }
-  if (runAt) result.applied = await applyPairs(db, pairs);
+  if (runAt) await applyPairs(db, pairs, result);
   return result;
 }
 
@@ -369,8 +481,9 @@ async function runRetriage(db: Db, params: CleanupParams, runAt: string | null):
 /** One page of a run's not-yet-undone log rows, with the alert's current state. Binds: (run_at, cursor, limit). */
 export const UNDO_PAGE_SQL = `
   SELECT g.alert_id, g.step, g.old_source_id, g.new_source_id, g.old_status, g.new_status,
-         g.old_resolved_at, g.old_resolution_notes, g.new_resolution_notes, g.old_updated_at,
-         a.id AS present, a.source_id AS cur_source_id, a.status AS cur_status, a.resolution_notes AS cur_notes
+         g.old_resolved_at, g.old_resolution_notes, g.new_resolution_notes, g.old_updated_at, g.new_updated_at,
+         a.id AS present, a.source_id AS cur_source_id, a.status AS cur_status, a.resolution_notes AS cur_notes,
+         a.updated_at AS cur_updated_at
   FROM app_store_alert_cleanup_log g
   LEFT JOIN alerts a ON a.id = g.alert_id
   WHERE g.run_at = ? AND g.undone_at IS NULL AND g.alert_id > ?
@@ -379,8 +492,12 @@ export const UNDO_PAGE_SQL = `
 
 /** Relink undo guard: the alert still holds the run's new source_id. Binds: (alert_id, new_source_id). */
 const UNDO_RELINK_GUARD = (a: string) => `${a}.id = ? AND ${a}.source_id IS ?`;
-/** Status undo guard: still exactly what the run wrote. Binds: (alert_id, new_status, new_resolution_notes). */
-const UNDO_STATUS_GUARD = (a: string) => `${a}.id = ? AND ${a}.status = ? AND ${a}.resolution_notes IS ?`;
+/**
+ * Status undo guard: still exactly what the run wrote — status, notes AND
+ * updated_at = the run's stamp (any later edit, even an assignment, moves
+ * updated_at). Binds: (alert_id, new_status, new_resolution_notes, new_updated_at).
+ */
+const UNDO_STATUS_GUARD = (a: string) => `${a}.id = ? AND ${a}.status = ? AND ${a}.resolution_notes IS ? AND ${a}.updated_at IS ?`;
 
 /** Marks the log row undone iff the guard holds (runs BEFORE the alert write in the same batch). Binds: (undone_at, run_at, alert_id, …guard). */
 const undoMarkSql = (guard: string) => `UPDATE app_store_alert_cleanup_log SET undone_at = ?
@@ -397,12 +514,15 @@ interface UndoRow {
   alert_id: string; step: string; old_source_id: string | null; new_source_id: string | null;
   old_status: string | null; new_status: string | null; old_resolved_at: string | null;
   old_resolution_notes: string | null; new_resolution_notes: string | null; old_updated_at: string | null;
+  new_updated_at: string | null;
   present: string | null; cur_source_id: string | null; cur_status: string | null; cur_notes: string | null;
+  cur_updated_at: string | null;
 }
 
 async function runUndo(db: Db, params: CleanupParams, nowIso: string): Promise<CleanupResult> {
   const runAt = params.runAt!;
   const result = newResult(params, runAt);
+  result.undone_at = params.dryRun ? null : nowIso;
   const rows = (await db.prepare(UNDO_PAGE_SQL).bind(runAt, params.cursor ?? "", params.limit).all<UndoRow>()).results ?? [];
   result.scanned = rows.length;
   result.done = rows.length < params.limit;
@@ -414,7 +534,7 @@ async function runUndo(db: Db, params: CleanupParams, nowIso: string): Promise<C
     const relink = r.step === "relink";
     const holds = relink
       ? r.cur_source_id === r.new_source_id
-      : r.cur_status === r.new_status && r.cur_notes === r.new_resolution_notes;
+      : r.cur_status === r.new_status && r.cur_notes === r.new_resolution_notes && r.cur_updated_at === r.new_updated_at;
     if (!holds) { bump(result.skipped, "changed_since"); continue; }
     result.eligible++;
     if (result.sample.length < SAMPLE_SIZE) result.sample.push({ alert_id: r.alert_id, step: r.step });
@@ -425,14 +545,16 @@ async function runUndo(db: Db, params: CleanupParams, nowIso: string): Promise<C
           db.prepare(UNDO_RELINK_SQL).bind(r.old_source_id, r.alert_id, r.new_source_id),
         ]
       : [
-          db.prepare(UNDO_STATUS_MARK_SQL).bind(nowIso, runAt, r.alert_id, r.alert_id, r.new_status, r.new_resolution_notes),
+          db.prepare(UNDO_STATUS_MARK_SQL).bind(
+            nowIso, runAt, r.alert_id, r.alert_id, r.new_status, r.new_resolution_notes, r.new_updated_at,
+          ),
           db.prepare(UNDO_STATUS_SQL).bind(
             r.old_status, r.old_resolved_at, r.old_resolution_notes, r.old_updated_at,
-            r.alert_id, r.new_status, r.new_resolution_notes,
+            r.alert_id, r.new_status, r.new_resolution_notes, r.new_updated_at,
           ),
         ]);
   }
-  if (!params.dryRun) result.applied = await applyPairs(db, pairs);
+  if (!params.dryRun) await applyPairs(db, pairs, result);
   return result;
 }
 
@@ -446,7 +568,9 @@ export interface CleanupOptions {
 
 /**
  * Runs one bounded page of `params.step`. Throws AppStoreV2NotPromotedError
- * for retriage (dry run included) while v2 is not promoted.
+ * for retriage (dry run included) while v2 is not promoted, and
+ * AppStoreAlertCleanupApplyError when a write batch fails part-way (its
+ * `result` carries run_at / undone_at and the rows applied so far).
  */
 export async function runAppStoreAlertCleanup(db: Db, params: CleanupParams, opts: CleanupOptions = {}): Promise<CleanupResult> {
   const nowIso = new Date(opts.nowMs ?? Date.now()).toISOString();

@@ -12,12 +12,16 @@
 --              exists) → new_source_id (the listing matched by details)
 --   collapse — a duplicate open alert closed as 'resolved', 'auto: duplicate
 --              of <kept_alert_id>'
---   retriage — an open alert dismissed as 'false_positive', 'auto: v2 <rule>'
---              (refused until v2 is promoted, APP_STORE_V2_PROMOTED)
+--   retriage — an open alert dismissed as 'false_positive' with a short
+--              customer-safe reason (refused until v2 is promoted,
+--              APP_STORE_V2_PROMOTED)
 -- old_status / old_resolved_at / old_resolution_notes / old_updated_at hold
--- what a status change overwrote. `step=undo&run_at=…` restores them, only
--- where the alert still holds exactly what that run wrote, and stamps
--- undone_at. Undo runs newest first when one alert was touched twice.
+-- what a status change overwrote; new_updated_at is the run's own stamp
+-- (computed once per call, also written to resolved_at / updated_at).
+-- `step=undo&run_at=…` restores them, only where the alert still holds
+-- exactly what that run wrote (status, notes and updated_at = new_updated_at),
+-- and stamps undone_at. Undo runs newest first when one alert was touched
+-- twice.
 -- No FK (alerts rows may be deleted; the log must not cascade).
 
 CREATE TABLE IF NOT EXISTS app_store_alert_cleanup_log (
@@ -32,6 +36,7 @@ CREATE TABLE IF NOT EXISTS app_store_alert_cleanup_log (
   old_resolution_notes  TEXT,
   new_resolution_notes  TEXT,
   old_updated_at        TEXT,
+  new_updated_at        TEXT,
   kept_alert_id         TEXT,
   undone_at             TEXT,
   PRIMARY KEY (run_at, alert_id)

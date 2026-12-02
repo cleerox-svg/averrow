@@ -10,14 +10,20 @@ vi.mock("cloudflare:workers", () => ({ WorkflowEntrypoint: class {}, DurableObje
 vi.mock("cloudflare:workflows", () => ({ NonRetryableError: class extends Error {} }));
 import { hasSqlite, openMigratedDb, d1FromSqlite, fakeKv, type SqliteDb } from "./sqlite-d1-harness";
 import {
+  APP_RULES_V2,
   APP_STORE_V2_PROMOTED,
   APP_V2_ALERT_CLASSIFICATIONS,
 } from "../src/lib/app-store-classifier-v2";
 import {
+  AppStoreAlertCleanupApplyError,
   AppStoreV2NotPromotedError,
   CLEANUP_MAX_BINDS,
+  RETRIAGE_NOTE_DEFAULT,
   parseCleanupParams,
+  pickKeptAlert,
+  retriageNoteFor,
   runAppStoreAlertCleanup,
+  runStamp,
   type CleanupParams,
   type CleanupResult,
 } from "../src/lib/app-store-alert-cleanup";
@@ -49,6 +55,41 @@ describe("parseCleanupParams", () => {
     expect(u.ok && u.value.runAt).toBe("2026-12-02T10:00:00.000Z");
     const r = p("step=relink&run_at=2026-12-02T10:00:00.000Z");
     expect(r.ok && r.value.runAt).toBeNull();
+  });
+});
+
+describe("retriage notes (customer-visible resolution_notes)", () => {
+  it("are short plain sentences, never a rule code", () => {
+    expect(retriageNoteFor("S1o")).toBe("auto: matches the brand's own app");
+    expect(retriageNoteFor("S2a")).toBe("auto: unrelated app with a similar name");
+    expect(retriageNoteFor(null)).toBe(RETRIAGE_NOTE_DEFAULT);
+    expect(retriageNoteFor("S9z")).toBe(RETRIAGE_NOTE_DEFAULT);
+    for (const rule of APP_RULES_V2) {
+      const note = retriageNoteFor(rule);
+      expect(note.startsWith("auto: ")).toBe(true);
+      expect(note).not.toMatch(/\bS\d|v2|classifier/i);
+      expect(note.length).toBeLessThanOrEqual(80);
+    }
+  });
+});
+
+describe("pickKeptAlert", () => {
+  const a = (id: string, over: Record<string, string | null> = {}) => ({
+    id, source_id: "L1", severity: "high", created_at: `2026-01-01 00:00:${id.slice(-2)}`, status: "new",
+    assigned_to: null, staff_assigned_to: null, resolution_notes: null, ...over,
+  });
+  it("human-touched first, then source_id = listing, then highest severity, then oldest, then id", () => {
+    // Touched beats everything else.
+    expect(pickKeptAlert([a("A01", { severity: "critical" }), a("A02", { status: "acknowledged", source_id: "ghost", severity: "low" })], "L1").id).toBe("A02");
+    expect(pickKeptAlert([a("A01"), a("A02", { staff_assigned_to: "s1" })], "L1").id).toBe("A02");
+    // Linked by source_id beats severity and age.
+    expect(pickKeptAlert([a("A01", { source_id: "ghost", severity: "critical" }), a("A02", { severity: "low" })], "L1").id).toBe("A02");
+    // Severity beats age (case-insensitive; unknown ranks last).
+    expect(pickKeptAlert([a("A01", { severity: "medium" }), a("A02", { severity: "CRITICAL" })], "L1").id).toBe("A02");
+    expect(pickKeptAlert([a("A01", { severity: null }), a("A02", { severity: "low" })], "L1").id).toBe("A02");
+    // Then oldest, then smallest id.
+    expect(pickKeptAlert([a("A02"), a("A01")], "L1").id).toBe("A01");
+    expect(pickKeptAlert([a("A02", { created_at: "x" }), a("A01", { created_at: "x" })], "L1").id).toBe("A01");
   });
 });
 
@@ -107,6 +148,7 @@ describe.skipIf(!hasSqlite())("D1: app-store alert cleanup", () => {
     } as unknown as D1Database;
     env = { AVERROW_INTERNAL_SECRET: "s3cret", DB: db, AUDIT_DB: d1FromSqlite(audit), CACHE: fakeKv() } as unknown as Env;
     raw.prepare("INSERT INTO brands (id, name, canonical_domain, tier) VALUES ('b1', 'Acme', 'acme.example', 'monitored')").run();
+    raw.prepare("INSERT INTO brands (id, name, canonical_domain, tier) VALUES ('b2', 'Globex', 'globex.example', 'monitored')").run();
   });
 
   it("relink: dry run counts; apply re-points unambiguous orphans only; logs old → new; undo restores", async () => {
@@ -120,21 +162,24 @@ describe.skipIf(!hasSqlite())("D1: app-store alert cleanup", () => {
     alert("A05", "ghost-5", d("zz"));             // no listing
     alert("A06", "ghost-6", "not json");          // no details app_id
     alert("A07", null, d("a1", null));            // null source, store-less but unique (a1 only in ios) → L1
+    listing("LX", "a1", { brand_id: "b2" });      // another brand's listing with the same app_id
+    alert("A08", "LX", d("a1"));                  // source names ANOTHER brand's listing → not linked → L1
 
     const dry = await run(P({ step: "relink" }));
-    expect(dry).toMatchObject({ dry_run: true, run_at: null, scanned: 7, eligible: 3, applied: 0, done: true,
+    expect(dry).toMatchObject({ dry_run: true, run_at: null, scanned: 8, eligible: 4, applied: 0, done: true,
       skipped: { already_linked: 1, ambiguous_store: 1, no_listing: 1, no_details_app_id: 1 } });
     expect(get("A02").source_id).toBe("ghost-2");
     expect(logRows()).toHaveLength(0);
 
     const nowMs = Date.parse("2026-12-02T10:00:00.000Z");
     const applied = await run(P({ step: "relink", dryRun: false }), { nowMs });
-    expect(applied).toMatchObject({ run_at: "2026-12-02T10:00:00.000Z", eligible: 3, applied: 3 });
-    expect([get("A02").source_id, get("A03").source_id, get("A04").source_id, get("A07").source_id])
-      .toEqual(["L1", "ghost-3", "L2", "L1"]);
+    expect(applied).toMatchObject({ run_at: "2026-12-02T10:00:00.000Z", eligible: 4, applied: 4 });
+    expect([get("A02").source_id, get("A03").source_id, get("A04").source_id, get("A07").source_id, get("A08").source_id])
+      .toEqual(["L1", "ghost-3", "L2", "L1", "L1"]);
     expect(get("A04").status).toBe("false_positive"); // status untouched
     expect(logRows().map((r) => [r.alert_id, r.step, r.old_source_id, r.new_source_id]))
-      .toEqual([["A02", "relink", "ghost-2", "L1"], ["A04", "relink", "ghost-4", "L2"], ["A07", "relink", null, "L1"]]);
+      .toEqual([["A02", "relink", "ghost-2", "L1"], ["A04", "relink", "ghost-4", "L2"], ["A07", "relink", null, "L1"],
+        ["A08", "relink", "LX", "L1"]]);
 
     // Idempotent: a re-run finds nothing to relink.
     expect(await run(P({ step: "relink", dryRun: false }))).toMatchObject({ eligible: 0, applied: 0 });
@@ -142,12 +187,14 @@ describe.skipIf(!hasSqlite())("D1: app-store alert cleanup", () => {
     // Undo: dry run first, then apply; a row changed since is left alone.
     raw.prepare("UPDATE alerts SET source_id = 'L2' WHERE id = 'A07'").run();
     const runAt = "2026-12-02T10:00:00.000Z";
-    expect(await run(P({ step: "undo", runAt }))).toMatchObject({ eligible: 2, applied: 0, skipped: { changed_since: 1 } });
+    expect(await run(P({ step: "undo", runAt }))).toMatchObject({ eligible: 3, applied: 0, undone_at: null, skipped: { changed_since: 1 } });
     expect(get("A02").source_id).toBe("L1");
-    const undone = await run(P({ step: "undo", runAt, dryRun: false }));
-    expect(undone).toMatchObject({ run_at: runAt, eligible: 2, applied: 2, skipped: { changed_since: 1 } });
-    expect([get("A02").source_id, get("A04").source_id, get("A07").source_id]).toEqual(["ghost-2", "ghost-4", "L2"]);
-    expect(logRows().filter((r) => r.undone_at).map((r) => r.alert_id)).toEqual(["A02", "A04"]);
+    const undoAt = "2026-12-02T10:30:00.000Z";
+    const undone = await run(P({ step: "undo", runAt, dryRun: false }), { nowMs: Date.parse(undoAt) });
+    expect(undone).toMatchObject({ run_at: runAt, undone_at: undoAt, eligible: 3, applied: 3, skipped: { changed_since: 1 } });
+    expect([get("A02").source_id, get("A04").source_id, get("A07").source_id, get("A08").source_id]).toEqual(["ghost-2", "ghost-4", "L2", "LX"]);
+    expect(logRows().filter((r) => r.undone_at).map((r) => [r.alert_id, r.undone_at]))
+      .toEqual([["A02", undoAt], ["A04", undoAt], ["A08", undoAt]]);
     // Undo is idempotent.
     expect(await run(P({ step: "undo", runAt, dryRun: false }))).toMatchObject({ eligible: 0, applied: 0, scanned: 1 });
   });
@@ -164,46 +211,58 @@ describe.skipIf(!hasSqlite())("D1: app-store alert cleanup", () => {
     expect((raw.prepare("SELECT COUNT(*) n FROM alerts WHERE source_id = 'L1'").get() as { n: number }).n).toBe(5);
   });
 
-  it("collapse: keeps the oldest open alert per listing, closes untouched duplicates as resolved, undo restores", async () => {
+  it("collapse: keeps one open alert per listing (touched > linked > severity > oldest), closes untouched duplicates, undo restores", async () => {
     listing("L1", "a1");
-    listing("L2", "a2");
     listing("L3", "a3");
-    alert("A01", "ghost-1", d("a1"));                           // oldest, orphan (resolved via details) → kept
-    alert("A02", "L1", d("a1"));                                // duplicate → resolved
-    alert("A03", "L1", d("a1"), { status: "acknowledged" });    // human touched → skipped
-    alert("A04", "L1", d("a1"), { staff_assigned_to: "s1" });   // human touched → skipped
-    alert("A05", "L1", d("a1"), { status: "false_positive" });  // closed → not in the group
-    alert("A06", "L2", d("a2"));                                // single open alert → no group
-    alert("A07", "L3", d("a3"));
-    alert("A08", "L3", d("a3"));
-    alert("A09", "L3", d("a3"), { resolution_notes: "customer note" }); // touched → skipped
+    listing("L4", "a4");
+    listing("L4a", "a4", { store: "android" });                     // a4 in two stores
+    alert("A01", "ghost-1", d("a1"));                                // oldest, orphan (via details) → closed
+    alert("A02", "L1", d("a1"));                                     // duplicate → closed
+    alert("A03", "L1", d("a1"), { status: "acknowledged" });         // human touched → KEPT (touched first)
+    alert("A04", "L1", d("a1"), { staff_assigned_to: "s1" });        // human touched, not kept → skipped
+    alert("A05", "L1", d("a1"), { status: "false_positive" });       // closed → not in the group
+    alert("A07", "ghost-7", d("a3"), { severity: "critical" });      // oldest + critical but not linked → closed
+    alert("A08", "L3", d("a3"));                                     // linked, high → closed
+    alert("A09", "L3", d("a3"), { severity: "critical" });           // linked + critical → KEPT
+    alert("A10", "L4", d("a4"));                                     // L4's only unambiguous alert
+    alert("A11", "ghost-11", d("a4", null));                         // store-less, a4 in two stores → excluded (no group)
 
     const dry = await run(P({ step: "collapse" }));
-    expect(dry).toMatchObject({ scanned: 2, alerts_scanned: 7, eligible: 2, applied: 0, skipped: { human_touched: 3 } });
+    expect(dry).toMatchObject({ scanned: 2, alerts_scanned: 7, eligible: 4, applied: 0, skipped: { human_touched: 1 } });
     expect(dry.sample).toEqual([
-      { listing_id: "L1", alert_id: "A02", kept_alert_id: "A01" },
-      { listing_id: "L3", alert_id: "A08", kept_alert_id: "A07" },
+      { listing_id: "L1", alert_id: "A01", kept_alert_id: "A03" },
+      { listing_id: "L1", alert_id: "A02", kept_alert_id: "A03" },
+      { listing_id: "L3", alert_id: "A07", kept_alert_id: "A09" },
+      { listing_id: "L3", alert_id: "A08", kept_alert_id: "A09" },
     ]);
     expect(get("A02").status).toBe("new");
 
     const runAt = "2026-12-02T11:00:00.000Z";
+    const stamp = "2026-12-02 11:00:00.000";
+    expect(runStamp(runAt)).toBe(stamp);
     const applied = await run(P({ step: "collapse", dryRun: false }), { nowMs: Date.parse(runAt) });
-    expect(applied).toMatchObject({ eligible: 2, applied: 2 });
-    expect(get("A02")).toMatchObject({ status: "resolved", resolution_notes: "auto: duplicate of A01" });
-    expect(get("A02").resolved_at).toBeTruthy();
-    expect(get("A08")).toMatchObject({ status: "resolved", resolution_notes: "auto: duplicate of A07" });
-    for (const id of ["A01", "A03", "A04", "A06", "A07", "A09"]) expect(get(id).status).not.toBe("resolved");
-    expect(logRows().map((r) => [r.alert_id, r.step, r.old_status, r.new_status, r.kept_alert_id]))
-      .toEqual([["A02", "collapse", "new", "resolved", "A01"], ["A08", "collapse", "new", "resolved", "A07"]]);
+    expect(applied).toMatchObject({ eligible: 4, applied: 4 });
+    expect(get("A02")).toMatchObject({ status: "resolved", resolution_notes: "auto: duplicate of A03", resolved_at: stamp, updated_at: stamp });
+    expect(get("A01")).toMatchObject({ status: "resolved", resolution_notes: "auto: duplicate of A03" });
+    expect(get("A07")).toMatchObject({ status: "resolved", resolution_notes: "auto: duplicate of A09" });
+    expect(get("A08")).toMatchObject({ status: "resolved", resolution_notes: "auto: duplicate of A09" });
+    for (const id of ["A03", "A04", "A09", "A10", "A11"]) expect(get(id).status).not.toBe("resolved");
+    expect(logRows().map((r) => [r.alert_id, r.step, r.old_status, r.new_status, r.kept_alert_id, r.new_updated_at]))
+      .toEqual([
+        ["A01", "collapse", "new", "resolved", "A03", stamp], ["A02", "collapse", "new", "resolved", "A03", stamp],
+        ["A07", "collapse", "new", "resolved", "A09", stamp], ["A08", "collapse", "new", "resolved", "A09", stamp],
+      ]);
 
     // Re-run: the remaining groups hold only touched duplicates.
     expect(await run(P({ step: "collapse", dryRun: false }), { nowMs: Date.parse(runAt) + 1 }))
       .toMatchObject({ eligible: 0, applied: 0 });
 
+    // A later edit that keeps status and notes (a staff note) still moves updated_at: undo leaves that alert alone.
+    raw.prepare("UPDATE alerts SET staff_notes = 'checked', updated_at = '2026-12-03 09:00:00' WHERE id = 'A08'").run();
     const undone = await run(P({ step: "undo", runAt, dryRun: false }));
-    expect(undone).toMatchObject({ eligible: 2, applied: 2 });
+    expect(undone).toMatchObject({ eligible: 3, applied: 3, skipped: { changed_since: 1 } });
     expect(get("A02")).toMatchObject({ status: "new", resolution_notes: null, resolved_at: null, updated_at: "2026-01-02 00:00:00" });
-    expect(get("A08").status).toBe("new");
+    expect([get("A01").status, get("A07").status, get("A08").status]).toEqual(["new", "new", "resolved"]);
   });
 
   it("collapse never closes a duplicate once its kept alert is no longer open", async () => {
@@ -240,7 +299,7 @@ describe.skipIf(!hasSqlite())("D1: app-store alert cleanup", () => {
     listing("L1", "a1", { classification_v2: "third_party", rule_v2: "S3e" });
     listing("L2", "a2", { classification_v2: "impersonation", rule_v2: "S3u" });
     listing("L3", "a3", { classification_v2: null, rule_v2: null });
-    alert("A01", "L1", d("a1"));                                // → false_positive, 'auto: v2 S3e'
+    alert("A01", "L1", d("a1"));                                // → false_positive, S3e note
     alert("A02", "ghost-2", d("a1"));                           // via details → dismissed too
     alert("A03", "L2", d("a2"));                                // v2 impersonation → kept
     alert("A04", "L3", d("a3"));                                // v2 not computed
@@ -258,8 +317,9 @@ describe.skipIf(!hasSqlite())("D1: app-store alert cleanup", () => {
     const runAt = "2026-12-02T12:00:00.000Z";
     const applied = await run(P({ step: "retriage", dryRun: false }), { v2Promoted: true, nowMs: Date.parse(runAt) });
     expect(applied).toMatchObject({ eligible: 2, applied: 2 });
-    expect(get("A01")).toMatchObject({ status: "false_positive", resolution_notes: "auto: v2 S3e" });
-    expect(get("A02")).toMatchObject({ status: "false_positive", resolution_notes: "auto: v2 S3e" });
+    const note = "auto: app by an established organisation with a similar name";
+    expect(get("A01")).toMatchObject({ status: "false_positive", resolution_notes: note, updated_at: runStamp(runAt) });
+    expect(get("A02")).toMatchObject({ status: "false_positive", resolution_notes: note });
     expect([get("A03").status, get("A04").status, get("A05").status, get("A06").status]).toEqual(["new", "new", "new", "new"]);
 
     expect(await run(P({ step: "undo", runAt, dryRun: false }))).toMatchObject({ applied: 2 });
@@ -304,8 +364,51 @@ describe.skipIf(!hasSqlite())("D1: app-store alert cleanup", () => {
     alert("A01", "L1", d("a1"));
     alert("A02", "ghost", d("a1"));
     alert("A03", "ghost", d("zz"));
+    listing("LX", "zz", { brand_id: "b2" });
+    alert("A04", "LX", d("zz"));   // source_id names another brand's listing: not a source match
     const rows = raw.prepare(OPEN_ALERT_V2_SQL).all() as Array<{ via: string; n: number }>;
-    expect(Object.fromEntries(rows.map((r) => [r.via, r.n]))).toEqual({ source_id: 1, details: 1, unmatched: 1 });
+    expect(Object.fromEntries(rows.map((r) => [r.via, r.n]))).toEqual({ source_id: 1, details: 1, unmatched: 2 });
+  });
+
+  it("a write batch that fails part-way keeps what landed and reports run_at + applied; undo reverses it", async () => {
+    listing("L1", "a1");
+    for (let n = 0; n < 30; n++) alert(`A${String(n).padStart(3, "0")}`, `ghost-${n}`, d("a1"));
+    const base = db;
+    let calls = 0;
+    db = {
+      prepare: base.prepare.bind(base),
+      batch: async (stmts: D1PreparedStatement[]) => {
+        if (++calls === 2) throw new Error("D1_ERROR: SQLITE_CONSTRAINT: boom");
+        return base.batch(stmts);
+      },
+    } as unknown as D1Database;
+    const runAt = "2026-12-02T14:00:00.000Z";
+    const err = await run(P({ step: "relink", limit: 500, dryRun: false }), { nowMs: Date.parse(runAt) }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AppStoreAlertCleanupApplyError);
+    const partial = (err as AppStoreAlertCleanupApplyError).result;
+    expect(partial).toMatchObject({ run_at: runAt, eligible: 30, applied: 25 });
+    expect((err as Error).message).toMatch(/run_at 2026-12-02T14:00:00.000Z/);
+    expect(logRows()).toHaveLength(25);
+    db = base;
+    expect(await run(P({ step: "undo", runAt, dryRun: false }))).toMatchObject({ applied: 25 });
+    expect((raw.prepare("SELECT COUNT(*) n FROM alerts WHERE source_id = 'L1'").get() as { n: number }).n).toBe(0);
+  });
+
+  it("a transient batch error is retried and the call completes", async () => {
+    listing("L1", "a1");
+    alert("A01", "ghost", d("a1"));
+    const base = db;
+    let calls = 0;
+    db = {
+      prepare: base.prepare.bind(base),
+      batch: async (stmts: D1PreparedStatement[]) => {
+        if (++calls === 1) throw new Error("D1_ERROR: Network connection lost.");
+        return base.batch(stmts);
+      },
+    } as unknown as D1Database;
+    expect(await run(P({ step: "relink", dryRun: false }))).toMatchObject({ applied: 1 });
+    expect(calls).toBe(2);
+    expect(get("A01").source_id).toBe("L1");
   });
 
   describe("route", () => {
@@ -346,8 +449,33 @@ describe.skipIf(!hasSqlite())("D1: app-store alert cleanup", () => {
       expect(JSON.parse(rows[0]!.details)).toMatchObject({ step: "relink", run_at: res.run_at, applied: 1 });
       const undo = await data(await call(`?step=undo&run_at=${res.run_at}&dry_run=0`));
       expect(undo.applied).toBe(1);
+      expect(undo.undone_at).toBeTruthy();
       expect(audits()).toHaveLength(2);
+      expect(JSON.parse(audits()[1]!.details)).toMatchObject({ step: "undo", run_at: res.run_at, undone_at: undo.undone_at, applied: 1 });
+      expect(logRows()[0]!.undone_at).toBe(undo.undone_at);
       expect(get("A01").source_id).toBe("ghost");
+    });
+
+    it("a partial failure still writes the audit row (outcome failure, run_at, applied, error) and returns 500 with the partial result", async () => {
+      listing("L1", "a1");
+      for (let n = 0; n < 30; n++) alert(`A${String(n).padStart(3, "0")}`, `ghost-${n}`, d("a1"));
+      const base = d1FromSqlite(raw);
+      let calls = 0;
+      env = { ...env, DB: { prepare: base.prepare.bind(base), batch: async (stmts: D1PreparedStatement[]) => {
+        if (++calls === 2) throw new Error("D1_ERROR: SQLITE_CONSTRAINT: boom");
+        return base.batch(stmts);
+      } } } as unknown as Env;
+      const r = await call("?step=relink&limit=500&dry_run=0");
+      expect(r.status).toBe(500);
+      const body = (await r.json()) as { success: boolean; error: string; data: CleanupResult };
+      expect(body.success).toBe(false);
+      expect(body.data).toMatchObject({ applied: 25, eligible: 30 });
+      expect(body.data.run_at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+      const rows = audit.prepare("SELECT action, details, outcome FROM audit_log").all() as Array<{ action: string; details: string; outcome: string }>;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.outcome).toBe("failure");
+      expect(JSON.parse(rows[0]!.details)).toMatchObject({ step: "relink", run_at: body.data.run_at, applied: 25 });
+      expect(JSON.parse(rows[0]!.details).error).toMatch(/boom/);
     });
 
     it("is not reachable under the OIDC-only /api/internal/app-store/ prefix", async () => {

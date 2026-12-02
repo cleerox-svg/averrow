@@ -24,9 +24,13 @@ export function alertDetailAppIdSql(a: string): string {
   return `CASE WHEN json_valid(${a}.details) THEN CAST(json_extract(${a}.details, '$.app_id') AS TEXT) END`;
 }
 
-/** The listing the alert's source_id names, or NULL when none exists. */
+/**
+ * The listing the alert's source_id names, or NULL when none exists. The
+ * listing must belong to the alert's brand: a source_id that names another
+ * brand's listing is not this alert's listing (treated like an orphan).
+ */
 export function listingBySourceSql(a: string): string {
-  return `(SELECT l.id FROM app_store_listings l WHERE l.id = ${a}.source_id)`;
+  return `(SELECT l.id FROM app_store_listings l WHERE l.id = ${a}.source_id AND l.brand_id = ${a}.brand_id)`;
 }
 
 /** The listing matched by (brand_id, details.store ?? 'ios', details.app_id). */
@@ -51,4 +55,18 @@ export function listingsAnyStoreCountSql(a: string): string {
 /** The alert's listing: source_id first, else the details match. */
 export function resolvedListingIdSql(a: string): string {
   return `COALESCE(${listingBySourceSql(a)}, ${listingByDetailsSql(a)})`;
+}
+
+/**
+ * The alert's listing for a WRITE: source_id first, else the details match
+ * — but NULL when that details match is store-less and the brand has the
+ * app_id in more than one store (the 'ios' default is a guess there). The
+ * cleanup tool's collapse / retriage act only on this; relink applies the
+ * same exclusion in code. The read-only shadow report keeps
+ * resolvedListingIdSql.
+ */
+export function unambiguousListingIdSql(a: string): string {
+  return `COALESCE(${listingBySourceSql(a)},
+    CASE WHEN ${alertDetailStoreSql(a)} IS NULL AND ${listingsAnyStoreCountSql(a)} > 1 THEN NULL
+         ELSE ${listingByDetailsSql(a)} END)`;
 }
