@@ -99,7 +99,7 @@ describe.skipIf(!hasSqlite())("app-store ingest accounting (real SQLite)", () =>
 
   beforeEach(() => {
     raw = openDerivedDb(
-      ["brands", "monitored_brands", "brand_monitor_schedule", "app_store_listings", "users", "org_brands"],
+      ["brands", "monitored_brands", "brand_monitor_schedule", "app_store_listings", "users"],
       { indexes: ["idx_app_store_listings_uniq", "idx_brand_schedule_type"] },
     );
     env = { DB: d1FromSqlite(raw), CACHE: fakeKv(), ...PROD_AI } as unknown as Env;

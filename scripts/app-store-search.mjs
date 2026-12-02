@@ -160,15 +160,10 @@ export async function searchBrand(term, { fetchImpl = fetch, sleep = sleepReal, 
   return first;
 }
 
-/**
- * Consecutive rate-limited brands that mean the RUNNER is rate-limited. A
- * brand counts only when EVERY term ended in a post-retry 429: a brand where
- * one term answered is reported (the Worker writes what it found and retries
- * the brand at the next run).
- */
+/** Consecutive rate-limited brands (a post-retry 429 on any term) that mean the RUNNER is rate-limited. */
 export const RATE_LIMIT_STREAK_STOP = 3;
 
-const isRateLimited = (r) => r.searches.length > 0 && r.searches.every((s) => s.status === "failed" && s.http_status === 429);
+const isRateLimited = (r) => r.searches.some((s) => s.status === "failed" && s.http_status === 429);
 
 /** A due entry's terms: `terms` (Worker since 2026-12-02) or the single `term`; deduplicated, ≤ MAX_TERMS_PER_BRAND. */
 export function termsOf(entry) {

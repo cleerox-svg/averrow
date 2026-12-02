@@ -68,7 +68,7 @@ function brandOf(row: LabelledAppRow): AppStoreBrandV2 {
     name: row.brand, canonical_domain: row.domain, aliases: kw?.aliases ?? [], brand_keywords: kw?.brand_keywords ?? [],
     // Roblox's real allowlist entry (prod brands.official_apps).
     official_apps: row.brand === "Roblox" ? [{ platform: "ios", app_id: "431946152", developer_id: "431946155" }] : [],
-    sector: profile?.sector ?? null, source: profile?.source ?? null, tranco_rank: profile?.tranco_rank ?? null,
+    sector: profile?.sector ?? null, source: profile?.source ?? null,
   };
 }
 /** The brand's other labelled rows stand in for its stored listings (M3 data signal). */
@@ -121,6 +121,7 @@ const REVIEWED_DIVERGENCES: Record<number, [string, string, string]> = {
   6: ["legitimate", "LOW", "S1a"], // O Adobe / Adobe Life / Adobe Inc. (prototype S1a official) [- dominant]
   7: ["legitimate", "LOW", "S1a"], // O Adobe / Adobe Life / Adobe Inc. (prototype S1a official) [- dominant]
   8: ["legitimate", "LOW", "S1a"], // O Adobe / Adobe Life / Adobe Inc. (prototype S1a official) [- dominant]
+  9: ["suspicious", "MEDIUM", "S2o"], // U MSC / msc / Medicare Supply Chain Limited (prototype S3g suspicious) [short]
   10: ["suspicious", "MEDIUM", "S3u"], // O Mizuho / Mizuho - Token Digital / Banco Mizuho do Brasil SA (prototype S1c legitimate) [-]
   12: ["unrelated", "LOW", "S1e"], // O NTT / NTT DATA Open Innovation Week / NTT DATA Inc (prototype S1a official) [short]
   13: ["unrelated", "LOW", "S1e"], // O NTT / Mirai 2026: NTT DATA, Inc. / NTT DATA Inc (prototype S1a official) [short]
@@ -139,27 +140,27 @@ const REVIEWED_DIVERGENCES: Record<number, [string, string, string]> = {
   45: ["suspicious", "MEDIUM", "S3s"], // U Progressive / TNN Progressive / David Clark (prototype S3g unrelated) [- dominant]
   46: ["suspicious", "MEDIUM", "S1u"], // O Progressive / The Progressive Art Collection / Progressive Insurance (prototype S1c legitimate) [- dominant]
   47: ["suspicious", "MEDIUM", "S3u"], // U Progressive / Progressive Martial Arts / Progressive Martial Arts of New York, Inc (prototype S1e unrelated) [- dominant]
-  48: ["third_party", "LOW", "S3e"], // O Prudential / Prudential MyBenefits / PRUDENTIAL FINANCIAL, INC (prototype S1a official) [- dominant]
+  48: ["unrelated", "LOW", "S1e"], // O Prudential / Prudential MyBenefits / PRUDENTIAL FINANCIAL, INC (prototype S1a official) [lexical]
   53: ["unrelated", "LOW", "S2a"], // O Regions Bank / Regions iTreasury Mobile / Regions Financial (prototype S1a official) [curated]
   54: ["legitimate", "LOW", "S1a"], // O Roku / Roku App (Official) / ROKU INC (prototype S1a official) [- dominant]
   58: ["unrelated", "LOW", "S1e"], // O SAP / SAP Maintenance Assistant / SAP SE (prototype S1a official) [short]
   59: ["legitimate", "LOW", "S1b"], // O SAP / SAP Timesheet / SAP SE (prototype S1a official) [short]
   60: ["legitimate", "LOW", "S1b"], // O SAP / SAP Team One / SAP SE (prototype S1a official) [short]
-  61: ["suspicious", "MEDIUM", "S2o"], // O Salesforce / Salesforce Spiff / Spiff, Inc. (prototype S1b legitimate) [- dominant]
-  62: ["third_party", "LOW", "S3e"], // O Samsung / Samsung Sound / Samsung Electronics Co., Ltd. (prototype S1a official) [- dominant]
-  63: ["third_party", "LOW", "S3e"], // O Sanofi / Sanofi Events / Sanofi Winthrop Industrie (prototype S1a official) [- dominant]
-  64: ["suspicious", "MEDIUM", "S3u"], // O Santander UK / Santander Empresas / Banco Santander Brasil SA (prototype S1c legitimate) [- dominant]
-  65: ["suspicious", "MEDIUM", "S3u"], // O Santander UK / Santander Shareholder Investor / Banco Santander SA (prototype S1c legitimate) [- dominant]
-  66: ["suspicious", "MEDIUM", "S3u"], // O Santander UK / Santander International / Santander Financial Services PLC (prototype S1c legitimate) [- dominant]
-  75: ["suspicious", "MEDIUM", "S3h"], // Q ShareFile / XYZShareFile / Dalian Xinyuzhi Software Development Co., Ltd. (prototype S3h impersonation) [- dominant]
-  77: ["suspicious", "MEDIUM", "S3u"], // O Siemens / Events by Siemens Energy / Siemens Energy AG (prototype S1c legitimate) [- dominant]
+  61: ["suspicious", "MEDIUM", "S2o"], // O Salesforce / Salesforce Spiff / Spiff, Inc. (prototype S1b legitimate) [-]
+  62: ["unrelated", "LOW", "S1e"], // O Samsung / Samsung Sound / Samsung Electronics Co., Ltd. (prototype S1a official) [dispersion]
+  63: ["third_party", "LOW", "S3e"], // O Sanofi / Sanofi Events / Sanofi Winthrop Industrie (prototype S1a official) [-]
+  64: ["suspicious", "MEDIUM", "S3u"], // O Santander UK / Santander Empresas / Banco Santander Brasil SA (prototype S1c legitimate) [-]
+  65: ["suspicious", "MEDIUM", "S3u"], // O Santander UK / Santander Shareholder Investor / Banco Santander SA (prototype S1c legitimate) [-]
+  66: ["suspicious", "MEDIUM", "S3u"], // O Santander UK / Santander International / Santander Financial Services PLC (prototype S1c legitimate) [-]
+  75: ["suspicious", "MEDIUM", "S3h"], // Q ShareFile / XYZShareFile / Dalian Xinyuzhi Software Development Co., Ltd. (prototype S3h impersonation) [-]
+  77: ["suspicious", "MEDIUM", "S3u"], // O Siemens / Events by Siemens Energy / Siemens Energy AG (prototype S1c legitimate) [-]
   79: ["third_party", "LOW", "S3e"], // O Sobeys / Sobeys: Canada's Grocery Store / Sobeys Capital Incorporated (prototype S1a official) [-]
   80: ["third_party", "LOW", "S3t"], // U Sofi / Sofi / Dogmelon Pty Ltd (prototype S3g unrelated) [- dominant]
   83: ["suppressed", "LOW", "S0"], // U Speedtest / Speedtest VIP / MyCloudVIP Corporation (prototype S3g unrelated) [curated]
   84: ["unrelated", "LOW", "S1e"], // O Standard Bank / Standard Bank Namibia App / Standard Bank Namibia Limited (prototype S1c legitimate) [curated]
   85: ["suppressed", "LOW", "S0"], // O Stanford / Stanford OB Emergency Manual / Stanford University (prototype S1a official) [curated]
   86: ["suppressed", "LOW", "S0"], // U Stanford / Stanford WAYZ / INMAPZ INC. (prototype S3g unrelated) [curated]
-  87: ["third_party", "LOW", "S3e"], // O Starbucks / Starbucks UAE / Starbucks Coffee Company (prototype S1a official) [- dominant]
+  87: ["third_party", "LOW", "S3e"], // O Starbucks / Starbucks UAE / Starbucks Coffee Company (prototype S1a official) [-]
   94: ["suppressed", "LOW", "S0"], // U Mysql / Learn MySQL Database / Muhammad Mubeen (prototype S2b third_party) [curated]
   108: ["suppressed", "LOW", "S0"], // U Speedtest / Speed Test - WiFi Analyzer + / HK MobiUnity Technology Limited (prototype S2a unrelated) [curated]
   110: ["suspicious", "MEDIUM", "S2a"], // U Nexo / NEX.O / NEW ENTITY X, INC. (prototype S2a unrelated) [short_dispersion]
@@ -167,7 +168,7 @@ const REVIEWED_DIVERGENCES: Record<number, [string, string, string]> = {
   116: ["legitimate", "LOW", "S1a"], // O Netflix / Too Hot To Handle 3 NETFLIX / Netflix, Inc. (prototype S1a official) [- dominant]
   121: ["legitimate", "LOW", "S1a"], // O Netflix / Single's Inferno NETFLIX / Netflix, Inc. (prototype S1a official) [- dominant]
   122: ["suppressed", "LOW", "S0"], // U Php / PHP programming tutorial / rahul baweja (prototype S2b third_party) [short]
-  123: ["unrelated", "LOW", "S2a"], // O Siemens / ExpertGuidance / Siemens Healthineers AG (prototype S1a official) [- dominant]
+  123: ["unrelated", "LOW", "S2a"], // O Siemens / ExpertGuidance / Siemens Healthineers AG (prototype S1a official) [-]
   129: ["suppressed", "LOW", "S0"], // U Php / Learn Laravel & PHP Offline / Shahbaz Khan (prototype S2b third_party) [short]
   130: ["suppressed", "LOW", "S0"], // U Speedtest / XCAL Speed Test / Innowireless Co.,Ltd. (prototype S2a unrelated) [curated]
   132: ["legitimate", "LOW", "S1a"], // O Stripe / Stripe Terminal / Stripe, LLC (prototype S1a official) [- dominant]
@@ -357,8 +358,8 @@ describe("code-review probes (regressions)", () => {
     expect(v(st, L("Statista", "IMPERIOPAY LTD", { release_date: isoDaysAgo(200) }))).toBe("suspicious MEDIUM S3h");
     expect(v(st, L("Statista", "IMPERIOPAY LTD", { release_date: isoDaysAgo(700) }))).not.toMatch(/^impersonation/);
     // Regional: only a real country-code seller domain (not the name or description).
-    // statista.com.cn is on the brand's own label: regional, capped at review (S2o never takes the exact name).
-    expect(v(st, L("Statista", "IMPERIOPAY LTD", { seller_url: "https://statista.com.cn/" }))).toBe("suspicious MEDIUM S3c");
+    // statista.com.cn is on the brand's own label: an organisation there is S2o (review), never an alert.
+    expect(v(st, L("Statista", "IMPERIOPAY LTD", { seller_url: "https://statista.com.cn/" }))).toBe("suspicious MEDIUM S2o");
     expect(v(st, L("Statista", "Jane Doe", { seller_url: "https://statista.com.cn/" }))).toBe("impersonation CRITICAL S3c");
     expect(v(st, L("Statista", "IMPERIOPAY LTD", { seller_url: "https://imperio.com.cn/" }))).toBe("impersonation CRITICAL S3c");
     expect(v(st, L("Statista Kenya", "IMPERIOPAY LTD", { description: "statista.com for Kenya" }))).toBe("impersonation HIGH S3h");
@@ -517,11 +518,9 @@ describe("code re-review round 2 probes (regressions)", () => {
     expect(v(PAYPAL, L("PayPal Kenya", "John Smith", PAY_DESC))).toBe("impersonation HIGH S3h");
     expect(v(PAYPAL, L("PayPal", "John Smith", { seller_url: "https://paypal-help.ng" }))).toBe("impersonation CRITICAL S3c");
     expect(v(PAYPAL, L("PayPal", "John Smith", { description: "made by chad in georgia" }))).toBe("impersonation CRITICAL S3c");
-    // A ccTLD seller caps a listing only on the brand's own label (or when corroborated). S2o
-    // needs an aged listing or a corroborated publisher, so a new one is the regional cap.
-    expect(v(PAYPAL, L("PayPal Cash Kenya", "Nairobi Media Ltd", { seller_url: "https://paypal.co.ke", ...PAY_DESC }))).toBe("suspicious MEDIUM S3h");
-    expect(v(PAYPAL, L("PayPal Cash Kenya", "Nairobi Media Ltd", { seller_url: "https://paypal.co.ke", ...PAY_DESC, release_date: isoDaysAgo(900), rating_count: 3 })))
-      .toBe("suspicious MEDIUM S2o");
+    // A ccTLD seller caps a listing only on the brand's own label (or when corroborated); an
+    // organisation on the brand's own label is S2o (review) before any tier.
+    expect(v(PAYPAL, L("PayPal Cash Kenya", "Nairobi Media Ltd", { seller_url: "https://paypal.co.ke", ...PAY_DESC }))).toBe("suspicious MEDIUM S2o");
     expect(v(PAYPAL, L("PayPal Cash Kenya", "Jane Doe", { seller_url: "https://paypal.co.ke", ...PAY_DESC }))).toBe("suspicious MEDIUM S3h");
     expect(v(PAYPAL, L("PayPal Cash Kenya", "Nairobi Media Ltd", { seller_url: "https://nmedia.co.ke", ...PAY_DESC }))).toBe("impersonation HIGH S3h");
   });
@@ -617,7 +616,7 @@ describe("code re-review round 3 probes (regressions)", () => {
     ok(PAYPAL, "PayPal Login", "PayPal Help Ltd", "impersonation HIGH S3u", { seller_url: "https://x.ng" });
     ok(PAYPAL, "PayPal Login", "John Smith", "impersonation CRITICAL S2c", { seller_url: "https://x.ng" });
     // The brand's own label on a ccTLD (absa.co.ug for absa.co.za) is regional.
-    ok(B("Absa", "absa.co.za", { sector: "banking" }), "Absa Uganda Cash", "Kampala Fintech Ltd", "suspicious MEDIUM S3h", { seller_url: "https://www.absa.co.ug/" });
+    ok(B("Absa", "absa.co.za", { sector: "banking" }), "Absa Uganda Cash", "Kampala Fintech Ltd", "suspicious MEDIUM S2o", { seller_url: "https://www.absa.co.ug/" });
     ok(B("Absa", "absa.co.za", { sector: "banking" }), "Absa Uganda Cash", "Jane Doe", "suspicious MEDIUM S3h", { seller_url: "https://www.absa.co.ug/", description: "Mobile banking" });
     ok(B("Absa", "absa.co.za", { sector: "banking" }), "Absa Uganda Cash", "Jane Doe", "impersonation HIGH S3h", { seller_url: "https://absa-ug.com/", description: "Mobile banking" });
   });
@@ -633,7 +632,7 @@ describe("code re-review round 3 probes (regressions)", () => {
     // Split-only without a lure or the exact name: review only (Sunrun vs "Sun Run").
     ok(B("Sunrun", "sunrun.com"), "Sun Run Solar", "John Smith", "suspicious MEDIUM S3h", { description: "Quotes from sunrun.com" });
     ok(B("Sunrun", "sunrun.com"), "Sunrun Solar", "John Smith", "impersonation HIGH S3h", { description: "Quotes from sunrun.com" });
-    ok(B("Sunrun", "sunrun.com"), "Sun Run Tracker", "John Smith", "suspicious MEDIUM S3h"); // a companion noun on a new listing does not downgrade
+    ok(B("Sunrun", "sunrun.com"), "Sun Run Tracker", "John Smith", "suspicious MEDIUM S2n"); // companion noun, floored
     ok(B("Sunrun", "sunrun.com"), "Sun Run", "John Smith", "impersonation CRITICAL S3c");
     // Not for short, generic or multi-word cores.
     ok(B("Ebay", "ebay.com"), "E Bay Deals", "John Smith", "unrelated LOW S2a");
@@ -664,7 +663,7 @@ describe("helpers", () => {
   });
   it("toAppStoreBrandV2 parses the JSON columns, bad JSON → []", () => {
     expect(toAppStoreBrandV2({ name: "A", canonical_domain: null, aliases: '["x"]', brand_keywords: "nope", official_apps: null }))
-      .toEqual({ name: "A", canonical_domain: null, aliases: ["x"], brand_keywords: [], official_apps: [], sector: null, source: null, tranco_rank: null });
+      .toEqual({ name: "A", canonical_domain: null, aliases: ["x"], brand_keywords: [], official_apps: [], sector: null, source: null });
     expect(toAppStoreBrandV2({ name: "A", canonical_domain: null, aliases: null, brand_keywords: null, official_apps: null, sector: "crypto", source: "tranco" }))
       .toMatchObject({ sector: "crypto", source: "tranco" });
   });
@@ -774,13 +773,8 @@ describe.skipIf(!hasSqlite())("D1: batch context, listing-id fix, backfill, repo
     // 8 unrelated developers with "Zentrix" in an aged app name, across 8 primary categories.
     cats.forEach((c, i) => insertListing(`z${i}`, "b2", `z${i}`, `zd${i}`, {
       app_name: `Zentrix ${["Run", "Budget", "Beats", "Trips", "Menu", "Fit", "Class", "Desk"][i]}`, developer_name: `Studio ${i} LLC`,
-      categories: JSON.stringify([c, "Utilities"]), classification: "unrelated",
+      categories: JSON.stringify([c, "Utilities"]),
     }));
-    // Not counted: a listing v1 or v2 classed impersonation / suspicious (a flood of impostors
-    // must not make its own brand generic).
-    insertListing("zi1", "b2", "zi1", "zi1", { app_name: "Zentrix Lens", developer_name: "Impostor One", categories: '["Shopping"]' });
-    insertListing("zi2", "b2", "zi2", "zi2", { app_name: "Zentrix Pay", developer_name: "Impostor Two", categories: '["Navigation"]',
-      classification: "unrelated", classification_v2: "suspicious" });
     // Not counted: a companion / nominative / lure name, a fresh listing, an anchored developer.
     insertListing("zx1", "b2", "zx1", "zx1", { app_name: "Zentrix Remote", developer_name: "Remote Co", categories: '["Utilities"]' });
     insertListing("zx2", "b2", "zx2", "zx2", { app_name: "Free Zentrix Coins", developer_name: "Lure Co", categories: '["Games"]' });
