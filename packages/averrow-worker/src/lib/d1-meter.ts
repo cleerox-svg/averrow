@@ -524,7 +524,15 @@ export async function runWithWorkflowMeter<E extends object, S extends object, R
           return Reflect.apply((target as { do: (...a: unknown[]) => unknown }).do, target, args);
         };
       }
-      return forward(target, prop);
+      // In production `step` is an RPC stub: its methods (sleep, sleepUntil,
+      // waitForEvent) are RPC stubs too and have no Function.prototype.bind
+      // ("The RPC receiver does not implement the method \"bind\""), so
+      // `forward()` must not be used here. Call through Reflect.apply instead.
+      const value: unknown = Reflect.get(target, prop, target);
+      if (typeof value === "function") {
+        return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
+      }
+      return value;
     },
   });
   swapEnv(meterEnv(env, tally));
