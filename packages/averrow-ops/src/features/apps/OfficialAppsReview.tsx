@@ -4,10 +4,10 @@
 // reject records the decision so the app is never auto-filled later.
 // The server is the authority: 403 / 409 are surfaced, not pre-empted.
 
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Badge, Button, Card, FilterBar, PageState, Select, StatGrid, StatTile, pageStateKind } from '@/design-system/components';
-import { ConfirmDialog } from '@averrow/shared/ui';
+import { Badge, Button, Card, FilterBar, PageState, StatGrid, StatTile, pageStateKind } from '@/design-system/components';
+import { ConfirmDialog, Select } from '@averrow/shared/ui';
 import { useToast } from '@/components/ui/Toast';
 import { useAuth } from '@/lib/auth';
 import { relativeTime } from '@/lib/time';
@@ -36,43 +36,53 @@ const STATUS_VARIANT: Record<CandidateStatus, 'success' | 'critical' | 'default'
 
 interface Decision { candidate: OfficialCandidate; decision: 'approve' | 'reject' }
 
+/** The name shown for an app everywhere (row, buttons, dialog). */
+function appLabel(c: OfficialCandidate): string {
+  return c.app_name ?? c.bundle_id ?? c.app_id;
+}
+
 function CandidateRow({ c, canDecide, onDecide }: {
   c: OfficialCandidate;
   canDecide: boolean;
   onDecide: (d: Decision) => void;
 }) {
-  const url = listingUrl(c.platform, c.app_id, c.evidence);
+  const url = listingUrl(c.platform, c.app_id, c.evidence, c.app_url);
   const host = sellerHost(c.evidence);
   const facts = summarizeEvidence(c.evidence);
-  const name = c.app_name ?? c.bundle_id ?? c.app_id;
+  const name = appLabel(c);
   return (
-    <li className="px-4 py-3 flex flex-col gap-2 md:flex-row md:items-start md:gap-4 border-b border-[var(--border-subtle)] last:border-b-0">
+    <li
+      data-candidate-id={c.id}
+      className="px-4 py-3 flex flex-col gap-2 md:flex-row md:items-start md:gap-4 border-b border-[var(--border-base)] last:border-b-0"
+    >
       <div className="flex-1 min-w-0 space-y-1">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-sm font-semibold text-[var(--text-primary)] break-words">{name}</span>
-          {c.status !== 'pending' && <Badge variant={STATUS_VARIANT[c.status]}>{STATUS_LABELS[c.status]}</Badge>}
+          <span className="text-type-body font-semibold text-[var(--text-primary)] break-words">{name}</span>
+          {c.status !== 'pending' && <Badge font="sans" variant={STATUS_VARIANT[c.status]}>{STATUS_LABELS[c.status]}</Badge>}
         </div>
-        <div className="text-xs text-[var(--text-secondary)]">
+        <div className="text-type-small text-[var(--text-secondary)]">
           Developer: <span className="text-[var(--text-primary)]">{c.developer_name ?? 'Unknown'}</span>
-          {' · '}Seller site: <span className="font-mono text-[var(--text-primary)]">{host ?? 'none recorded'}</span>
+          {' · '}Seller site: <span className="font-mono text-[var(--text-primary)] break-all">{host ?? 'none recorded'}</span>
         </div>
-        <div className="text-xs text-[var(--text-primary)]">{reasonLabel(c.reason)}</div>
+        <div className="text-type-small text-[var(--text-secondary)]">
+          Reason: <span className="text-[var(--text-primary)]">{reasonLabel(c.reason)}</span>
+        </div>
         {facts.length > 0 && (
           <ul className="flex flex-wrap gap-1.5 pt-1" aria-label="Evidence">
             {facts.map((f) => (
-              <li key={f.key}><Badge variant={TONE_VARIANT[f.tone]}>{f.label}</Badge></li>
+              <li key={f.key}><Badge font="sans" variant={TONE_VARIANT[f.tone]}>{f.label}</Badge></li>
             ))}
           </ul>
         )}
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-[11px] text-[var(--text-muted)]">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-type-small text-[var(--text-muted)]">
           {url ? (
             <a
               href={url}
               target="_blank"
               rel="noopener noreferrer"
-              className="text-[var(--primary-text)] underline underline-offset-2"
+              className="inline-flex min-h-[44px] items-center text-[var(--primary-text)] underline underline-offset-2 md:min-h-0"
             >
-              View App Store listing
+              View App Store listing<span className="sr-only"> (opens in a new tab)</span>
             </a>
           ) : (
             <span>No store link</span>
@@ -87,7 +97,6 @@ function CandidateRow({ c, canDecide, onDecide }: {
             size="sm"
             variant="secondary"
             disabled={!canDecide}
-            title={canDecide ? undefined : 'Your role has read-only access'}
             aria-label={`Reject ${name}`}
             onClick={() => onDecide({ candidate: c, decision: 'reject' })}
           >
@@ -96,7 +105,6 @@ function CandidateRow({ c, canDecide, onDecide }: {
           <Button
             size="sm"
             disabled={!canDecide}
-            title={canDecide ? undefined : 'Your role has read-only access'}
             aria-label={`Approve ${name}`}
             onClick={() => onDecide({ candidate: c, decision: 'approve' })}
           >
@@ -118,17 +126,25 @@ export function OfficialAppsReview() {
   const [search, setSearch] = useState('');
   const [sort, setSort] = useState<SortMode>('brand');
   const [target, setTarget] = useState<Decision | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  // Where focus goes when the confirm dialog closes after a successful decision.
+  const focusAfterClose = useRef<{ row?: string; group?: string } | null>(null);
+  // Brand names seen so far, so a brand with no rows in this status keeps its label.
+  const knownBrands = useRef(new Map<string, string>());
 
   const query = useOfficialCandidates(status);
   const decide = useDecideOfficialCandidate();
 
   const rows = useMemo(() => query.data?.rows ?? [], [query.data]);
+  for (const r of rows) knownBrands.current.set(r.brand_id, r.brand_name ?? r.brand_id);
 
   const brandOptions = useMemo(() => {
     const m = new Map<string, string>();
     for (const r of rows) m.set(r.brand_id, r.brand_name ?? r.brand_id);
+    // A ?brand_id= deep link to a brand with no rows in this status stays selectable.
+    if (brandId && !m.has(brandId)) m.set(brandId, knownBrands.current.get(brandId) ?? brandId);
     return [...m.entries()].sort((a, b) => a[1].localeCompare(b[1]));
-  }, [rows]);
+  }, [rows, brandId]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -160,12 +176,46 @@ export function OfficialAppsReview() {
     isEmpty: filtered.length === 0,
   });
 
+  /** Next row in the same brand group, else that group's heading, else the next group's. */
+  function planFocus(c: OfficialCandidate) {
+    const gi = groups.findIndex((g) => g.brandId === c.brand_id);
+    const g = groups[gi];
+    if (!g) return null;
+    const ri = g.items.findIndex((x) => x.id === c.id);
+    const next = g.items[ri + 1];
+    if (next) return { row: next.id };
+    if (g.items.length > 1) return { group: g.brandId };
+    const ng = groups[gi + 1] ?? groups[gi - 1];
+    return ng ? { group: ng.brandId } : null;
+  }
+
+  function placeFocus(e: Event) {
+    const plan = focusAfterClose.current;
+    focusAfterClose.current = null;
+    if (!plan) return; // cancelled: let the dialog restore focus to the opener
+    e.preventDefault();
+    setTimeout(() => {
+      const root = rootRef.current;
+      if (!root) return;
+      let el: HTMLElement | null = null;
+      if (plan.row) {
+        el = root.querySelector<HTMLElement>(`[data-candidate-id="${CSS.escape(plan.row)}"] button:not([disabled])`);
+      }
+      if (!el && plan.group) {
+        el = root.querySelector<HTMLElement>(`[data-brand-heading="${CSS.escape(plan.group)}"]`);
+      }
+      (el ?? root).focus();
+    }, 0);
+  }
+
   async function confirmDecision() {
     if (!target) return;
     const { candidate, decision } = target;
+    const plan = planFocus(candidate);
     try {
       const res = await decide.mutateAsync({ id: candidate.id, brandId: candidate.brand_id, decision });
       const added = res?.official_apps_added ?? 0;
+      focusAfterClose.current = plan ?? {};
       showToast(
         decision === 'approve'
           ? (added > 0 ? 'Approved. Added to the official apps list.' : 'Approved. It was already on the official apps list.')
@@ -173,13 +223,14 @@ export function OfficialAppsReview() {
         'success',
       );
     } catch (err) {
-      const status = err instanceof CandidateDecisionError ? err.status : 0;
-      if (status === 409) {
+      const code = err instanceof CandidateDecisionError ? err.status : 0;
+      if (code === 409) {
         // Already decided elsewhere: nothing to retry, the list has been refreshed.
+        focusAfterClose.current = plan ?? {};
         showToast('Someone already decided this candidate. The list was refreshed.', 'info');
         return;
       }
-      if (status === 403) {
+      if (code === 403) {
         throw new Error('You don’t have permission to decide this brand’s candidates. Only admins, or analysts on a monitored brand, can.');
       }
       throw new Error(err instanceof Error && err.message ? err.message : 'Couldn’t save that decision. Try again.');
@@ -188,18 +239,23 @@ export function OfficialAppsReview() {
 
   const approving = target?.decision === 'approve';
   const dev = target?.candidate.developer_name;
+  const targetName = target ? appLabel(target.candidate) : 'this app';
+  const filtersActive = status === 'pending' && !search && !brandId;
 
   return (
-    <div className="space-y-4">
+    <div ref={rootRef} tabIndex={-1} className="space-y-4 outline-none">
       {query.data && status === 'pending' && (
         <StatGrid>
           <StatTile label="Pending review" value={query.data.total.toLocaleString()} accent="var(--blue)" />
-          <StatTile label="Brands" value={brandOptions.length.toLocaleString()} accent="var(--blue)" />
+          {!query.data.truncated && (
+            <StatTile label="Brands" value={brandOptions.length.toLocaleString()} accent="var(--blue)" />
+          )}
         </StatGrid>
       )}
 
       <FilterBar
         size="md"
+        filterLabel="Status"
         filters={[
           ...CANDIDATE_STATUSES.map((s) => ({ value: s as StatusFilter, label: STATUS_LABELS[s] })),
           { value: '' as StatusFilter, label: 'All' },
@@ -208,19 +264,25 @@ export function OfficialAppsReview() {
         onChange={(v) => { setStatus(v); setBrandId(''); }}
         search={{ value: search, onChange: setSearch, placeholder: 'Search brand, app or developer', label: 'Search candidates' }}
         searchAccessory={
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
             <Select
+              variant="inline"
               aria-label="Filter by brand"
               value={brandId}
               onChange={(e) => setBrandId(e.target.value)}
-              options={[{ value: '', label: 'All brands' }, ...brandOptions.map(([id, name]) => ({ value: id, label: name }))]}
-            />
+            >
+              <option value="">All brands</option>
+              {brandOptions.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+            </Select>
             <Select
+              variant="inline"
               aria-label="Sort brands"
               value={sort}
               onChange={(e) => setSort(e.target.value as SortMode)}
-              options={[{ value: 'brand', label: 'Brand A to Z' }, { value: 'count', label: 'Most candidates' }]}
-            />
+            >
+              <option value="brand">Brand A to Z</option>
+              <option value="count">Most candidates</option>
+            </Select>
           </div>
         }
       />
@@ -232,7 +294,9 @@ export function OfficialAppsReview() {
         <PageState kind="error" layout="inline" title="Couldn't refresh candidates" description="Showing the last loaded data." onRetry={() => { void query.refetch(); }} />
       )}
       {query.data?.truncated && (
-        <PageState kind="empty" layout="inline" title="Showing the first 1,000 candidates" description="Narrow by status or search to see the rest." />
+        <p role="status" className="m-0 text-type-small text-[var(--text-secondary)]">
+          Showing the first {query.data.rows.length.toLocaleString()} of {query.data.total.toLocaleString()} candidates. Narrow by status or search to see the rest.
+        </p>
       )}
 
       {kind === 'loading' ? (
@@ -241,23 +305,32 @@ export function OfficialAppsReview() {
         <PageState kind="error" layout="card" title="Couldn't load candidates" onRetry={() => { void query.refetch(); }} />
       ) : kind === 'empty' ? (
         <PageState
-          kind={status === 'pending' && !search && !brandId ? 'clear' : 'empty'}
+          kind={filtersActive ? 'clear' : 'empty'}
           layout="card"
-          title={status === 'pending' && !search && !brandId ? 'Nothing waiting for review' : 'No candidates match'}
-          description={status === 'pending' && !search && !brandId
+          title={filtersActive ? 'Nothing waiting for review' : 'No candidates match'}
+          description={filtersActive
             ? 'Every auto-fill candidate has been decided.'
-            : 'Try another status, brand or search.'}
+            : brandId
+              ? `No candidates for ${brandOptions.find(([id]) => id === brandId)?.[1] ?? brandId} with these filters.`
+              : 'Try another status or search.'}
+          action={brandId ? { label: 'Clear brand filter', onClick: () => setBrandId(''), variant: 'secondary' } : undefined}
         />
       ) : (
         groups.map((g) => (
-          <Card key={g.brandId}>
+          <Card key={g.brandId} padding="none">
             <div className="px-4 py-2 flex items-center justify-between border-b border-[var(--border-base)]">
-              <h3 className="text-sm font-semibold text-[var(--text-primary)]">{g.name}</h3>
-              <span className="text-[11px] text-[var(--text-muted)]">
+              <h3
+                tabIndex={-1}
+                data-brand-heading={g.brandId}
+                className="m-0 text-type-body font-semibold text-[var(--text-primary)] outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)]"
+              >
+                {g.name}
+              </h3>
+              <span className="text-type-small text-[var(--text-muted)]">
                 {g.items.length.toLocaleString()} {g.items.length === 1 ? 'app' : 'apps'}
               </span>
             </div>
-            <ul>
+            <ul className="m-0 list-none p-0">
               {g.items.map((c) => (
                 <CandidateRow key={c.id} c={c} canDecide={canDecide} onDecide={setTarget} />
               ))}
@@ -269,9 +342,8 @@ export function OfficialAppsReview() {
       <ConfirmDialog
         open={target !== null}
         onOpenChange={(o) => { if (!o) setTarget(null); }}
-        title={approving
-          ? `Approve ${target?.candidate.app_name ?? 'this app'} as official?`
-          : `Reject ${target?.candidate.app_name ?? 'this app'}?`}
+        onCloseAutoFocus={placeFocus}
+        title={approving ? `Approve ${targetName} as official?` : `Reject ${targetName}?`}
         description={approving
           ? `This adds the app to ${target?.candidate.brand_name ?? 'the brand'}’s official apps. It also adds the developer id${dev ? ` (${dev})` : ''}, which marks every app from that developer as official for this brand.`
           : 'The app is not added to official apps, and it will never be auto-filled for this brand later.'}

@@ -138,13 +138,15 @@ export interface ConfirmDialogProps {
   presentation?: OverlayPresentation;
   /** See {@link DialogProps.dismissOnBack}. */
   dismissOnBack?: boolean;
+  /** Radix close-autofocus passthrough: preventDefault() to place focus yourself. */
+  onCloseAutoFocus?: (event: Event) => void;
 }
 
 const DEFAULT_ERROR = "Couldn't complete that. Check your connection and try again.";
 
 export function ConfirmDialog({
   open, onOpenChange, title, description, consequence, confirmLabel, cancelLabel = 'Cancel',
-  tone = 'danger', onConfirm, errorMessage, icon, presentation, dismissOnBack,
+  tone = 'danger', onConfirm, errorMessage, icon, presentation, dismissOnBack, onCloseAutoFocus,
 }: ConfirmDialogProps): React.ReactElement {
   const [pending, setPending] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
@@ -199,6 +201,7 @@ export function ConfirmDialog({
       icon={<IconTile size={40} tone={tone === 'danger' ? 'red' : 'amber'}>{icon ?? defaultIcon}</IconTile>}
       presentation={presentation}
       dismissOnBack={dismissOnBack}
+      onCloseAutoFocus={onCloseAutoFocus}
       // Destructive: land on Cancel so Enter can never confirm by accident.
       onOpenAutoFocus={tone === 'danger' ? (e) => { e.preventDefault(); cancelRef.current?.focus(); } : undefined}
       footer={

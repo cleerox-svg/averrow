@@ -41,7 +41,7 @@ describe('OfficialAppsReview list', () => {
     expect(screen.getByText('seller.example.net')).toBeInTheDocument();
     expect(screen.getByText('Developer name matches')).toBeInTheDocument();
     expect(screen.getByText('App not tied to the brand domain (no app-site association)')).toBeInTheDocument();
-    const links = screen.getAllByRole('link', { name: 'View App Store listing' });
+    const links = screen.getAllByRole('link', { name: /View App Store listing/ });
     expect(links).toHaveLength(2); // both ios ids are numeric, so both derive a safe link
     expect(links[0]).toHaveAttribute('href', 'https://apps.apple.com/app/id111');
     expect(links[0]).toHaveAttribute('rel', expect.stringContaining('noopener'));
@@ -75,6 +75,19 @@ describe('OfficialAppsReview list', () => {
     await waitFor(() => expect(mocks.get.mock.calls.some(([u]) => String(u).includes('status=rejected'))).toBe(true));
   });
 
+  it('prefers a valid row app_url and ignores an unsafe one', async () => {
+    listing([
+      cand({ app_url: 'https://apps.apple.com/us/app/acme/id111' }),
+      cand({ id: 'c2', app_id: '222', app_name: 'Other', app_url: 'javascript:alert(1)' }),
+    ]);
+    renderWithProviders(<OfficialAppsReview />);
+    await screen.findByText('Acme Pay');
+    const links = screen.getAllByRole('link', { name: /View App Store listing/ });
+    expect(links[0]).toHaveAttribute('href', 'https://apps.apple.com/us/app/acme/id111');
+    expect(links[1]).toHaveAttribute('href', 'https://apps.apple.com/app/id222');
+    expect(links[0]).toHaveTextContent('(opens in a new tab)');
+  });
+
   it('shows the empty, error and loading states', async () => {
     listing([]);
     const { unmount } = renderWithProviders(<OfficialAppsReview />);
@@ -83,6 +96,19 @@ describe('OfficialAppsReview list', () => {
     mocks.get.mockRejectedValue(new Error('boom'));
     renderWithProviders(<OfficialAppsReview />);
     expect(await screen.findByText("Couldn't load candidates")).toBeInTheDocument();
+  });
+});
+
+describe('OfficialAppsReview brand deep link', () => {
+  it('keeps a brand with no rows selectable and offers Clear brand filter', async () => {
+    window.history.pushState({}, '', '/?brand_id=b9');
+    listing([cand()]);
+    renderWithProviders(<OfficialAppsReview />);
+    expect(await screen.findByText('No candidates match')).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'b9' })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Clear brand filter' }));
+    expect(await screen.findByText('Acme Pay')).toBeInTheDocument();
+    window.history.pushState({}, '', '/');
   });
 });
 
@@ -103,6 +129,21 @@ describe('OfficialAppsReview decisions', () => {
     await waitFor(() => expect(mocks.post).toHaveBeenCalledWith('/api/admin/app-store/official-candidates/c1/approve'));
     // the list is invalidated, so it is fetched again
     await waitFor(() => expect(mocks.get.mock.calls.length).toBeGreaterThan(1));
+  });
+
+  it('names the app by bundle id when it has no name, and moves focus to the next row', async () => {
+    listing([
+      cand({ id: 'c1', app_name: null, bundle_id: 'com.acme.one' }),
+      cand({ id: 'c2', app_id: '222', app_name: 'Second App' }),
+    ]);
+    mocks.post.mockResolvedValue({ success: true, data: { id: 'c1', brand_id: 'b1', status: 'approved', official_apps_added: 1 } });
+    renderWithProviders(<OfficialAppsReview />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Approve com.acme.one' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('Approve com.acme.one as official?')).toBeInTheDocument();
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Approve and add developer' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Reject Second App' })));
   });
 
   it('reject posts to the reject route', async () => {

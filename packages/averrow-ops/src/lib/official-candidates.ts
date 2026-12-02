@@ -73,11 +73,12 @@ function asRecord(v: unknown): Record<string, unknown> | null {
 }
 
 /**
- * Link to the store listing. The list endpoint returns no app_url, so the link
- * is built from the numeric store-issued app id (iOS), or taken from
- * `evidence.app_url` when present and a valid http(s) URL. Anything else: null.
+ * Link to the store listing: the row's `app_url` when it is a valid http(s) URL,
+ * else `evidence.app_url`, else built from the numeric store-issued app id (iOS). Anything else: null.
  */
-export function listingUrl(platform: string, appId: string, evidence: unknown): string | null {
+export function listingUrl(platform: string, appId: string, evidence: unknown, appUrl?: unknown): string | null {
+  const fromRow = safeHttpUrl(appUrl);
+  if (fromRow) return fromRow;
   const fromEvidence = safeHttpUrl(asRecord(evidence)?.app_url);
   if (fromEvidence) return fromEvidence;
   if (platform.toLowerCase() === 'ios' && /^\d{1,15}$/.test(appId)) {

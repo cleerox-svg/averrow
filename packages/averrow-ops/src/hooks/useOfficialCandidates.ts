@@ -11,6 +11,8 @@ export interface OfficialCandidate {
   listing_id: string | null;
   platform: string;
   app_id: string;
+  /** Store listing URL when the backend provides it; validate before linking. */
+  app_url?: string | null;
   bundle_id: string | null;
   app_name: string | null;
   developer_name: string | null;
