@@ -22,6 +22,7 @@ import {
   parseOfficialApps,
   rememberRemovedOfficialApps,
   undoRemovedOfficialApps,
+  markRemovalMemoryCommitted,
   type RemovedOfficialApp,
 } from "../lib/app-store-official-autofill";
 
@@ -429,54 +430,58 @@ export function removedOfficialAppEntries(
   return [...out.values()];
 }
 
-/**
- * The official_apps write did not land (lost CAS or a thrown UPDATE): take
- * back this call's removal memory. A thrown UPDATE is read back first — if
- * the stored list is the one this call wrote, it committed and the memory
- * stays. Anything left behind (undo failed, outcome unknown, or a restored
- * prior that is another call's memory) is written to audit_log as
- * `official_apps_removal_memory_unreverted` with the affected rows. Returns
- * true when the memory was fully reverted (or rightly kept). Never throws.
- */
-async function settleRemovalMemory(
+/** Audit a removal memory this call could not take back cleanly. Never throws. */
+async function reportUnrevertedMemory(
   env: Env,
   request: Request,
   brandId: string,
   userId: string,
   callId: string,
-  nextJson: string,
+  reason: string,
+  rows: readonly unknown[],
+  error: string | null = null,
+): Promise<void> {
+  try {
+    await audit(env, {
+      action: "official_apps_removal_memory_unreverted",
+      userId,
+      resourceType: "brand",
+      resourceId: brandId,
+      details: { removal_call_id: callId, reason, error, rows: rows.slice(0, 50), rows_count: rows.length },
+      request,
+    });
+  } catch { /* best effort: the response still goes out */ }
+}
+
+/**
+ * Take back this call's removal memory (the list write did not land, or the
+ * memory write itself threw part-way). Rows the undo cannot put back cleanly
+ * (another call's uncommitted memory, a lost prior) or an undo that throws
+ * are audited as `official_apps_removal_memory_unreverted` under `reason`
+ * (`failedReason` when the undo throws). Returns true when fully reverted.
+ * Never throws.
+ */
+async function revertRemovalMemory(
+  env: Env,
+  request: Request,
+  brandId: string,
+  userId: string,
+  callId: string,
+  opts: { auditAlways?: string } = {},
 ): Promise<boolean> {
-  const db = store(env, "core");
-  const report = async (reason: string, rows: unknown[], error: string | null = null) => {
-    try {
-      await audit(env, {
-        action: "official_apps_removal_memory_unreverted",
-        userId,
-        resourceType: "brand",
-        resourceId: brandId,
-        details: { removal_call_id: callId, reason, error, rows: rows.slice(0, 50), rows_count: rows.length },
-        request,
-      });
-    } catch { /* best effort: the 409 / 500 still goes out */ }
-  };
-  let stored: string | null | undefined;
   try {
-    stored = (await db.prepare("SELECT official_apps FROM brands WHERE id = ?").bind(brandId)
-      .first<{ official_apps: string | null }>())?.official_apps;
-  } catch (err) {
-    await report("cas_outcome_unknown", [], err instanceof Error ? err.message : String(err));
-    return false;
-  }
-  if (stored === nextJson) return true; // the write committed: the memory is right
-  try {
-    const undo = await undoRemovedOfficialApps(db, brandId, callId);
+    const undo = await undoRemovedOfficialApps(store(env, "core"), brandId, callId);
     if (undo.unreverted.length > 0) {
-      await report("prior_from_other_call", undo.unreverted);
+      await reportUnrevertedMemory(env, request, brandId, userId, callId, opts.auditAlways ?? "prior_from_other_call", undo.unreverted);
       return false;
+    }
+    if (opts.auditAlways) {
+      await reportUnrevertedMemory(env, request, brandId, userId, callId, opts.auditAlways, [], null);
     }
     return true;
   } catch (err) {
-    await report("undo_failed", [], err instanceof Error ? err.message : String(err));
+    await reportUnrevertedMemory(env, request, brandId, userId, callId, opts.auditAlways ?? "undo_failed", [],
+      err instanceof Error ? err.message : String(err));
     return false;
   }
 }
@@ -537,38 +542,72 @@ export async function handleUpdateOfficialApps(
       .bind(brandId).first<{ official_apps: string | null }>();
     if (!before) return json({ success: false, error: "Brand not found" }, 404, origin);
     const removed = removedOfficialAppEntries(parseOfficialApps(before.official_apps) ?? [], cleaned);
-    const memory = removed.length > 0
-      ? await rememberRemovedOfficialApps(store(env, "core"), brandId, removed, userId, cleaned)
-      : null;
+    const callId = crypto.randomUUID();
+    let memory: Awaited<ReturnType<typeof rememberRemovedOfficialApps>> | null = null;
+    if (removed.length > 0) {
+      try {
+        memory = await rememberRemovedOfficialApps(store(env, "core"), brandId, removed, userId, cleaned, callId);
+      } catch (err) {
+        // Part-way: undo the chunks that committed (same marker), audit, 500.
+        await revertRemovalMemory(env, request, brandId, userId, callId, { auditAlways: "remember_failed" });
+        throw err;
+      }
+    }
     const rejectedWritten = memory?.written ?? 0;
 
     // Compare-and-set on the JSON read above: a concurrent edit (another
     // staff PATCH, an auto-fill merge) makes this 409 instead of being lost.
     // `brands` has no `updated_at` column (prod + migrations) — naming it
     // made every call throw "no such column" and return 500 (2026-11-30).
-    // The finally takes back the removal memory whenever the list did not
-    // change — a lost CAS or a thrown UPDATE (read back first: a thrown
-    // UPDATE may have committed).
+    // A thrown UPDATE may have committed (lost response): it is read back,
+    // and if the stored list is this call's the request continues as a
+    // success. Whenever the list did not land, this call's removal memory is
+    // taken back.
     const nextJson = JSON.stringify(cleaned);
     let listWritten = false;
-    let memoryReverted = true;
+    let casError: unknown = null;
     try {
       const write = await env.DB.prepare(
         "UPDATE brands SET official_apps = ? WHERE id = ? AND COALESCE(official_apps, '') = ?",
       ).bind(nextJson, brandId, before.official_apps ?? "").run();
       listWritten = (write.meta?.changes ?? 0) > 0;
-    } finally {
-      if (!listWritten && memory && memory.written > 0) {
-        memoryReverted = await settleRemovalMemory(env, request, brandId, userId, memory.callId, nextJson);
+    } catch (err) {
+      casError = err;
+    }
+    if (casError !== null) {
+      let stored: string | null | undefined;
+      try {
+        stored = (await store(env, "core").prepare("SELECT official_apps FROM brands WHERE id = ?").bind(brandId)
+          .first<{ official_apps: string | null }>())?.official_apps;
+      } catch (readErr) {
+        // Outcome unknown: keep the memory (the conservative state) and say so.
+        if (memory && memory.attempted > 0) {
+          await reportUnrevertedMemory(env, request, brandId, userId, callId, "cas_outcome_unknown", [],
+            readErr instanceof Error ? readErr.message : String(readErr));
+        }
+        throw casError;
       }
+      listWritten = stored === nextJson;
     }
     if (!listWritten) {
+      // attempted, not written: a replayed memory batch reports 0 changes.
+      const memoryReverted = memory && memory.attempted > 0
+        ? await revertRemovalMemory(env, request, brandId, userId, callId)
+        : true;
+      if (casError !== null) throw casError;
       return json({
         success: false,
         error: memoryReverted
           ? "official_apps changed since it was read; reload and retry"
           : "official_apps changed since it was read; reload and retry (removal memory could not be reverted)",
       }, 409, origin);
+    }
+    // Landed: mark this call's memory committed, so a later concurrent call
+    // that overwrites it and loses restores it without a false alarm.
+    if (memory && memory.attempted > 0) {
+      try {
+        await markRemovalMemoryCommitted(store(env, "core"), brandId, callId);
+      } catch { /* best effort: at worst a later undo audits a false prior_from_other_call */ }
     }
 
     await reclassifyAllowlistedListings(env, brandId, cleaned);

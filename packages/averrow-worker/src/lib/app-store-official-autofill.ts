@@ -928,6 +928,12 @@ const BUNDLE_RESOLVE_LIMIT = 5;
 export interface RemovalMemoryResult {
   /** Candidate rows inserted or changed. */
   written: number;
+  /**
+   * Candidate rows this call upserted (>= written: a replayed batch whose
+   * first attempt committed reports 0 changes for its rows). The caller's
+   * undo must run whenever this is > 0.
+   */
+  attempted: number;
   /** The per-call marker in each written row's evidence (`removal_call_id`), for `undoRemovedOfficialApps`. */
   callId: string;
   /** Removed entries nothing could be remembered for (bundle-only, no listing, no developer_id). */
@@ -957,8 +963,9 @@ export async function rememberRemovedOfficialApps(
   removed: readonly RemovedOfficialApp[],
   userId: string,
   keep: readonly unknown[] = [],
+  /** The per-call marker; the caller passes its own so it can undo a call that threw part-way. */
+  callId: string = crypto.randomUUID(),
 ): Promise<RemovalMemoryResult> {
-  const callId = crypto.randomUUID();
   const rows = new Map<string, { platform: string; app_id: string; bundle_id: string | null; developer_id: string | null }>();
   let unremembered = 0;
   for (const r of removed) {
@@ -1000,7 +1007,7 @@ export async function rememberRemovedOfficialApps(
     INSERT INTO app_store_official_candidates
       (id, brand_id, platform, app_id, bundle_id, developer_id, reason, evidence, status, decided_by, decided_at)
     VALUES (?, ?, ?, ?, ?,
-      COALESCE(?, (SELECT developer_id FROM app_store_listings WHERE brand_id = ? AND store = ? AND app_id = ?)),
+      COALESCE(?, (SELECT developer_id FROM app_store_listings WHERE brand_id = ? AND LOWER(store) = ? AND app_id = ?)),
       ?, ?, 'rejected', ?, datetime('now'))
     ON CONFLICT (brand_id, platform, app_id) DO UPDATE SET
       status = 'rejected', reason = excluded.reason, decided_by = excluded.decided_by, decided_at = excluded.decided_at,
@@ -1014,6 +1021,11 @@ export async function rememberRemovedOfficialApps(
         'decided_by', app_store_official_candidates.decided_by,
         'decided_at', app_store_official_candidates.decided_at,
         'developer_id', app_store_official_candidates.developer_id))
+    -- Idempotent per call: a replay of this call's batch (its first attempt
+    -- committed, the response was lost) leaves the row it already wrote, so
+    -- the prior it captured is never overwritten by its own state.
+    WHERE json_extract(app_store_official_candidates.evidence, '$.removal_call_id')
+          IS NOT json_extract(excluded.evidence, '$.removal_call_id')
   `).bind(
     crypto.randomUUID(), brandId, r.platform, r.app_id, r.bundle_id ?? null,
     r.developer_id ?? null, brandId, r.platform, r.app_id,
@@ -1023,7 +1035,7 @@ export async function rememberRemovedOfficialApps(
     const res = await retryD1(() => db.batch(batch), "official_candidates.removed");
     for (const r of res) written += Number((r as D1Result).meta?.changes ?? 0);
   }
-  return { written, callId, unremembered };
+  return { written, attempted: rows.size, callId, unremembered };
 }
 
 /** A row an undo could not put back cleanly (audited by the caller). */
@@ -1033,12 +1045,16 @@ export interface UnrevertedRemovalRow {
   app_id: string;
   /**
    * `prior_from_other_call`: the state restored was itself another removal
-   * call's memory (its own prior was not kept), so the row is left `rejected`
-   * with `evidence.prior_lost`; `prior_lost`: this call's row was restored
+   * call's UNCOMMITTED memory (its own prior was not kept), so the row is left
+   * `rejected` with `evidence.prior_lost`; `prior_is_own_call`: the prior
+   * names this same call (a replay overwrote it — the upsert's per-call guard
+   * should make this impossible); `prior_lost`: this call's row was restored
    * that way by a later call's undo, so it cannot tell whether it inserted
-   * the row and leaves it `rejected`.
+   * the row and leaves it `rejected`. A prior that is another call's
+   * COMMITTED memory (`evidence.committed`, stamped by
+   * `markRemovalMemoryCommitted`) restores cleanly and is not reported.
    */
-  issue: "prior_from_other_call" | "prior_lost";
+  issue: "prior_from_other_call" | "prior_is_own_call" | "prior_lost";
   other_call_id: string | null;
 }
 
@@ -1061,10 +1077,11 @@ export interface RemovalUndoResult {
  * conservative state: auto-fill never re-adds it).
  */
 export async function undoRemovedOfficialApps(db: StoreDb, brandId: string, callId: string): Promise<RemovalUndoResult> {
-  type Row = { id: string; platform: string; app_id: string; other: string | null; lost: number | null };
+  type Row = { id: string; platform: string; app_id: string; other: string | null; other_committed: number | null; lost: number | null };
   const rows = (await retryD1(() => db.prepare(`
     SELECT id, platform, app_id,
            json_extract(evidence, '$.prior.evidence.removal_call_id') AS other,
+           json_extract(evidence, '$.prior.evidence.committed') AS other_committed,
            json_extract(evidence, '$.prior_lost') AS lost
     FROM app_store_official_candidates
     WHERE brand_id = ? AND status = 'rejected' AND json_extract(evidence, '$.removal_call_id') = ?
@@ -1084,6 +1101,7 @@ export async function undoRemovedOfficialApps(db: StoreDb, brandId: string, call
         decided_at = json_extract(evidence, '$.prior.decided_at'),
         developer_id = json_extract(evidence, '$.prior.developer_id'),
         evidence = CASE WHEN json_extract(evidence, '$.prior.evidence.removal_call_id') IS NOT NULL
+                         AND json_extract(evidence, '$.prior.evidence.committed') IS NULL
                         THEN json_set(json_extract(evidence, '$.prior.evidence'), '$.prior_lost', json('true'))
                         ELSE json_extract(evidence, '$.prior.evidence') END
       WHERE brand_id = ? AND status = 'rejected'
@@ -1093,11 +1111,31 @@ export async function undoRemovedOfficialApps(db: StoreDb, brandId: string, call
   const reverted = res.reduce((n, r) => n + Number((r as D1Result).meta?.changes ?? 0), 0);
   const unreverted: UnrevertedRemovalRow[] = [];
   for (const r of rows) {
-    if (r.other && r.other !== callId) {
+    if (r.other && r.other === callId) {
+      // Backstop: the upsert's per-call guard should make this impossible.
+      unreverted.push({ id: r.id, platform: r.platform, app_id: r.app_id, issue: "prior_is_own_call", other_call_id: r.other });
+    } else if (r.other && Number(r.other_committed) !== 1) {
       unreverted.push({ id: r.id, platform: r.platform, app_id: r.app_id, issue: "prior_from_other_call", other_call_id: r.other });
     } else if (Number(r.lost) === 1) {
       unreverted.push({ id: r.id, platform: r.platform, app_id: r.app_id, issue: "prior_lost", other_call_id: null });
     }
   }
   return { reverted, unreverted };
+}
+
+/**
+ * The call's list write landed: stamp its memory rows `evidence.committed`
+ * and drop their `prior` (no longer needed). A later concurrent call that
+ * overwrites one of them and then loses its own compare-and-set restores the
+ * committed state cleanly instead of raising `prior_from_other_call`.
+ * Idempotent. Returns rows stamped.
+ */
+export async function markRemovalMemoryCommitted(db: StoreDb, brandId: string, callId: string): Promise<number> {
+  const res = await retryD1(() => db.prepare(`
+    UPDATE app_store_official_candidates
+    SET evidence = json_remove(json_set(evidence, '$.committed', json('true')), '$.prior')
+    WHERE brand_id = ? AND status = 'rejected' AND json_extract(evidence, '$.removal_call_id') = ?
+      AND json_extract(evidence, '$.committed') IS NULL
+  `).bind(brandId, callId).run(), "official_candidates.removed_commit");
+  return Number(res.meta?.changes ?? 0);
 }

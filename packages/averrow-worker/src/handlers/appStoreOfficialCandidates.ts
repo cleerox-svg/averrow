@@ -274,19 +274,26 @@ export async function handleDecideOfficialCandidate(
         }, 503, origin);
       }
       if (!merge.ok) {
-        await release();
+        // Same guard as the thrown-merge path: a failed release must not
+        // turn the merge error into a 500.
+        let released = true;
+        try { await release(); } catch { released = false; }
+        const stuck = released ? "" : "; the candidate is still marked approved: retry later or reset it";
         // `code` lets the UI tell a lost official_apps compare-and-set
         // (merge_conflict: the candidate is pending again, retry) from a
         // candidate someone already decided (already_decided).
         if (merge.error === "conflict") {
           return json({
             success: false,
-            error: "official_apps changed while approving; the candidate is pending again, retry",
+            error: released
+              ? "official_apps changed while approving; the candidate is pending again, retry"
+              : `official_apps changed while approving${stuck}`,
             code: "merge_conflict",
+            released,
           }, 409, origin);
         }
         const status = merge.error === "not_found" ? 404 : 422;
-        return json({ success: false, error: `Could not update official_apps: ${merge.error}` }, status, origin);
+        return json({ success: false, error: `Could not update official_apps: ${merge.error}${stuck}`, released }, status, origin);
       }
       added = merge.added.length;
       // Audit as soon as official_apps changed, before the follow-up work.
