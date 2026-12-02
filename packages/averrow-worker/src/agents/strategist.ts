@@ -12,6 +12,7 @@ import { createNotification } from "../lib/notifications";
 import { evaluateCampaignSignificance } from "../lib/campaign-significance";
 import { createBrandAlertsForCampaign } from "../lib/alert-fanout";
 import { withIndexHintFallback } from "../lib/indexed-by-fallback";
+import { withOverloadRetry, isTransientD1Failure } from "../lib/d1-retry";
 
 /**
  * Per-run wall-clock budget guard.
@@ -28,11 +29,26 @@ import { withIndexHintFallback } from "../lib/indexed-by-fallback";
  * a per-run wall-clock guard (see src/feeds/greynoise.ts `BUDGET_MS`). Strategist
  * never got one. 210s (~3.5 min) sits safely under the ~300s cpu budget and the
  * 45-min orphan-reap floor (flightControl.ts:2140-2143). When the guard trips,
- * the AI-driven loops stop cleanly and the cheap tail SQL still runs so the run
- * finishes and writes completion; residual clusters (unlinked threats stay
+ * the AI-driven loops stop cleanly and the tail (bounded by TAIL_DEADLINE_MS
+ * below) still runs so the run finishes and writes completion; residual clusters (unlinked threats stay
  * `campaign_id IS NULL`) are naturally picked up on the next tick.
  */
 export const RUN_BUDGET_MS = 210_000;
+
+/**
+ * Tail deadline, ms after run start (2026-12): the dormant sweep, rename
+ * reads/updates and the count refreshes never START work (a chunk, a retry
+ * sleep) that would end past it, leaving headroom for executeAgent's
+ * finalize. The head reads' overload retries are bounded by RUN_BUDGET_MS.
+ * Strategist runs on its own `10 *\/6 * * *` cron invocation (executeAgent,
+ * trigger 'scheduled'), cpu_ms 300 s; before this deadline the unbounded
+ * full count UPDATE ran 96–853 s and failed or orphaned most 00:10 runs.
+ */
+export const TAIL_DEADLINE_MS = 270_000;
+
+function errText(e: unknown): string {
+  return (e instanceof Error ? e.message : String(e)).slice(0, 300);
+}
 
 /** Pure, testable wall-clock budget predicate used by every AI-loop guard. */
 export function isOverRunBudget(runStart: number, now: number, budgetMs: number = RUN_BUDGET_MS): boolean {
@@ -127,49 +143,227 @@ export const CAMPAIGN_COUNTS_SET_SQL = `UPDATE campaigns SET
         )`;
 
 /**
- * Recompute `campaigns.brand_count` / `provider_count`.
+ * Recompute `campaigns.brand_count` / `provider_count` for the campaigns this
+ * run created or grew (seeks campaigns by PK and each campaign's threats via
+ * idx_threats_campaign). ≤30 ids per run in practice (20 IP + 10 registrar
+ * clusters); chunked under D1's 100-bind cap regardless. `run` wraps each
+ * statement (strategist passes its overload-retry wrapper).
  *
- * `ids` = the campaigns this run created or grew (seeks campaigns by PK and
- * each campaign's threats via idx_threats_campaign). `"all"` = every
- * campaign (~6.2K campaigns, ~0.7M threat rows read in prod) — still needed
- * once a day because other writers move the inputs of untouched campaigns:
- * analyst links threats to geopolitical campaigns (`campaign_id = COALESCE`)
- * and enrichment later sets target_brand_id / hosting_provider_id on
- * threats that are already in a campaign.
+ * Every campaign is recomputed by the chunked full pass instead
+ * (runFullCountRefreshPass) — there is no single-statement "all" path any
+ * more: the one correlated UPDATE over every campaign (~6,600 campaigns,
+ * ~343K linked threats) ran for minutes with no deadline and failed or
+ * orphaned most 00:10 runs (2026-11).
  */
-export async function refreshCampaignCounts(db: D1Database, ids: Iterable<string> | "all"): Promise<void> {
-  const SET = CAMPAIGN_COUNTS_SET_SQL;
-  if (ids === "all") {
-    await db.prepare(SET).run();
-    return;
-  }
+export async function refreshCampaignCounts(
+  db: D1Database,
+  ids: Iterable<string>,
+  run: <T>(fn: () => Promise<T>) => Promise<T> = (fn) => fn(),
+): Promise<void> {
   const list = [...new Set(ids)];
-  // ≤30 per run in practice (20 IP + 10 registrar clusters); chunked under
-  // D1's 100-bind cap regardless.
-  for (let i = 0; i < list.length; i += 90) {
-    const chunk = list.slice(i, i + 90);
-    await db.prepare(`${SET} WHERE id IN (${chunk.map(() => "?").join(",")})`).bind(...chunk).run();
+  for (let i = 0; i < list.length; i += COUNT_REFRESH_MAX_IDS) {
+    const chunk = list.slice(i, i + COUNT_REFRESH_MAX_IDS);
+    await run(() => db.prepare(`${CAMPAIGN_COUNTS_SET_SQL} WHERE id IN (${chunk.map(() => "?").join(",")})`).bind(...chunk).run());
   }
 }
 
-/** KV stamp: the full brand/provider count refresh ran on this UTC day. */
-export function fullCountRefreshKey(now: Date): string {
-  return `strategist:campaign_counts_full:${now.toISOString().slice(0, 10)}`;
+// ─── Chunked full count refresh ─────────────────────────────────────────
+//
+// Every campaign's brand/provider counts are recomputed once per UTC day,
+// because other writers move the inputs of untouched campaigns: analyst links
+// threats to geopolitical campaigns and enrichment later sets target_brand_id
+// / hosting_provider_id on threats already in a campaign. The pass walks
+// campaigns by id keyset and recomputes them in chunks of ≤ ~20K linked
+// threats (by the stored campaigns.threat_count — possibly stale, which only
+// affects chunk sizing, never the values written) and ≤ 90 ids, each chunk
+// its own statement under the overload retry, with a pause between chunks.
+// A KV cursor (last completed id) lets a run that hits its deadline or is
+// killed resume where it stopped; the day stamp is written only after the
+// last chunk.
+//
+// Schedule: only the 06:10 and 18:10 UTC runs (hour-only gate on the run's
+// UTC hour; 6 % 4 and 18 % 4 ≠ 0, so neither overlaps NEXUS's hour % 4 === 0
+// workflow), once per UTC day via the stamp. 18:10 resumes a pass 06:10 did
+// not finish; the next day's 06:10 resumes yesterday's unfinished pass
+// before starting a new one. No minute gate (CLAUDE.md cron-audit rule).
+
+/** Max linked threats (by campaigns.threat_count) per full-refresh UPDATE. A bigger campaign stands alone. */
+export const COUNT_REFRESH_MAX_THREATS = 20_000;
+/** Max campaign ids per count UPDATE (D1's 100-bind cap). */
+export const COUNT_REFRESH_MAX_IDS = 90;
+/** Campaigns read per keyset page of the full pass. */
+export const COUNT_REFRESH_PAGE_SIZE = 500;
+/** Pause between full-refresh chunks, so the pass never fills D1's 10 s window on its own. */
+export const COUNT_REFRESH_PAUSE_MS = 1_500;
+/** A chunk (or page read) is not started with less than this left before the deadline. */
+export const COUNT_REFRESH_START_MARGIN_MS = 15_000;
+/** UTC hours whose run does the full pass. */
+export const FULL_COUNT_REFRESH_HOURS: readonly number[] = [6, 18];
+const KV_DAY_TTL_S = 2 * 86_400;
+
+/** Hour-only gate: true on the 06:xx and 18:xx UTC runs. */
+export function isFullCountRefreshHour(hour: number): boolean {
+  return FULL_COUNT_REFRESH_HOURS.includes(hour);
+}
+
+function utcDay(d: Date): string {
+  return d.toISOString().slice(0, 10);
+}
+
+/** KV stamp: the full brand/provider count pass that started on this UTC day finished. */
+export function fullCountRefreshKey(day: Date | string): string {
+  return `strategist:campaign_counts_full:${typeof day === "string" ? day : utcDay(day)}`;
+}
+
+/** KV cursor: last campaign id the pass that started on `day` completed. */
+export function countRefreshCursorKey(day: string): string {
+  return `strategist:campaign_counts_cursor:${day}`;
+}
+
+export interface FullCountRefreshPass {
+  /** UTC day the pass started on (its stamp + cursor keys). */
+  day: string;
+  /** Resume after this campaign id ("" = from the start). */
+  after: string;
+}
+
+async function kvGet(kv: KVNamespace, key: string): Promise<string | null> {
+  try {
+    return await kv.get(key);
+  } catch {
+    return null;
+  }
 }
 
 /**
- * True when no run has done the full count refresh yet on this UTC day.
- * Day-stamp gate, no hour or minute gate (CLAUDE.md cron-audit rule): the
- * 00:10 UTC run normally does it, and if that run is killed or orphaned the
- * next run that reaches the tail picks it up. A KV read error fails open to
- * the full refresh (the pre-0315 every-run behaviour).
+ * Which full pass, if any, this run should work on: yesterday's unfinished
+ * pass (cursor present, not stamped) first, else today's unless stamped.
+ * A KV read error reads as "absent" (fails open to a pass, bounded by the
+ * run's deadline, as before).
  */
-export async function shouldRunFullCountRefresh(kv: KVNamespace, now: Date): Promise<boolean> {
-  try {
-    return (await kv.get(fullCountRefreshKey(now))) === null;
-  } catch {
-    return true;
+export async function pickFullCountRefreshPass(kv: KVNamespace, now: Date): Promise<FullCountRefreshPass | null> {
+  const today = utcDay(now);
+  const yesterday = utcDay(new Date(now.getTime() - 86_400_000));
+  const yCursor = await kvGet(kv, countRefreshCursorKey(yesterday));
+  if (yCursor !== null && (await kvGet(kv, fullCountRefreshKey(yesterday))) === null) {
+    return { day: yesterday, after: yCursor };
   }
+  if ((await kvGet(kv, fullCountRefreshKey(today))) !== null) return null;
+  return { day: today, after: (await kvGet(kv, countRefreshCursorKey(today))) ?? "" };
+}
+
+export interface CountRefreshCampaign {
+  id: string;
+  threat_count: number | null;
+}
+
+/**
+ * Group an id-ordered page into UPDATE chunks: consecutive campaigns while the
+ * summed threat_count stays ≤ maxThreats and the chunk holds ≤ maxIds. A
+ * campaign over maxThreats on its own forms a chunk alone. NULL/negative
+ * threat_count counts as 0. Order is preserved, so a chunk's last id is the
+ * cursor once it completes.
+ */
+export function groupCampaignsForCountRefresh(
+  page: readonly CountRefreshCampaign[],
+  maxThreats: number = COUNT_REFRESH_MAX_THREATS,
+  maxIds: number = COUNT_REFRESH_MAX_IDS,
+): string[][] {
+  const out: string[][] = [];
+  let cur: string[] = [];
+  let sum = 0;
+  for (const c of page) {
+    const n = Math.max(0, Number(c.threat_count ?? 0) || 0);
+    if (cur.length > 0 && (sum + n > maxThreats || cur.length >= maxIds)) {
+      out.push(cur);
+      cur = [];
+      sum = 0;
+    }
+    cur.push(c.id);
+    sum += n;
+  }
+  if (cur.length > 0) out.push(cur);
+  return out;
+}
+
+export interface FullCountRefreshResult {
+  day: string;
+  complete: boolean;
+  /** Why an incomplete pass stopped. */
+  stopReason?: "deadline" | "error";
+  error?: string;
+  chunks: number;
+  campaigns: number;
+  /** Last completed id (the stored cursor). */
+  cursor: string;
+}
+
+const COUNT_REFRESH_PAGE_SQL = `SELECT id, threat_count FROM campaigns WHERE id > ? ORDER BY id LIMIT ?`;
+
+/**
+ * Work on one full pass until it finishes or `deadline` nears. Each statement
+ * goes through `run` (strategist's overload retry). A transient D1 error that
+ * survives the retries stops the pass (`stopReason: 'error'`, cursor kept);
+ * any other error re-throws. The day stamp is written, and the cursor
+ * deleted, only after the last chunk.
+ */
+export async function runFullCountRefreshPass(
+  db: D1Database,
+  kv: KVNamespace,
+  pass: FullCountRefreshPass,
+  opts: {
+    deadline: number;
+    run?: <T>(fn: () => Promise<T>) => Promise<T>;
+    sleep?: (ms: number) => Promise<void>;
+    pauseMs?: number;
+    now?: () => number;
+  },
+): Promise<FullCountRefreshResult> {
+  const run = opts.run ?? ((fn) => fn());
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const pauseMs = opts.pauseMs ?? COUNT_REFRESH_PAUSE_MS;
+  const now = opts.now ?? Date.now;
+  const res: FullCountRefreshResult = { day: pass.day, complete: false, chunks: 0, campaigns: 0, cursor: pass.after };
+  const tooLate = () => now() + COUNT_REFRESH_START_MARGIN_MS > opts.deadline;
+
+  try {
+    for (;;) {
+      if (tooLate()) { res.stopReason = "deadline"; return res; }
+      const page = (await run(() =>
+        db.prepare(COUNT_REFRESH_PAGE_SQL).bind(res.cursor, COUNT_REFRESH_PAGE_SIZE).all<CountRefreshCampaign>(),
+      )).results;
+      for (const ids of groupCampaignsForCountRefresh(page)) {
+        if (res.chunks > 0) await sleep(pauseMs);
+        if (tooLate()) { res.stopReason = "deadline"; return res; }
+        await run(() =>
+          db.prepare(`${CAMPAIGN_COUNTS_SET_SQL} WHERE id IN (${ids.map(() => "?").join(",")})`).bind(...ids).run(),
+        );
+        res.chunks++;
+        res.campaigns += ids.length;
+        res.cursor = ids[ids.length - 1]!;
+        try {
+          await kv.put(countRefreshCursorKey(pass.day), res.cursor, { expirationTtl: KV_DAY_TTL_S });
+        } catch {
+          // Cursor lost → a resumed pass redoes some chunks; harmless.
+        }
+      }
+      if (page.length < COUNT_REFRESH_PAGE_SIZE) break;
+    }
+  } catch (err) {
+    if (!isTransientD1Failure(err)) throw err;
+    res.stopReason = "error";
+    res.error = (err instanceof Error ? err.message : String(err)).slice(0, 300);
+    return res;
+  }
+
+  res.complete = true;
+  try {
+    await kv.put(fullCountRefreshKey(pass.day), "1", { expirationTtl: KV_DAY_TTL_S });
+    await kv.delete(countRefreshCursorKey(pass.day));
+  } catch {
+    // Stamp lost → the next eligible run repeats the pass; harmless.
+  }
+  return res;
 }
 
 export const strategistAgent: AgentModule = {
@@ -216,6 +410,14 @@ export const strategistAgent: AgentModule = {
     // over budget so the run finishes cleanly instead of being worker-killed.
     const runStart = Date.now();
     let budgetHit = false;
+    const headDeadline = runStart + RUN_BUDGET_MS;
+    const tailDeadline = runStart + TAIL_DEADLINE_MS;
+    // Overload retry (3 s / 6 s / 12 s past D1's 10 s window) for every
+    // run-level statement — one rejection used to fail the whole run.
+    const d1 = <T>(fn: () => Promise<T>, label: string, deadline: number = headDeadline): Promise<T> =>
+      withOverloadRetry(fn, deadline, `strategist ${label}`);
+    // Tail diagnostics: best-effort steps that failed without failing the run.
+    const tailFailures: string[] = [];
 
     // Cost guard: strategist naming is non-critical
     const blocked = await checkCostGuard(env, false);
@@ -250,10 +452,10 @@ export const strategistAgent: AgentModule = {
        GROUP BY ip_address
        HAVING COUNT(*) >= 3
        ORDER BY threat_count DESC LIMIT 20`,
-      (q) => env.DB.prepare(q).all<{
+      (q) => d1(() => env.DB.prepare(q).all<{
         ip_address: string; threat_count: number;
         sources: string; types: string;
-      }>(),
+      }>(), "ip clusters"),
     );
 
     // Campaigns created or grown this run — the only ones whose
@@ -274,21 +476,21 @@ export const strategistAgent: AgentModule = {
 
     if (allClusterIps.length > 0) {
       const [domainsRes, brandsRes, providersRes] = await Promise.all([
-        env.DB.prepare(
+        d1(() => env.DB.prepare(
           `SELECT ip_address, malicious_domain FROM threats
            WHERE ip_address IN (${ipPlaceholders}) AND status = 'active' AND malicious_domain IS NOT NULL
            GROUP BY ip_address, malicious_domain`
-        ).bind(...allClusterIps).all<{ ip_address: string; malicious_domain: string }>(),
-        env.DB.prepare(
+        ).bind(...allClusterIps).all<{ ip_address: string; malicious_domain: string }>(), "ip domains"),
+        d1(() => env.DB.prepare(
           `SELECT DISTINCT t.ip_address, b.name FROM threats t
            JOIN brands b ON b.id = t.target_brand_id
            WHERE t.ip_address IN (${ipPlaceholders}) AND t.status = 'active'`
-        ).bind(...allClusterIps).all<{ ip_address: string; name: string }>(),
-        env.DB.prepare(
+        ).bind(...allClusterIps).all<{ ip_address: string; name: string }>(), "ip brands"),
+        d1(() => env.DB.prepare(
           `SELECT DISTINCT t.ip_address, COALESCE(hp.name, t.hosting_provider_id) AS name
            FROM threats t LEFT JOIN hosting_providers hp ON hp.id = t.hosting_provider_id
            WHERE t.ip_address IN (${ipPlaceholders}) AND t.hosting_provider_id IS NOT NULL`
-        ).bind(...allClusterIps).all<{ ip_address: string; name: string }>(),
+        ).bind(...allClusterIps).all<{ ip_address: string; name: string }>(), "ip providers"),
       ]);
 
       for (const r of domainsRes.results) {
@@ -310,7 +512,7 @@ export const strategistAgent: AgentModule = {
 
     // Existing campaign per IP, resolved in one statement (see
     // loadCampaignIdsByKey — replaces a per-IP data-derived LIKE probe).
-    const ipCampaignIds = await loadCampaignIdsByKey(env.DB, "shared_ip", allClusterIps);
+    const ipCampaignIds = await d1(() => loadCampaignIdsByKey(env.DB, "shared_ip", allClusterIps), "ip campaign keys");
 
     for (const cluster of ipClusters.results) {
       // Budget guard: stop the AI-driven IP loop before the run can be killed.
@@ -526,7 +728,7 @@ export const strategistAgent: AgentModule = {
        GROUP BY registrar
        HAVING COUNT(*) >= 5
        ORDER BY threat_count DESC LIMIT 10`,
-      (q) => env.DB.prepare(q).all<{ registrar: string; threat_count: number }>(),
+      (q) => d1(() => env.DB.prepare(q).all<{ registrar: string; threat_count: number }>(), "registrar clusters"),
     );
 
     // ── Pre-batch context for all registrar clusters ───────────────
@@ -543,21 +745,21 @@ export const strategistAgent: AgentModule = {
 
     if (allRegistrars.length > 0) {
       const [regDomainsRes, regBrandsRes] = await Promise.all([
-        env.DB.prepare(
+        d1(() => env.DB.prepare(
           `SELECT DISTINCT registrar, malicious_domain FROM threats
            WHERE registrar IN (${regPlaceholders}) AND status = 'active' AND malicious_domain IS NOT NULL
              AND created_at >= datetime('now', '-7 days')`
-        ).bind(...allRegistrars).all<{ registrar: string; malicious_domain: string }>(),
+        ).bind(...allRegistrars).all<{ registrar: string; malicious_domain: string }>(), "registrar domains"),
         // LEFT JOIN + target_brand_id so one read yields both the brand
         // names (non-NULL b.name, as the old inner join gave) and the
         // distinct brand ids (dangling ids included, as the NX4 COUNT did).
-        env.DB.prepare(
+        d1(() => env.DB.prepare(
           `SELECT DISTINCT t.registrar, t.target_brand_id, b.name FROM threats t
            LEFT JOIN brands b ON b.id = t.target_brand_id
            WHERE t.registrar IN (${regPlaceholders}) AND t.status = 'active'
              AND t.target_brand_id IS NOT NULL
              AND t.created_at >= datetime('now', '-7 days')`
-        ).bind(...allRegistrars).all<{ registrar: string; target_brand_id: string; name: string | null }>(),
+        ).bind(...allRegistrars).all<{ registrar: string; target_brand_id: string; name: string | null }>(), "registrar brands"),
       ]);
 
       for (const r of regDomainsRes.results) {
@@ -587,7 +789,7 @@ export const strategistAgent: AgentModule = {
     // `LIKE '%"registrar":"<name>"%'`, which exceeded D1's 50-byte LIKE pattern
     // cap for registrars over 34 bytes and failed the run (2026-10-02 →
     // auto-paused). See loadCampaignIdsByKey.
-    const regCampaignIds = await loadCampaignIdsByKey(env.DB, "shared_registrar", allRegistrars);
+    const regCampaignIds = await d1(() => loadCampaignIdsByKey(env.DB, "shared_registrar", allRegistrars), "registrar campaign keys");
 
     for (const cluster of registrarClusters.results) {
       // Budget guard: stop the AI-driven registrar loop before the run can be killed.
@@ -711,88 +913,86 @@ export const strategistAgent: AgentModule = {
       });
     }
 
-    // ─── Update campaign brand/provider counts ──────────────────
-    // Campaigns touched this run every run; every campaign once per UTC day
-    // (first run to get here — normally 00:10). See refreshCampaignCounts.
-    const now = new Date();
-    const fullCountRefresh = await shouldRunFullCountRefresh(env.CACHE, now);
-    if (fullCountRefresh) {
-      await refreshCampaignCounts(env.DB, "all");
-      try {
-        await env.CACHE.put(fullCountRefreshKey(now), "1", { expirationTtl: 2 * 86_400 });
-      } catch {
-        // Stamp lost → the next run repeats the full refresh; harmless.
-      }
-    } else if (touchedCampaignIds.size > 0) {
-      await refreshCampaignCounts(env.DB, touchedCampaignIds);
-    }
-
-    // Mark stale campaigns as dormant
-    await env.DB.prepare(`
+    // Mark stale campaigns as dormant. Best-effort: a late rejection must
+    // not fail a run that already did its clustering work.
+    try {
+      await d1(() => env.DB.prepare(`
       UPDATE campaigns SET status = 'dormant'
       WHERE status = 'active'
         AND last_seen < datetime('now', '-30 days')
-    `).run();
+    `).run(), "dormant sweep", tailDeadline);
+    } catch (e) {
+      tailFailures.push(`dormant sweep: ${errText(e)}`);
+    }
 
     // ─── Retroactive rename: fix campaigns with technical names ───
-    const technicalCampaigns = await env.DB.prepare(
-      `SELECT id, name, attack_pattern FROM campaigns
-       WHERE name LIKE 'IP-cluster-%' OR name LIKE 'Registrar-cluster-%'
-       LIMIT 5`
-    ).all<{ id: string; name: string; attack_pattern: string | null }>();
-
-    // Pre-fetch context for all technical campaigns to avoid N+1
-    const techCampIds = technicalCampaigns.results.map(c => c.id);
+    // Reads are best-effort for transient D1 errors (the rename is cosmetic
+    // and retried next run); anything else still fails the run.
+    let technicalCampaigns: { results: Array<{ id: string; name: string; attack_pattern: string | null }> } = { results: [] };
     const techCampDomainsMap = new Map<string, string[]>();
     const techCampBrandsMap = new Map<string, string[]>();
     const techCampProvidersMap = new Map<string, string[]>();
     const techCampTypesMap = new Map<string, string[]>();
     const techCampCountMap = new Map<string, number>();
+    try {
+      technicalCampaigns = await d1(() => env.DB.prepare(
+        `SELECT id, name, attack_pattern FROM campaigns
+       WHERE name LIKE 'IP-cluster-%' OR name LIKE 'Registrar-cluster-%'
+       LIMIT 5`
+      ).all<{ id: string; name: string; attack_pattern: string | null }>(), "rename candidates", tailDeadline);
 
-    if (techCampIds.length > 0) {
-      const placeholders = techCampIds.map(() => '?').join(',');
+      // Pre-fetch context for all technical campaigns to avoid N+1
+      const techCampIds = technicalCampaigns.results.map(c => c.id);
 
-      const [domainsRes, brandsRes, providersRes, typesRes, countsRes] = await Promise.all([
-        env.DB.prepare(
-          `SELECT campaign_id, malicious_domain FROM threats WHERE campaign_id IN (${placeholders}) AND malicious_domain IS NOT NULL GROUP BY campaign_id, malicious_domain`
-        ).bind(...techCampIds).all<{ campaign_id: string; malicious_domain: string }>(),
-        env.DB.prepare(
-          `SELECT DISTINCT t.campaign_id, b.name FROM threats t JOIN brands b ON b.id = t.target_brand_id WHERE t.campaign_id IN (${placeholders})`
-        ).bind(...techCampIds).all<{ campaign_id: string; name: string }>(),
-        env.DB.prepare(
-          `SELECT DISTINCT t.campaign_id, COALESCE(hp.name, t.hosting_provider_id) AS name FROM threats t LEFT JOIN hosting_providers hp ON hp.id = t.hosting_provider_id WHERE t.campaign_id IN (${placeholders}) AND t.hosting_provider_id IS NOT NULL`
-        ).bind(...techCampIds).all<{ campaign_id: string; name: string }>(),
-        env.DB.prepare(
-          `SELECT DISTINCT campaign_id, threat_type FROM threats WHERE campaign_id IN (${placeholders}) AND threat_type IS NOT NULL`
-        ).bind(...techCampIds).all<{ campaign_id: string; threat_type: string }>(),
-        env.DB.prepare(
-          `SELECT campaign_id, COUNT(*) as n FROM threats WHERE campaign_id IN (${placeholders}) GROUP BY campaign_id`
-        ).bind(...techCampIds).all<{ campaign_id: string; n: number }>(),
-      ]);
+      if (techCampIds.length > 0) {
+        const placeholders = techCampIds.map(() => '?').join(',');
 
-      for (const row of domainsRes.results) {
-        const arr = techCampDomainsMap.get(row.campaign_id) ?? [];
-        arr.push(row.malicious_domain);
-        techCampDomainsMap.set(row.campaign_id, arr);
+        const [domainsRes, brandsRes, providersRes, typesRes, countsRes] = await Promise.all([
+          d1(() => env.DB.prepare(
+            `SELECT campaign_id, malicious_domain FROM threats WHERE campaign_id IN (${placeholders}) AND malicious_domain IS NOT NULL GROUP BY campaign_id, malicious_domain`
+          ).bind(...techCampIds).all<{ campaign_id: string; malicious_domain: string }>(), "rename domains", tailDeadline),
+          d1(() => env.DB.prepare(
+            `SELECT DISTINCT t.campaign_id, b.name FROM threats t JOIN brands b ON b.id = t.target_brand_id WHERE t.campaign_id IN (${placeholders})`
+          ).bind(...techCampIds).all<{ campaign_id: string; name: string }>(), "rename brands", tailDeadline),
+          d1(() => env.DB.prepare(
+            `SELECT DISTINCT t.campaign_id, COALESCE(hp.name, t.hosting_provider_id) AS name FROM threats t LEFT JOIN hosting_providers hp ON hp.id = t.hosting_provider_id WHERE t.campaign_id IN (${placeholders}) AND t.hosting_provider_id IS NOT NULL`
+          ).bind(...techCampIds).all<{ campaign_id: string; name: string }>(), "rename providers", tailDeadline),
+          d1(() => env.DB.prepare(
+            `SELECT DISTINCT campaign_id, threat_type FROM threats WHERE campaign_id IN (${placeholders}) AND threat_type IS NOT NULL`
+          ).bind(...techCampIds).all<{ campaign_id: string; threat_type: string }>(), "rename types", tailDeadline),
+          d1(() => env.DB.prepare(
+            `SELECT campaign_id, COUNT(*) as n FROM threats WHERE campaign_id IN (${placeholders}) GROUP BY campaign_id`
+          ).bind(...techCampIds).all<{ campaign_id: string; n: number }>(), "rename counts", tailDeadline),
+        ]);
+
+        for (const row of domainsRes.results) {
+          const arr = techCampDomainsMap.get(row.campaign_id) ?? [];
+          arr.push(row.malicious_domain);
+          techCampDomainsMap.set(row.campaign_id, arr);
+        }
+        for (const row of brandsRes.results) {
+          const arr = techCampBrandsMap.get(row.campaign_id) ?? [];
+          arr.push(row.name);
+          techCampBrandsMap.set(row.campaign_id, arr);
+        }
+        for (const row of providersRes.results) {
+          const arr = techCampProvidersMap.get(row.campaign_id) ?? [];
+          arr.push(row.name);
+          techCampProvidersMap.set(row.campaign_id, arr);
+        }
+        for (const row of typesRes.results) {
+          const arr = techCampTypesMap.get(row.campaign_id) ?? [];
+          arr.push(row.threat_type);
+          techCampTypesMap.set(row.campaign_id, arr);
+        }
+        for (const row of countsRes.results) {
+          techCampCountMap.set(row.campaign_id, row.n);
+        }
       }
-      for (const row of brandsRes.results) {
-        const arr = techCampBrandsMap.get(row.campaign_id) ?? [];
-        arr.push(row.name);
-        techCampBrandsMap.set(row.campaign_id, arr);
-      }
-      for (const row of providersRes.results) {
-        const arr = techCampProvidersMap.get(row.campaign_id) ?? [];
-        arr.push(row.name);
-        techCampProvidersMap.set(row.campaign_id, arr);
-      }
-      for (const row of typesRes.results) {
-        const arr = techCampTypesMap.get(row.campaign_id) ?? [];
-        arr.push(row.threat_type);
-        techCampTypesMap.set(row.campaign_id, arr);
-      }
-      for (const row of countsRes.results) {
-        techCampCountMap.set(row.campaign_id, row.n);
-      }
+    } catch (e) {
+      if (!isTransientD1Failure(e)) throw e;
+      technicalCampaigns = { results: [] };
+      tailFailures.push(`rename reads: ${errText(e)}`);
     }
 
     let renameSuccessCount = 0;
@@ -826,9 +1026,17 @@ export const strategistAgent: AgentModule = {
       }
 
       if (nameResult.success && nameResult.data?.name) {
-        await env.DB.prepare(
-          `UPDATE campaigns SET name = ?, description = ? WHERE id = ?`
-        ).bind(nameResult.data.name, camp.name, camp.id).run();
+        const newName = nameResult.data.name;
+        try {
+          await d1(() => env.DB.prepare(
+            `UPDATE campaigns SET name = ?, description = ? WHERE id = ?`
+          ).bind(newName, camp.name, camp.id).run(), "rename update", tailDeadline);
+        } catch (e) {
+          if (!isTransientD1Failure(e)) throw e;
+          tailFailures.push(`rename update: ${errText(e)}`);
+          renameFailCount++;
+          continue;
+        }
         itemsUpdated++;
         renameSuccessCount++;
       } else {
@@ -850,37 +1058,59 @@ export const strategistAgent: AgentModule = {
       },
     });
 
-    // Always produce at least one output for diagnostics
-    if (outputs.length === 0) {
-      // Count eligible threats for clustering
-      // Pinned to the 0315 partial indexes (covering; see Strategy 1/2).
-      const eligibleIp = await withIndexHintFallback(
-        `SELECT COUNT(DISTINCT ip_address) as n FROM threats INDEXED BY idx_threats_no_campaign_ip WHERE ip_address IS NOT NULL AND status = 'active' AND campaign_id IS NULL`,
-        (q) => env.DB.prepare(q).first<{ n: number }>(),
-      );
-      const eligibleReg = await withIndexHintFallback(
-        `SELECT COUNT(DISTINCT registrar) as n FROM threats INDEXED BY idx_threats_no_campaign_registrar WHERE registrar IS NOT NULL AND status = 'active' AND campaign_id IS NULL AND created_at >= datetime('now', '-7 days')`,
-        (q) => env.DB.prepare(q).first<{ n: number }>(),
-      );
-      const totalCampaigns = await env.DB.prepare(
-        `SELECT COUNT(*) as n FROM campaigns`
-      ).first<{ n: number }>();
+    // ─── Update campaign brand/provider counts ──────────────────
+    // Campaigns touched this run, every run (cheap PK seeks).
+    let touchedCountsFailed = false;
+    if (touchedCampaignIds.size > 0) {
+      try {
+        await refreshCampaignCounts(env.DB, touchedCampaignIds, (fn) => d1(fn, "touched counts", tailDeadline));
+      } catch (e) {
+        if (!isTransientD1Failure(e)) throw e;
+        touchedCountsFailed = true;
+        tailFailures.push(`touched counts: ${errText(e)}`);
+      }
+    }
 
+    // Every campaign, chunked, on the 06:xx / 18:xx UTC runs only (hour-only
+    // gate on the run's start hour; see runFullCountRefreshPass). Last in the
+    // run so it gets whatever time is left before the tail deadline; an
+    // unfinished pass resumes from its KV cursor on the next eligible run.
+    let fullPass: FullCountRefreshResult | null = null;
+    let fullPassStatus: "not_scheduled_hour" | "done_today" | "complete" | "incomplete" = "not_scheduled_hour";
+    if (isFullCountRefreshHour(new Date(runStart).getUTCHours())) {
+      const pass = await pickFullCountRefreshPass(env.CACHE, new Date(runStart));
+      if (!pass) {
+        fullPassStatus = "done_today";
+      } else {
+        fullPass = await runFullCountRefreshPass(env.DB, env.CACHE, pass, {
+          deadline: tailDeadline,
+          run: (fn) => d1(fn, "full counts", tailDeadline),
+        });
+        fullPassStatus = fullPass.complete ? "complete" : "incomplete";
+      }
+    }
+
+    // (A former "outputs empty" fallback ran two COUNT(DISTINCT) walks over
+    // the 0315 partial indexes (~1.2M rows each). It was unreachable — the
+    // rename diagnostic above is always pushed — and was dropped 2026-12.)
+
+    if (tailFailures.length > 0) {
       outputs.push({
-        type: "correlation",
-        summary: `Strategist: ${ipClusters.results.length} IP clusters (need 3+), ${registrarClusters.results.length} registrar clusters (need 5+). ${totalCampaigns?.n ?? 0} total campaigns.`,
-        severity: "info",
-        details: {
-          ipClustersFound: ipClusters.results.length,
-          registrarClustersFound: registrarClusters.results.length,
-          eligibleUniqueIPs: eligibleIp?.n ?? 0,
-          eligibleUniqueRegistrars: eligibleReg?.n ?? 0,
-          totalCampaigns: totalCampaigns?.n ?? 0,
-          campaignsCreated: itemsCreated,
-          campaignsUpdated: itemsUpdated,
-        },
+        type: "diagnostic",
+        summary: `Strategist: ${tailFailures.length} best-effort tail step(s) failed`,
+        severity: "medium",
+        details: { tail_failures: tailFailures.slice(0, 5) },
       });
     }
+
+    const degradedReasons: string[] = [];
+    if (clusterErrors.length > 0) {
+      degradedReasons.push(
+        `${clusterErrors.length} cluster(s) failed (${clustersOk} ok); first (${clusterErrors[0]!.key}): ${clusterErrors[0]!.error}`,
+      );
+    }
+    if (touchedCountsFailed) degradedReasons.push("touched_campaign_counts_failed");
+    if (fullPass && !fullPass.complete) degradedReasons.push("campaign_counts_incomplete");
 
     // Coordination detection: the former Haiku "are these campaigns
     // coordinated?" call was removed in AI Strategy Phase 1 (#8,
@@ -902,20 +1132,22 @@ export const strategistAgent: AgentModule = {
         // from "hit the wall-clock guard"; residual clusters roll to next tick.
         budget_truncated: budgetHit,
         clusterErrors: clusterErrors.length,
-        // "all" on the once-a-day full refresh, else campaigns refreshed.
-        campaignCountsRefreshed: fullCountRefresh ? "all" : touchedCampaignIds.size,
+        // Touched campaigns recomputed this run.
+        campaignCountsRefreshed: touchedCountsFailed ? 0 : touchedCampaignIds.size,
+        // The chunked every-campaign pass (06/18 UTC runs only).
+        campaignCountsFull: fullPass
+          ? { status: fullPassStatus, day: fullPass.day, chunks: fullPass.chunks, campaigns: fullPass.campaigns,
+              cursor: fullPass.cursor, ...(fullPass.stopReason ? { stop_reason: fullPass.stopReason } : {}),
+              ...(fullPass.error ? { error: fullPass.error } : {}) }
+          : { status: fullPassStatus },
+        tailFailures: tailFailures.length,
       },
       agentOutputs: outputs,
-      // Some (not all — that threw above) clusters failed: the run did real
-      // work but skipped part of it, so finalize 'partial' (completed_at set)
-      // instead of a quiet 'success'.
-      ...(clusterErrors.length > 0
-        ? {
-            degraded: {
-              reason: `${clusterErrors.length} cluster(s) failed (${clustersOk} ok); first (${clusterErrors[0]!.key}): ${clusterErrors[0]!.error}`,
-            },
-          }
-        : {}),
+      // Some (not all — that threw above) clusters failed, or the count
+      // refresh ran out of time / hit a persistent overload: the run did
+      // real work but skipped part of it, so finalize 'partial'
+      // (completed_at set) instead of a quiet 'success' or a failure.
+      ...(degradedReasons.length > 0 ? { degraded: { reason: degradedReasons.join("; ") } } : {}),
     };
   },
 };

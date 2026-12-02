@@ -749,7 +749,22 @@ cartographer: 9 * * * *     (hourly at :09 — guaranteed maintenance run with o
                              observed at the orchestrator's :07-:12 window.)
 strategist:   10 */6 * * * (every 6h at :10 — relocated from orchestrator in PR-Q because
                              the hour%6===0 inline-await dispatch was routinely starved
-                             by analyst's 113s ahead of it)
+                             by analyst's 113s ahead of it. 2026-12 overload hardening:
+                             every run-level D1 statement goes through `withOverloadRetry`
+                             (lib/d1-retry.ts, shared with cartographerD1; head reads bounded
+                             by RUN_BUDGET_MS 210 s, tail by TAIL_DEADLINE_MS 270 s from run
+                             start). The every-campaign brand/provider count pass runs ONLY on
+                             the 06:10 and 18:10 runs (hour-only gate, `isFullCountRefreshHour`
+                             — never a NEXUS hour%4===0 hour), once per UTC day: keyset by
+                             campaigns.id in chunks of ≤ 20K linked threats (by stored
+                             threat_count) and ≤ 90 ids, 1.5 s apart; KV cursor
+                             `strategist:campaign_counts_cursor:<start day>`, day stamp
+                             `strategist:campaign_counts_full:<day>` written after the last
+                             chunk only, so 18:10 (or next day's 06:10) resumes an unfinished
+                             pass. Out of time / a persistent overload on a chunk → degraded
+                             `campaign_counts_incomplete` (partial WITH completed_at). Dormant
+                             sweep and rename reads are best-effort. Was the 00:10 run's single
+                             unbounded correlated UPDATE: failed 8/13 midnights, 96–853 s.)
 sparrow:      11 */6 * * * (every 6h at :11 — same rationale as strategist)
 cube-healer:  47 */6 * * *  (every 6 hours at :47 — moved from :12 on 2026-11-29 to de-stack it from
                              NEXUS (:07+, hour%4) / strategist :10 / sparrow :11; 2-day hot heal; the
@@ -1057,6 +1072,7 @@ the top of `runScheduled`, before every branch.
 
 ### Execution patterns:
 - **Workflow dispatch:** NEXUS runs as a Cloudflare Workflow (`NEXUS_RUN`), dispatched from the orchestrator cron at `hour % 4 === 0` via `dispatchWorkflow()` in `lib/workflow-dispatch.ts` (KV cooldown on platform errors, FC supervisor watches the last-dispatch stamp). The agent module (`agents/nexus.ts`) stays available as the manual trigger fallback at `/api/internal/agents/nexus/run`. Cartographer runs as the agent module from its dedicated `9 * * * *` cron; FC `scaleAgents` no longer starts it inside the `:07` tick (2026-11-09 — it logs `scaling_deferred`). The workflow path exists but is manual / enrichment-only — see `docs/runbooks/workflow-dispatch.md`. Both NEXUS paths finish with a connected-components post-pass (`lib/cluster-components.ts`, S2.4/D5a) that groups the six lanes' per-key `infrastructure_clusters` rows into `component_id`s via specific-evidence bridges only — additive, doesn't touch `threats.cluster_id` or attribution. The six threats-table lanes are ONE implementation in `lib/nexus-threat-lanes.ts`, called by both paths, with parity pinned by `test/nexus-lane-parity.test.ts`. Never re-inline lane SQL into either file.
+  - **NEXUS D1 overload pacing (2026-12-02).** A cron-dispatched `NEXUS_RUN` instance (created at UTC hour % 4 === 0 before HH:34) first `step.sleepUntil`s HH:34 (`NEXUS_CRON_START_MINUTE`, from `event.timestamp`), off the :07–:23 burst and before the 00:41 observer / :47 cube_healer; the on-demand workflow route outside that window, or `params.immediate`, starts at once. FC is unaffected (dispatch stamp + `workflow_dispatched` row at create time; 360-min stall clock; 12 h silence alert) — `batch_complete` lands ~30 min after `workflow_dispatched`. A 12 s `step.sleep` (`NEXUS_PACE`) follows each lane, the retire pass and component grouping; lane / tail steps retry at 15 s then 30 s (`NEXUS_STEP_CONFIG`). Lane writes (both paths, `applyLaneWrites`) go in `db.batch()` groups of ≤ 24 statements (`[upsert, ...stamps]` per row, never split) under `withD1Retry` with the overload backoff (3/6/12 s, 4-min retry budget per lane); a batch that still fails replays row by row. `writeErrors` counts only writes lost after retries; `batch_complete` carries per-lane `write_errors` / `write_retries` (+ `_total`), at `warning` severity when any write was lost.
   - **Cluster-quality rules (2026-10-14):**
     - `lib/shared-infra-asns.ts` holds two disjoint lists. `MULTI_TENANT_ASNS` (27) are networks where one IP serves many tenants (CDN, site builders, parking, free hosts, Google's front-end AS15169 and Amazon's primary AS16509, which carries CloudFront/S3-website/Amplify). `SINGLE_TENANT_IAAS_ASNS` (14) are hyperscalers and VPS providers, where an IP is one customer (EC2 AS14618/AS8987; Google Cloud AS396982, whose LB IPs are per customer project). `SHARED_INFRA_ASNS` is their union (41). The ASN and /24 lanes skip the union. The per-IP lane skips only multi-tenant ASNs. The same file holds the only ASN normaliser (`asnKey` + SQL twin `asnKeySql`), shared with the Observatory operations-geo classifier. Don't add a second one.
     - The ASN lane groups only active threats and skips the IP-reputation types `scanning` and `malicious_ip`, as well as empty types. It does not emit a group that spans more than 150 brands. It normalises ASN strings to `AS<digits>` and caps confidence at 40. Confidence rises with campaign overlap (the main lift), volume and low brand fan-out, never with brand breadth or country.

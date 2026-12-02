@@ -41,7 +41,7 @@ import { THREATS_WITHOUT_PROVIDER_COUNT_SQL } from "../lib/threat-rescan-predica
 // constraint in migration 0121 enforces match at the DB level.
 import { ALERT_TYPES } from "@averrow/shared";
 import { telemetryStore } from "../lib/db-route";
-import { withD1Retry, D1_OVERLOAD_RETRY_BASE_MS, isTransientD1Error } from "../lib/d1-retry";
+import { withOverloadRetry, isTransientD1Failure } from "../lib/d1-retry";
 
 // ─── ip-api.com batch types ───────────────────────────────────────
 
@@ -197,18 +197,12 @@ export const CARTOGRAPHER_RUN_BUDGET_MS = 8 * 60_000;
  * fails the run loudly, tripping the breaker as before.
  */
 export function cartographerD1<T>(fn: () => Promise<T>, deadline: number, label: string): Promise<T> {
-  return withD1Retry(fn, {
-    retries: 3,
-    overloadBaseMs: D1_OVERLOAD_RETRY_BASE_MS,
-    deadline,
-    label: `cartographer ${label}`,
-  });
+  return withOverloadRetry(fn, deadline, `cartographer ${label}`);
 }
 
-/** True for a D1 error worth degrading on (transient: overload, reset, network) — everything else must fail the run. */
-export function isTransientD1Failure(err: unknown): boolean {
-  return isTransientD1Error(err instanceof Error ? err.message : String(err));
-}
+// True for a D1 error worth degrading on (transient: overload, reset,
+// network) — everything else must fail the run. Lives in lib/d1-retry.ts.
+export { isTransientD1Failure };
 
 /** Phase-failure entry for the run summary: `<phase>: <error text>` (error text capped). */
 export function cartographerPhaseFailure(phase: string, err: unknown): string {

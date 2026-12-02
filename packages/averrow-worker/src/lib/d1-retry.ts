@@ -147,3 +147,25 @@ export async function withD1Retry<T>(
   // Unreachable (loop either returns or throws), but satisfies the type checker.
   throw lastErr;
 }
+
+/**
+ * Run an idempotent D1 statement inside an agent run, riding out D1's 10 s
+ * overload window with the overload backoff (3 s / 6 s / 12 s + jitter) and
+ * the short default backoff for other transient errors — but never starting
+ * a retry whose sleep would end past `deadline` (the caller's run budget).
+ * Non-transient errors re-throw at once. Shared by cartographer
+ * (`cartographerD1`) and strategist.
+ */
+export function withOverloadRetry<T>(fn: () => Promise<T>, deadline: number, label: string): Promise<T> {
+  return withD1Retry(fn, {
+    retries: 3,
+    overloadBaseMs: D1_OVERLOAD_RETRY_BASE_MS,
+    deadline,
+    label,
+  });
+}
+
+/** True for a thrown D1 error that is transient (overload, reset, network) — see isTransientD1Error. */
+export function isTransientD1Failure(err: unknown): boolean {
+  return isTransientD1Error(err instanceof Error ? err.message : String(err));
+}
