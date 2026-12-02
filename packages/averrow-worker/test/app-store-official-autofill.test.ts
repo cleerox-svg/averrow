@@ -85,7 +85,7 @@ describe("candidate selection", () => {
     expect(decideOfficialCandidate(input({ brandTrusted: false }))).toEqual({ action: "review", reason: "untrusted_brand" });
   });
 
-  it("any v1/v2 impersonation history for the developer goes to review", () => {
+  it("a blocking (v2 or staff) impersonation history for the developer goes to review", () => {
     expect(decideOfficialCandidate(input({ impersonationHistory: true }))).toEqual({ action: "review", reason: "impersonation_history" });
   });
 
@@ -200,9 +200,9 @@ function seed(db: SqliteDb): void {
   l.run("p1", "b_phish", "201", "com.phish", "Phishco", "Phishco Ltd", "devP", 90_000, "2012-01-01T00:00:00Z", "suspicious", "legitimate", "S1a", STRICT);
   // Tracked tier → out of scope.
   l.run("t1", "b_tracked", "301", "com.tracked", "Tracked", "Tracked Inc", "devT", 90_000, "2012-01-01T00:00:00Z", "suspicious", "legitimate", "S1a", STRICT);
-  // Impco: the developer has a v1 impersonation verdict for this brand → review.
+  // Impco: the developer has a v2 impersonation verdict for this brand → review.
   l.run("i1", "b_imp", "401", "com.imp", "Impco", "Impco Inc", "devI", 90_000, "2012-01-01T00:00:00Z", "suspicious", "legitimate", "S1a", STRICT);
-  l.run("i2", "b_imp", "402", "com.imp.x", "Impco X", "Impco Inc", "devI", 2, "2026-11-01T00:00:00Z", "impersonation", "suspicious", "S3u", null);
+  l.run("i2", "b_imp", "402", "com.imp.x", "Impco X", "Impco Inc", "devI", 2, "2026-11-01T00:00:00Z", "suspicious", "impersonation", "S3u", null);
 }
 
 function officialApps(db: SqliteDb, id: string): unknown[] {
@@ -264,6 +264,29 @@ describe.skipIf(!hasSqlite())("runOfficialAutofill", () => {
     expect(again.candidates_written).toBe(0);
     expect(raw.prepare("SELECT status FROM app_store_official_candidates WHERE app_id = '103'").all()[0]).toEqual({ status: "rejected" });
     expect(officialApps(raw, "b_acme")).toHaveLength(3);
+  });
+
+  it("only a v2 or staff impersonation verdict blocks; a scanner v1 verdict does not (owner decision 2026-12-02)", async () => {
+    const decisionFor401 = async (raw: SqliteDb): Promise<string | undefined> => {
+      const res = await runOfficialAutofill(d1FromSqlite(raw), { limit: 50, cursor: null, dryRun: true }, async () => {}, NOW);
+      return res.sample.find((x) => x.app_id === "401")?.reason;
+    };
+    // v1-only impersonation written by the scanner (classified_by 'ai'), v2 not impersonation → auto.
+    const v1Only = openDerivedDb(TABLES);
+    seed(v1Only);
+    v1Only.exec("UPDATE app_store_listings SET classification = 'impersonation', classified_by = 'ai', classification_v2 = 'suspicious' WHERE id = 'i2'");
+    expect(await decisionFor401(v1Only)).toBe("established_strict_developer");
+    // v1 verdict with no classified_by at all → still not blocking.
+    v1Only.exec("UPDATE app_store_listings SET classified_by = NULL WHERE id = 'i2'");
+    expect(await decisionFor401(v1Only)).toBe("established_strict_developer");
+    // The same verdict set by staff (classified_by 'manual') → review.
+    const manual = openDerivedDb(TABLES);
+    seed(manual);
+    manual.exec("UPDATE app_store_listings SET classification = 'impersonation', classified_by = 'manual', classification_v2 = 'suspicious' WHERE id = 'i2'");
+    expect(await decisionFor401(manual)).toBe("impersonation_history");
+    // A staff classification of something else does not block.
+    manual.exec("UPDATE app_store_listings SET classification = 'suspicious' WHERE id = 'i2'");
+    expect(await decisionFor401(manual)).toBe("established_strict_developer");
   });
 
   it("upgrades a pending candidate to auto_filled once the developer qualifies", async () => {

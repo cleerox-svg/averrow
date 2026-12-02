@@ -16,8 +16,13 @@
  *   1. the brand's canonical domain is trusted (TRUSTED_BRAND_CANONICAL_SQL,
  *      which also excludes the ai_attributed / public_assess / self_service
  *      sources);
- *   2. none of the developer's listings for THIS brand carries a v1 or v2
- *      `impersonation` verdict;
+ *   2. none of the developer's listings for THIS brand carries a BLOCKING
+ *      impersonation verdict (BLOCKING_IMPERSONATION_SQL): a v2
+ *      `classification_v2 = 'impersonation'`, or a staff classification
+ *      (`classified_by = 'manual'`) of `impersonation`. Owner decision
+ *      2026-12-02: an old-classifier (v1) `impersonation` verdict set by the
+ *      scanner no longer blocks — v1's false-positive rate is what v2
+ *      replaces;
  *   3. the v2 evidence says the developer name is a STRICT match for the
  *      brand AND the publisher is ANCHORED (the classifier's own ownership
  *      bar; a seller-domain-only S1b or a v1-only `official` row has no such
@@ -104,7 +109,10 @@ export interface DecisionInput {
   listing: CandidateListing;
   brandTrusted: boolean;
   officialApps: readonly unknown[];
-  /** The developer has a v1/v2 impersonation listing for this brand. */
+  /**
+   * The developer has a listing for this brand with a blocking impersonation
+   * verdict (v2, or a staff/manual classification — BLOCKING_IMPERSONATION_SQL).
+   */
   impersonationHistory: boolean;
   /** Oldest listing of (store, developer_id), any brand; null when unknown. */
   oldest: OldestListing | null;
@@ -275,6 +283,16 @@ export function parseAutofillParams(
 
 // ─── D1 ─────────────────────────────────────────────────────────
 
+/**
+ * A listing whose impersonation verdict blocks auto-fill for its developer:
+ * v2 says impersonation, or staff classified it impersonation by hand. A
+ * scanner-written v1 `impersonation` (classified_by 'ai' / 'system' / NULL)
+ * does not block (owner decision 2026-12-02). Unaliased columns of
+ * app_store_listings.
+ */
+export const BLOCKING_IMPERSONATION_SQL =
+  "(classification_v2 = 'impersonation' OR (classified_by = 'manual' AND classification = 'impersonation'))";
+
 const CANDIDATE_FILTER_SQL = `(l.classification = 'official'
   OR (l.classification_v2 = 'legitimate' AND l.rule_v2 IN (${OWNERSHIP_RULES_V2.map((r) => `'${r}'`).join(", ")})))`;
 
@@ -407,7 +425,7 @@ export async function runOfficialAutofill(
       SELECT DISTINCT brand_id, store, developer_id
       FROM app_store_listings
       WHERE brand_id IN (${ph}) AND developer_id IS NOT NULL
-        AND (classification = 'impersonation' OR classification_v2 = 'impersonation')
+        AND ${BLOCKING_IMPERSONATION_SQL}
     `).bind(...chunk).all<{ brand_id: string; store: string; developer_id: string }>()).results ?? []) {
       impersonation.add(`${r.brand_id}\u0000${r.store}\u0000${r.developer_id}`);
     }
