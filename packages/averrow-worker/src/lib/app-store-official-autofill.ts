@@ -1,7 +1,7 @@
 /**
  * Official-app auto-fill for `brands.official_apps` (owner decision
  * 2026-12-02: auto-fill the strongest matches only, behind a guard; the rest
- * go to a staff review list, `app_store_official_candidates`, migration 0343).
+ * go to a staff review list, `app_store_official_candidates`, migration 0344).
  *
  * Candidates (monitored / customer tier brands only, MONITORED_BRAND_PREDICATE_SQL):
  *   - a listing v2 classified `legitimate` by an ownership rule

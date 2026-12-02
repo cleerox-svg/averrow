@@ -1,4 +1,4 @@
--- Official-app auto-fill review list (lib/app-store-official-autofill.ts).
+-- 0344 — Official-app auto-fill review list (lib/app-store-official-autofill.ts).
 --
 -- POST /api/internal/app-store-official-autofill proposes app-store
 -- listings as a brand's official apps. The strongest matches (an

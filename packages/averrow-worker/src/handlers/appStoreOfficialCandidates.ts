@@ -1,6 +1,6 @@
 /**
  * Official-app auto-fill + staff review list (lib/app-store-official-autofill.ts,
- * table app_store_official_candidates, migration 0343).
+ * table app_store_official_candidates, migration 0344).
  *
  *   POST /api/internal/app-store-official-autofill?limit=1..200&cursor=<brandId>&dry_run=0
  *        (AVERROW_INTERNAL_SECRET; caller in index.ts checks it). DRY RUN

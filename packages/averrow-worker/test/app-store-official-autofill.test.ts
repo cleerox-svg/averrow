@@ -1,5 +1,5 @@
 /**
- * Official-app auto-fill (lib/app-store-official-autofill.ts, migration 0343):
+ * Official-app auto-fill (lib/app-store-official-autofill.ts, migration 0344):
  * selection rules, merge safety, and the internal run (dry run vs apply)
  * against the migration-derived schema.
  */
