@@ -642,6 +642,9 @@ async function handleFetch(request: Request, env: Env, ctx: ExecutionContext): P
 
       // GET  /api/internal/app-store-classifier-v2/shadow-report
       // POST /api/internal/app-store-classifier-v2/shadow-backfill?limit=N[&cursor=<listingId>][&dry_run=0]
+      // POST /api/internal/app-store-classifier-v2/alert-cleanup?step=relink|collapse|retriage|undo[&dry_run=0]
+      //      (handlers/appStoreAlertCleanup.ts — undoable via app_store_alert_cleanup_log, migration 0343;
+      //       retriage is 409 until v2 is promoted)
       // App-store classifier v2 SHADOW (handlers/appStoreV2Shadow.ts): the
       // report is read-only (v1 × v2 confusion, open alerts v2 would
       // dismiss by rule); the backfill writes only the *_v2 columns, is a

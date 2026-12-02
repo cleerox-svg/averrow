@@ -152,6 +152,15 @@ export const APP_RULES_V2: readonly AppRuleV2[] = [
 /** Classifications that would raise an `app_store_impersonation` alert. */
 export const APP_V2_ALERT_CLASSIFICATIONS: readonly AppClassificationV2[] = ["impersonation"];
 
+/**
+ * Whether the owner has promoted v2 from shadow to the live classifier.
+ * While false, every path that ACTS on a v2 verdict (today: the alert
+ * cleanup tool's `retriage` step, lib/app-store-alert-cleanup.ts) refuses.
+ * Flip it in the same PR that promotes v2 — an owner decision, never a
+ * runtime toggle.
+ */
+export const APP_STORE_V2_PROMOTED: boolean = false;
+
 export interface OfficialAppV2 {
   platform?: string;
   app_id?: string;
