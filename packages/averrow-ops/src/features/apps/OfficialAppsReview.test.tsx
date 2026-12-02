@@ -21,7 +21,12 @@ function cand(over: Record<string, unknown> = {}) {
 }
 
 function listing(rows: unknown[]) {
-  mocks.get.mockResolvedValue({ success: true, data: rows, total: rows.length });
+  // Like the server: honour brand_id.
+  mocks.get.mockImplementation((u: string) => {
+    const b = new URL(String(u), 'http://x').searchParams.get('brand_id');
+    const data = b ? (rows as Array<{ brand_id: string }>).filter((r) => r.brand_id === b) : rows;
+    return Promise.resolve({ success: true, data, total: data.length });
+  });
 }
 
 beforeEach(() => {
@@ -194,6 +199,22 @@ describe('OfficialAppsReview round 3', () => {
     expect(await screen.findByText(/official list changed at the same time/)).toBeInTheDocument();
     expect(screen.getByRole('dialog')).toBeInTheDocument();
     expect(mocks.get.mock.calls.length).toBe(before);
+  });
+});
+
+describe('OfficialAppsReview brand switch', () => {
+  it('shows loading, not "No candidates", while a newly chosen brand is fetching', async () => {
+    mocks.get.mockImplementation((u: string) => {
+      const b = new URL(String(u), 'http://x').searchParams.get('brand_id');
+      if (b === 'b2') return new Promise(() => {});
+      return Promise.resolve({ success: true, data: [cand(), cand({ id: 'c2', brand_id: 'b2', brand_name: 'Zed', app_name: 'Zed App' })], total: 2 });
+    });
+    renderWithProviders(<OfficialAppsReview />);
+    await screen.findByText('Acme Pay');
+    await userEvent.type(screen.getByLabelText('Search candidates'), 'nomatch');
+    await userEvent.selectOptions(screen.getByLabelText('Filter by brand'), 'b2');
+    expect(screen.queryByText(/No candidates/)).toBeNull();
+    expect(screen.getByText('Loading candidates…')).toBeInTheDocument();
   });
 });
 

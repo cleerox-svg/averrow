@@ -163,12 +163,11 @@ export function OfficialAppsReview() {
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return rows.filter((r) => {
-      if (brandId && r.brand_id !== brandId) return false;
       if (!q) return true;
       return [r.brand_name, r.app_name, r.developer_name, r.bundle_id]
         .some((v) => (v ?? '').toLowerCase().includes(q));
     });
-  }, [rows, brandId, search]);
+  }, [rows, search]);
 
   const groups = useMemo(() => {
     const m = new Map<string, { brandId: string; name: string; items: OfficialCandidate[] }>();
@@ -185,7 +184,9 @@ export function OfficialAppsReview() {
   }, [filtered, sort]);
 
   const kind = pageStateKind({
-    isLoading: query.isLoading,
+    // A brand/status switch holds the previous rows as placeholder: an empty result
+    // then is not an answer yet, so keep showing loading.
+    isLoading: query.isLoading || (query.isPlaceholderData && filtered.length === 0),
     isError: query.isError && !query.data,
     isEmpty: filtered.length === 0,
   });
