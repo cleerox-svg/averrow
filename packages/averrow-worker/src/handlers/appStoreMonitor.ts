@@ -17,7 +17,13 @@ import type { Env } from "../types";
 import { isPlatformStaff, type AuthContext } from "../middleware/auth";
 import { appStoreV1VisibleSql } from "../lib/app-store-visibility";
 import { store } from "../lib/db-registry";
-import { parseOfficialApps, rememberRemovedOfficialApps } from "../lib/app-store-official-autofill";
+import {
+  isOnOfficialApps,
+  parseOfficialApps,
+  rememberRemovedOfficialApps,
+  undoRemovedOfficialApps,
+  type RemovedOfficialApp,
+} from "../lib/app-store-official-autofill";
 
 const VALID_CLASSIFICATIONS = [
   "official",
@@ -391,28 +397,32 @@ export async function reclassifyAllowlistedListings(
 // ─── PATCH /api/brands/:brandId/official-apps ────────────────────
 
 /**
- * Entries of the stored official_apps that the new list no longer carries,
- * by (platform, app_id) — the key app_store_official_candidates uses. An
- * entry without an app_id has no candidate key and is not returned.
+ * Entries of the stored official_apps that the new list no longer carries.
+ * An entry is kept when the new list has the same platform and app_id, or
+ * the same bundle id on that platform (case-insensitive) — the same match
+ * the auto-fill uses (isOnOfficialApps). Bundle-only entries are returned
+ * with `app_id: null`; rememberRemovedOfficialApps keys them through
+ * app_store_listings.
  */
 export function removedOfficialAppEntries(
   previous: readonly unknown[],
-  next: ReadonlyArray<{ platform: string; app_id?: string }>,
-): Array<{ platform: string; app_id: string; bundle_id: string | null; developer_id: string | null }> {
-  const keep = new Set(next.filter((e) => e.app_id).map((e) => `${e.platform.toLowerCase()}\u0000${e.app_id}`));
-  const out = new Map<string, { platform: string; app_id: string; bundle_id: string | null; developer_id: string | null }>();
+  next: ReadonlyArray<{ platform: string; app_id?: string; bundle_id?: string }>,
+): RemovedOfficialApp[] {
+  const out = new Map<string, RemovedOfficialApp>();
   for (const raw of previous) {
     if (!raw || typeof raw !== "object") continue;
     const o = raw as Record<string, unknown>;
     const platform = typeof o.platform === "string" ? o.platform.trim().toLowerCase() : "";
     const appId = typeof o.app_id === "string" ? o.app_id.trim() : typeof o.app_id === "number" ? String(o.app_id) : "";
-    if (!platform || !appId) continue;
-    const key = `${platform}\u0000${appId}`;
-    if (keep.has(key) || out.has(key)) continue;
+    const bundleId = typeof o.bundle_id === "string" && o.bundle_id.trim() ? o.bundle_id.trim() : null;
+    if (!platform || (!appId && !bundleId)) continue;
+    if (isOnOfficialApps(next, { platform, app_id: appId || null, bundle_id: bundleId })) continue;
+    const key = appId ? `${platform}\u0000${appId}` : `${platform}\u0000b:${bundleId!.toLowerCase()}`;
+    if (out.has(key)) continue;
     out.set(key, {
       platform,
-      app_id: appId,
-      bundle_id: typeof o.bundle_id === "string" && o.bundle_id.trim() ? o.bundle_id.trim() : null,
+      app_id: appId || null,
+      bundle_id: bundleId,
       developer_id: typeof o.developer_id === "string" && o.developer_id.trim() ? o.developer_id.trim() : null,
     });
   }
@@ -468,14 +478,17 @@ export async function handleUpdateOfficialApps(
     // Removal memory: entries staff take OFF the list become 'rejected'
     // candidates so the official-app auto-fill never re-adds them. Written
     // BEFORE the list changes, so no auto-fill run can see the entry gone
-    // without its rejection.
+    // without its rejection; undone below if the list write loses its
+    // compare-and-set, so the candidate list never disagrees with
+    // official_apps.
     const before = await store(env, "core").prepare("SELECT official_apps FROM brands WHERE id = ?")
       .bind(brandId).first<{ official_apps: string | null }>();
     if (!before) return json({ success: false, error: "Brand not found" }, 404, origin);
     const removed = removedOfficialAppEntries(parseOfficialApps(before.official_apps) ?? [], cleaned);
-    const rejectedWritten = removed.length > 0
-      ? await rememberRemovedOfficialApps(store(env, "core"), brandId, removed, userId)
-      : 0;
+    const memory = removed.length > 0
+      ? await rememberRemovedOfficialApps(store(env, "core"), brandId, removed, userId, cleaned)
+      : null;
+    const rejectedWritten = memory?.written ?? 0;
 
     // Compare-and-set on the JSON read above: a concurrent edit (another
     // staff PATCH, an auto-fill merge) makes this 409 instead of being lost.
@@ -485,9 +498,21 @@ export async function handleUpdateOfficialApps(
       "UPDATE brands SET official_apps = ? WHERE id = ? AND COALESCE(official_apps, '') = ?",
     ).bind(JSON.stringify(cleaned), brandId, before.official_apps ?? "").run();
     if ((write.meta?.changes ?? 0) === 0) {
+      // The list did not change: take back the rejections this call wrote
+      // (rows it inserted are deleted, rows it changed restored).
+      let memoryReverted = true;
+      if (memory && memory.written > 0) {
+        try {
+          await undoRemovedOfficialApps(store(env, "core"), brandId, memory.callId);
+        } catch {
+          memoryReverted = false;
+        }
+      }
       return json({
         success: false,
-        error: "official_apps changed since it was read; reload and retry",
+        error: memoryReverted
+          ? "official_apps changed since it was read; reload and retry"
+          : "official_apps changed since it was read; reload and retry (removal memory could not be reverted)",
       }, 409, origin);
     }
 
@@ -504,9 +529,10 @@ export async function handleUpdateOfficialApps(
       resourceId: brandId,
       details: {
         count: cleaned.length,
-        removed: removed.slice(0, 50).map((r) => ({ platform: r.platform, app_id: r.app_id })),
+        removed: removed.slice(0, 50).map((r) => ({ platform: r.platform, app_id: r.app_id, bundle_id: r.bundle_id })),
         removed_count: removed.length,
         rejected_candidates_written: rejectedWritten,
+        removed_unremembered: memory?.unremembered ?? 0,
       },
       request,
     });

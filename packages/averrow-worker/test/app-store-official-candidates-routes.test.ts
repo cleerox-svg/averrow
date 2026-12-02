@@ -148,19 +148,25 @@ describe.skipIf(!hasSqlite())("official-candidate review routes", () => {
 });
 
 describe("removedOfficialAppEntries", () => {
-  it("returns stored entries the new list drops, by platform + app_id", () => {
+  it("returns stored entries the new list drops (app id or bundle id match keeps an entry); bundle-only ones too", () => {
     const prev = [
       { platform: "iOS", app_id: "1", bundle_id: "com.a", developer_name: "A" },
       { platform: "ios", app_id: "2" },
-      { platform: "ios", bundle_id: "com.only" },
+      { platform: "ios", bundle_id: "com.only", developer_id: "dev9" },
       { platform: "android", app_id: 7 },
       "junk",
     ];
     expect(removedOfficialAppEntries(prev, [{ platform: "ios", app_id: "2" }])).toEqual([
       { platform: "ios", app_id: "1", bundle_id: "com.a", developer_id: null },
+      { platform: "ios", app_id: null, bundle_id: "com.only", developer_id: "dev9" },
       { platform: "android", app_id: "7", bundle_id: null, developer_id: null },
     ]);
-    expect(removedOfficialAppEntries(prev, [{ platform: "ios", app_id: "1" }, { platform: "ios", app_id: "2" }, { platform: "android", app_id: "7" }]))
+    expect(removedOfficialAppEntries(prev, [
+      { platform: "ios", app_id: "1" }, { platform: "ios", app_id: "2" }, { platform: "android", app_id: "7" },
+      { platform: "ios", bundle_id: "COM.ONLY" },
+    ])).toEqual([]);
+    // The same app kept by its bundle id (app_id dropped from the entry) is not a removal.
+    expect(removedOfficialAppEntries([{ platform: "ios", app_id: "1", bundle_id: "com.a" }], [{ platform: "ios", bundle_id: "com.A" }]))
       .toEqual([]);
   });
 });
@@ -274,6 +280,65 @@ describe.skipIf(!hasSqlite())("official-apps review fixes", () => {
     expect(order).toEqual(["memory", "update"]);
     expect(raw.prepare("SELECT status, developer_id FROM app_store_official_candidates WHERE brand_id = 'b1' AND app_id = '900'").all())
       .toEqual([{ status: "rejected", developer_id: "devOld" }]);
+  });
+
+  it("PATCH 409: the removal memory this call wrote is taken back (inserted rows deleted, changed rows restored)", async () => {
+    const { raw, env } = setup();
+    raw.exec(`UPDATE brands SET official_apps = '[{"platform":"ios","app_id":"900"},{"platform":"ios","app_id":"101"}]' WHERE id = 'b1'`);
+    // An unrelated earlier rejection must survive untouched.
+    raw.exec(`INSERT INTO app_store_official_candidates (id, brand_id, platform, app_id, reason, evidence, status, decided_by)
+              VALUES ('c_old', 'b1', 'ios', '777', 'removed_from_official_apps', '{"removed_from_official_apps":true}', 'rejected', 'u_other')`);
+    const before = raw.prepare("SELECT * FROM app_store_official_candidates ORDER BY id").all();
+    let written = 0;
+    const inner = env.DB;
+    (env as unknown as { DB: D1Database }).DB = new Proxy(inner, {
+      get(t, p, r) {
+        if (p === "prepare") return (sql: string) => {
+          if (/^\s*UPDATE brands SET official_apps/.test(sql)) {
+            // The memory really was written before the lost compare-and-set.
+            written = (raw.prepare("SELECT COUNT(*) AS n FROM app_store_official_candidates WHERE json_extract(evidence, '$.removal_call_id') IS NOT NULL").all()[0] as { n: number }).n;
+            raw.exec(`UPDATE brands SET official_apps = '[{"platform":"ios","app_id":"999"}]' WHERE id = 'b1'`);
+          }
+          return t.prepare(sql);
+        };
+        return Reflect.get(t, p, r) as unknown;
+      },
+    });
+    const res = await call(env, "PATCH", "/api/brands/b1/official-apps", "u_admin", "admin", { official_apps: [] });
+    expect(res.status).toBe(409);
+    expect(written).toBe(2); // 900 inserted, c1 (101) changed
+    expect(raw.prepare("SELECT * FROM app_store_official_candidates ORDER BY id").all()).toEqual(before);
+    expect(apps(raw, "b1")).toEqual([{ platform: "ios", app_id: "999" }]);
+  });
+
+  it("PATCH remembers bundle-only removals: by the listing's app id, else developer-level by developer_id", async () => {
+    const { raw, auditRaw, env } = setup();
+    raw.exec("UPDATE app_store_listings SET developer_id = 'devL' WHERE id = 'l1'");
+    raw.prepare("UPDATE brands SET official_apps = ? WHERE id = 'b1'").run(JSON.stringify([
+      { platform: "ios", app_id: "900" },
+      { platform: "ios", bundle_id: "COM.ACME.A" }, // listing l1 → app 101 (candidate c1)
+      { platform: "ios", bundle_id: "com.acme.gone", developer_id: "devG" }, // no listing, developer known
+      { platform: "ios", bundle_id: "com.acme.unknown" }, // no listing, no developer
+    ]));
+    const res = await call(env, "PATCH", "/api/brands/b1/official-apps", "u_admin", "admin",
+      { official_apps: [{ platform: "ios", app_id: "900" }] });
+    expect(res.status).toBe(200);
+    expect(raw.prepare(`SELECT app_id, bundle_id, developer_id, status, reason FROM app_store_official_candidates
+      WHERE brand_id = 'b1' AND status = 'rejected' ORDER BY app_id`).all()).toEqual([
+      { app_id: "101", bundle_id: "com.acme.a", developer_id: "dev1", status: "rejected", reason: "removed_from_official_apps" },
+      { app_id: "bundle:com.acme.gone", bundle_id: "com.acme.gone", developer_id: "devG", status: "rejected", reason: "removed_from_official_apps" },
+    ]);
+    const details = JSON.parse((auditRaw.prepare("SELECT details FROM audit_log WHERE action = 'official_apps_update'").all()[0] as { details: string }).details);
+    expect(details).toMatchObject({ removed_count: 3, rejected_candidates_written: 2, removed_unremembered: 1 });
+  });
+
+  it("a bundle-only removal is not remembered for an app the new list still carries by app id", async () => {
+    const { raw, env } = setup();
+    raw.exec(`UPDATE brands SET official_apps = '[{"platform":"ios","bundle_id":"com.acme.a"}]' WHERE id = 'b1'`);
+    const res = await call(env, "PATCH", "/api/brands/b1/official-apps", "u_admin", "admin",
+      { official_apps: [{ platform: "ios", app_id: "101" }] });
+    expect(res.status).toBe(200);
+    expect(status(raw, "c1")).toBe("pending");
   });
 
   it("re-classify matches an allowlisted bundle id case-insensitively", async () => {

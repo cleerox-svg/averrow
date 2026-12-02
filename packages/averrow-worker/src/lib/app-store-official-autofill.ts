@@ -911,22 +911,90 @@ function candidateInsert(
   );
 }
 
+/** An official_apps entry staff removed (handlers/appStoreMonitor.ts `removedOfficialAppEntries`). */
+export interface RemovedOfficialApp {
+  platform: string;
+  /** Null for a bundle-only entry: resolved through app_store_listings. */
+  app_id: string | null;
+  bundle_id: string | null;
+  developer_id: string | null;
+}
+
+/** Candidate app_id for a bundle-only removal no listing resolves: developer-level memory only. */
+export const BUNDLE_ONLY_APP_ID_PREFIX = "bundle:";
+/** Listings one bundle-only removal may resolve to (same brand + store + bundle id). */
+const BUNDLE_RESOLVE_LIMIT = 5;
+
+export interface RemovalMemoryResult {
+  /** Candidate rows inserted or changed. */
+  written: number;
+  /** The per-call marker in each written row's evidence (`removal_call_id`), for `undoRemovedOfficialApps`. */
+  callId: string;
+  /** Removed entries nothing could be remembered for (bundle-only, no listing, no developer_id). */
+  unremembered: number;
+}
+
 /**
- * Removal memory: staff removed these (platform, app_id) entries from the
- * brand's official_apps, so record each as a `rejected` candidate (whatever
- * its earlier status) and auto-fill never re-adds it. Returns rows written.
+ * Removal memory: staff removed these entries from the brand's official_apps,
+ * so record each as a `rejected` candidate (whatever its earlier status) and
+ * auto-fill never re-adds it. Every row written carries `removal_call_id`
+ * in its evidence; a row this call CHANGED also keeps its previous state
+ * under `evidence.prior`, so `undoRemovedOfficialApps` can put it back when
+ * the list write loses its compare-and-set (409).
+ *
+ * A bundle-only entry (no app_id) is keyed through app_store_listings: each
+ * of the brand's listings on that store with that bundle id (case-
+ * insensitive, up to 5) is remembered by its app_id. With no such listing, a
+ * row keyed `bundle:<bundle id>` is written when a developer_id is known
+ * (the entry's own) — developer-level memory only (`developer_rejected`); it
+ * is created `rejected`, so it can never be approved onto official_apps.
+ * `keep` (the new list) is never contradicted: an app it still carries is
+ * not remembered.
  */
 export async function rememberRemovedOfficialApps(
   db: StoreDb,
   brandId: string,
-  removed: ReadonlyArray<{ platform: string; app_id: string; bundle_id?: string | null; developer_id?: string | null }>,
+  removed: readonly RemovedOfficialApp[],
   userId: string,
-): Promise<number> {
+  keep: readonly unknown[] = [],
+): Promise<RemovalMemoryResult> {
+  const callId = crypto.randomUUID();
+  const rows = new Map<string, { platform: string; app_id: string; bundle_id: string | null; developer_id: string | null }>();
+  let unremembered = 0;
+  for (const r of removed) {
+    const platform = r.platform.trim().toLowerCase();
+    if (r.app_id) {
+      rows.set(`${platform}\u0000${r.app_id}`, { platform, app_id: r.app_id, bundle_id: r.bundle_id, developer_id: r.developer_id });
+      continue;
+    }
+    const bundle = (r.bundle_id ?? "").trim();
+    if (!bundle) { unremembered++; continue; }
+    const found = ((await retryD1(() => db.prepare(`
+      SELECT DISTINCT app_id, developer_id FROM app_store_listings
+      WHERE brand_id = ? AND store = ? AND LOWER(bundle_id) = LOWER(?) AND app_id IS NOT NULL
+      ORDER BY app_id LIMIT ${BUNDLE_RESOLVE_LIMIT}
+    `).bind(brandId, platform, bundle).all<{ app_id: string; developer_id: string | null }>(), "official_candidates.removed_resolve")).results ?? [])
+      .filter((l) => !isOnOfficialApps(keep, { platform, app_id: l.app_id }));
+    if (found.length > 0) {
+      for (const l of found) {
+        const key = `${platform}\u0000${l.app_id}`;
+        if (!rows.has(key)) rows.set(key, { platform, app_id: l.app_id, bundle_id: bundle, developer_id: r.developer_id ?? l.developer_id });
+      }
+    } else if (r.developer_id) {
+      const appId = `${BUNDLE_ONLY_APP_ID_PREFIX}${bundle.toLowerCase()}`;
+      rows.set(`${platform}\u0000${appId}`, { platform, app_id: appId, bundle_id: bundle, developer_id: r.developer_id });
+    } else {
+      unremembered++;
+    }
+  }
+
   let written = 0;
+  const evidence = JSON.stringify({ removed_from_official_apps: true, removal_call_id: callId });
   // developer_id: the entry's own, else the brand's listing for that app, so
   // the developer-level memory (`developer_rejected`) works for an entry
   // automation wrote with ids only; an existing row's developer_id is kept.
-  const stmts = removed.map((r) => db.prepare(`
+  // SET expressions read the OLD row, so `prior` is the state before this call.
+  const stmts = [...rows.values()].map((r) => db.prepare(`
     INSERT INTO app_store_official_candidates
       (id, brand_id, platform, app_id, bundle_id, developer_id, reason, evidence, status, decided_by, decided_at)
     VALUES (?, ?, ?, ?, ?,
@@ -934,15 +1002,50 @@ export async function rememberRemovedOfficialApps(
       ?, ?, 'rejected', ?, datetime('now'))
     ON CONFLICT (brand_id, platform, app_id) DO UPDATE SET
       status = 'rejected', reason = excluded.reason, decided_by = excluded.decided_by, decided_at = excluded.decided_at,
-      developer_id = COALESCE(app_store_official_candidates.developer_id, excluded.developer_id)
+      developer_id = COALESCE(app_store_official_candidates.developer_id, excluded.developer_id),
+      evidence = json_set(excluded.evidence, '$.prior', json_object(
+        'status', app_store_official_candidates.status,
+        'reason', app_store_official_candidates.reason,
+        'evidence', app_store_official_candidates.evidence,
+        'decided_by', app_store_official_candidates.decided_by,
+        'decided_at', app_store_official_candidates.decided_at,
+        'developer_id', app_store_official_candidates.developer_id))
   `).bind(
     crypto.randomUUID(), brandId, r.platform, r.app_id, r.bundle_id ?? null,
     r.developer_id ?? null, brandId, r.platform, r.app_id,
-    REMOVED_FROM_OFFICIAL_APPS_REASON, JSON.stringify({ removed_from_official_apps: true }), userId,
+    REMOVED_FROM_OFFICIAL_APPS_REASON, evidence, userId,
   ));
   for (const batch of chunks(stmts, 50)) {
     const res = await retryD1(() => db.batch(batch), "official_candidates.removed");
     for (const r of res) written += Number((r as D1Result).meta?.changes ?? 0);
   }
-  return written;
+  return { written, callId, unremembered };
+}
+
+/**
+ * Undo one `rememberRemovedOfficialApps` call (its list write lost the
+ * compare-and-set): rows it inserted are deleted, rows it changed get their
+ * `evidence.prior` state back. Only rows still carrying the call's marker
+ * (and still `rejected`) are touched. Idempotent. Returns rows reverted.
+ */
+export async function undoRemovedOfficialApps(db: StoreDb, brandId: string, callId: string): Promise<number> {
+  const res = await retryD1(() => db.batch([
+    db.prepare(`
+      DELETE FROM app_store_official_candidates
+      WHERE brand_id = ? AND status = 'rejected'
+        AND json_extract(evidence, '$.removal_call_id') = ? AND json_type(evidence, '$.prior') IS NULL
+    `).bind(brandId, callId),
+    db.prepare(`
+      UPDATE app_store_official_candidates SET
+        status = json_extract(evidence, '$.prior.status'),
+        reason = json_extract(evidence, '$.prior.reason'),
+        decided_by = json_extract(evidence, '$.prior.decided_by'),
+        decided_at = json_extract(evidence, '$.prior.decided_at'),
+        developer_id = json_extract(evidence, '$.prior.developer_id'),
+        evidence = json_extract(evidence, '$.prior.evidence')
+      WHERE brand_id = ? AND status = 'rejected'
+        AND json_extract(evidence, '$.removal_call_id') = ? AND json_type(evidence, '$.prior') = 'object'
+    `).bind(brandId, callId),
+  ]), "official_candidates.removed_undo");
+  return res.reduce((n, r) => n + Number((r as D1Result).meta?.changes ?? 0), 0);
 }
