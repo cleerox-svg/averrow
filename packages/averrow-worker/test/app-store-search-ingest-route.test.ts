@@ -625,6 +625,53 @@ describe.skipIf(!hasSqlite())("app-store search endpoints (index.ts → real SQL
         .toEqual({ classified_by: "system" });
     }, 60_000);
 
+    it("a listing whose stored status is not active never alerts, even after its alert is resolved", async () => {
+      expect(await data(await ingest([{ brand_id: "b1", term: "Acme", status: "ok", apps: [rawApp()] }]))).toMatchObject({ alerts_created: 1 });
+      raw.prepare("UPDATE alerts SET status = 'resolved'").run();
+      raw.prepare("UPDATE app_store_listings SET status = 'false_positive' WHERE brand_id = 'b1'").run();
+      makeDue("b1");
+      expect(await data(await ingest([{ brand_id: "b1", term: "Acme", status: "ok", apps: [rawApp()] }])))
+        .toMatchObject({ alerts_created: 0, alerts_deduped: 0 });
+      expect(raw.prepare("SELECT COUNT(*) AS n FROM alerts").get()).toEqual({ n: 1 });
+      expect(raw.prepare("SELECT status FROM app_store_listings WHERE brand_id = 'b1'").get()).toEqual({ status: "false_positive" }); // upsert keeps it
+    }, 60_000);
+
+    it("v1 takes over a v2_shadow row: classified_by becomes system, v1 columns are written and the row is visible; the v2 backfill covers both", async () => {
+      raw.exec("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00'");
+      watch("tx", "Compound", "compound.finance", { sector: "crypto" });
+      disperse("tx", "Compound");
+      raw.exec("UPDATE app_store_listings SET status = 'resolved' WHERE brand_id = 'tx'");
+      await ingest([{ brand_id: "tx", searches: [
+        { term: "Compound", status: "ok", apps: [] },
+        { term: "Compound crypto", status: "ok", apps: [rawApp({ trackId: 702, trackName: "Compound Wallet Pro", bundleId: "com.x.702" })] },
+      ] }]);
+      const before = raw.prepare("SELECT id, classified_by, classification, severity FROM app_store_listings WHERE brand_id = 'tx' AND app_id = '702'")
+        .get() as { id: string; classified_by: string; classification: string; severity: string };
+      expect([before.classified_by, before.classification, before.severity]).toEqual(["v2_shadow", "unknown", "LOW"]);
+
+      // The v2 shadow backfill reaches context-only rows too (dry run: nothing written).
+      const { runAppStoreV2ShadowBackfill } = await import("../src/handlers/appStoreV2Shadow");
+      const page = await runAppStoreV2ShadowBackfill(env, { limit: 500, cursor: null, dryRun: true });
+      const eligible = raw.prepare("SELECT COUNT(*) AS n FROM app_store_listings WHERE classified_by IN ('system', 'v2_shadow')").get() as { n: number };
+      expect(page.scanned).toBe(eligible.n);
+      expect(page.scanned).toBeGreaterThan(
+        (raw.prepare("SELECT COUNT(*) AS n FROM app_store_listings WHERE classified_by = 'system'").get() as { n: number }).n);
+
+      const { buildAppStoreBrandSummary } = await import("../src/lib/cube-builder");
+      await buildAppStoreBrandSummary(env);
+      expect(raw.prepare("SELECT total_active FROM app_store_brand_summary WHERE brand_id = 'tx'").get() ?? { total_active: 0 }).toEqual({ total_active: 0 });
+
+      makeDue("tx");
+      await ingest([{ brand_id: "tx", term: "Compound", status: "ok", apps: [rawApp({ trackId: 702, trackName: "Compound Wallet Pro", bundleId: "com.x.702" })] }]);
+      const after = raw.prepare("SELECT id, classified_by, classification, classification_reason FROM app_store_listings WHERE brand_id = 'tx' AND app_id = '702'")
+        .get() as { id: string; classified_by: string; classification: string; classification_reason: string | null };
+      expect(after.id).toBe(before.id); // same row, taken over in place
+      expect(after.classified_by).toBe("system");
+      expect(after.classification_reason).not.toBe("Context-term search result: stored for the v2 shadow classifier only.");
+      await buildAppStoreBrandSummary(env);
+      expect(raw.prepare("SELECT total_active FROM app_store_brand_summary WHERE brand_id = 'tx'").get()).toEqual({ total_active: 1 });
+    }, 60_000);
+
     it("the bare-name search must be in every post (a context-only post is refused)", async () => {
       raw.exec("UPDATE brand_monitor_schedule SET next_check = '2099-01-01 00:00:00'");
       watch("cb", "Compound", "compound.finance", { sector: "crypto" });
