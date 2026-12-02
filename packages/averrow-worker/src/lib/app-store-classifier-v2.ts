@@ -183,9 +183,23 @@ export const APP_V2_ALERT_CLASSIFICATIONS: readonly AppClassificationV2[] = ["im
  * While false, every path that ACTS on a v2 verdict (today: the alert
  * cleanup tool's `retriage` step, lib/app-store-alert-cleanup.ts) refuses.
  * Flip it in the same PR that promotes v2 — an owner decision, never a
- * runtime toggle.
+ * runtime toggle. Every item of APP_STORE_V2_PROMOTION_CHECKLIST must be
+ * met, with its evidence linked in that PR.
  */
 export const APP_STORE_V2_PROMOTED: boolean = false;
+
+/**
+ * Criteria that must ALL hold before APP_STORE_V2_PROMOTED is flipped (and
+ * with it the alert cleanup's `retriage` step, lib/app-store-alert-cleanup.ts,
+ * is allowed to act on v2 verdicts). Documentation only: nothing reads this
+ * at runtime, and flipping the gate stays an owner decision.
+ */
+export const APP_STORE_V2_PROMOTION_CHECKLIST: readonly string[] = [
+  // Precision on fresh data, not the development fixtures.
+  ">= 90% precision on >= 50 freshly labelled v2 alerts (listings v2 classifies `impersonation`, labelled by staff after the v2 build being promoted, none of them used to tune the rules)",
+  // Recall floor on the known-bad corpus.
+  "no fixture fake dropped: every known impersonation listing in the v2 test fixtures is still classified `impersonation` by the build being promoted",
+] as const;
 
 export interface OfficialAppV2 {
   platform?: string;

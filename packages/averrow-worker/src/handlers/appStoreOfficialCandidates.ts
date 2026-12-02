@@ -26,6 +26,7 @@ import {
   parseAutofillParams,
   retryD1,
   runOfficialAutofill,
+  safeSellerUrl,
   type AutofillProgress,
   type AutofillResult,
   type CandidateStatus,
@@ -80,7 +81,11 @@ export async function handleOfficialAutofill(request: Request, env: Env, url: UR
             brands_scanned: result?.brands_scanned ?? null,
             auto_fill: result?.auto_fill ?? null,
             review: result?.review ?? null,
+            // `added` lists only entries this run actually added;
+            // `already_present` counts claimed entries a concurrent edit had
+            // already put on official_apps (re-classified, not added).
             official_apps_added: progress.added.length,
+            already_present: progress.alreadyPresent ?? 0,
             brands_updated: result?.brands_updated ?? null,
             candidates_written: result?.candidates_written ?? null,
             claims_lost: result?.claims_lost ?? null,
@@ -123,6 +128,8 @@ interface CandidateRow {
   decided_by: string | null;
   decided_at: string | null;
   created_at: string;
+  /** app_store_listings.app_url of the candidate's listing (raw; validated before it is returned). */
+  app_url: string | null;
 }
 
 function parseEvidence(raw: string | null): unknown {
@@ -159,9 +166,10 @@ export async function handleListOfficialCandidates(request: Request, env: Env): 
       db.prepare(`
         SELECT c.id, c.brand_id, b.name AS brand_name, c.listing_id, c.platform, c.app_id, c.bundle_id,
                c.app_name, c.developer_name, c.developer_id, c.reason, c.evidence, c.status,
-               c.decided_by, c.decided_at, c.created_at
+               c.decided_by, c.decided_at, c.created_at, l.app_url
         FROM app_store_official_candidates c
         LEFT JOIN brands b ON b.id = c.brand_id
+        LEFT JOIN app_store_listings l ON l.id = c.listing_id
         ${whereSql}
         ORDER BY c.created_at DESC, c.id
         LIMIT ? OFFSET ?
@@ -169,7 +177,8 @@ export async function handleListOfficialCandidates(request: Request, env: Env): 
       db.prepare(`SELECT COUNT(*) AS n FROM app_store_official_candidates c ${whereSql}`)
         .bind(...binds).first<{ n: number }>(),
     ]);
-    const data = (rows.results ?? []).map((r) => ({ ...r, evidence: parseEvidence(r.evidence) }));
+    // app_url: the listing's store page, absolute http(s) only, else null.
+    const data = (rows.results ?? []).map((r) => ({ ...r, evidence: parseEvidence(r.evidence), app_url: safeSellerUrl(r.app_url) }));
     return json({ success: true, data, total: Number(total?.n ?? 0) }, 200, origin);
   } catch {
     return json({ success: false, error: "An internal error occurred" }, 500, origin);
@@ -201,7 +210,7 @@ export async function handleDecideOfficialCandidate(
     if ("error" in access) return access.error;
 
     if (cand.status !== "pending") {
-      return json({ success: false, error: `Candidate is already ${cand.status}` }, 409, origin);
+      return json({ success: false, error: `Candidate is already ${cand.status}`, code: "already_decided" }, 409, origin);
     }
 
     const newStatus = decision === "approve" ? "approved" : "rejected";
@@ -226,7 +235,7 @@ export async function handleDecideOfficialCandidate(
       claimed = back?.status === newStatus && back.decided_by === userId;
     }
     if (!claimed) {
-      return json({ success: false, error: "Candidate was decided concurrently" }, 409, origin);
+      return json({ success: false, error: "Candidate was decided concurrently", code: "already_decided" }, 409, origin);
     }
 
     const auditDecision = (added: number) => audit(env, {
@@ -265,9 +274,26 @@ export async function handleDecideOfficialCandidate(
         }, 503, origin);
       }
       if (!merge.ok) {
-        await release();
-        const status = merge.error === "conflict" ? 409 : merge.error === "not_found" ? 404 : 422;
-        return json({ success: false, error: `Could not update official_apps: ${merge.error}` }, status, origin);
+        // Same guard as the thrown-merge path: a failed release must not
+        // turn the merge error into a 500.
+        let released = true;
+        try { await release(); } catch { released = false; }
+        const stuck = released ? "" : "; the candidate is still marked approved: retry later or reset it";
+        // `code` lets the UI tell a lost official_apps compare-and-set
+        // (merge_conflict: the candidate is pending again, retry) from a
+        // candidate someone already decided (already_decided).
+        if (merge.error === "conflict") {
+          return json({
+            success: false,
+            error: released
+              ? "official_apps changed while approving; the candidate is pending again, retry"
+              : `official_apps changed while approving${stuck}`,
+            code: "merge_conflict",
+            released,
+          }, 409, origin);
+        }
+        const status = merge.error === "not_found" ? 404 : 422;
+        return json({ success: false, error: `Could not update official_apps: ${merge.error}${stuck}`, released }, status, origin);
       }
       added = merge.added.length;
       // Audit as soon as official_apps changed, before the follow-up work.

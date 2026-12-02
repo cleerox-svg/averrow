@@ -46,8 +46,11 @@
  *   8. DOMAIN-CONTROLLED PROOF: the bundle id appears as "<TEAMID>.<bundle>"
  *      in the canonical domain's Apple App Site Association file
  *      (lib/apple-app-site-association.ts; SSRF-guarded https fetch, KV-cached)
- *      — `no_domain_association`. The matched appID is stored in the
- *      candidate's evidence. Fetched only for a candidate that passed 1–7,
+ *      — `no_domain_association`. The matched appID, and the URL that served
+ *      the file (`aasa_source`: canonical, or its one allowed hop to www.),
+ *      are stored in the candidate's evidence. A `pending`
+ *      no_domain_association candidate is upgraded to `auto_filled` by a
+ *      later run once the file names it (claim-then-merge, below). Fetched only for a candidate that passed 1–7,
  *      at most once per brand per run.
  *
  * Automation writes only `platform`, `app_id` and `bundle_id` to
@@ -479,20 +482,30 @@ export async function mergeIntoBrandOfficialApps(
   // `present` = the requested entries the stored list carries after the
   // merge: an UPDATE whose response was lost (committed, then retried) reads
   // back as "nothing added", yet its entries still need the audit and the
-  // allowlist re-classify.
+  // allowlist re-classify. `added` = entries THIS call wrote: when the UPDATE
+  // needed a retry (its first response may have been lost after commit) and
+  // then matched nothing, the entries it tried to add that the next read
+  // shows present are counted as added by this call.
   const presentIn = (list: readonly unknown[]) => additions.filter((a) => isOnOfficialApps(list, a));
+  let maybeCommitted: OfficialAppEntry[] = [];
   for (let attempt = 0; attempt < 2; attempt++) {
     const row = await retryD1(() => db.prepare("SELECT official_apps FROM brands WHERE id = ?")
       .bind(brandId).first<{ official_apps: string | null }>(), "official_apps.read");
     if (!row) return { ok: false, error: "not_found" };
     const existing = parseOfficialApps(row.official_apps);
     if (!existing) return { ok: false, error: "invalid_json" };
+    const ours = maybeCommitted.filter((a) => isOnOfficialApps(existing, a));
     const { merged, added } = mergeOfficialApps(existing, additions);
-    if (added.length === 0) return { ok: true, added, present: presentIn(existing) };
-    const res = await retryD1(() => db.prepare(
-      "UPDATE brands SET official_apps = ? WHERE id = ? AND COALESCE(official_apps, '') = ?",
-    ).bind(JSON.stringify(merged), brandId, row.official_apps ?? "").run(), "official_apps.merge");
-    if ((res.meta?.changes ?? 0) > 0) return { ok: true, added, present: presentIn(merged) };
+    if (added.length === 0) return { ok: true, added: ours, present: presentIn(existing) };
+    let tries = 0;
+    const res = await retryD1(() => {
+      tries++;
+      return db.prepare(
+        "UPDATE brands SET official_apps = ? WHERE id = ? AND COALESCE(official_apps, '') = ?",
+      ).bind(JSON.stringify(merged), brandId, row.official_apps ?? "").run();
+    }, "official_apps.merge");
+    if ((res.meta?.changes ?? 0) > 0) return { ok: true, added: [...ours, ...added], present: presentIn(merged) };
+    maybeCommitted = tries > 1 ? [...ours, ...added] : ours;
   }
   return { ok: false, error: "conflict" };
 }
@@ -512,6 +525,11 @@ export interface AutofillResult {
   by_reason: Record<string, number>;
   /** Applied only: entries added to brands.official_apps / candidate rows written. */
   official_apps_added: number;
+  /**
+   * Applied only: claimed entries brands.official_apps already carried (a
+   * concurrent edit added them first); re-classified, not counted as added.
+   */
+  already_present: number;
   candidates_written: number;
   brands_updated: number;
   /** Applied only: auto candidates a concurrent decision won (their claim changed nothing). */
@@ -529,7 +547,10 @@ export interface AutofillResult {
  * the run throws part-way (handlers/appStoreOfficialCandidates.ts).
  */
 export interface AutofillProgress {
+  /** Entries this run actually added to brands.official_apps (never ones already there). */
   added: Array<{ brand_id: string; platform: string; app_id: string }>;
+  /** Claimed entries official_apps already carried (not in `added`). */
+  alreadyPresent?: number;
   /** Brands whose apply step threw (claims released); the run continues. */
   errors: Array<{ brand_id: string; error: string }>;
 }
@@ -578,6 +599,7 @@ export async function runOfficialAutofill(
     skipped_already_decided: 0,
     by_reason: {},
     official_apps_added: 0,
+    already_present: 0,
     candidates_written: 0,
     brands_updated: 0,
     claims_lost: 0,
@@ -712,6 +734,7 @@ export async function runOfficialAutofill(
     };
     let decision = decideOfficialCandidate(input);
     let domainCheck: string | null = null;
+    let aasaSource: { url: string; redirected_from: string | null } | null = null;
     if (decision.action === "needs_domain_check") {
       // Last gate: domain-controlled proof. The AASA file vouches for iOS
       // bundle ids only, so any other store goes to review.
@@ -719,6 +742,7 @@ export async function runOfficialAutofill(
         const aasa = await brandAasa(brand);
         input.domainAssociation = aasa.ok ? matchAasaAppId(aasa.appIds, listing.bundle_id) : null;
         domainCheck = aasa.ok ? (input.domainAssociation ? "matched" : "no_match") : aasa.reason;
+        if (aasa.ok) aasaSource = { url: aasa.url, redirected_from: aasa.redirectedFrom ?? null };
       } else {
         input.domainAssociation = null;
         domainCheck = "not_ios";
@@ -736,6 +760,8 @@ export async function runOfficialAutofill(
     perBrand.set(listing.brand_id, bucket);
     const evidence = candidateEvidence(input, decision);
     if (domainCheck !== null) evidence.domain_check = domainCheck;
+    // Which URL served the AASA file (canonical, or its one allowed www hop).
+    if (aasaSource) evidence.aasa_source = aasaSource;
     if (decision.action === "auto") {
       result.auto_fill++;
       bucket.auto.push({ listing, evidence });
@@ -810,7 +836,10 @@ export async function runOfficialAutofill(
     }
     result.candidates_written += claimed.length;
     if (merge.present.length > 0) {
-      for (const e of merge.present) progress.added.push({ brand_id: brandId, platform: e.platform, app_id: e.app_id ?? "" });
+      for (const e of merge.added) progress.added.push({ brand_id: brandId, platform: e.platform, app_id: e.app_id ?? "" });
+      const already = merge.present.length - merge.added.length;
+      result.already_present += already;
+      progress.alreadyPresent = (progress.alreadyPresent ?? 0) + already;
       result.official_apps_added += merge.added.length;
       if (merge.added.length > 0) result.brands_updated++;
       await reclassify(brandId, merge.present);
@@ -882,38 +911,231 @@ function candidateInsert(
   );
 }
 
+/** An official_apps entry staff removed (handlers/appStoreMonitor.ts `removedOfficialAppEntries`). */
+export interface RemovedOfficialApp {
+  platform: string;
+  /** Null for a bundle-only entry: resolved through app_store_listings. */
+  app_id: string | null;
+  bundle_id: string | null;
+  developer_id: string | null;
+}
+
+/** Candidate app_id for a bundle-only removal no listing resolves: developer-level memory only. */
+export const BUNDLE_ONLY_APP_ID_PREFIX = "bundle:";
+/** Listings one bundle-only removal may resolve to (same brand + store + bundle id). */
+const BUNDLE_RESOLVE_LIMIT = 5;
+
+export interface RemovalMemoryResult {
+  /** Candidate rows inserted or changed. */
+  written: number;
+  /**
+   * Candidate rows this call upserted (>= written: a replayed batch whose
+   * first attempt committed reports 0 changes for its rows). The caller's
+   * undo must run whenever this is > 0.
+   */
+  attempted: number;
+  /** The per-call marker in each written row's evidence (`removal_call_id`), for `undoRemovedOfficialApps`. */
+  callId: string;
+  /** Removed entries nothing could be remembered for (bundle-only, no listing, no developer_id). */
+  unremembered: number;
+}
+
 /**
- * Removal memory: staff removed these (platform, app_id) entries from the
- * brand's official_apps, so record each as a `rejected` candidate (whatever
- * its earlier status) and auto-fill never re-adds it. Returns rows written.
+ * Removal memory: staff removed these entries from the brand's official_apps,
+ * so record each as a `rejected` candidate (whatever its earlier status) and
+ * auto-fill never re-adds it. Every row written carries `removal_call_id`
+ * in its evidence; a row this call CHANGED also keeps its previous state
+ * under `evidence.prior`, so `undoRemovedOfficialApps` can put it back when
+ * the list write loses its compare-and-set (409).
+ *
+ * A bundle-only entry (no app_id) is keyed through app_store_listings: each
+ * of the brand's listings on that store with that bundle id (case-
+ * insensitive, up to 5) is remembered by its app_id. With no such listing, a
+ * row keyed `bundle:<bundle id>` is written when a developer_id is known
+ * (the entry's own) — developer-level memory only (`developer_rejected`); it
+ * is created `rejected`, so it can never be approved onto official_apps.
+ * `keep` (the new list) is never contradicted: an app it still carries is
+ * not remembered.
  */
 export async function rememberRemovedOfficialApps(
   db: StoreDb,
   brandId: string,
-  removed: ReadonlyArray<{ platform: string; app_id: string; bundle_id?: string | null; developer_id?: string | null }>,
+  removed: readonly RemovedOfficialApp[],
   userId: string,
-): Promise<number> {
+  keep: readonly unknown[] = [],
+  /** The per-call marker; the caller passes its own so it can undo a call that threw part-way. */
+  callId: string = crypto.randomUUID(),
+): Promise<RemovalMemoryResult> {
+  const rows = new Map<string, { platform: string; app_id: string; bundle_id: string | null; developer_id: string | null }>();
+  let unremembered = 0;
+  for (const r of removed) {
+    const platform = r.platform.trim().toLowerCase();
+    if (r.app_id) {
+      rows.set(`${platform}\u0000${r.app_id}`, { platform, app_id: r.app_id, bundle_id: r.bundle_id, developer_id: r.developer_id });
+      continue;
+    }
+    const bundle = (r.bundle_id ?? "").trim();
+    if (!bundle) { unremembered++; continue; }
+    const found = ((await retryD1(() => db.prepare(`
+      SELECT DISTINCT app_id, developer_id FROM app_store_listings
+      WHERE brand_id = ? AND LOWER(store) = ? AND LOWER(bundle_id) = LOWER(?) AND app_id IS NOT NULL
+      ORDER BY app_id LIMIT ${BUNDLE_RESOLVE_LIMIT}
+    `).bind(brandId, platform, bundle).all<{ app_id: string; developer_id: string | null }>(), "official_candidates.removed_resolve")).results ?? [])
+      .filter((l) => !isOnOfficialApps(keep, { platform, app_id: l.app_id }));
+    if (found.length > 0) {
+      for (const l of found) {
+        const key = `${platform}\u0000${l.app_id}`;
+        if (!rows.has(key)) rows.set(key, { platform, app_id: l.app_id, bundle_id: bundle, developer_id: r.developer_id ?? l.developer_id });
+      }
+    } else if (r.developer_id) {
+      const appId = `${BUNDLE_ONLY_APP_ID_PREFIX}${bundle.toLowerCase()}`;
+      rows.set(`${platform}\u0000${appId}`, { platform, app_id: appId, bundle_id: bundle, developer_id: r.developer_id });
+    } else {
+      unremembered++;
+    }
+  }
+
   let written = 0;
+  const evidence = JSON.stringify({ removed_from_official_apps: true, removal_call_id: callId });
   // developer_id: the entry's own, else the brand's listing for that app, so
   // the developer-level memory (`developer_rejected`) works for an entry
   // automation wrote with ids only; an existing row's developer_id is kept.
-  const stmts = removed.map((r) => db.prepare(`
+  // SET expressions read the OLD row, so `prior` is the state before this call.
+  // The old evidence is stored as JSON (not an escaped string) WITHOUT its own
+  // `prior`, so repeated add / remove cycles never nest priors (bounded size).
+  const stmts = [...rows.values()].map((r) => db.prepare(`
     INSERT INTO app_store_official_candidates
       (id, brand_id, platform, app_id, bundle_id, developer_id, reason, evidence, status, decided_by, decided_at)
     VALUES (?, ?, ?, ?, ?,
-      COALESCE(?, (SELECT developer_id FROM app_store_listings WHERE brand_id = ? AND store = ? AND app_id = ?)),
+      COALESCE(?, (SELECT developer_id FROM app_store_listings WHERE brand_id = ? AND LOWER(store) = ? AND app_id = ?)),
       ?, ?, 'rejected', ?, datetime('now'))
     ON CONFLICT (brand_id, platform, app_id) DO UPDATE SET
       status = 'rejected', reason = excluded.reason, decided_by = excluded.decided_by, decided_at = excluded.decided_at,
-      developer_id = COALESCE(app_store_official_candidates.developer_id, excluded.developer_id)
+      developer_id = COALESCE(app_store_official_candidates.developer_id, excluded.developer_id),
+      evidence = json_set(excluded.evidence, '$.prior', json_object(
+        'status', app_store_official_candidates.status,
+        'reason', app_store_official_candidates.reason,
+        'evidence', CASE WHEN json_valid(app_store_official_candidates.evidence)
+                         THEN json(json_remove(app_store_official_candidates.evidence, '$.prior'))
+                         ELSE app_store_official_candidates.evidence END,
+        'decided_by', app_store_official_candidates.decided_by,
+        'decided_at', app_store_official_candidates.decided_at,
+        'developer_id', app_store_official_candidates.developer_id))
+    -- Idempotent per call: a replay of this call's batch (its first attempt
+    -- committed, the response was lost) leaves the row it already wrote, so
+    -- the prior it captured is never overwritten by its own state.
+    WHERE json_extract(app_store_official_candidates.evidence, '$.removal_call_id')
+          IS NOT json_extract(excluded.evidence, '$.removal_call_id')
   `).bind(
     crypto.randomUUID(), brandId, r.platform, r.app_id, r.bundle_id ?? null,
     r.developer_id ?? null, brandId, r.platform, r.app_id,
-    REMOVED_FROM_OFFICIAL_APPS_REASON, JSON.stringify({ removed_from_official_apps: true }), userId,
+    REMOVED_FROM_OFFICIAL_APPS_REASON, evidence, userId,
   ));
   for (const batch of chunks(stmts, 50)) {
     const res = await retryD1(() => db.batch(batch), "official_candidates.removed");
     for (const r of res) written += Number((r as D1Result).meta?.changes ?? 0);
   }
-  return written;
+  return { written, attempted: rows.size, callId, unremembered };
+}
+
+/** A row an undo could not put back cleanly (audited by the caller). */
+export interface UnrevertedRemovalRow {
+  id: string;
+  platform: string;
+  app_id: string;
+  /**
+   * `prior_from_other_call`: the state restored was itself another removal
+   * call's UNCOMMITTED memory (its own prior was not kept), so the row is left
+   * `rejected` with `evidence.prior_lost`; `prior_is_own_call`: the prior
+   * names this same call (a replay overwrote it — the upsert's per-call guard
+   * should make this impossible); `prior_lost`: this call's row was restored
+   * that way by a later call's undo, so it cannot tell whether it inserted
+   * the row and leaves it `rejected`. A prior that is another call's
+   * COMMITTED memory (`evidence.committed`, stamped by
+   * `markRemovalMemoryCommitted`) restores cleanly and is not reported.
+   */
+  issue: "prior_from_other_call" | "prior_is_own_call" | "prior_lost";
+  other_call_id: string | null;
+}
+
+export interface RemovalUndoResult {
+  reverted: number;
+  unreverted: UnrevertedRemovalRow[];
+}
+
+/**
+ * Undo one `rememberRemovedOfficialApps` call (its list write lost the
+ * compare-and-set): rows it inserted are deleted, rows it changed get their
+ * `evidence.prior` state back. Only rows still carrying the call's marker
+ * (and still `rejected`) are touched. Idempotent.
+ *
+ * Three concurrent writers can leave a prior that is another call's memory
+ * (A writes, B overwrites with prior = A's row, B undoes): that restore
+ * yields A's row with `evidence.prior_lost = true`, which A's own undo never
+ * deletes (it cannot know whether A inserted it). Both cases are returned in
+ * `unreverted` for the caller to audit; the row stays `rejected` (the
+ * conservative state: auto-fill never re-adds it).
+ */
+export async function undoRemovedOfficialApps(db: StoreDb, brandId: string, callId: string): Promise<RemovalUndoResult> {
+  type Row = { id: string; platform: string; app_id: string; other: string | null; other_committed: number | null; lost: number | null };
+  const rows = (await retryD1(() => db.prepare(`
+    SELECT id, platform, app_id,
+           json_extract(evidence, '$.prior.evidence.removal_call_id') AS other,
+           json_extract(evidence, '$.prior.evidence.committed') AS other_committed,
+           json_extract(evidence, '$.prior_lost') AS lost
+    FROM app_store_official_candidates
+    WHERE brand_id = ? AND status = 'rejected' AND json_extract(evidence, '$.removal_call_id') = ?
+  `).bind(brandId, callId).all<Row>(), "official_candidates.removed_undo_read")).results ?? [];
+  const res = await retryD1(() => db.batch([
+    db.prepare(`
+      DELETE FROM app_store_official_candidates
+      WHERE brand_id = ? AND status = 'rejected'
+        AND json_extract(evidence, '$.removal_call_id') = ? AND json_type(evidence, '$.prior') IS NULL
+        AND json_extract(evidence, '$.prior_lost') IS NULL
+    `).bind(brandId, callId),
+    db.prepare(`
+      UPDATE app_store_official_candidates SET
+        status = json_extract(evidence, '$.prior.status'),
+        reason = json_extract(evidence, '$.prior.reason'),
+        decided_by = json_extract(evidence, '$.prior.decided_by'),
+        decided_at = json_extract(evidence, '$.prior.decided_at'),
+        developer_id = json_extract(evidence, '$.prior.developer_id'),
+        evidence = CASE WHEN json_extract(evidence, '$.prior.evidence.removal_call_id') IS NOT NULL
+                         AND json_extract(evidence, '$.prior.evidence.committed') IS NULL
+                        THEN json_set(json_extract(evidence, '$.prior.evidence'), '$.prior_lost', json('true'))
+                        ELSE json_extract(evidence, '$.prior.evidence') END
+      WHERE brand_id = ? AND status = 'rejected'
+        AND json_extract(evidence, '$.removal_call_id') = ? AND json_type(evidence, '$.prior') = 'object'
+    `).bind(brandId, callId),
+  ]), "official_candidates.removed_undo");
+  const reverted = res.reduce((n, r) => n + Number((r as D1Result).meta?.changes ?? 0), 0);
+  const unreverted: UnrevertedRemovalRow[] = [];
+  for (const r of rows) {
+    if (r.other && r.other === callId) {
+      // Backstop: the upsert's per-call guard should make this impossible.
+      unreverted.push({ id: r.id, platform: r.platform, app_id: r.app_id, issue: "prior_is_own_call", other_call_id: r.other });
+    } else if (r.other && Number(r.other_committed) !== 1) {
+      unreverted.push({ id: r.id, platform: r.platform, app_id: r.app_id, issue: "prior_from_other_call", other_call_id: r.other });
+    } else if (Number(r.lost) === 1) {
+      unreverted.push({ id: r.id, platform: r.platform, app_id: r.app_id, issue: "prior_lost", other_call_id: null });
+    }
+  }
+  return { reverted, unreverted };
+}
+
+/**
+ * The call's list write landed: stamp its memory rows `evidence.committed`
+ * and drop their `prior` (no longer needed). A later concurrent call that
+ * overwrites one of them and then loses its own compare-and-set restores the
+ * committed state cleanly instead of raising `prior_from_other_call`.
+ * Idempotent. Returns rows stamped.
+ */
+export async function markRemovalMemoryCommitted(db: StoreDb, brandId: string, callId: string): Promise<number> {
+  const res = await retryD1(() => db.prepare(`
+    UPDATE app_store_official_candidates
+    SET evidence = json_remove(json_set(evidence, '$.committed', json('true')), '$.prior')
+    WHERE brand_id = ? AND status = 'rejected' AND json_extract(evidence, '$.removal_call_id') = ?
+      AND json_extract(evidence, '$.committed') IS NULL
+  `).bind(brandId, callId).run(), "official_candidates.removed_commit");
+  return Number(res.meta?.changes ?? 0);
 }

@@ -17,7 +17,14 @@ import type { Env } from "../types";
 import { isPlatformStaff, type AuthContext } from "../middleware/auth";
 import { appStoreV1VisibleSql } from "../lib/app-store-visibility";
 import { store } from "../lib/db-registry";
-import { parseOfficialApps, rememberRemovedOfficialApps } from "../lib/app-store-official-autofill";
+import {
+  isOnOfficialApps,
+  parseOfficialApps,
+  rememberRemovedOfficialApps,
+  undoRemovedOfficialApps,
+  markRemovalMemoryCommitted,
+  type RemovedOfficialApp,
+} from "../lib/app-store-official-autofill";
 
 const VALID_CLASSIFICATIONS = [
   "official",
@@ -391,32 +398,92 @@ export async function reclassifyAllowlistedListings(
 // ─── PATCH /api/brands/:brandId/official-apps ────────────────────
 
 /**
- * Entries of the stored official_apps that the new list no longer carries,
- * by (platform, app_id) — the key app_store_official_candidates uses. An
- * entry without an app_id has no candidate key and is not returned.
+ * Entries of the stored official_apps that the new list no longer carries.
+ * An entry is kept when the new list has the same platform and app_id, or
+ * the same bundle id on that platform (case-insensitive) — the same match
+ * the auto-fill uses (isOnOfficialApps). Bundle-only entries are returned
+ * with `app_id: null`; rememberRemovedOfficialApps keys them through
+ * app_store_listings.
  */
 export function removedOfficialAppEntries(
   previous: readonly unknown[],
-  next: ReadonlyArray<{ platform: string; app_id?: string }>,
-): Array<{ platform: string; app_id: string; bundle_id: string | null; developer_id: string | null }> {
-  const keep = new Set(next.filter((e) => e.app_id).map((e) => `${e.platform.toLowerCase()}\u0000${e.app_id}`));
-  const out = new Map<string, { platform: string; app_id: string; bundle_id: string | null; developer_id: string | null }>();
+  next: ReadonlyArray<{ platform: string; app_id?: string; bundle_id?: string }>,
+): RemovedOfficialApp[] {
+  const out = new Map<string, RemovedOfficialApp>();
   for (const raw of previous) {
     if (!raw || typeof raw !== "object") continue;
     const o = raw as Record<string, unknown>;
     const platform = typeof o.platform === "string" ? o.platform.trim().toLowerCase() : "";
     const appId = typeof o.app_id === "string" ? o.app_id.trim() : typeof o.app_id === "number" ? String(o.app_id) : "";
-    if (!platform || !appId) continue;
-    const key = `${platform}\u0000${appId}`;
-    if (keep.has(key) || out.has(key)) continue;
+    const bundleId = typeof o.bundle_id === "string" && o.bundle_id.trim() ? o.bundle_id.trim() : null;
+    if (!platform || (!appId && !bundleId)) continue;
+    if (isOnOfficialApps(next, { platform, app_id: appId || null, bundle_id: bundleId })) continue;
+    const key = appId ? `${platform}\u0000${appId}` : `${platform}\u0000b:${bundleId!.toLowerCase()}`;
+    if (out.has(key)) continue;
     out.set(key, {
       platform,
-      app_id: appId,
-      bundle_id: typeof o.bundle_id === "string" && o.bundle_id.trim() ? o.bundle_id.trim() : null,
+      app_id: appId || null,
+      bundle_id: bundleId,
       developer_id: typeof o.developer_id === "string" && o.developer_id.trim() ? o.developer_id.trim() : null,
     });
   }
   return [...out.values()];
+}
+
+/** Audit a removal memory this call could not take back cleanly. Never throws. */
+async function reportUnrevertedMemory(
+  env: Env,
+  request: Request,
+  brandId: string,
+  userId: string,
+  callId: string,
+  reason: string,
+  rows: readonly unknown[],
+  error: string | null = null,
+): Promise<void> {
+  try {
+    await audit(env, {
+      action: "official_apps_removal_memory_unreverted",
+      userId,
+      resourceType: "brand",
+      resourceId: brandId,
+      details: { removal_call_id: callId, reason, error, rows: rows.slice(0, 50), rows_count: rows.length },
+      request,
+    });
+  } catch { /* best effort: the response still goes out */ }
+}
+
+/**
+ * Take back this call's removal memory (the list write did not land, or the
+ * memory write itself threw part-way). Rows the undo cannot put back cleanly
+ * (another call's uncommitted memory, a lost prior) or an undo that throws
+ * are audited as `official_apps_removal_memory_unreverted` under `reason`
+ * (`failedReason` when the undo throws). Returns true when fully reverted.
+ * Never throws.
+ */
+async function revertRemovalMemory(
+  env: Env,
+  request: Request,
+  brandId: string,
+  userId: string,
+  callId: string,
+  opts: { auditAlways?: string } = {},
+): Promise<boolean> {
+  try {
+    const undo = await undoRemovedOfficialApps(store(env, "core"), brandId, callId);
+    if (undo.unreverted.length > 0) {
+      await reportUnrevertedMemory(env, request, brandId, userId, callId, opts.auditAlways ?? "prior_from_other_call", undo.unreverted);
+      return false;
+    }
+    if (opts.auditAlways) {
+      await reportUnrevertedMemory(env, request, brandId, userId, callId, opts.auditAlways, [], null);
+    }
+    return true;
+  } catch (err) {
+    await reportUnrevertedMemory(env, request, brandId, userId, callId, opts.auditAlways ?? "undo_failed", [],
+      err instanceof Error ? err.message : String(err));
+    return false;
+  }
 }
 
 interface OfficialAppInput {
@@ -468,27 +535,79 @@ export async function handleUpdateOfficialApps(
     // Removal memory: entries staff take OFF the list become 'rejected'
     // candidates so the official-app auto-fill never re-adds them. Written
     // BEFORE the list changes, so no auto-fill run can see the entry gone
-    // without its rejection.
+    // without its rejection; undone below if the list write loses its
+    // compare-and-set, so the candidate list never disagrees with
+    // official_apps.
     const before = await store(env, "core").prepare("SELECT official_apps FROM brands WHERE id = ?")
       .bind(brandId).first<{ official_apps: string | null }>();
     if (!before) return json({ success: false, error: "Brand not found" }, 404, origin);
     const removed = removedOfficialAppEntries(parseOfficialApps(before.official_apps) ?? [], cleaned);
-    const rejectedWritten = removed.length > 0
-      ? await rememberRemovedOfficialApps(store(env, "core"), brandId, removed, userId)
-      : 0;
+    const callId = crypto.randomUUID();
+    let memory: Awaited<ReturnType<typeof rememberRemovedOfficialApps>> | null = null;
+    if (removed.length > 0) {
+      try {
+        memory = await rememberRemovedOfficialApps(store(env, "core"), brandId, removed, userId, cleaned, callId);
+      } catch (err) {
+        // Part-way: undo the chunks that committed (same marker), audit, 500.
+        await revertRemovalMemory(env, request, brandId, userId, callId, { auditAlways: "remember_failed" });
+        throw err;
+      }
+    }
+    const rejectedWritten = memory?.written ?? 0;
 
     // Compare-and-set on the JSON read above: a concurrent edit (another
     // staff PATCH, an auto-fill merge) makes this 409 instead of being lost.
     // `brands` has no `updated_at` column (prod + migrations) — naming it
     // made every call throw "no such column" and return 500 (2026-11-30).
-    const write = await env.DB.prepare(
-      "UPDATE brands SET official_apps = ? WHERE id = ? AND COALESCE(official_apps, '') = ?",
-    ).bind(JSON.stringify(cleaned), brandId, before.official_apps ?? "").run();
-    if ((write.meta?.changes ?? 0) === 0) {
+    // A thrown UPDATE may have committed (lost response): it is read back,
+    // and if the stored list is this call's the request continues as a
+    // success. Whenever the list did not land, this call's removal memory is
+    // taken back.
+    const nextJson = JSON.stringify(cleaned);
+    let listWritten = false;
+    let casError: unknown = null;
+    try {
+      const write = await env.DB.prepare(
+        "UPDATE brands SET official_apps = ? WHERE id = ? AND COALESCE(official_apps, '') = ?",
+      ).bind(nextJson, brandId, before.official_apps ?? "").run();
+      listWritten = (write.meta?.changes ?? 0) > 0;
+    } catch (err) {
+      casError = err;
+    }
+    if (casError !== null) {
+      let stored: string | null | undefined;
+      try {
+        stored = (await store(env, "core").prepare("SELECT official_apps FROM brands WHERE id = ?").bind(brandId)
+          .first<{ official_apps: string | null }>())?.official_apps;
+      } catch (readErr) {
+        // Outcome unknown: keep the memory (the conservative state) and say so.
+        if (memory && memory.attempted > 0) {
+          await reportUnrevertedMemory(env, request, brandId, userId, callId, "cas_outcome_unknown", [],
+            readErr instanceof Error ? readErr.message : String(readErr));
+        }
+        throw casError;
+      }
+      listWritten = stored === nextJson;
+    }
+    if (!listWritten) {
+      // attempted, not written: a replayed memory batch reports 0 changes.
+      const memoryReverted = memory && memory.attempted > 0
+        ? await revertRemovalMemory(env, request, brandId, userId, callId)
+        : true;
+      if (casError !== null) throw casError;
       return json({
         success: false,
-        error: "official_apps changed since it was read; reload and retry",
+        error: memoryReverted
+          ? "official_apps changed since it was read; reload and retry"
+          : "official_apps changed since it was read; reload and retry (removal memory could not be reverted)",
       }, 409, origin);
+    }
+    // Landed: mark this call's memory committed, so a later concurrent call
+    // that overwrites it and loses restores it without a false alarm.
+    if (memory && memory.attempted > 0) {
+      try {
+        await markRemovalMemoryCommitted(store(env, "core"), brandId, callId);
+      } catch { /* best effort: at worst a later undo audits a false prior_from_other_call */ }
     }
 
     await reclassifyAllowlistedListings(env, brandId, cleaned);
@@ -504,9 +623,10 @@ export async function handleUpdateOfficialApps(
       resourceId: brandId,
       details: {
         count: cleaned.length,
-        removed: removed.slice(0, 50).map((r) => ({ platform: r.platform, app_id: r.app_id })),
+        removed: removed.slice(0, 50).map((r) => ({ platform: r.platform, app_id: r.app_id, bundle_id: r.bundle_id })),
         removed_count: removed.length,
         rejected_candidates_written: rejectedWritten,
+        removed_unremembered: memory?.unremembered ?? 0,
       },
       request,
     });

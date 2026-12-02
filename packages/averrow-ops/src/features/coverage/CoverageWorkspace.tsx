@@ -7,6 +7,7 @@ import { lazy } from 'react';
 import { TabbedWorkspace, type WorkspaceTab } from '@/components/v4/TabbedWorkspace';
 
 const Apps = lazy(() => import('@/features/apps/Apps').then(m => ({ default: m.Apps })));
+const OfficialApps = lazy(() => import('@/features/apps/OfficialAppsReview').then(m => ({ default: m.OfficialAppsReview })));
 const DarkWeb = lazy(() => import('@/features/dark-web/DarkWeb').then(m => ({ default: m.DarkWeb })));
 const Trademarks = lazy(() => import('@/features/trademarks/Trademarks').then(m => ({ default: m.Trademarks })));
 const Trends = lazy(() => import('@/features/trends/Trends').then(m => ({ default: m.Trends })));
@@ -16,6 +17,8 @@ const BotTraffic = lazy(() => import('@/features/bot-traffic/BotTraffic').then(m
 const TABS: WorkspaceTab[] = [
   { id: 'apps', label: 'Apps', Component: Apps,
     def: 'App-store impersonation coverage — fake mobile listings mimicking your brand by bundle ID, name, or developer.' },
+  { id: 'official-apps', label: 'Official apps', Component: OfficialApps,
+    def: 'App-store apps the auto-fill could not confirm as official — approve to add them (and their developer) to the brand, or reject.' },
   { id: 'dark-web', label: 'Dark web', Component: DarkWeb,
     def: 'Paste archives and leak forums monitored for brand mentions — confirmed leaks and ransomware listings.' },
   { id: 'trademarks', label: 'Trademarks', Component: Trademarks,
