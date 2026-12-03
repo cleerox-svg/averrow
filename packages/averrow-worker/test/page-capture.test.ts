@@ -860,6 +860,15 @@ describe.skipIf(!hasSqlite())("page capture pipeline (real SQLite)", () => {
       expect(src).not.toMatch(/await page\.content\(/); // HTML is capped in-page (A3)
     });
 
+    it("workers.dev: an attacker's Worker is capturable; our own account subdomain is refused (never retried)", async () => {
+      const guard = makeNavigationGuard(async () => [PUBLIC_IP]);
+      expect(await guard("https://gcash-login-web.workers.dev/")).toEqual({ ok: true });
+      expect(await guard("https://x.y.workers.dev/login")).toEqual({ ok: true });
+      expect(await guard("https://averrow-mcp.cleerox.workers.dev/")).toMatchObject({ ok: false, retryable: false });
+      expect(await guard("https://cleerox.workers.dev/")).toMatchObject({ ok: false, retryable: false });
+      expect(await guard("https://averrow.com/")).toMatchObject({ ok: false, retryable: false });
+    });
+
     it("A4: the tenant takedown view never exposes screenshot_url (a staff capture path)", () => {
       const v = toTenantTakedownView({ id: "td1", screenshot_url: "/api/intel/captures/pc_x/screenshot?variant=desktop", staff_notes: "x", notes: "n" });
       expect(v).toEqual({ id: "td1", screenshot_url: null, notes: "n" });

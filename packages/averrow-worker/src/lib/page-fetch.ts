@@ -12,7 +12,9 @@
  *     plain http). No file:/ftp:/gopher:/data: — enforced per hop.
  *  2. Static host block (url-guard.pageFetchHostStaticBlockReason):
  *     rejects IP-literal hosts in private/loopback/link-local/CGNAT/
- *     metadata ranges, localhost, *.local/*.internal/*.workers.dev,
+ *     metadata ranges, localhost, *.local/*.internal, our own Workers
+ *     account subdomain (*.cleerox.workers.dev — other workers.dev hosts
+ *     are attacker-hostable and allowed),
  *     and the platform's own hosts — reusing the SAME range helpers
  *     used for outbound webhooks (no re-implemented IP math).
  *  3. Resolve-then-validate (DNS-rebinding defense): DoH-resolve A AND
