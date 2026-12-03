@@ -32,7 +32,8 @@ import {
 } from "../lib/intel-templates";
 import { updateProviderTrends } from "../lib/provider-trends";
 import { groupClusterComponents } from "../lib/cluster-components";
-import { detectClusterInfraMovement } from "../lib/cluster-infra-movement";
+import { detectClusterInfraMovement, type EmittedMovement } from "../lib/cluster-infra-movement";
+import { createOperationMovementAlerts } from "../lib/operation-movement-alerts";
 import { slugifyKey } from "../lib/cluster-naming";
 // The six threats-table lanes + the retire pass are shared with
 // workflows/nexusRun.ts — one implementation, so ids, names, confidence and
@@ -476,9 +477,11 @@ export async function runNexus(db: D1Database, env: Env): Promise<{
   // with workflows/nexusRun.ts — the SAME helper is called identically in
   // both paths, so movement behavior never diverges by dispatch source.
   // Idempotent diff, no AI.
+  let emittedMovements: EmittedMovement[] = [];
   try {
     const mv = await detectClusterInfraMovement(db, Date.now(), {}, eventsDb);
     infraMovementPivots = mv.emitted;
+    emittedMovements = mv.emittedMovements;
     outputs.push({
       type: "diagnostic",
       summary: `NEXUS infra-movement: ${mv.emitted} pivot(s) emitted from ${mv.candidates} candidate(s) over ${mv.bridgeClustersConsidered} bridge cluster(s) (${mv.suppressedNoBaseline} no-baseline, ${mv.suppressedCooldown} cooldown, ${mv.overCapSkipped} over-cap, ${mv.cappedOut} capped, ${mv.fingerprintsWritten} fingerprints written)`,
@@ -502,6 +505,32 @@ export async function runNexus(db: D1Database, env: Env): Promise<{
     // would make cross-dispatch-source diagnostics diverge.
   } catch (err) {
     console.warn('[nexus] infra-movement post-pass skipped:', err instanceof Error ? err.message : String(err));
+  }
+
+  // ══ Post-pass: customer operation_movement alerts (G27) ═══════════════
+  // Kept in lockstep with workflows/nexusRun.ts's `operation-movement-alerts`
+  // step — the SAME helper, strict gate, org-private alerts, deduped per
+  // (org, brand, cluster) over 168h. Non-fatal: never fails the run. The
+  // diagnostic is written only when something moved, so the gate's skip
+  // counts are visible without adding a row to every run.
+  if (emittedMovements.length > 0) {
+    try {
+      const ma = await createOperationMovementAlerts(env, emittedMovements);
+      const skippedTotal = Object.values(ma.skipped).reduce((a, b) => a + (b ?? 0), 0);
+      outputs.push({
+        type: "diagnostic",
+        summary: `NEXUS operation-movement alerts: ${ma.created} created from ${ma.movements} movement(s), ${skippedTotal} skipped, ${ma.errors} error(s)`,
+        severity: ma.errors > 0 ? "medium" : "info",
+        details: {
+          movements: ma.movements,
+          created: ma.created,
+          skipped: ma.skipped,
+          errors: ma.errors,
+        },
+      });
+    } catch (err) {
+      console.warn('[nexus] operation-movement alerts skipped:', err instanceof Error ? err.message : String(err));
+    }
   }
 
   // --- Emit completion event ---

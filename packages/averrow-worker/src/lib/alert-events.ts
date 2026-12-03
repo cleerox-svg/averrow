@@ -23,8 +23,9 @@
  * owning org, ATTEMPTED within the invocation that created it. Completion is
  * bounded by the runtime's waitUntil budget; there is no retry and no
  * durable queue. Not covered: the legacy queue consumer, Workflows and
- * Durable Objects (none create alerts today) — their deliveries are
- * fire-and-forget.
+ * Durable Objects — their deliveries are fire-and-forget unless the caller
+ * collects them itself (the NEXUS Workflow's operation_movement alerts pass
+ * `waitUntil` and await a bounded drain; lib/operation-movement-alerts.ts).
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";

@@ -429,6 +429,30 @@ interface MemberInfraRow {
   serials: string | null;
 }
 
+/**
+ * One infra_movement pivot that was actually emitted this run (event insert
+ * AND cooldown stamp both succeeded). Plain JSON — it crosses a Workflow
+ * step boundary — and consumed by lib/operation-movement-alerts.ts, which
+ * decides whether a CUSTOMER alert follows. Never carries the cluster name.
+ */
+export interface EmittedMovement {
+  cluster_id: string;
+  /** json_array_length(brand_ids) at detection time. */
+  brand_fanout: number;
+  /** Counts of NEW distinct elements vs the prior fingerprint (uncapped). */
+  new_ips: number;
+  new_asns: number;
+  new_serials: number;
+  /** New ASNs, raw fingerprint values, deduped + sorted + capped (PIVOT_ASN_LIST_CAP). */
+  new_asn_list: string[];
+  /** Every ASN in the CURRENT fingerprint (raw values, ≤ fingerprint cap). */
+  current_asns: string[];
+  /** Prior fingerprint's ASNs, capped (PIVOT_ASN_LIST_CAP). */
+  prior_asns: string[];
+  /** ISO time of this run's emit (= last_movement_pivot_at stamp). */
+  movement_at: string;
+}
+
 export interface InfraMovementResult {
   clustersRead: number;
   bridgeClustersConsidered: number;
@@ -444,6 +468,8 @@ export interface InfraMovementResult {
   overCapSkipped: number;
   cappedOut: number;
   fingerprintsWritten: number;
+  /** Pivots actually emitted this run, in emit order (length === emitted). */
+  emittedMovements: EmittedMovement[];
 }
 
 /**
@@ -480,6 +506,7 @@ export async function detectClusterInfraMovement(
     overCapSkipped: 0,
     cappedOut: 0,
     fingerprintsWritten: 0,
+    emittedMovements: [],
   };
 
   // 1. Read cluster rows (bounded by cluster-row count) and keep only
@@ -618,7 +645,7 @@ export async function detectClusterInfraMovement(
   //    event_type + target_agent='observer' as dormancy — no new wiring.
   const nowIso = new Date(nowMs).toISOString();
   for (const cand of toEmit) {
-    const { row, decision, prior } = cand;
+    const { row, decision, prior, current } = cand;
     try {
       await eventsDb.prepare(
         `INSERT INTO agent_events (id, event_type, source_agent, target_agent, payload_json, priority)
@@ -636,6 +663,17 @@ export async function detectClusterInfraMovement(
         `UPDATE infrastructure_clusters SET last_movement_pivot_at = ? WHERE id = ?`,
       ).bind(nowIso, row.id).run();
       result.emitted++;
+      result.emittedMovements.push({
+        cluster_id: row.id,
+        brand_fanout: row.brand_fanout ?? 0,
+        new_ips: decision.newElements.newIps.length,
+        new_asns: decision.newElements.newAsns.length,
+        new_serials: decision.newElements.newSerials.length,
+        new_asn_list: capAsnList(decision.newElements.newAsns),
+        current_asns: [...current.a],
+        prior_asns: capAsnList(prior?.a ?? []),
+        movement_at: nowIso,
+      });
     } catch {
       // Non-fatal: skip this cluster's emit, keep processing the rest.
       continue;
