@@ -85,19 +85,60 @@ export function chainTerminalSql(alias: string): string {
 
 /**
  * True when a capture's screenshot must never be linked as takedown evidence:
- * a takedown notice, a dead target, or a parking / lander page. An
- * `empty_page` is evidence-NEUTRAL (a kit whose login lives in an iframe or
- * renders late can read as near-empty), so it may still be linked.
+ * a takedown notice, a dead target, a parking / lander / for-sale page, or a
+ * redirect to the vendor's GENUINE sign-in page (`other` /
+ * `redirected_to_official_idp` — like the off-site decoy, the screenshot is
+ * the vendor's page, not the kit). An `empty_page` is evidence-NEUTRAL (a kit
+ * whose login lives in an iframe or renders late can read as near-empty), so
+ * it may still be linked.
  */
 export function isNonEvidence(state: string | null | undefined, reason: string | null | undefined): boolean {
   if (state === "takedown" || state === "unreachable") return true;
+  if (state === "other" && reason === OFFICIAL_IDP_REDIRECT_REASON) return true;
   return state === "parked_or_empty" && reason !== "empty_page";
 }
 
 /** SQL twin of isNonEvidence over an alias: true when the row MAY be evidence. */
 export function evidenceEligibleSql(alias: string): string {
-  return `(IFNULL(${alias}page_state, '') NOT IN ('takedown', 'unreachable', 'parked_or_empty')` +
-    ` OR (${alias}page_state = 'parked_or_empty' AND IFNULL(${alias}page_state_reason, '') = 'empty_page'))`;
+  return `((IFNULL(${alias}page_state, '') NOT IN ('takedown', 'unreachable', 'parked_or_empty')` +
+    ` OR (${alias}page_state = 'parked_or_empty' AND IFNULL(${alias}page_state_reason, '') = 'empty_page'))` +
+    ` AND NOT (IFNULL(${alias}page_state, '') = 'other' AND IFNULL(${alias}page_state_reason, '') = '${OFFICIAL_IDP_REDIRECT_REASON}'))`;
+}
+
+/**
+ * Preference rank of a capture as the MAIN evidence (lower wins), shared by
+ * the detail's primary selection (page-capture.ts selectPrimaryCapture) and
+ * the takedown catch-up order (CATCHUP_ORDER_SQL) so both pick the same
+ * capture:
+ *   0 strong live_login (earliest wins; every other rank: newest wins)
+ *   1 captured, usable and not one of the reasons below (unclassified,
+ *     iframe_content, empty_page is NOT here — see 5)
+ *   2 identity_field (incl. legacy live_login / identity_field rows)
+ *   3 plain other / rendered
+ *   4 redirected_to_official_idp (never takedown evidence; shown only as a
+ *     last resort among rendered pages)
+ *   5 anything else: not `captured` (blocked status), or a blocked /
+ *     parked_or_empty / takedown / unreachable page
+ */
+export function primaryRank(status: string | null | undefined, state: string | null | undefined, reason: string | null | undefined): number {
+  if (isStrongLive(state, reason)) return 0;
+  if (status !== "captured") return 5;
+  if (state === "blocked" || state === "parked_or_empty" || state === "takedown" || state === "unreachable") return 5;
+  if (reason === IDENTITY_ONLY_REASON) return 2;
+  if (reason === "rendered") return 3;
+  if (reason === OFFICIAL_IDP_REDIRECT_REASON) return 4;
+  return 1;
+}
+
+/** SQL twin of primaryRank over an alias (`pc.`). */
+export function primaryRankSql(alias: string): string {
+  return `(CASE WHEN ${strongLiveSql(alias)} THEN 0` +
+    ` WHEN ${alias}status <> 'captured' THEN 5` +
+    ` WHEN IFNULL(${alias}page_state, '') IN ('blocked', 'parked_or_empty', 'takedown', 'unreachable') THEN 5` +
+    ` WHEN ${alias}page_state_reason = '${IDENTITY_ONLY_REASON}' THEN 2` +
+    ` WHEN ${alias}page_state_reason = 'rendered' THEN 3` +
+    ` WHEN ${alias}page_state_reason = '${OFFICIAL_IDP_REDIRECT_REASON}' THEN 4` +
+    ` ELSE 1 END)`;
 }
 
 /** Hours after the FIRST capture of a threat at which automatic re-captures
@@ -176,17 +217,19 @@ export const SUSPENSION_TITLE_PHRASES: readonly string[] = [
 export const TAKEDOWN_HTTP_STATUSES: readonly number[] = [404, 410, 451];
 
 /**
- * Domain-for-sale / aftermarket wording (title or visible text) →
- * `parked_or_empty` / `domain_for_sale`. "is for sale" covers the GoDaddy
- * aftermarket title "<domain> is for sale — Get a price in 24 hours".
+ * Domain-for-sale wording (title or visible text) → `parked_or_empty` /
+ * `domain_for_sale`, ONLY on a page with no credential / identity input (a
+ * kit can say anything). Domain-anchored: a shop listing's "Make an offer"
+ * is not a sale lander, so that phrase counts only when the page also says
+ * "domain" (FOR_SALE_WITH_DOMAIN_PHRASES).
  */
 export const FOR_SALE_PHRASES: readonly string[] = [
-  "is for sale",
+  "domain is for sale",
   "domain may be for sale",
   "buy this domain",
-  "make an offer",
   "get a price in 24 hours",
 ];
+export const FOR_SALE_WITH_DOMAIN_PHRASES: readonly string[] = ["make an offer"];
 
 /**
  * Domain marketplace / aftermarket / parking-network hosts. A capture whose
@@ -299,6 +342,20 @@ export function isDomainMarketplaceUrl(finalUrl: string | null | undefined): boo
 /** Sign-in hosts of IdP vendors outside lib/idp-impersonation's lists. */
 export const EXTRA_OFFICIAL_SIGNIN_HOSTS: readonly string[] = ["accounts.google.com"];
 
+/** Microsoft's own sign-in hosts — the only Microsoft hosts the redirect rule
+ *  accepts (not all of *.microsoft.com, which carries customer content). */
+export const MICROSOFT_SIGNIN_HOSTS: readonly string[] = [
+  "login.microsoftonline.com", "login.microsoft.com", "login.live.com", "account.live.com", "account.microsoft.com",
+];
+/** Microsoft identity / content domains: a host under one of these counts as
+ *  official only when it is in MICROSOFT_SIGNIN_HOSTS. */
+const MICROSOFT_DOMAINS: readonly string[] = [
+  "microsoft.com", "microsoft.us", "microsoftonline.com", "microsoftonline-p.com", "microsoftonline.cn",
+  "microsoftonline.us", "microsoftonline.de", "msauth.net", "msftauth.net", "msidentity.com", "live.com",
+  "windows.net", "chinacloudapi.cn", "usgovcloudapi.net",
+];
+const isMicrosoftHost = (h: string): boolean => MICROSOFT_DOMAINS.some((b) => onHost(h, b));
+
 /**
  * Multi-tenant consent planes: there an attacker can register an OAuth app of
  * their own, so a `client_id` on the final URL is an oauth_consent_phishing
@@ -308,32 +365,76 @@ export const EXTRA_OFFICIAL_SIGNIN_HOSTS: readonly string[] = ["accounts.google.
  */
 const CONSENT_PLANE_HOSTS: readonly string[] = [
   "microsoftonline.com", "microsoftonline.us", "microsoftonline.cn", "microsoftonline.de",
-  "login.live.com", "login.windows.net", "login.chinacloudapi.cn", "login.usgovcloudapi.net",
+  "login.microsoft.com", "login.live.com", "login.windows.net", "login.chinacloudapi.cn", "login.usgovcloudapi.net",
   "accounts.google.com",
 ];
 
-/** An IdP vendor's genuine sign-in host: the vendor's own infrastructure
- *  (isIdpVendorOfficialHost — Microsoft login plane, okta.com, pingone.com …),
- *  a tenant on an IdP's own platform (diligent.okta.com, x.auth0.com,
- *  x.onelogin.com, openam-x.forgeblocks.com), or accounts.google.com. */
+/**
+ * An IdP vendor's OWN sign-in infrastructure: isIdpVendorOfficialHost (okta.com
+ * and its corp subdomains, pingone.*, duosecurity.com …) except that a
+ * Microsoft host counts only when it is one of MICROSOFT_SIGNIN_HOSTS, plus
+ * accounts.google.com. NEVER a customer / attacker tenant on an IdP platform
+ * (`*.okta.com`, `*.oktapreview.com`, `*.auth0.com` incl. regional,
+ * `*.onelogin.com`, `*.forgeblocks.com`): free tenants carry custom
+ * attacker login pages, so they go through the normal rules.
+ */
 export function isOfficialIdpSignInHost(host: string): boolean {
   const h = host.toLowerCase().replace(/\.+$/, "");
   if (!h) return false;
-  if (EXTRA_OFFICIAL_SIGNIN_HOSTS.includes(h)) return true;
-  return isIdpVendorOfficialHost(h) || idpTenantLabel(h) !== null;
+  if (EXTRA_OFFICIAL_SIGNIN_HOSTS.includes(h) || MICROSOFT_SIGNIN_HOSTS.includes(h)) return true;
+  if (isMicrosoftHost(h)) return false;
+  if (idpTenantLabel(h) !== null) return false;
+  return isIdpVendorOfficialHost(h);
+}
+
+/** Two official hosts belong to the same vendor: same registrable domain, or
+ *  both Microsoft. */
+function sameVendor(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (isMicrosoftHost(a) && isMicrosoftHost(b)) return true;
+  return (registrableDomain(a) ?? a) === (registrableDomain(b) ?? b);
+}
+
+/** Every http(s) form action (resolved against the final URL; empty = the page
+ *  itself) posts to the final host or the same vendor. A non-http(s) action
+ *  (javascript:, data:) posts nowhere and is ignored; an unparseable one fails. */
+function formsPostToVendor(formActions: readonly string[], fin: URL): boolean {
+  const finHost = hostOf(fin);
+  for (const raw of formActions.slice(0, 200)) {
+    const a = (raw ?? "").trim();
+    if (a === "") continue;
+    let u: URL;
+    try {
+      u = new URL(a, fin);
+    } catch {
+      return false;
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+    const h = hostOf(u);
+    if (h === finHost) continue;
+    if (!isOfficialIdpSignInHost(h) || !sameVendor(h, finHost)) return false;
+  }
+  return true;
 }
 
 /**
- * The capture was sent to a GENUINE IdP vendor sign-in page on another site:
- * the final host is an official IdP sign-in host (isOfficialIdpSignInHost),
- * its registrable domain differs from the target's, and the final URL is not
- * an OAuth consent request on a multi-tenant consent plane (CONSENT_PLANE_HOSTS
- * + `client_id` — the oauth_consent_phishing landing stays evidence and is
- * classified as before). Example: diligent.cloudflaresso.com →
- * diligent.okta.com/oauth2/v1/authorize?client_id=… "Diligent Corporation -
- * Sign In". The page's password box posts to the vendor, not the attacker.
+ * The capture was sent to the vendor's OWN sign-in page on another site: the
+ * final host is official IdP sign-in infrastructure (isOfficialIdpSignInHost —
+ * never a tenant), its registrable domain differs from the target's, every
+ * form on the page posts to that host or the same vendor, and the final URL is
+ * not an OAuth consent request on a multi-tenant consent plane
+ * (CONSENT_PLANE_HOSTS + `client_id` — the oauth_consent_phishing landing
+ * stays evidence and is classified as before). Example: a lookalike bouncing
+ * to accounts.google.com/signin or login.okta.com. A redirect to a TENANT
+ * (diligent.cloudflaresso.com → diligent.okta.com, an Okta login reached from
+ * a lookalike) is NOT this rule: it is classified normally (a password field →
+ * live_login).
  */
-export function isOfficialIdpRedirect(targetUrl: string | null | undefined, finalUrl: string | null | undefined): boolean {
+export function isOfficialIdpRedirect(
+  targetUrl: string | null | undefined,
+  finalUrl: string | null | undefined,
+  formActions: readonly string[] = [],
+): boolean {
   const fin = parseUrl(finalUrl);
   const tgt = parseUrl(targetUrl);
   if (!fin || !tgt) return false;
@@ -344,7 +445,15 @@ export function isOfficialIdpRedirect(targetUrl: string | null | undefined, fina
   const tgtReg = registrableDomain(tgtHost) ?? tgtHost;
   if (finReg === tgtReg) return false;
   if (fin.searchParams.has("client_id") && CONSENT_PLANE_HOSTS.some((b) => onHost(finHost, b))) return false;
-  return true;
+  return formsPostToVendor(formActions, fin);
+}
+
+/** Domain-anchored for-sale wording (FOR_SALE_PHRASES, or "make an offer"
+ *  on a page that also says "domain"). */
+function isForSaleText(title: string, body: string): boolean {
+  if (includesAny(title, FOR_SALE_PHRASES) || includesAny(body, FOR_SALE_PHRASES)) return true;
+  const offer = includesAny(title, FOR_SALE_WITH_DOMAIN_PHRASES) || includesAny(body, FOR_SALE_WITH_DOMAIN_PHRASES);
+  return offer && (title.includes("domain") || body.includes("domain"));
 }
 
 /** 2xx / 3xx final response, or no status at all (the page committed but the
@@ -363,25 +472,29 @@ function isCfInterstitial(title: string, body: string, status: number | null): b
 /**
  * Classify one stored capture. Precedence (first match wins):
  *   1. off-site decoy redirect                               → blocked
- *   2. final page is a genuine IdP vendor sign-in on another
- *      registrable domain (isOfficialIdpRedirect; not an
- *      OAuth consent request on a multi-tenant plane)        → other (redirected_to_official_idp)
- *   3. no credential input + Cloudflare phishing interstitial → takedown
- *   4. no wall + visible password field (ANY HTTP status —
+ *   2. final host is a domain marketplace (any inputs — a
+ *      marketplace's own login is never the kit)              → parked_or_empty (domain_for_sale)
+ *   3. final page is the vendor's OWN sign-in infrastructure
+ *      on another registrable domain, forms post to it
+ *      (isOfficialIdpRedirect; never a tenant; not an OAuth
+ *      consent request on a multi-tenant plane)              → other (redirected_to_official_idp)
+ *   4. no credential input + Cloudflare phishing interstitial → takedown
+ *   5. no wall + visible password field (ANY HTTP status —
  *      kits serve the login with 403 / 404 too)               → live_login (password_field)
- *   5. no wall + rendered OK + IOK kit match                  → live_login (kit_match)
- *   6. suspension / removal notice                            → takedown
- *   7. HTTP 404/410/451 with no credential field              → takedown (http_<status>, not definitive)
- *   8. anti-bot wall (cf_challenge / blank_page)              → blocked
- *   9. domain marketplace host or for-sale phrase             → parked_or_empty (domain_for_sale)
- *  10. parking phrase / lander path                           → parked_or_empty
- *  11. no wall + rendered OK + email/username input in a form
+ *   6. no wall + rendered OK + IOK kit match                  → live_login (kit_match)
+ *   7. suspension / removal notice                            → takedown
+ *   8. HTTP 404/410/451 with no credential field              → takedown (http_<status>, not definitive)
+ *   9. anti-bot wall (cf_challenge / blank_page)              → blocked
+ *  10. no credential / identity input + domain-anchored
+ *      for-sale phrase                                        → parked_or_empty (domain_for_sale)
+ *  11. parking phrase / lander path                           → parked_or_empty
+ *  12. no wall + rendered OK + email/username input in a form
  *      with its own submit (or beside a password step)        → other (identity_field)
- *  12. near-empty page with no form, input or large iframe    → parked_or_empty (empty_page)
- *  13. anything else                                          → other
- * For-sale / parking / suspension text wins over an identity-only signal (a
- * lander's "make an offer" email box), never over a password field or a kit
- * match. An identity-only page is never live_login (2026-12-03).
+ *  13. near-empty page with no form, input or large iframe    → parked_or_empty (empty_page)
+ *  14. anything else                                          → other
+ * Parking / suspension text wins over an identity-only signal, never over a
+ * password field or a kit match. An identity-only page is never live_login
+ * (2026-12-03).
  */
 export function classifyCapturePage(input: PageStateInput): PageStateVerdict {
   const title = input.title.toLowerCase().slice(0, MAX_TITLE_CHARS);
@@ -393,7 +506,9 @@ export function classifyCapturePage(input: PageStateInput): PageStateVerdict {
 
   if (wall === OFFSITE_WALL) return { state: "blocked", reason: OFFSITE_WALL };
 
-  if (isOfficialIdpRedirect(input.targetUrl, input.finalUrl)) {
+  if (isDomainMarketplaceUrl(input.finalUrl)) return { state: "parked_or_empty", reason: DOMAIN_FOR_SALE_REASON };
+
+  if (isOfficialIdpRedirect(input.targetUrl, input.finalUrl, input.formActions)) {
     return { state: "other", reason: OFFICIAL_IDP_REDIRECT_REASON };
   }
 
@@ -414,7 +529,7 @@ export function classifyCapturePage(input: PageStateInput): PageStateVerdict {
 
   if (wall) return { state: "blocked", reason: wall };
 
-  if (isDomainMarketplaceUrl(input.finalUrl) || includesAny(title, FOR_SALE_PHRASES) || includesAny(body, FOR_SALE_PHRASES)) {
+  if (pw === 0 && ident === 0 && isForSaleText(title, body)) {
     return { state: "parked_or_empty", reason: DOMAIN_FOR_SALE_REASON };
   }
   if (includesAny(title, PARKED_PHRASES) || includesAny(body, PARKED_PHRASES)) {

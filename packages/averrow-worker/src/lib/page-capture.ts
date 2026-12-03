@@ -47,8 +47,9 @@ import { deleteKitMatchesStmt, recordKitMatches, toKitMatchingView, type KitMatc
 import { telemetryStore } from "./db-route";
 import {
   effectivePageState,
-  IDENTITY_ONLY_REASON,
   isStrongLive,
+  primaryRank,
+  primaryRankSql,
   strongLiveSql,
   chainTerminalSql,
   evidenceEligibleSql,
@@ -1225,11 +1226,13 @@ export const CATCHUP_CURSOR_KEY = "page_capture:catchup:cursor";
  */
 const NOT_DECOY_SQL = `IFNULL(pc.anti_bot_wall, '') <> '${OFFSITE_REDIRECT_WALL}'
                 AND ${evidenceEligibleSql("pc.")}`;
-/** Strong live fake login screens first (earliest), then the newest eligible
- *  one (identity-only pages, incl. legacy `live_login` / `identity_field`
- *  rows, rank as ordinary eligible captures). */
+/** The same preference as the detail's primary capture (primaryRank /
+ *  selectPrimaryCapture): a strong live fake login screen first (earliest),
+ *  then the newest capture of the best rank. Rank 4
+ *  (redirected_to_official_idp) never reaches here — evidenceEligibleSql
+ *  excludes it. */
 const CATCHUP_ORDER_SQL =
-  `IFNULL(${strongLiveSql("pc.")}, 0) DESC,
+  `${primaryRankSql("pc.")} ASC,
    CASE WHEN ${strongLiveSql("pc.")} THEN pc.created_at END ASC,
    pc.created_at DESC`;
 export const CATCHUP_SQL =
@@ -2046,39 +2049,29 @@ function newerFirst(a: Pick<CaptureRow, "created_at" | "id">, b: Pick<CaptureRow
 }
 
 /**
- * The capture the UI shows as the main evidence, in order of preference:
- *   1. the EARLIEST STRONG live_login capture (password field / kit match)
- *      with a stored screenshot (the initial fake login screen — later
- *      visits may get a decoy or a takedown);
- *   2. else the newest stored, evidence-eligible screenshot that is not
- *      blocked / parked / takedown / unreachable, ranked: unclassified
- *      (pre-0342) and `other` captures with any reason except the two below
- *      (iframe_content, redirected_to_official_idp, …) first, then an
- *      identity-only page (`identity_field` — incl. legacy rows stored as
- *      `live_login`, read through effectivePageState), then a plain
- *      `other` / `rendered` page; newest first within a rank;
- *   3. else the newest stored screenshot of any kind (a wall, a lander or the
- *      takedown notice — still better than nothing);
- *   4. else null.
- * An identity-only page therefore outranks only plain rendered pages and
- * parked / blocked / takedown screenshots — never a strong live capture.
+ * The capture the UI shows as the main evidence: the stored screenshot with
+ * the best primaryRank (lib/page-capture-state.ts — the takedown catch-up
+ * uses the same rank in SQL, so the detail and the linked takedown
+ * screenshot agree):
+ *   0 the EARLIEST strong live_login (password field / kit match) — the
+ *     initial fake login screen; later visits may get a decoy or a takedown;
+ *   1 else the newest usable `captured` page (unclassified pre-0342, other
+ *     reasons such as iframe_content);
+ *   2 identity_field (incl. legacy live_login / identity_field rows);
+ *   3 plain other / rendered;
+ *   4 redirected_to_official_idp (the vendor's own page; never evidence);
+ *   5 the newest screenshot of any other kind (a wall, a lander or the
+ *     takedown notice — still better than nothing);
+ * else null.
  */
 export function selectPrimaryCapture(rows: CaptureRow[]): CaptureRow | null {
   const shots = rows.filter(hasScreenshot);
-  const live = shots.filter((r) => isStrongLive(r.page_state, r.page_state_reason)).sort((a, b) => -newerFirst(a, b));
-  if (live[0]) return live[0];
-  const sorted = [...shots].sort(newerFirst);
-  const neutralRank = (r: CaptureRow): number => {
-    if (r.page_state_reason === IDENTITY_ONLY_REASON) return 1;
-    return effectivePageState(r.page_state ?? null, r.page_state_reason) === "other" && r.page_state_reason === "rendered" ? 2 : 0;
-  };
-  const neutral = sorted
-    .filter((r) => {
-      const st = effectivePageState(r.page_state ?? null, r.page_state_reason);
-      return r.status === "captured" && !isNonEvidence(st, r.page_state_reason) && st !== "blocked" && st !== "parked_or_empty";
-    })
-    .sort((a, b) => neutralRank(a) - neutralRank(b) || newerFirst(a, b));
-  return neutral[0] ?? sorted[0] ?? null;
+  const rank = (r: CaptureRow): number => primaryRank(r.status, r.page_state, r.page_state_reason);
+  return [...shots].sort((a, b) => {
+    const d = rank(a) - rank(b);
+    if (d !== 0) return d;
+    return rank(a) === 0 ? -newerFirst(a, b) : newerFirst(a, b);
+  })[0] ?? null;
 }
 
 /**

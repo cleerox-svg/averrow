@@ -394,7 +394,7 @@ describe.skipIf(!hasSqlite())("IdP detections drill-down (real SQLite)", () => {
     expect(log.every((l) => !l.error)).toBe(true);
   });
 
-  it("detail: a STRONG live capture (password field) beats an earlier identity-only one; identity-only (legacy live_login row) reads as `other` and beats only a plain rendered page", async () => {
+  it("detail: a STRONG live capture (password field) beats an earlier identity-only one; identity-only (legacy live_login row) reads as `other` and beats plain rendered and vendor-IdP pages", async () => {
     const ins = raw.prepare(
       `INSERT INTO page_captures (id, threat_id, target_url, status, queued_at, created_at, desktop_key, page_state, page_state_reason)
        VALUES (?, 't01', 'https://acme-sso.okta.com/', 'captured', ?, ?, 'k', ?, ?)`,
@@ -407,10 +407,14 @@ describe.skipIf(!hasSqlite())("IdP detections drill-down (real SQLite)", () => {
     expect(d!.captures.map((c) => [c.id, c.page_state, c.page_state_reason])).toEqual([
       ["pc_other", "other", "rendered"], ["pc_ident", "other", "identity_field"],
     ]);
-    // A newer redirected_to_official_idp / unclassified capture outranks identity-only.
+    // A newer redirected_to_official_idp capture ranks LAST among rendered pages…
     ins.run("pc_idp", "2026-10-02 06:00:00", "2026-10-02 06:00:00", "other", "redirected_to_official_idp");
     d = await getIdentityDetection(env, req(), "t01", NOW);
-    expect(d!.primary_capture_id).toBe("pc_idp");
+    expect(d!.primary_capture_id).toBe("pc_ident");
+    // …while a usable `other` page with any other reason outranks identity-only.
+    ins.run("pc_frame", "2026-10-02 07:00:00", "2026-10-02 07:00:00", "other", "iframe_content");
+    d = await getIdentityDetection(env, req(), "t01", NOW);
+    expect(d!.primary_capture_id).toBe("pc_frame");
     ins.run("pc_pw", "2026-10-03 00:00:00", "2026-10-03 00:00:00", "live_login", "password_field");
     d = await getIdentityDetection(env, req(), "t01", NOW);
     expect(d!.primary_capture_id).toBe("pc_pw");
