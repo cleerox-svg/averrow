@@ -128,7 +128,7 @@ describe("deadline constants", () => {
     expect(SENTINEL_READ_DEADLINE_MS).toBe(60_000);
     expect(SENTINEL_WRITE_DEADLINE_MS).toBe(150_000);
     expect(SENTINEL_TICK_GRACE_MS).toBe(30_000);
-    expect(SENTINEL_BATCH_SIZE).toBe(300);
+    expect(SENTINEL_BATCH_SIZE).toBe(1000);
   });
 });
 
