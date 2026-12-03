@@ -548,7 +548,11 @@ export async function runCfEmailRouting(ctx: FeedContext, nowMs = Date.now()): P
       try {
         cursorIso = await env.CACHE.get(cursorKey(zoneId));
       } catch {
-        cursorIso = null;
+        // An unreadable cursor is not "no cursor": skip the zone this run
+        // rather than re-reading from the backfill floor and then saving an
+        // older position over the (unseen) stored one.
+        failures.push(`${domain}: cursor read failed; zone skipped this run`);
+        continue;
       }
       const r = await readZone({
         db, token, tokenName, zoneId, domain, cursorIso, nowMs,

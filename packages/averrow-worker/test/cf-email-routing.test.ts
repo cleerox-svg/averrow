@@ -319,6 +319,21 @@ describe.skipIf(!hasSqlite())("cf_email_routing feed", () => {
     expect(r.kv.store.get(cursorKey("zone-averrow"))).toBe(new Date(NOW).toISOString());
   });
 
+  it("an unreadable cursor skips that zone instead of overwriting the stored cursor", async () => {
+    const cursor = new Date(NOW - 60_000).toISOString();
+    const r = rig(() => []);
+    r.kv.store.set(cursorKey("zone-lrx"), cursor);
+    const realGet = r.kv.get.bind(r.kv);
+    (r.kv as { get: (k: string) => Promise<string | null> }).get = async (k: string) => {
+      if (k === cursorKey("zone-lrx")) throw new Error("kv down");
+      return realGet(k);
+    };
+    const res = await runCfEmailRouting(ctxOf(r.env), NOW);
+    expect(r.gql.some((q) => q.zone === "zone-lrx")).toBe(false);
+    expect(r.kv.store.get(cursorKey("zone-lrx"))).toBe(cursor);
+    expect(res.itemsError).toBe(1);
+  });
+
   it("only a genuinely full PAGE_LIMIT page in one second is stepped past", async () => {
     const raw = openMigratedDb();
     const db = d1FromSqlite(raw) as unknown as Parameters<typeof readZone>[0]["db"];
