@@ -36,6 +36,7 @@ import { HoneypotNetworkPanel } from './components/HoneypotNetworkPanel';
 import { CaptureForensicsPanel } from './components/CaptureForensicsPanel';
 import { CampaignPanel } from './components/CampaignPanel';
 import { ThreatActorPanel } from './components/ThreatActorPanel';
+import { ReparseSenderData } from './components/ReparseSenderData';
 import { TrendsTab, CorrelationsTab, StrategyTab } from './components/InsightsTabs';
 import { relativeTime } from '@/lib/time';
 import { Sparkline, StatTile, PageState } from '@/design-system/components';
@@ -96,9 +97,12 @@ export function SpamTrap() {
             THREAT ACTOR INTELLIGENCE · HONEYPOT NETWORK
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          <span className="dot-pulse dot-pulse-green" />
-          <span className="text-xs font-mono text-white/55">HONEYPOT ACTIVE</span>
+        <div className="flex items-center gap-4">
+          <ReparseSenderData />
+          <div className="flex items-center gap-2">
+            <span className="dot-pulse dot-pulse-green" />
+            <span className="text-xs font-mono text-white/55">HONEYPOT ACTIVE</span>
+          </div>
         </div>
       </div>
 

@@ -362,3 +362,61 @@ export function useRetireSeedAddress() {
     },
   });
 }
+
+/* ── Re-parse sender data (admin) ───────────── */
+
+export interface ReparseProgress {
+  pages: number;
+  scanned: number;
+  updated: number;
+}
+
+interface ReparsePage {
+  dry_run: boolean;
+  scanned: number;
+  updated: number;
+  cursor: number;
+  next_cursor: number | null;
+  done: boolean;
+}
+
+export const REPARSE_PAGE_LIMIT = 200;
+
+/**
+ * Walks POST /api/spam-trap/reparse-auth one keyset page at a time until the
+ * worker reports `done`. A failed page rejects and stops the loop. The
+ * spam-trap queries are invalidated once the walk ends, even a partial one,
+ * because earlier pages have already written.
+ */
+export function useReparseSpamTrapSenders() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (onProgress?: (p: ReparseProgress) => void): Promise<ReparseProgress> => {
+      const total: ReparseProgress = { pages: 0, scanned: 0, updated: 0 };
+      let cursor = 0;
+      for (;;) {
+        const res = await api.post<ReparsePage>(
+          `/api/spam-trap/reparse-auth?cursor=${cursor}&limit=${REPARSE_PAGE_LIMIT}`,
+        );
+        const page = res.data;
+        if (!res.success || !page) throw new Error('Re-parse failed');
+        total.pages += 1;
+        total.scanned += page.scanned;
+        total.updated += page.updated;
+        onProgress?.({ ...total });
+        if (page.done || page.next_cursor === null) return total;
+        if (page.next_cursor <= cursor) throw new Error('Re-parse made no progress');
+        cursor = page.next_cursor;
+      }
+    },
+    onSettled: () => {
+      for (const key of [
+        'spam-trap-stats', 'spam-trap-daily', 'spam-trap-health', 'spam-trap-captures',
+        'spam-trap-capture', 'spam-trap-addresses', 'spam-trap-campaigns',
+        'spam-trap-seeding-sources', 'spam-trap-insights',
+      ]) {
+        qc.invalidateQueries({ queryKey: [key] });
+      }
+    },
+  });
+}
