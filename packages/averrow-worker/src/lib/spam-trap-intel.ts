@@ -34,11 +34,24 @@ import { isFreemailDomain } from "./freemail";
 import { isReservedForGeo } from "./dmarc-source-rollup";
 import { lookupGeoMmdb } from "./geoip-mmdb";
 import { batchGeoLookup } from "./geoip";
+import { WORKER_ROUTED_MAIL_DOMAINS } from "../honeypot";
 
 // ─── Received headers / sending IP ──────────────────────────────────
 
-/** `by` hosts that mark the hop our MX (Cloudflare Email Routing) added. */
-const OUR_MX_BY_RE = /\bby\s+[^\s;]*(?:cloudflare-email\.net|mx\.cloudflare\.net)\b/i;
+/**
+ * `by` host of the hop our MX (Cloudflare Email Routing) added: exactly
+ * cloudflare-email.net / mx.cloudflare.net or a subdomain, followed by
+ * whitespace, `;`, `(` or the end — not `evil-cloudflare-email.net` or
+ * `mx.cloudflare.net.evil.tld`.
+ */
+const OUR_MX_BY_RE = /\bby\s+(?:[\w-]+\.)*(?:cloudflare-email\.net|mx\.cloudflare\.net)(?=[\s;(]|$)/i;
+
+/**
+ * Cloudflare's hop form: `from <helo> (<connecting ip>) by …`. Only the
+ * parenthesised IP right after the HELO token is the connecting client;
+ * the HELO token itself (which may be `[8.8.8.8]`) is sender-chosen.
+ */
+const CF_HOP_RE = /^\s*from\s+(\S+)\s+\(\s*(?:ipv6:)?([0-9a-f:.]+)\s*\)\s+by\s/i;
 
 /**
  * Every `Received:` header in the raw message, top (newest) first, with
@@ -107,57 +120,40 @@ export function isPublicSendingIp(ip: string): boolean {
   return true;
 }
 
-/** The `from …` clause of one Received header (up to ` by `), or "". */
-function fromClause(received: string): string {
-  const m = received.match(/^\s*from\s+(.*?)(?:\s+by\s+|;|$)/i);
-  return m?.[1] ?? "";
-}
-
-/** IP literals in a from-clause, in order: `(ip)`, `[ip]`, `[IPv6:…]`. */
-function ipCandidates(clause: string): string[] {
-  const out: string[] = [];
-  const re = /[[(]\s*((?:ipv6:)?[0-9a-f:.]{2,})\s*[\])]/gi;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(clause)) !== null) {
-    const raw = (m[1] ?? "").trim();
-    const ip = parseIpv4(raw) ?? parseIpv6(raw);
-    if (ip) out.push(ip);
-  }
-  return out;
-}
-
-/** The hop our MX added: the first Received whose `by` is Cloudflare's MX. */
+/** The hop our MX added: the first (topmost) Received whose `by` is Cloudflare's MX. */
 function ourMxHop(received: readonly string[]): string | null {
   return received.find((r) => OUR_MX_BY_RE.test(r)) ?? null;
 }
 
 /**
- * The public IP of the client that delivered the message to our MX.
- * Reads the Cloudflare-added hop; without one (non-Cloudflare MX, a test
- * message) the first Received header whose from-clause carries a public IP.
- * Never returns a private / loopback / reserved address.
+ * The public IP of the client that delivered the message to our MX: the
+ * parenthesised connecting IP of the Cloudflare-added hop
+ * (`from <helo> (<ip>) by cloudflare-email.net`). Null when there is no
+ * Cloudflare hop or it isn't in that form — every other Received header
+ * is written by the sender and can't be trusted. Never returns a private
+ * / loopback / reserved address.
  */
 export function extractSendingIp(received: readonly string[]): string | null {
   const hop = ourMxHop(received);
-  const hops = hop ? [hop] : received;
-  for (const h of hops) {
-    const ip = ipCandidates(fromClause(h)).find(isPublicSendingIp);
-    if (ip) return ip;
-  }
-  return null;
+  if (!hop) return null;
+  const m = hop.match(CF_HOP_RE);
+  if (!m) return null;
+  const raw = m[2] ?? "";
+  const ip = parseIpv4(raw) ?? parseIpv6(raw);
+  return ip && isPublicSendingIp(ip) ? ip : null;
 }
 
 /**
- * The HELO/EHLO name the sending client gave our MX: an explicit
- * `helo=` / `ehlo=` in that hop, else the first token of its from-clause
- * (Cloudflare: `from <helo> (<ip>)`). Null when the token is an IP literal.
+ * The HELO/EHLO name the sending client gave our MX: the token before the
+ * connecting IP in the Cloudflare hop. Null without a Cloudflare hop, or
+ * when the HELO is an IP literal.
  */
 export function extractHeloHostname(received: readonly string[]): string | null {
-  const hop = ourMxHop(received) ?? received[0] ?? "";
-  const explicit = hop.match(/\b(?:helo|ehlo)=([^\s)\];]+)/i);
-  if (explicit?.[1]) return explicit[1].toLowerCase();
-  const token = fromClause(hop).split(/\s+/)[0] ?? "";
-  const cleaned = token.replace(/^[[(]|[\])]$/g, "").toLowerCase();
+  const hop = ourMxHop(received);
+  if (!hop) return null;
+  const m = hop.match(CF_HOP_RE);
+  if (!m) return null;
+  const cleaned = (m[1] ?? "").replace(/^[[(]|[\])]$/g, "").toLowerCase();
   if (!cleaned || parseIpv4(cleaned) || parseIpv6(cleaned)) return null;
   return /^[a-z0-9._-]+$/.test(cleaned) ? cleaned : null;
 }
@@ -185,11 +181,21 @@ function regDomainOf(host: string | null): string | null {
   return registrableDomain(host) ?? host;
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Stored subject length (spam_trap_captures.subject is substring(0, 500)). */
+export const SPAM_TRAP_SUBJECT_MAX = 500;
+
 /**
  * Subject as one campaign sees it: repeated reply/forward prefixes
  * (Re:, RE:, Fwd:, FW:, Fw:, AW:, WG:, TR:, also `Re[2]:`) stripped,
- * the trap recipient's address / local part removed (a run that greets
- * each trap by name still groups), whitespace collapsed, lowercased.
+ * the trap recipient's full address removed, and its local part removed
+ * as a whole word only when it looks generated (has a digit or hyphen,
+ * e.g. `support-fp01`) — a run that greets each trap by name still
+ * groups, while "Your account information" sent to info@ is untouched.
+ * Whitespace collapsed, lowercased.
  */
 export function normalizeSpamSubject(subject: string, trapAddress?: string | null): string {
   let s = (subject ?? "").toLowerCase();
@@ -197,7 +203,9 @@ export function normalizeSpamSubject(subject: string, trapAddress?: string | nul
   if (trap) {
     s = s.split(trap).join(" ");
     const local = trap.split("@")[0] ?? "";
-    if (local.length >= 3) s = s.split(local).join(" ");
+    if (local.length >= 3 && /[\d-]/.test(local)) {
+      s = s.replace(new RegExp(`(?<![\\w.-])${escapeRegExp(local)}(?![\\w.-])`, "g"), " ");
+    }
   }
   s = s.replace(/\s+/g, " ").trim();
   const prefix = /^(?:(?:re|fwd?|fw|aw|wg|tr|sv|vs|rif)(?:\[\d+\])?\s*:\s*)+/i;
@@ -228,15 +236,20 @@ export interface SpamTrapFanoutKeyInput {
  * domain is the From registrable domain, or — when From is a freemail
  * address (gmail.com …) — the Reply-To's registrable domain if there is
  * one, else the freemail domain itself. Null when there is neither a
- * subject nor a sender domain to key on.
+ * subject nor a sender domain to key on, or when the subject is empty and
+ * the only sender evidence is a freemail domain.
  */
 export function deriveSpamTrapFanoutKey(input: SpamTrapFanoutKeyInput): string | null {
-  const subject = normalizeSpamSubject(input.subject ?? "", input.trapAddress);
+  // Keyed on the stored (truncated) subject so live and backfilled rows agree.
+  const subject = normalizeSpamSubject((input.subject ?? "").substring(0, SPAM_TRAP_SUBJECT_MAX), input.trapAddress);
   const fromHost = hostOf(parseEmailAddress(input.fromAddress));
   let sender = regDomainOf(fromHost);
   if (fromHost && isFreemailDomain(fromHost)) {
     const replyHost = hostOf(parseEmailAddress(input.replyTo));
     if (replyHost) sender = regDomainOf(replyHost);
+    // No subject, freemail From, no Reply-To: "gmail.com" alone would merge
+    // every unrelated empty-subject message into one key.
+    else if (!subject) return null;
   }
   if (!subject && !sender) return null;
   const material = `${subject}|${sender ?? ""}`;
@@ -246,15 +259,14 @@ export function deriveSpamTrapFanoutKey(input: SpamTrapFanoutKeyInput): string |
 
 // ─── Actor IOCs ─────────────────────────────────────────────────────
 
-/** Our own mail / web domains — never an actor IOC. */
-export const SPAM_TRAP_OWN_DOMAINS: readonly string[] = [
-  "averrow.ca", "averrow.com", "trustradar.ca", "lrxradar.com",
-];
+/** Our own mail / web domains — never an actor IOC: the Worker-routed trap
+ *  domains (src/honeypot.ts) plus averrow.com (Google Workspace MX). */
+export const SPAM_TRAP_OWN_DOMAINS: readonly string[] = [...WORKER_ROUTED_MAIL_DOMAINS, "averrow.com"];
 
 /** Per-list caps on the stored IOC arrays. */
 export const ACTOR_IOC_LIMITS = { emails: 10, phones: 10, wallets: 10 } as const;
 /** Body length scanned for IOCs. */
-const IOC_SCAN_MAX_CHARS = 100_000;
+export const IOC_SCAN_MAX_CHARS = 32_000;
 
 export interface ActorIocs {
   /** Reply-To address when its registrable domain differs from From's. */
@@ -274,32 +286,98 @@ function pushCapped(list: string[], value: string, cap: number): void {
 }
 
 const EMAIL_RE = /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}/g;
-// International numbers only: a leading '+', then 8–15 digits in groups
-// separated by single space / dot / hyphen, optional (area). Without the
-// '+' a date, amount or reference number would match.
-const PHONE_RE = /(?<![\w+])\+\d{1,3}(?:[ .-]?\(?\d{1,4}\)?)(?:[ .-]?\d{2,5}){1,5}(?![\w])/g;
+// International numbers only: a '+' then digits / space / ( ) . - — the
+// digit count (9–15, E.164) is checked in code. Linear: one bounded class.
+const PHONE_RE = /\+[\d ().-]{8,25}/g;
 const ETH_RE = /(?<![0-9A-Za-z])0x[0-9a-fA-F]{40}(?![0-9A-Za-z])/g;
 const BTC_BECH32_RE = /(?<![0-9A-Za-z])bc1[ac-hj-np-z02-9]{11,71}(?![0-9A-Za-z])/g;
 const BTC_LEGACY_RE = /(?<![0-9A-Za-z])[13][1-9A-HJ-NP-Za-km-z]{25,34}(?![0-9A-Za-z])/g;
 const TRON_RE = /(?<![0-9A-Za-z])T[1-9A-HJ-NP-Za-km-z]{33}(?![0-9A-Za-z])/g;
+/** A line that is still a base64 block (an undecoded part): skipped. */
+const BASE64_LINE_RE = /^[A-Za-z0-9+/=]{64,}$/;
 
-/** Base58 token that looks like a key, not a word: has upper, lower and a digit. */
-function looksLikeBase58Key(s: string): boolean {
-  return /[A-Z]/.test(s) && /[a-z]/.test(s) && /\d/.test(s.slice(1));
+/** Max Base58Check candidates checksummed per message. */
+const BASE58_CHECK_MAX = 100;
+
+const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+function base58Decode(s: string): Uint8Array | null {
+  let n = 0n;
+  for (const ch of s) {
+    const v = BASE58_ALPHABET.indexOf(ch);
+    if (v < 0) return null;
+    n = n * 58n + BigInt(v);
+  }
+  const bytes: number[] = [];
+  while (n > 0n) { bytes.unshift(Number(n % 256n)); n /= 256n; }
+  for (const ch of s) { if (ch === "1") bytes.unshift(0); else break; }
+  return new Uint8Array(bytes);
+}
+
+/**
+ * Base58Check: 25 bytes = version + 20-byte hash + 4-byte checksum, where
+ * the checksum is the first 4 bytes of SHA-256(SHA-256(version + hash)).
+ * BTC legacy: version 0x00 (P2PKH) or 0x05 (P2SH); TRON: 0x41.
+ */
+async function isBase58CheckAddress(s: string, versions: readonly number[]): Promise<boolean> {
+  const b = base58Decode(s);
+  if (!b || b.length !== 25 || !versions.includes(b[0]!)) return false;
+  const payload = b.slice(0, 21);
+  const h1 = await crypto.subtle.digest("SHA-256", payload);
+  const h2 = new Uint8Array(await crypto.subtle.digest("SHA-256", h1));
+  for (let i = 0; i < 4; i++) if (h2[i] !== b[21 + i]) return false;
+  return true;
+}
+
+const BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+function bech32Polymod(values: number[]): number {
+  const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+  let chk = 1;
+  for (const v of values) {
+    const top = chk >>> 25;
+    chk = ((chk & 0x1ffffff) << 5) ^ v;
+    for (let i = 0; i < 5; i++) if ((top >>> i) & 1) chk ^= GEN[i]!;
+  }
+  return chk >>> 0;
+}
+
+/** Segwit address checksum (BIP-173 bech32 for v0, BIP-350 bech32m for v1+). */
+export function isValidBech32BtcAddress(addr: string): boolean {
+  const s = addr.toLowerCase();
+  const pos = s.lastIndexOf("1");
+  if (s.slice(0, pos) !== "bc" || s.length > 90) return false;
+  const data: number[] = [];
+  for (const ch of s.slice(pos + 1)) {
+    const v = BECH32_CHARSET.indexOf(ch);
+    if (v < 0) return false;
+    data.push(v);
+  }
+  if (data.length < 7) return false;
+  const hrp = [...s.slice(0, pos)];
+  const expanded = [...hrp.map((c) => c.charCodeAt(0) >> 5), 0, ...hrp.map((c) => c.charCodeAt(0) & 31)];
+  const pm = bech32Polymod([...expanded, ...data]);
+  const witnessVersion = data[0]!;
+  if (witnessVersion === 0) return pm === 1;
+  if (witnessVersion <= 16) return pm === 0x2bc830a3;
+  return false;
 }
 
 export interface ActorIocInput {
   fromAddress: string | null | undefined;
   replyTo: string | null | undefined;
   trapAddress: string | null | undefined;
+  /** DECODED text body (never a raw base64 / binary part). */
   body: string | null | undefined;
 }
 
 /**
  * Actor contact points from a capture's headers + decoded body. Returns
- * null when nothing was found (store NULL, not an empty object).
+ * null when nothing was found (store NULL, not an empty object). Legacy
+ * BTC and TRON wallets must pass Base58Check, bc1 wallets their bech32 /
+ * bech32m checksum, so random base64 / tokens don't read as wallets.
  */
-export function extractActorIocs(input: ActorIocInput): ActorIocs | null {
+export async function extractActorIocs(input: ActorIocInput): Promise<ActorIocs | null> {
   const fromAddr = parseEmailAddress(input.fromAddress);
   const fromReg = regDomainOf(hostOf(fromAddr));
   const trap = (input.trapAddress ?? "").toLowerCase().trim();
@@ -312,7 +390,11 @@ export function extractActorIocs(input: ActorIocInput): ActorIocs | null {
     out.reply_to = replyAddr;
   }
 
-  const body = (input.body ?? "").slice(0, IOC_SCAN_MAX_CHARS);
+  const body = (input.body ?? "")
+    .slice(0, IOC_SCAN_MAX_CHARS)
+    .split(/\r?\n/)
+    .filter((line) => !BASE64_LINE_RE.test(line.trim()))
+    .join("\n");
 
   for (const m of body.matchAll(EMAIL_RE)) {
     const addr = m[0].toLowerCase().replace(/\.+$/, "");
@@ -337,13 +419,17 @@ export function extractActorIocs(input: ActorIocInput): ActorIocs | null {
     pushCapped(out.wallets.eth, m[0].toLowerCase(), ACTOR_IOC_LIMITS.wallets);
   }
   for (const m of text.matchAll(BTC_BECH32_RE)) {
-    pushCapped(out.wallets.btc, m[0], ACTOR_IOC_LIMITS.wallets);
+    if (isValidBech32BtcAddress(m[0])) pushCapped(out.wallets.btc, m[0], ACTOR_IOC_LIMITS.wallets);
   }
+  // Bounded checksum work per message (two SHA-256 digests per candidate).
+  let checks = 0;
   for (const m of text.matchAll(BTC_LEGACY_RE)) {
-    if (looksLikeBase58Key(m[0])) pushCapped(out.wallets.btc, m[0], ACTOR_IOC_LIMITS.wallets);
+    if (out.wallets.btc.length >= ACTOR_IOC_LIMITS.wallets || ++checks > BASE58_CHECK_MAX) break;
+    if (await isBase58CheckAddress(m[0], [0x00, 0x05])) pushCapped(out.wallets.btc, m[0], ACTOR_IOC_LIMITS.wallets);
   }
   for (const m of text.matchAll(TRON_RE)) {
-    if (looksLikeBase58Key(m[0])) pushCapped(out.wallets.tron, m[0], ACTOR_IOC_LIMITS.wallets);
+    if (out.wallets.tron.length >= ACTOR_IOC_LIMITS.wallets || ++checks > BASE58_CHECK_MAX) break;
+    if (await isBase58CheckAddress(m[0], [0x41])) pushCapped(out.wallets.tron, m[0], ACTOR_IOC_LIMITS.wallets);
   }
 
   const empty = !out.reply_to && out.emails.length === 0 && out.phones.length === 0
@@ -366,10 +452,38 @@ const IPINFO_CACHE_TTL_S = 7 * 24 * 60 * 60;
 const IPINFO_MISS = "MISS";
 
 /**
+ * Spam-trap ipinfo lookups per UTC day. ipinfo's 45K/month budget
+ * (GEO_MONTHLY_LIMIT, lib/geoip.ts) is shared with threat enrichment and
+ * the DMARC rollup, so the trap takes at most this many; past it the
+ * capture keeps the local GeoIP answer only.
+ */
+export const SPAM_TRAP_IPINFO_DAILY_CAP = 200;
+
+/**
+ * Reserve one spam-trap ipinfo lookup against the daily cap (KV counter,
+ * UTC day — the reserveWorkersAiCall pattern, lib/workers-ai.ts).
+ * Best-effort (KV is eventually consistent); a KV failure fails CLOSED.
+ */
+export async function reserveSpamTrapIpinfoLookup(env: Env, now: Date = new Date()): Promise<boolean> {
+  if (!env.CACHE) return false;
+  const key = `spam_trap:ipinfo_calls:${now.toISOString().slice(0, 10)}`;
+  try {
+    const used = Number((await env.CACHE.get(key)) ?? "0") || 0;
+    if (used >= SPAM_TRAP_IPINFO_DAILY_CAP) return false;
+    await env.CACHE.put(key, String(used + 1), { expirationTtl: 2 * 86_400 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * ASN / org (and country / lat / lng when the local DB had none) from
  * ipinfo through the platform's existing budgeted helper (batchGeoLookup:
- * monthly KV quota, private IPs filtered). KV-cached per IP for 7 days so
- * one run fanning out across a dozen traps costs one lookup.
+ * monthly KV quota, private IPs filtered), behind the spam-trap daily cap.
+ * KV-cached per IP for 7 days so one run fanning out across a dozen traps
+ * costs one lookup. A miss is cached only when ipinfo ANSWERED without a
+ * location; a 429 / HTTP error / timeout is not cached and is retried.
  */
 async function ipinfoLookup(env: Env, ip: string): Promise<SendingIpGeo | null> {
   const key = `spam_trap:ipinfo:${ip}`;
@@ -379,13 +493,14 @@ async function ipinfoLookup(env: Env, ip: string): Promise<SendingIpGeo | null> 
     if (cached) return JSON.parse(cached) as SendingIpGeo;
   } catch { /* cache miss */ }
 
-  const { results, attempted } = await batchGeoLookup([ip], env.CACHE, env.IPINFO_TOKEN);
+  if (!(await reserveSpamTrapIpinfoLookup(env))) return null;
+
+  const { results, answeredEmpty } = await batchGeoLookup([ip], env.CACHE, env.IPINFO_TOKEN);
   const g = results.get(ip);
   const geo: SendingIpGeo | null = g
     ? { countryCode: g.countryCode, city: null, lat: g.lat, lng: g.lng, asn: g.as, org: g.org }
     : null;
-  // Cache a miss only when the lookup was actually made (not quota-skipped).
-  if (geo || attempted.has(ip)) {
+  if (geo || answeredEmpty.has(ip)) {
     try {
       await env.CACHE.put(key, geo ? JSON.stringify(geo) : IPINFO_MISS, { expirationTtl: IPINFO_CACHE_TTL_S });
     } catch { /* non-fatal */ }
@@ -395,10 +510,11 @@ async function ipinfoLookup(env: Env, ip: string): Promise<SendingIpGeo | null> 
 
 /**
  * Geolocate a sending IP with the platform's existing sources: the local
- * GeoLite2 DB (GEOIP_DB, lookupGeoMmdb — country / city / lat / lng) first,
- * then ipinfo (lib/geoip.ts, the DMARC rollup's source) for the ASN / org
- * and anything the local DB lacked. IPv4 only (both sources are). Never
- * throws; null when nothing resolved.
+ * GeoLite2 DB (GEOIP_DB, lookupGeoMmdb — country / city / lat / lng; the
+ * import stores no ASN) first, then ipinfo (lib/geoip.ts, the DMARC
+ * rollup's source; capped per day) for the ASN / org and anything the
+ * local DB lacked. IPv4 only (both sources are). Never throws; null when
+ * nothing resolved. Callers run it AFTER the capture INSERT.
  */
 export async function geolocateSendingIp(env: Env, ip: string | null): Promise<SendingIpGeo | null> {
   if (!ip || !parseIpv4(ip) || !isPublicSendingIp(ip)) return null;
@@ -428,4 +544,90 @@ export async function geolocateSendingIp(env: Env, ip: string | null): Promise<S
   }
   const any = Object.values(geo).some((v) => v !== null);
   return any ? geo : null;
+}
+
+// ─── Decoded text body (IOC input) ──────────────────────────────────
+
+const MIME_MAX_DEPTH = 5;
+
+function splitHeadersBody(raw: string): { headers: string; body: string } {
+  const m = raw.match(/\r?\n\r?\n/);
+  if (!m || m.index === undefined) return { headers: raw, body: "" };
+  return { headers: raw.slice(0, m.index), body: raw.slice(m.index + m[0].length) };
+}
+
+function headerValue(headers: string, name: string): string {
+  const unfolded = headers.replace(/\r?\n[ \t]+/g, " ");
+  const m = unfolded.match(new RegExp(`^${name}:[ \\t]*(.*)$`, "im"));
+  return (m?.[1] ?? "").trim();
+}
+
+function decodeQp(text: string): string {
+  const bytes: number[] = [];
+  const s = text.replace(/=\r?\n/g, "");
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "=" && /^[0-9A-Fa-f]{2}$/.test(s.slice(i + 1, i + 3))) {
+      bytes.push(parseInt(s.slice(i + 1, i + 3), 16));
+      i += 2;
+    } else {
+      const code = s.charCodeAt(i);
+      if (code < 0x80) bytes.push(code);
+      else for (const b of new TextEncoder().encode(c)) bytes.push(b);
+    }
+  }
+  return new TextDecoder("utf-8").decode(new Uint8Array(bytes));
+}
+
+function decodeB64(text: string): string | null {
+  try {
+    const bin = atob(text.replace(/\s+/g, ""));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder("utf-8").decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+function textOfEntity(headers: string, body: string, depth: number, out: string[]): void {
+  const ct = headerValue(headers, "content-type").toLowerCase();
+  const type = (ct.split(";")[0] ?? "").trim() || "text/plain"; // RFC 2045 default
+  if (type.startsWith("multipart/")) {
+    if (depth >= MIME_MAX_DEPTH) return;
+    const b = headerValue(headers, "content-type").match(/boundary\s*=\s*"?([^";\r\n]+)"?/i)?.[1];
+    if (!b) return;
+    const delim = `--${b.trim()}`;
+    const parts = body.split(delim).slice(1);
+    for (const part of parts) {
+      if (part.startsWith("--")) break; // closing delimiter
+      const { headers: ph, body: pb } = splitHeadersBody(part.replace(/^[ \t]*\r?\n/, ""));
+      textOfEntity(ph, pb, depth + 1, out);
+    }
+    return;
+  }
+  if (type !== "text/plain" && type !== "text/html") return; // attachments, images, …
+  if (/attachment/i.test(headerValue(headers, "content-disposition"))) return;
+  const cte = headerValue(headers, "content-transfer-encoding").toLowerCase();
+  if (cte === "base64") {
+    const decoded = decodeB64(body);
+    if (decoded !== null) out.push(decoded);
+    return;
+  }
+  out.push(cte === "quoted-printable" ? decodeQp(body) : body);
+}
+
+/**
+ * The message's text/plain + text/html content, transfer-decoded (base64,
+ * quoted-printable), walking nested multiparts and skipping every non-text
+ * or attachment part. Used as the IOC scan input so raw base64 (an
+ * undecoded body or an attachment) never reaches the wallet regexes.
+ * (spam-trap.ts's extractBody, which feeds URL extraction and the stored
+ * preview, is unchanged.)
+ */
+export function extractDecodedTextBody(rawText: string): string {
+  const { headers, body } = splitHeadersBody(rawText);
+  const out: string[] = [];
+  textOfEntity(headers, body, 0, out);
+  return out.join("\n");
 }

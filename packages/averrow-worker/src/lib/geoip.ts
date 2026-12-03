@@ -81,6 +81,9 @@ let _rawLogCount = 0;
 interface LookupResult {
   geo: GeoIPResult | null;
   rateLimited: boolean;
+  /** True when the request failed (HTTP error, timeout, bad JSON) — a
+   *  transient outcome, unlike a successful answer that resolved nothing. */
+  failed?: boolean;
 }
 
 async function lookupSingleIP(ip: string, token?: string): Promise<LookupResult> {
@@ -94,13 +97,13 @@ async function lookupSingleIP(ip: string, token?: string): Promise<LookupResult>
 
     if (res.status === 429) {
       console.warn(`[geoip] Rate limited (429) on ${ip}`);
-      return { geo: null, rateLimited: true };
+      return { geo: null, rateLimited: true, failed: true };
     }
 
     if (!res.ok) {
       const bodyPreview = await res.text().catch(() => "");
       console.error(`[geoip] HTTP ${res.status} for ${ip}: ${bodyPreview.slice(0, 200)}`);
-      return { geo: null, rateLimited: false };
+      return { geo: null, rateLimited: false, failed: true };
     }
 
     const bodyText = await res.text();
@@ -116,7 +119,7 @@ async function lookupSingleIP(ip: string, token?: string): Promise<LookupResult>
     return { geo: parseIpinfoResponse(ip, data), rateLimited: false };
   } catch (err) {
     console.error(`[geoip] fetch error for ${ip}:`, err);
-    return { geo: null, rateLimited: false };
+    return { geo: null, rateLimited: false, failed: true };
   }
 }
 
@@ -163,16 +166,21 @@ function parseIpinfoResponse(ip: string, data: IpinfoResponse): GeoIPResult | nu
 
 /**
  * Batch-resolve IPs to geo data via ipinfo.io.
- * Returns { results, attempted } so callers know which IPs were actually looked up.
+ * Returns { results, attempted } so callers know which IPs were actually
+ * looked up, plus `answeredEmpty`: IPs ipinfo answered successfully without
+ * a location (bogon / no data) — as opposed to an attempted lookup that
+ * failed (429, HTTP error, timeout), which is in `attempted` but neither
+ * `results` nor `answeredEmpty`.
  */
 export async function batchGeoLookup(
   ips: string[],
   kv?: KVNamespace,
   token?: string,
-): Promise<{ results: Map<string, GeoIPResult>; attempted: Set<string> }> {
+): Promise<{ results: Map<string, GeoIPResult>; attempted: Set<string>; answeredEmpty: Set<string> }> {
   const results = new Map<string, GeoIPResult>();
   const attempted = new Set<string>();
-  if (ips.length === 0) return { results, attempted };
+  const answeredEmpty = new Set<string>();
+  if (ips.length === 0) return { results, attempted, answeredEmpty };
 
   // Filter out private/bogon IPs — they waste quota
   const publicIps = [...new Set(ips)].filter(ip => !isPrivateIP(ip));
@@ -181,7 +189,7 @@ export async function batchGeoLookup(
   }
 
   if (publicIps.length === 0) {
-    return { results, attempted };
+    return { results, attempted, answeredEmpty };
   }
 
   // Check monthly budget
@@ -189,7 +197,7 @@ export async function batchGeoLookup(
     const usage = await getGeoUsage(kv);
     if (usage >= GEO_MONTHLY_LIMIT) {
       console.warn(`[geoip] Monthly budget exhausted: ${usage}/${GEO_MONTHLY_LIMIT} — skipping all lookups`);
-      return { results, attempted };
+      return { results, attempted, answeredEmpty };
     }
     const remaining = GEO_MONTHLY_LIMIT - usage;
   }
@@ -203,7 +211,7 @@ export async function batchGeoLookup(
   for (let i = 0; i < batch.length; i++) {
     const ip = batch[i]!;
     attempted.add(ip);
-    const { geo, rateLimited } = await lookupSingleIP(ip, token);
+    const { geo, rateLimited, failed } = await lookupSingleIP(ip, token);
 
     if (rateLimited) {
       console.warn(`[geoip] HTTP 429 — stopping batch (${i} of ${batch.length} completed)`);
@@ -213,6 +221,8 @@ export async function batchGeoLookup(
     if (geo) {
       results.set(ip, geo);
       successCount++;
+    } else if (!failed) {
+      answeredEmpty.add(ip);
     }
 
     // Brief pause between requests
@@ -227,7 +237,7 @@ export async function batchGeoLookup(
   }
 
 
-  return { results, attempted };
+  return { results, attempted, answeredEmpty };
 }
 
 /**

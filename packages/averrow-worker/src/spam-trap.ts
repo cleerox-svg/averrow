@@ -14,10 +14,11 @@ import type { EmailMessage } from "./dmarc-receiver";
 import { extractDomain } from "./lib/domain-utils";
 import { createNotification } from "./lib/notifications";
 import { bumpBrandThreatCountStmt } from "./db/brands";
+import { store } from "./lib/db-registry";
 import { isGenericBrandName, matchGenericBrand } from "./lib/brandDetect";
 import {
   extractReceivedHeaders, extractSendingIp, extractHeloHostname,
-  deriveSpamTrapFanoutKey, extractActorIocs, geolocateSendingIp,
+  deriveSpamTrapFanoutKey, extractActorIocs, geolocateSendingIp, extractDecodedTextBody,
 } from "./lib/spam-trap-intel";
 
 // ─── Interfaces ────────────────────────────────────────────────────
@@ -96,10 +97,10 @@ export async function handleSpamTrapEmail(message: EmailMessage, env: Env): Prom
   // contact IOCs (no-link 419 scams). Staff-only evidence — never threats.
   const replyTo = headers["reply-to"] || null;
   const fanoutKey = deriveSpamTrapFanoutKey({ subject, fromAddress: from, replyTo, trapAddress: to });
-  const actorIocs = extractActorIocs({ fromAddress: from, replyTo, trapAddress: to, body });
-
-  // Best-effort geo / ASN of the sending IP; a failure never fails the capture.
-  const geo = await geolocateSendingIp(env, sendingIp).catch(() => null);
+  const actorIocs = await extractActorIocs({
+    fromAddress: from, replyTo, trapAddress: to, body: extractDecodedTextBody(rawText),
+  })
+    .catch(() => null);
 
   // Store the capture
   const captureResult = await env.DB.prepare(`
@@ -112,10 +113,9 @@ export async function handleSpamTrapEmail(message: EmailMessage, env: Env): Prom
       spoofed_brand_id, spoofed_domain, brand_match_method, brand_confidence,
       category, severity,
       raw_headers, body_preview,
-      country_code, city, lat, lng, asn, org,
       fanout_key, actor_iocs
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-              ?, ?, ?, ?, ?, ?, ?, ?)
+              ?, ?)
   `).bind(
     to, trapInfo.domain, trapInfo.channel, trapInfo.campaignId,
     from, fromDomain, replyTo, headers["return-path"] || null,
@@ -129,8 +129,6 @@ export async function handleSpamTrapEmail(message: EmailMessage, env: Env): Prom
     brandMatch?.method || null, brandMatch?.confidence || 0,
     classification.category, severity,
     truncateHeaders(rawText, 5000), body.substring(0, 500),
-    geo?.countryCode ?? null, geo?.city ?? null, geo?.lat ?? null, geo?.lng ?? null,
-    geo?.asn ?? null, geo?.org ?? null,
     fanoutKey, actorIocs ? JSON.stringify(actorIocs) : null
   ).run();
 
@@ -205,6 +203,21 @@ export async function handleSpamTrapEmail(message: EmailMessage, env: Env): Prom
     }
   }
 
+  // Geo / ASN of the sending IP AFTER the capture is stored: the ipinfo
+  // fallback can take seconds, and a failure must never lose the capture.
+  // (This handler already runs under the email event's ctx.waitUntil.)
+  if (captureId && sendingIp) {
+    try {
+      const geo = await geolocateSendingIp(env, sendingIp);
+      if (geo) {
+        await store(env, "core").prepare(
+          "UPDATE spam_trap_captures SET country_code = ?, city = ?, lat = ?, lng = ?, asn = ?, org = ? WHERE id = ?"
+        ).bind(geo.countryCode, geo.city, geo.lat, geo.lng, geo.asn, geo.org, captureId).run();
+      }
+    } catch {
+      // best-effort
+    }
+  }
 }
 
 // ─── Trap Address Parser ───────────────────────────────────────────
