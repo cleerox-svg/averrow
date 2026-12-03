@@ -14,7 +14,7 @@
  */
 
 import { json } from "../lib/cors";
-import { handler, parsePagination, success, error, parseBody } from "../lib/handler-utils";
+import { handler, parsePagination, success, error, parseBody, safeErrorMessage } from "../lib/handler-utils";
 import type { Env } from "../types";
 import { executePasteSeeding } from "../seeders/paste-seeder";
 import { byDesc, byId, historyParts, preferFinalizedRun, unionFirst, unionRows } from '../lib/telemetry-read';
@@ -383,18 +383,24 @@ function reparseAuthColumns(rawHeaders: string): Array<string | null> | null {
 /** Sending-IP geo lookups per reparse-auth page (fan-out repeats are KV-cached). */
 const REPARSE_GEO_MAX = 50;
 export const REPARSE_DEFAULT_LIMIT = 200;
-export const REPARSE_MAX_LIMIT = 500;
+/** Rows per page. Each row costs one D1 batch (+ at most one geo lookup). */
+export const REPARSE_MAX_LIMIT = 300;
 
 /**
  * POST /api/spam-trap/reparse-auth?cursor=<id>&limit=<n>&dry_run=1
  *
  * One keyset page (`id > cursor ORDER BY id LIMIT n`) of re-parsing stored
  * captures: auth columns (written only when they changed), sending IP +
- * HELO from the Cloudflare hop, sending-IP geo for rows without a country
- * (≤ REPARSE_GEO_MAX lookups per page; the cursor moves past rows that
- * never resolve, so they aren't re-spent on), and fanout_key where NULL.
- * dry_run counts what would change and writes nothing. Every non-dry call
- * writes one audit_log row (`spam_trap_reparse`).
+ * HELO from the Cloudflare hop, sending-IP geo for rows without a country,
+ * and fanout_key where NULL. A row's writes go in one D1 batch.
+ *
+ * Geo is capped at REPARSE_GEO_MAX lookups per page. The page ENDS at the
+ * first row that still needs geo once the cap is spent (that row is not
+ * touched, and next_cursor is the last row fully processed), so calling
+ * again with next_cursor until `done` geolocates every row. A row whose
+ * lookup was attempted but resolved nothing is passed, not retried.
+ * dry_run counts what would change, writes nothing and does no lookups.
+ * Every non-dry call writes one audit_log row (`spam_trap_reparse`).
  */
 export async function handleSpamTrapReparseAuth(request: Request, env: Env, userId: string | null): Promise<Response> {
   const origin = request.headers.get("Origin");
@@ -421,23 +427,15 @@ export async function handleSpamTrapReparseAuth(request: Request, env: Env, user
     ).bind(cursor, limit).all<ReparseAuthRow>();
     const list = rows.results ?? [];
 
+    let scanned = 0;
+    let lastProcessedId: number | null = null;
+    let geoBudgetHit = false;
     let updated = 0;
     let ipFixed = 0;
     let fanoutKeyed = 0;
     let geolocated = 0;
     let geoBudget = REPARSE_GEO_MAX;
     for (const row of list) {
-      const auth = reparseAuthColumns(row.raw_headers);
-      const stored = [row.spf_result, row.spf_domain, row.dkim_result, row.dkim_domain, row.dmarc_result, row.dmarc_disposition];
-      if (auth && auth.some((v, i) => v !== stored[i])) {
-        if (!dryRun) {
-          await db.prepare(
-            "UPDATE spam_trap_captures SET spf_result=?, spf_domain=?, dkim_result=?, dkim_domain=?, dmarc_result=?, dmarc_disposition=? WHERE id=?"
-          ).bind(...auth, row.id).run();
-        }
-        updated++;
-      }
-
       // Sending IP / HELO from the Cloudflare hop (the pre-fix parser only
       // read `[ip]` and stored loopback / private / wrong addresses). A
       // changed IP clears the old geo so it is re-resolved below. A stored
@@ -447,26 +445,40 @@ export async function handleSpamTrapReparseAuth(request: Request, env: Env, user
       const ip = parsedIp ?? (row.sending_ip && isPublicSendingIp(row.sending_ip) ? row.sending_ip : null);
       const helo = extractHeloHostname(received) ?? row.helo_hostname;
       const ipChanged = ip !== row.sending_ip;
+      const needsGeo = !dryRun && ip !== null && (ipChanged || row.country_code === null);
+      if (needsGeo && geoBudget <= 0) {
+        geoBudgetHit = true;
+        break; // this row starts the next page
+      }
+
+      const writes: D1PreparedStatement[] = [];
+      const auth = reparseAuthColumns(row.raw_headers);
+      const stored = [row.spf_result, row.spf_domain, row.dkim_result, row.dkim_domain, row.dmarc_result, row.dmarc_disposition];
+      if (auth && auth.some((v, i) => v !== stored[i])) {
+        writes.push(db.prepare(
+          "UPDATE spam_trap_captures SET spf_result=?, spf_domain=?, dkim_result=?, dkim_domain=?, dmarc_result=?, dmarc_disposition=? WHERE id=?"
+        ).bind(...auth, row.id));
+        updated++;
+      }
+
       if (ipChanged || helo !== row.helo_hostname) {
-        if (!dryRun) {
-          await db.prepare(
-            ipChanged
-              ? `UPDATE spam_trap_captures SET sending_ip = ?, helo_hostname = ?,
-                   country_code = NULL, city = NULL, lat = NULL, lng = NULL, asn = NULL, org = NULL
-                 WHERE id = ?`
-              : "UPDATE spam_trap_captures SET sending_ip = ?, helo_hostname = ? WHERE id = ?"
-          ).bind(ip, helo, row.id).run();
-        }
+        writes.push(db.prepare(
+          ipChanged
+            ? `UPDATE spam_trap_captures SET sending_ip = ?, helo_hostname = ?,
+                 country_code = NULL, city = NULL, lat = NULL, lng = NULL, asn = NULL, org = NULL
+               WHERE id = ?`
+            : "UPDATE spam_trap_captures SET sending_ip = ?, helo_hostname = ? WHERE id = ?"
+        ).bind(ip, helo, row.id));
         if (ipChanged) ipFixed++;
       }
 
-      if (!dryRun && ip && (ipChanged || row.country_code === null) && geoBudget > 0) {
+      if (needsGeo && ip) {
         geoBudget--;
         const geo = await geolocateSendingIp(env, ip).catch(() => null);
         if (geo) {
-          await db.prepare(
+          writes.push(db.prepare(
             "UPDATE spam_trap_captures SET country_code = ?, city = ?, lat = ?, lng = ?, asn = ?, org = ? WHERE id = ?"
-          ).bind(geo.countryCode, geo.city, geo.lat, geo.lng, geo.asn, geo.org, row.id).run();
+          ).bind(geo.countryCode, geo.city, geo.lat, geo.lng, geo.asn, geo.org, row.id));
           geolocated++;
         }
       }
@@ -477,20 +489,25 @@ export async function handleSpamTrapReparseAuth(request: Request, env: Env, user
           replyTo: row.reply_to, trapAddress: row.trap_address,
         });
         if (key) {
-          if (!dryRun) {
-            await db.prepare(
-              "UPDATE spam_trap_captures SET fanout_key = ? WHERE id = ? AND fanout_key IS NULL"
-            ).bind(key, row.id).run();
-          }
+          writes.push(db.prepare(
+            "UPDATE spam_trap_captures SET fanout_key = ? WHERE id = ? AND fanout_key IS NULL"
+          ).bind(key, row.id));
           fanoutKeyed++;
         }
       }
+
+      // One round-trip per row; statements run in order (an IP change's
+      // geo reset lands before the new geo).
+      if (!dryRun && writes.length > 0) await db.batch(writes);
+      scanned++;
+      lastProcessedId = row.id;
     }
 
-    const last = list[list.length - 1];
-    const nextCursor = list.length === limit && last ? last.id : null;
+    const nextCursor = geoBudgetHit
+      ? lastProcessedId
+      : (list.length === limit ? lastProcessedId : null);
     const data = {
-      dry_run: dryRun, scanned: list.length, updated,
+      dry_run: dryRun, scanned, updated,
       ip_fixed: ipFixed, fanout_keyed: fanoutKeyed, geolocated,
       cursor, next_cursor: nextCursor, done: nextCursor === null,
     };
@@ -505,7 +522,7 @@ export async function handleSpamTrapReparseAuth(request: Request, env: Env, user
     }
     return json({ success: true, ...data }, 200, origin);
   } catch (err) {
-    return error(String(err), 500, origin);
+    return error(safeErrorMessage(err), 500, origin);
   }
 }
 

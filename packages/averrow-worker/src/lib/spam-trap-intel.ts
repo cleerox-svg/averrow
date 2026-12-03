@@ -286,11 +286,16 @@ function pushCapped(list: string[], value: string, cap: number): void {
 }
 
 const EMAIL_RE = /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}/g;
-// International numbers only: a '+' then digits / space / ( ) . - — the
-// digit count (9–15, E.164) is checked in code. Linear: one bounded class.
-const PHONE_RE = /\+[\d ().-]{8,25}/g;
+// International numbers only: a '+' (not inside a token) and a digit, then
+// digit groups joined by a single space / hyphen that must be followed by a
+// digit or '(' — so "+234 803 123 4567 - 24/7" stops before " - 24/7".
+// The digit count (9–15, E.164) is checked in code. Linear: the separator
+// class and the group class are disjoint, and the groups are bounded.
+const PHONE_RE = /(?<![\w+])\+\d[\d().]*(?:[ -][\d(][\d().]*){0,6}/g;
 const ETH_RE = /(?<![0-9A-Za-z])0x[0-9a-fA-F]{40}(?![0-9A-Za-z])/g;
-const BTC_BECH32_RE = /(?<![0-9A-Za-z])bc1[ac-hj-np-z02-9]{11,71}(?![0-9A-Za-z])/g;
+// Case-insensitive (bech32 is all-lower or all-upper; the validator
+// lowercases and rejects mixed case via the checksum).
+const BTC_BECH32_RE = /(?<![0-9A-Za-z])bc1[ac-hj-np-z02-9]{11,71}(?![0-9A-Za-z])/gi;
 const BTC_LEGACY_RE = /(?<![0-9A-Za-z])[13][1-9A-HJ-NP-Za-km-z]{25,34}(?![0-9A-Za-z])/g;
 const TRON_RE = /(?<![0-9A-Za-z])T[1-9A-HJ-NP-Za-km-z]{33}(?![0-9A-Za-z])/g;
 /** A line that is still a base64 block (an undecoded part): skipped. */
@@ -549,11 +554,19 @@ export async function geolocateSendingIp(env: Env, ip: string | null): Promise<S
 // ─── Decoded text body (IOC input) ──────────────────────────────────
 
 const MIME_MAX_DEPTH = 5;
+/** MIME parts visited per message (all levels). */
+const MIME_MAX_PARTS = 100;
+/** Encoded characters decoded per text part — enough for IOC_SCAN_MAX_CHARS. */
+const PART_DECODE_MAX_CHARS = 64_000;
+/** Header block length read per part (a part with no blank line is all "headers"). */
+const PART_HEADER_MAX_CHARS = 16_000;
+
+const UTF8 = new TextDecoder("utf-8");
 
 function splitHeadersBody(raw: string): { headers: string; body: string } {
   const m = raw.match(/\r?\n\r?\n/);
-  if (!m || m.index === undefined) return { headers: raw, body: "" };
-  return { headers: raw.slice(0, m.index), body: raw.slice(m.index + m[0].length) };
+  if (!m || m.index === undefined) return { headers: raw.slice(0, PART_HEADER_MAX_CHARS), body: "" };
+  return { headers: raw.slice(0, Math.min(m.index, PART_HEADER_MAX_CHARS)), body: raw.slice(m.index + m[0].length) };
 }
 
 function headerValue(headers: string, name: string): string {
@@ -562,35 +575,35 @@ function headerValue(headers: string, name: string): string {
   return (m?.[1] ?? "").trim();
 }
 
+/** Quoted-printable → text. Each run of `=XX` escapes is one UTF-8 decode;
+ *  everything else is kept as-is (no per-character work). */
 function decodeQp(text: string): string {
-  const bytes: number[] = [];
-  const s = text.replace(/=\r?\n/g, "");
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i]!;
-    if (c === "=" && /^[0-9A-Fa-f]{2}$/.test(s.slice(i + 1, i + 3))) {
-      bytes.push(parseInt(s.slice(i + 1, i + 3), 16));
-      i += 2;
-    } else {
-      const code = s.charCodeAt(i);
-      if (code < 0x80) bytes.push(code);
-      else for (const b of new TextEncoder().encode(c)) bytes.push(b);
-    }
-  }
-  return new TextDecoder("utf-8").decode(new Uint8Array(bytes));
+  const s = text.slice(0, PART_DECODE_MAX_CHARS).replace(/=\r?\n/g, "");
+  return s.replace(/(?:=[0-9A-Fa-f]{2})+/g, (run) => {
+    const bytes = new Uint8Array(run.length / 3);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(run.slice(i * 3 + 1, i * 3 + 3), 16);
+    return UTF8.decode(bytes);
+  });
 }
 
 function decodeB64(text: string): string | null {
   try {
-    const bin = atob(text.replace(/\s+/g, ""));
+    // Line breaks are ~3% of a wrapped base64 body; read a little extra raw,
+    // then decode whole 4-char quanta only.
+    const compact = text.slice(0, Math.ceil(PART_DECODE_MAX_CHARS * 1.1)).replace(/\s+/g, "");
+    const bin = atob(compact.slice(0, Math.min(compact.length, PART_DECODE_MAX_CHARS) & ~3));
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return new TextDecoder("utf-8").decode(bytes);
+    return UTF8.decode(bytes);
   } catch {
     return null;
   }
 }
 
-function textOfEntity(headers: string, body: string, depth: number, out: string[]): void {
+interface WalkState { out: string[]; chars: number; parts: number }
+
+function textOfEntity(headers: string, body: string, depth: number, st: WalkState): void {
+  if (st.chars >= IOC_SCAN_MAX_CHARS || ++st.parts > MIME_MAX_PARTS) return;
   const ct = headerValue(headers, "content-type").toLowerCase();
   const type = (ct.split(";")[0] ?? "").trim() || "text/plain"; // RFC 2045 default
   if (type.startsWith("multipart/")) {
@@ -598,36 +611,43 @@ function textOfEntity(headers: string, body: string, depth: number, out: string[
     const b = headerValue(headers, "content-type").match(/boundary\s*=\s*"?([^";\r\n]+)"?/i)?.[1];
     if (!b) return;
     const delim = `--${b.trim()}`;
-    const parts = body.split(delim).slice(1);
+    // split with a limit stops scanning the body after MIME_MAX_PARTS parts.
+    const parts = body.split(delim, MIME_MAX_PARTS + 1).slice(1);
     for (const part of parts) {
+      if (st.chars >= IOC_SCAN_MAX_CHARS || st.parts >= MIME_MAX_PARTS) return;
       if (part.startsWith("--")) break; // closing delimiter
       const { headers: ph, body: pb } = splitHeadersBody(part.replace(/^[ \t]*\r?\n/, ""));
-      textOfEntity(ph, pb, depth + 1, out);
+      textOfEntity(ph, pb, depth + 1, st);
     }
     return;
   }
   if (type !== "text/plain" && type !== "text/html") return; // attachments, images, …
   if (/attachment/i.test(headerValue(headers, "content-disposition"))) return;
   const cte = headerValue(headers, "content-transfer-encoding").toLowerCase();
-  if (cte === "base64") {
-    const decoded = decodeB64(body);
-    if (decoded !== null) out.push(decoded);
-    return;
-  }
-  out.push(cte === "quoted-printable" ? decodeQp(body) : body);
+  let text: string | null;
+  if (cte === "base64") text = decodeB64(body);
+  else if (cte === "quoted-printable") text = decodeQp(body);
+  else text = body.slice(0, PART_DECODE_MAX_CHARS);
+  if (text === null) return;
+  const room = IOC_SCAN_MAX_CHARS - st.chars;
+  const kept = text.length > room ? text.slice(0, room) : text;
+  st.out.push(kept);
+  st.chars += kept.length + 1;
 }
 
 /**
  * The message's text/plain + text/html content, transfer-decoded (base64,
  * quoted-printable), walking nested multiparts and skipping every non-text
- * or attachment part. Used as the IOC scan input so raw base64 (an
+ * or attachment part. Bounded: ≤ MIME_MAX_PARTS parts, ≤ PART_DECODE_MAX_CHARS
+ * decoded per part, and the walk stops once IOC_SCAN_MAX_CHARS of text are
+ * collected (the IOC scan reads no more). Used as the IOC scan input so raw base64 (an
  * undecoded body or an attachment) never reaches the wallet regexes.
  * (spam-trap.ts's extractBody, which feeds URL extraction and the stored
  * preview, is unchanged.)
  */
 export function extractDecodedTextBody(rawText: string): string {
   const { headers, body } = splitHeadersBody(rawText);
-  const out: string[] = [];
-  textOfEntity(headers, body, 0, out);
-  return out.join("\n");
+  const st: WalkState = { out: [], chars: 0, parts: 0 };
+  textOfEntity(headers, body, 0, st);
+  return st.out.join("\n").slice(0, IOC_SCAN_MAX_CHARS);
 }

@@ -93,14 +93,10 @@ export async function handleSpamTrapEmail(message: EmailMessage, env: Env): Prom
   // Calculate severity
   const severity = calculateSeverity(authResults, brandMatch, urls.length, attachments.length);
 
-  // Campaign grouping key (one run fans out across many traps) and actor
-  // contact IOCs (no-link 419 scams). Staff-only evidence — never threats.
+  // Campaign grouping key (one run fans out across many traps). Actor IOCs
+  // are extracted after the capture is stored (below).
   const replyTo = headers["reply-to"] || null;
   const fanoutKey = deriveSpamTrapFanoutKey({ subject, fromAddress: from, replyTo, trapAddress: to });
-  const actorIocs = await extractActorIocs({
-    fromAddress: from, replyTo, trapAddress: to, body: extractDecodedTextBody(rawText),
-  })
-    .catch(() => null);
 
   // Store the capture
   const captureResult = await env.DB.prepare(`
@@ -113,9 +109,9 @@ export async function handleSpamTrapEmail(message: EmailMessage, env: Env): Prom
       spoofed_brand_id, spoofed_domain, brand_match_method, brand_confidence,
       category, severity,
       raw_headers, body_preview,
-      fanout_key, actor_iocs
+      fanout_key
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-              ?, ?)
+              ?)
   `).bind(
     to, trapInfo.domain, trapInfo.channel, trapInfo.campaignId,
     from, fromDomain, replyTo, headers["return-path"] || null,
@@ -129,10 +125,30 @@ export async function handleSpamTrapEmail(message: EmailMessage, env: Env): Prom
     brandMatch?.method || null, brandMatch?.confidence || 0,
     classification.category, severity,
     truncateHeaders(rawText, 5000), body.substring(0, 500),
-    fanoutKey, actorIocs ? JSON.stringify(actorIocs) : null
+    fanoutKey
   ).run();
 
   const captureId = captureResult.meta?.last_row_id;
+
+  // Actor contact IOCs (no-link 419 scams) — staff-only evidence, never
+  // threats. Extracted AFTER the INSERT, from the decoded text parts, and
+  // written by a follow-up UPDATE: the decode is bounded
+  // (extractDecodedTextBody) but a slow or failing extraction must never
+  // delay or lose the capture.
+  if (captureId) {
+    try {
+      const actorIocs = await extractActorIocs({
+        fromAddress: from, replyTo, trapAddress: to, body: extractDecodedTextBody(rawText),
+      });
+      if (actorIocs) {
+        await store(env, "core").prepare(
+          "UPDATE spam_trap_captures SET actor_iocs = ? WHERE id = ?"
+        ).bind(JSON.stringify(actorIocs), captureId).run();
+      }
+    } catch {
+      // best-effort
+    }
+  }
 
   // Update seed address catch count
   await env.DB.prepare(`

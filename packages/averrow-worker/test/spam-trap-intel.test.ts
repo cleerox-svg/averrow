@@ -38,6 +38,25 @@ describe("extractReceivedHeaders", () => {
 });
 
 describe("extractSendingIp", () => {
+  // L-d: pins the exact hop format the parser relies on (the one documented
+  // in spam-trap-intel.ts): `from <helo> (<ip>)`, folded, then
+  // `by cloudflare-email.net (cloudflare) id <id> for <trap>; <date>`.
+  // If Cloudflare changes this format, this test is the one to update.
+  it("reads the exact Cloudflare Email Routing hop format", () => {
+    const raw = [
+      "Received: from mail.nash-yug.ru (168.113.175.63)",
+      "        by cloudflare-email.net (cloudflare) id fKBV9HH7Nydp",
+      "        for <support-fp01@averrow.ca>; Mon, 01 Dec 2026 10:00:00 +0000",
+      "From: a@nash-yug.ru", "", "x",
+    ].join("\r\n");
+    const received = extractReceivedHeaders(raw);
+    expect(extractSendingIp(received)).toBe("168.113.175.63");
+    expect(extractHeloHostname(received)).toBe("mail.nash-yug.ru");
+    // Any drift in the shape is refused, not guessed at.
+    expect(extractSendingIp(["from mail.nash-yug.ru 168.113.175.63 by cloudflare-email.net (cloudflare) id x; d"])).toBeNull();
+    expect(extractSendingIp(["from (168.113.175.63) by cloudflare-email.net (cloudflare) id x; d"])).toBeNull();
+  });
+
   it("reads the (ip) of the hop Cloudflare's MX added", () => {
     expect(extractSendingIp(extractReceivedHeaders(CF_RAW))).toBe("168.113.175.63");
   });
@@ -253,6 +272,17 @@ describe("extractActorIocs", () => {
     })).toBeNull();
   });
 
+  // B3: a trailing " - 24/7" is not glued onto the number.
+  it("does not swallow text after a phone number", async () => {
+    const iocs = await extractActorIocs({ ...base, replyTo: null, body: "Call +234 803 123 4567 - 24/7 support" });
+    expect(iocs?.phones).toEqual(["+2348031234567"]);
+  });
+
+  // B3: a '+' inside a token is not a phone.
+  it("ignores a '+' preceded by a word character", async () => {
+    expect(await extractActorIocs({ ...base, replyTo: null, body: "token abc+123456789012 here" })).toBeNull();
+  });
+
   // L1: linear phone scan on crafted input.
   it("scans a crafted 100 KB phone-like input quickly", async () => {
     const body = "+1 ".repeat(35_000);
@@ -285,6 +315,14 @@ describe("extractActorIocs", () => {
     })).toBeNull();
     expect(isValidBech32BtcAddress("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq")).toBe(true);
     expect(isValidBech32BtcAddress("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdx")).toBe(false);
+  });
+
+  // L-c: bech32 is case-insensitive (all upper case is valid, e.g. in QR text).
+  it("extracts an upper-case bech32 address", async () => {
+    const iocs = await extractActorIocs({
+      ...base, replyTo: null, body: "Send to BC1QAR0SRRR7XFKVY5L643LYDNW9RE59GTZZWF5MDQ today",
+    });
+    expect(iocs?.wallets.btc).toEqual(["BC1QAR0SRRR7XFKVY5L643LYDNW9RE59GTZZWF5MDQ"]);
   });
 
   // H2: random base64 never yields wallets (the review saw fakes in 120/200).
@@ -373,6 +411,46 @@ describe("extractDecodedTextBody", () => {
       "--B--",
     ].join("\n");
     expect(extractDecodedTextBody(raw)).toBe("");
+  });
+
+  // B1: a huge quoted-printable part must not burn seconds of CPU.
+  it("decodes a 5 MB quoted-printable part quickly (raw and =XX non-ASCII)", () => {
+    for (const unit of ["é", "=C3=A9"]) {
+      const raw = [
+        "Content-Type: text/plain; charset=utf-8", "Content-Transfer-Encoding: quoted-printable", "",
+        unit.repeat(Math.ceil(5_000_000 / unit.length)),
+      ].join("\r\n");
+      const t0 = performance.now();
+      const text = extractDecodedTextBody(raw);
+      expect(performance.now() - t0).toBeLessThan(200);
+      expect(text.length).toBeLessThanOrEqual(IOC_SCAN_MAX_CHARS);
+      expect(text.startsWith("ééé")).toBe(true);
+    }
+  });
+
+  it("decodes a 5 MB base64 part quickly", () => {
+    const raw = [
+      "Content-Type: text/plain", "Content-Transfer-Encoding: base64", "",
+      ...Array.from({ length: 70_000 }, () => b64("hello world, pay me now. ".repeat(2)).slice(0, 72)),
+    ].join("\r\n");
+    const t0 = performance.now();
+    const text = extractDecodedTextBody(raw);
+    expect(performance.now() - t0).toBeLessThan(200);
+    expect(text.length).toBeLessThanOrEqual(IOC_SCAN_MAX_CHARS);
+  });
+
+  it("stops walking once enough text is collected, and caps the part count", () => {
+    const part = ["--B", "Content-Type: text/plain", "", "x".repeat(1000)].join("\r\n");
+    const raw = ["Content-Type: multipart/mixed; boundary=B", "", ...Array.from({ length: 5000 }, () => part), "--B--"].join("\r\n");
+    const t0 = performance.now();
+    const text = extractDecodedTextBody(raw);
+    expect(performance.now() - t0).toBeLessThan(200);
+    expect(text.length).toBeLessThanOrEqual(IOC_SCAN_MAX_CHARS);
+  });
+
+  it("keeps multi-byte characters split by a soft line break", () => {
+    const raw = ["Content-Transfer-Encoding: quoted-printable", "", "caf=C3=", "=A9 ok"].join("\r\n");
+    expect(extractDecodedTextBody(raw)).toBe("café ok");
   });
 
   it("returns a plain body as-is", () => {
