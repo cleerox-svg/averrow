@@ -18,6 +18,8 @@ import {
   isDomainMarketplaceUrl,
   primaryRank,
   primaryRankSql,
+  MICROSOFT_SIGNIN_HOSTS,
+  CONSENT_PLANE_HOSTS,
   type PageStateInput,
 } from "../src/lib/page-capture-state";
 import { OFFSITE_REDIRECT_WALL, detectAntiBotWall } from "../src/lib/page-capture";
@@ -96,19 +98,19 @@ describe("classifyCapturePage", () => {
       .toEqual({ state: "other", reason: "identity_field" });
   });
 
-  it("H2: a sale lander: parked without inputs or on a marketplace host; with an email box on its own host it is identity_field", () => {
+  it("H2: a sale lander is parked — with or without an offer form's email box — unless it shows a password field", () => {
     expect(classifyCapturePage(input({
       title: "acme-sso-login.com is for sale",
       bodyText: "This domain may be for sale! Make an offer today.",
       formActions: [],
     }))).toEqual({ state: "parked_or_empty", reason: "domain_for_sale" });
-    // The phrase path needs a page with no input (a kit can say anything)…
+    // An offer form's email box does not stop it (only a password field does)…
     expect(classifyCapturePage(input({
       title: "acme-sso-login.com is for sale",
       bodyText: "This domain may be for sale! Make an offer: enter your email below.",
       identityInputs: 1, identityNearForm: true, formActions: ["/offer"],
-    }))).toEqual({ state: "other", reason: "identity_field" });
-    // …the marketplace host does not.
+    }))).toEqual({ state: "parked_or_empty", reason: "domain_for_sale" });
+    // …and the marketplace host wins regardless.
     expect(classifyCapturePage(input({
       finalUrl: "https://dan.com/buy-domain/acme-sso-login.com", title: "acme-sso-login.com is for sale",
       identityInputs: 1, identityNearForm: true, formActions: ["/offer"],
@@ -306,6 +308,19 @@ describe("2026-12-03 precision fixes — real fixtures", () => {
     }));
     expect(ebay.reason).not.toBe("domain_for_sale");
     expect(ebay).toEqual({ state: "other", reason: "identity_field" });
+    // "<host> is for sale" with an offer form (email box) on its own host → parked.
+    expect(classifyCapturePage(input({
+      targetUrl: "https://example.com/", finalUrl: "https://www.example.com/",
+      title: "Example.com is for sale", bodyText: "Send us your best offer. Email Offer amount Submit",
+      identityInputs: 1, identityNearForm: true, formActions: ["/offer"],
+    }))).toEqual({ state: "parked_or_empty", reason: "domain_for_sale" });
+    // Short page, no inputs: domain_for_sale, not empty_page.
+    expect(classifyCapturePage(input({ targetUrl: "https://example.com/", finalUrl: "https://example.com/", title: "", bodyText: "example.com is for sale!", formActions: [] })))
+      .toEqual({ state: "parked_or_empty", reason: "domain_for_sale" });
+    // "Make an offer" naming the host counts; a password field never yields to for-sale text.
+    expect(classifyCapturePage(input({ targetUrl: "https://example.com/", finalUrl: "https://example.com/", title: "example.com", bodyText: "Make an offer", formActions: [] })).reason)
+      .toBe("domain_for_sale");
+    expect(classifyCapturePage(input({ targetUrl: "https://example.com/", finalUrl: "https://example.com/", title: "example.com is for sale", passwordFields: 1 })).state).toBe("live_login");
     // "is for sale" alone (a car listing) is not a domain sale.
     expect(classifyCapturePage(input({ title: "This car is for sale", bodyText: "Low mileage. Call us.", formActions: [] })).reason).not.toBe("domain_for_sale");
   });
@@ -415,11 +430,25 @@ describe("2026-12-03 precision fixes — real fixtures", () => {
     expect(classifyCapturePage(input({ targetUrl: target, finalUrl: fin, antiBotWall: OFFSITE_REDIRECT_WALL, passwordFields: 1 }))).toEqual({ state: "blocked", reason: OFFSITE_REDIRECT_WALL });
   });
 
+  it("every Microsoft sign-in host (sovereign clouds included): a lookalike redirect without client_id is redirected_to_official_idp; with client_id it stays consent evidence", () => {
+    for (const h of ["login.microsoftonline.us", "login.windows.net", "login.chinacloudapi.cn", "login.usgovcloudapi.net",
+      "login.partner.microsoftonline.cn", "login.microsoftonline.de", ...MICROSOFT_SIGNIN_HOSTS]) {
+      const base = input({ targetUrl: "https://acme-office-verify.com/", title: "Sign in to your account", passwordFields: 1, formActions: [""] });
+      if (h !== "login.microsoftonline.com") {
+        // (login.microsoftonline.com without client_id is the offsite decoy, decided before classification.)
+        expect(classifyCapturePage({ ...base, finalUrl: `https://${h}/common/login` }), h).toEqual({ state: "other", reason: "redirected_to_official_idp" });
+      }
+      expect(classifyCapturePage({ ...base, finalUrl: `https://${h}/common/oauth2/authorize?client_id=abc` }), `${h} consent`)
+        .toEqual({ state: "live_login", reason: "password_field" });
+    }
+  });
+
   it("official IdP sign-in hosts: the vendors' own infrastructure only — never tenants, never all of *.microsoft.com", () => {
-    for (const h of ["login.okta.com", "okta.com", "login.microsoftonline.com", "login.microsoft.com", "login.live.com",
-      "account.live.com", "account.microsoft.com", "accounts.google.com", "auth.pingone.com", "api-123.duosecurity.com"]) {
+    for (const h of ["login.okta.com", "okta.com", "accounts.google.com", "auth.pingone.com", "api-123.duosecurity.com", ...MICROSOFT_SIGNIN_HOSTS]) {
       expect(isOfficialIdpSignInHost(h), h).toBe(true);
     }
+    // Every consent-plane host is an official sign-in host.
+    for (const h of CONSENT_PLANE_HOSTS) expect(isOfficialIdpSignInHost(h), h).toBe(true);
     for (const h of ["diligent.okta.com", "acme.oktapreview.com", "acme.auth0.com", "acme.us.auth0.com", "acme.onelogin.com",
       "openam-acme.forgeblocks.com", "learn.microsoft.com", "forms.microsoft.com", "www.microsoft.com", "diligent.cloudflaresso.com",
       "okta-login-verify.top", "google.com.evil.net", "acme.pages.dev", ""]) {

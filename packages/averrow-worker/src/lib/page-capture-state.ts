@@ -218,10 +218,12 @@ export const TAKEDOWN_HTTP_STATUSES: readonly number[] = [404, 410, 451];
 
 /**
  * Domain-for-sale wording (title or visible text) → `parked_or_empty` /
- * `domain_for_sale`, ONLY on a page with no credential / identity input (a
- * kit can say anything). Domain-anchored: a shop listing's "Make an offer"
- * is not a sale lander, so that phrase counts only when the page also says
- * "domain" (FOR_SALE_WITH_DOMAIN_PHRASES).
+ * `domain_for_sale`, ONLY on a page with no password field (a kit match
+ * already won earlier; an identity box is fine — on-domain sale pages carry
+ * an email field in their offer form). Domain-anchored: also
+ * "<target or final host> is for sale" (isForSaleText); a shop listing's
+ * "Make an offer" counts only when the page also says "domain" or names the
+ * host (FOR_SALE_WITH_DOMAIN_PHRASES).
  */
 export const FOR_SALE_PHRASES: readonly string[] = [
   "domain is for sale",
@@ -342,10 +344,14 @@ export function isDomainMarketplaceUrl(finalUrl: string | null | undefined): boo
 /** Sign-in hosts of IdP vendors outside lib/idp-impersonation's lists. */
 export const EXTRA_OFFICIAL_SIGNIN_HOSTS: readonly string[] = ["accounts.google.com"];
 
-/** Microsoft's own sign-in hosts — the only Microsoft hosts the redirect rule
- *  accepts (not all of *.microsoft.com, which carries customer content). */
+/** Microsoft's own sign-in hosts, sovereign clouds included — the only
+ *  Microsoft hosts the redirect rule accepts (not all of *.microsoft.com,
+ *  which carries customer content). Also the Microsoft half of the consent
+ *  plane (CONSENT_PLANE_HOSTS ⊆ official sign-in hosts). */
 export const MICROSOFT_SIGNIN_HOSTS: readonly string[] = [
-  "login.microsoftonline.com", "login.microsoft.com", "login.live.com", "account.live.com", "account.microsoft.com",
+  "login.microsoftonline.com", "login.microsoftonline.us", "login.microsoftonline.de",
+  "login.partner.microsoftonline.cn", "login.chinacloudapi.cn", "login.usgovcloudapi.net", "login.windows.net",
+  "login.microsoft.com", "login.live.com", "account.live.com", "account.microsoft.com",
 ];
 /** Microsoft identity / content domains: a host under one of these counts as
  *  official only when it is in MICROSOFT_SIGNIN_HOSTS. */
@@ -363,11 +369,7 @@ const isMicrosoftHost = (h: string): boolean => MICROSOFT_DOMAINS.some((b) => on
  * plane and Google accounts only — Okta / Auth0 / OneLogin / Ping client ids
  * belong to the tenant the page is on.
  */
-const CONSENT_PLANE_HOSTS: readonly string[] = [
-  "microsoftonline.com", "microsoftonline.us", "microsoftonline.cn", "microsoftonline.de",
-  "login.microsoft.com", "login.live.com", "login.windows.net", "login.chinacloudapi.cn", "login.usgovcloudapi.net",
-  "accounts.google.com",
-];
+export const CONSENT_PLANE_HOSTS: readonly string[] = [...MICROSOFT_SIGNIN_HOSTS, ...EXTRA_OFFICIAL_SIGNIN_HOSTS];
 
 /**
  * An IdP vendor's OWN sign-in infrastructure: isIdpVendorOfficialHost (okta.com
@@ -444,16 +446,39 @@ export function isOfficialIdpRedirect(
   const tgtHost = hostOf(tgt);
   const tgtReg = registrableDomain(tgtHost) ?? tgtHost;
   if (finReg === tgtReg) return false;
-  if (fin.searchParams.has("client_id") && CONSENT_PLANE_HOSTS.some((b) => onHost(finHost, b))) return false;
+  if (fin.searchParams.has("client_id") && CONSENT_PLANE_HOSTS.includes(finHost)) return false;
   return formsPostToVendor(formActions, fin);
 }
 
-/** Domain-anchored for-sale wording (FOR_SALE_PHRASES, or "make an offer"
- *  on a page that also says "domain"). */
-function isForSaleText(title: string, body: string): boolean {
+/** Lowercased hostnames (no `www.`, no trailing dot) of the target and the
+ *  final URL — a sale page names its own domain ("example.com is for sale"). */
+function pageHostNames(targetUrl: string | null | undefined, finalUrl: string | null | undefined): string[] {
+  const out: string[] = [];
+  for (const raw of [targetUrl, finalUrl]) {
+    const u = parseUrl(raw);
+    if (!u) continue;
+    const h = hostOf(u).replace(/^www\./, "");
+    if (h.includes(".") && !out.includes(h)) out.push(h);
+  }
+  return out;
+}
+
+/**
+ * Domain-anchored for-sale wording: FOR_SALE_PHRASES; "<host> is for sale"
+ * for the target / final hostname; or "make an offer" on a page that also
+ * says "domain" or names the host. A shop listing's bare "Make an offer" or a
+ * car "is for sale" never counts.
+ */
+function isForSaleText(title: string, body: string, hosts: readonly string[]): boolean {
   if (includesAny(title, FOR_SALE_PHRASES) || includesAny(body, FOR_SALE_PHRASES)) return true;
+  for (const h of hosts) {
+    const p = `${h} is for sale`;
+    if (title.includes(p) || body.includes(p)) return true;
+  }
   const offer = includesAny(title, FOR_SALE_WITH_DOMAIN_PHRASES) || includesAny(body, FOR_SALE_WITH_DOMAIN_PHRASES);
-  return offer && (title.includes("domain") || body.includes("domain"));
+  if (!offer) return false;
+  if (title.includes("domain") || body.includes("domain")) return true;
+  return hosts.some((h) => title.includes(h) || body.includes(h));
 }
 
 /** 2xx / 3xx final response, or no status at all (the page committed but the
@@ -485,8 +510,8 @@ function isCfInterstitial(title: string, body: string, status: number | null): b
  *   7. suspension / removal notice                            → takedown
  *   8. HTTP 404/410/451 with no credential field              → takedown (http_<status>, not definitive)
  *   9. anti-bot wall (cf_challenge / blank_page)              → blocked
- *  10. no credential / identity input + domain-anchored
- *      for-sale phrase                                        → parked_or_empty (domain_for_sale)
+ *  10. no password field + domain-anchored for-sale phrase
+ *      (incl. "<host> is for sale")                           → parked_or_empty (domain_for_sale)
  *  11. parking phrase / lander path                           → parked_or_empty
  *  12. no wall + rendered OK + email/username input in a form
  *      with its own submit (or beside a password step)        → other (identity_field)
@@ -529,7 +554,7 @@ export function classifyCapturePage(input: PageStateInput): PageStateVerdict {
 
   if (wall) return { state: "blocked", reason: wall };
 
-  if (pw === 0 && ident === 0 && isForSaleText(title, body)) {
+  if (pw === 0 && isForSaleText(title, body, pageHostNames(input.targetUrl, input.finalUrl))) {
     return { state: "parked_or_empty", reason: DOMAIN_FOR_SALE_REASON };
   }
   if (includesAny(title, PARKED_PHRASES) || includesAny(body, PARKED_PHRASES)) {
