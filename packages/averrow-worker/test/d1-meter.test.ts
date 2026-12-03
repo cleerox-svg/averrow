@@ -561,6 +561,26 @@ describe("hourly diagnostics fetchers", () => {
       ["agent:analyst", 6000],
       ["cron:7 * * * *", 5000],
     ]);
+    expect(r.hours[1]!.rollups).toBeUndefined();
+  });
+
+  it("fetchD1HourlyAttribution: Navigator warm roll-up spans warm rows below the top-N cut, in a separate array", async () => {
+    // 12 big non-warm rows push every small per-target warm row out of the top 10.
+    const hour = "2026-11-02 06:00:00";
+    const data = [
+      ...Array.from({ length: 12 }, (_, i) => ({ hour, endpoint: `agent:big_${i}`, rows_read: 10_000 + i, rows_written: 0, queries: 1, points: 1 })),
+      { hour, endpoint: "agent:navigator:warm_B:admin_dashboard", rows_read: 900, rows_written: 0, queries: 5, points: 1 },
+      { hour, endpoint: "agent:navigator:warm_B:admin_dashboard:bg", rows_read: 100, rows_written: 0, queries: 1, points: 1 },
+      { hour, endpoint: "agent:navigator:warm_A:observatory_nodes_7d", rows_read: 50, rows_written: 0, queries: 1, points: 1 },
+    ];
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ data }), { status: 200 })));
+    const r = await fetchD1HourlyAttribution(env, 12, new Date("2026-11-02T06:30:00Z"));
+    const h = r.hours[0]!;
+    expect(h.endpoints).toHaveLength(10);
+    expect(h.endpoints.some((e) => e.endpoint.startsWith("agent:navigator:warm"))).toBe(false);
+    expect(h.rollups).toEqual([{
+      endpoint: "agent:navigator:warm (roll-up)", rows_read: 1050, rows_written: 0, queries: 7, points: 3, rollup: true, targets: 2,
+    }]);
   });
 });
 

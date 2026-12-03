@@ -51,7 +51,7 @@ import { reconcileDarkWeb } from '../lib/dark-web-reconciler';
 import { reapOrphanFeedPullHistory } from '../lib/feed-pull-reaper';
 import { reapOrphanAgentRuns } from '../lib/agent-runs-reaper';
 import { telemetryFamilyDbs } from '../lib/db-route';
-import { withD1Meter } from '../lib/d1-meter';
+import { NAVIGATOR_WARM_METER_PREFIX, withD1Meter } from '../lib/d1-meter';
 import { buildGeoCubeForHour, buildProviderCubeForHour, buildBrandCubeForHour, buildStatusCubeForHour, buildArcsCubeForHour, getCubeSourceWatermark } from '../lib/cube-builder';
 import type { CubeBuildResult } from '../lib/cube-builder';
 import { handleObservatoryNodes, handleObservatoryArcs, handleObservatoryStats, handleObservatoryLive, handleObservatoryHeatmap } from '../handlers/observatory';
@@ -98,13 +98,17 @@ export const NAVIGATOR_LEGACY_AGENT_ID = 'fast_tick';
 // the client's request key.
 //
 // Phases (cadence + budget gating live in runNavigatorImpl, unchanged):
-//   A  — every 10 min (Observatory landing: globe 7d + desktop side panel)
-//   A2 — every 15 min (Observatory 24h/30d period toggles + 7d HEATMAP mode)
-//   B  — every 15 min (Campaigns, Agents, Feeds, admin dashboard, MCP probe,
-//        Home tempo band + critical banner)
-//   C  — every 30 min (Top Targeted Brands + Threat Actors pages)
+//   A  — every 10 min at :x0 (Observatory landing: globe 7d + desktop side panel)
+//   A2 — every 15 min at :00/:15/:30/:45 (Observatory 24h/30d period toggles
+//        + 7d HEATMAP mode)
+//   B  — every 15 min at :05/:20/:35/:50, SEQUENTIAL under a wall-clock
+//        budget (Campaigns, Agents, Feeds, admin dashboard, MCP probe, Home
+//        tempo band + critical banner)
+//   C  — every 30 min at :10/:40 (Top Targeted Brands + Threat Actors pages)
 //   D  — every 30 min at :25/:55, SEQUENTIAL under a wall-clock budget
 //        (brand stats, movers, Explore → Brands catalog aggregates)
+// No tick runs more than one of A2/B/C/D (navigatorWarmPhases), and each
+// target is metered under its own label (navigatorWarmMeterLabel).
 
 export type NavigatorWarmPhase = 'A' | 'A2' | 'B' | 'C' | 'D';
 
@@ -115,6 +119,17 @@ export interface NavigatorWarmTarget {
   /** Who reads the key this warm writes. */
   consumer: string;
   handler: (request: Request, env: Env) => Promise<Response>;
+  /**
+   * Sequential phases only: the key is refreshed AHEAD of expiry on every
+   * warm and is servable for less than two warm intervals (Phase B's
+   * cachedValue staleWhileRevalidate keys: 1200s vs the 900s interval), so a
+   * single skipped warm lets it lapse. These targets are walked FIRST, in
+   * their declared order on even rotation slots and reversed on odd ones
+   * (runWarmTargets), so one hanging target can never make another of them
+   * miss two consecutive warms. Unset = fill-on-miss / long-TTL target,
+   * rotated after them.
+   */
+  refreshAhead?: true;
 }
 
 /**
@@ -168,7 +183,27 @@ export const NAVIGATOR_WARM_TARGETS: readonly NavigatorWarmTarget[] = [
   { phase: 'A2', path: '/api/observatory/arcs?period=30d', consumer: 'ops ObservatoryV3 30D toggle', handler: handleObservatoryArcs },
   { phase: 'A2', path: '/api/observatory/stats?period=30d', consumer: 'ops ObservatoryV3 30D toggle', handler: handleObservatoryStats },
 
-  // ── Phase B — Dashboard / agents / operations ──
+  // ── Phase B — Dashboard / agents / operations (SEQUENTIAL, own minute) ──
+  // Run ONE AT A TIME since 2026-12-03 (NAVIGATOR_SEQUENTIAL_PHASE_LIMITS.B)
+  // on :05/:20/:35/:50, ticks it shares with no other of A2/C/D (A also runs
+  // at :20/:50). Prod 2026-12-03: at :00 B fired its 9 warms in parallel
+  // beside A, A2 and C (and page_capture's 10-minute tick); when several
+  // long-TTL inner caches lapsed together (count.threats.total / .active at
+  // ~1.75M rows each, the admin dashboard composite) warm_B read up to ~8M
+  // rows in one hour and page_capture failed "D1 DB is overloaded" at
+  // 03:00:08 UTC. Most B warms are KV hits, so the walk normally takes a few
+  // seconds.
+  // Walk order: the four `refreshAhead` targets (admin dashboard, inflow 24h,
+  // inflow 7d, critical banner — recomputed every warm, servable 1200s vs the
+  // 900s interval) go FIRST, forward on even 15-min slots and reversed on odd
+  // ones; the five fill-on-miss targets follow, rotating per slot. So a
+  // hanging target ends the phase (first timeout) but can't make the same
+  // refresh-ahead key miss two warms in a row, and the budget never skips one
+  // (NAVIGATOR_PHASE_B_BUDGET_MS). A skipped key waits for the next B tick;
+  // meanwhile its consumer gets the last entry while it is servable or
+  // computes it on its own miss — the same path a cold page load takes, never
+  // an error. One skipped warm of a refresh-ahead key still leaves it
+  // unservable for up to ~10 min (1200s..~1800s of age) until the next warm.
   { phase: 'B', path: '/api/dashboard/overview', consumer: 'averrow-mcp platform smoke probe (auditor JWT). Writes the `global` scope key — every staff role reads it (getOrgScope null for isPlatformStaff, PR-F)', handler: handleDashboardOverview },
   { phase: 'B', path: '/api/agents', consumer: 'ops Agents (useAgents)', handler: handleListAgents },
   { phase: 'B', path: '/api/v1/operations?limit=12&offset=0', consumer: 'ops Campaigns default list (useOperations)', handler: handleListOperations },
@@ -180,12 +215,12 @@ export const NAVIGATOR_WARM_TARGETS: readonly NavigatorWarmTarget[] = [
   // staleWhileRevalidate (1200s servable, refreshed on every Phase B tick);
   // live reads accept ≤75s, older entries are served and refreshed in the
   // background.
-  { phase: 'B', path: '/api/admin/dashboard', consumer: 'ops admin dashboard (useDashboardSnapshot), super_admin + admin variants', handler: (req, env) => handleAdminDashboard(req, env, DASHBOARD_WARM_CTX) },
+  { phase: 'B', path: '/api/admin/dashboard', consumer: 'ops admin dashboard (useDashboardSnapshot), super_admin + admin variants', handler: (req, env) => handleAdminDashboard(req, env, DASHBOARD_WARM_CTX), refreshAhead: true },
   // Home TempoBand reads both windows on first paint; /threats reads one.
   // requireStaff, unscoped — one key per window for every staff role.
-  { phase: 'B', path: '/api/threats/inflow?window=24h', consumer: 'ops Home TempoBand + Threats ThreatInflowChart (useThreatInflow)', handler: handleThreatInflow },
-  { phase: 'B', path: '/api/threats/inflow?window=7d', consumer: 'ops Home TempoBand + Threats ThreatInflowChart (useThreatInflow)', handler: handleThreatInflow },
-  { phase: 'B', path: '/api/intel/critical-banner', consumer: 'ops Home queue critical-intel row (useHomeQueue → useCriticalBanner)', handler: handleIntelCriticalBanner },
+  { phase: 'B', path: '/api/threats/inflow?window=24h', consumer: 'ops Home TempoBand + Threats ThreatInflowChart (useThreatInflow)', handler: handleThreatInflow, refreshAhead: true },
+  { phase: 'B', path: '/api/threats/inflow?window=7d', consumer: 'ops Home TempoBand + Threats ThreatInflowChart (useThreatInflow)', handler: handleThreatInflow, refreshAhead: true },
+  { phase: 'B', path: '/api/intel/critical-banner', consumer: 'ops Home queue critical-intel row (useHomeQueue → useCriticalBanner)', handler: handleIntelCriticalBanner, refreshAhead: true },
 
   // ── Phase C — Top Targeted Brands + Threat Actors ──
   // handleListBrands keys on tab/sort/limit only (view + range are not
@@ -222,16 +257,14 @@ export const NAVIGATOR_WARM_TARGETS: readonly NavigatorWarmTarget[] = [
   { phase: 'D', path: '/api/brands/aggregate/posture', consumer: 'ops Explore → Brands (usePostureAggregate)', handler: handleBrandsAggregatePosture },
 ];
 
-/** Phases whose targets are warmed one at a time (each awaited) instead of in parallel. */
-export const NAVIGATOR_SEQUENTIAL_PHASES: ReadonlySet<NavigatorWarmPhase> = new Set<NavigatorWarmPhase>(['D']);
-
 /**
- * Wall-clock budget (ms) for one sequential phase (Phase D). Checked before
- * each target starts: once less than NAVIGATOR_WARM_MIN_REMAINING_MS of it is
- * left, the remaining targets are skipped (logged as
- * `navigator_warm_phase_budget_exhausted`, reason `budget`) and pick up on a
- * later D tick. Each call is also capped at the budget's remaining time, so
- * the phase never holds the invocation past this bound.
+ * Wall-clock budget (ms) for Phase D, and runWarmTargets' default budget for
+ * a sequential run. Checked before each target starts: once less than
+ * NAVIGATOR_WARM_MIN_REMAINING_MS of it is left, the remaining targets are
+ * skipped (logged as `navigator_warm_phase_budget_exhausted`, reason
+ * `budget`) and pick up on a later D tick. Each call is also capped at the
+ * budget's remaining time, so the phase never holds the invocation past this
+ * bound.
  *
  * Why (incident 2026-11-09): Phase D's catalog scans had no bound. Every
  * :05/:35 Navigator run from 14:35 UTC either was reaped as stuck (one with
@@ -242,27 +275,35 @@ export const NAVIGATOR_SEQUENTIAL_PHASES: ReadonlySet<NavigatorWarmPhase> = new 
 export const NAVIGATOR_SEQUENTIAL_BUDGET_MS = 20_000;
 
 /**
+ * Wall-clock budget (ms) for Phase B (sequential since 2026-12-03). Sized
+ * from the phase's shape, not Phase D's: 9 targets, most of them KV hits
+ * (operations list, agents, feeds aggregate, ops stats and the dashboard
+ * overview only recompute on a miss), plus the four staleWhileRevalidate keys
+ * (admin dashboard snapshot, inflow 24h / 7d, critical banner) that every B
+ * tick recomputes. A recompute that reads its inner counters from KV is
+ * well under a few seconds, so a normal tick finishes far inside the budget.
+ * The floor: those four refresh-ahead targets are walked first and the
+ * budget must never skip one — three calls just under the 12s timeout leave
+ * 45 − 36 = 9s ≥ the 5s start floor, so the fourth always starts
+ * ((refreshAhead − 1) × callTimeout + minRemaining = 41s ≤ 45s, pinned by
+ * test). Only a timeout can cut the group short.
+ * Bounds: the B tick (:05/:20/:35/:50) runs after Navigator's other stages
+ * (the warm block is not started past NAVIGATOR_SOFT_CAP_MS = 25s), plus
+ * Phase A's parallel warms on :20/:50 (no per-call bound), so the WALK ends
+ * by ~25s + A + 45s ≈ 80s. A call abandoned at its timeout keeps running in
+ * the background (waitUntil) past that; nothing new is started beside it.
+ * CPU time is unaffected (the walk awaits I/O); the walk ends far inside the
+ * 5-min gap to the next tick and nowhere near the agent-runs reaper's
+ * 90-min ceiling.
+ */
+export const NAVIGATOR_PHASE_B_BUDGET_MS = 45_000;
+
+/**
  * Minimum budget (ms) that must remain to START another sequential target.
  * A catalog scan begun with only a sliver of budget left would just time out
  * and keep scanning D1 after it was abandoned, so it isn't started.
  */
 export const NAVIGATOR_WARM_MIN_REMAINING_MS = 5_000;
-
-/** Length (ms) of one rotation slot — Phase D fires once per 30-min slot. */
-const SEQUENTIAL_ROTATION_SLOT_MS = 30 * 60_000;
-
-/**
- * Index of the target a sequential phase starts with on the tick scheduled at
- * `scheduledTimeMs`. Advances by one per 30-min slot (Phase D runs once per
- * slot, at :25 and :55), so over any `n` consecutive D ticks every target gets
- * the head slot once and a slow target near the front can't keep the ones
- * behind it from ever being warmed. Pure; deterministic from the tick time.
- */
-export function sequentialWarmStartIndex(scheduledTimeMs: number, n: number): number {
-  if (n <= 0 || !Number.isFinite(scheduledTimeMs)) return 0;
-  const slot = Math.floor(scheduledTimeMs / SEQUENTIAL_ROTATION_SLOT_MS);
-  return ((slot % n) + n) % n;
-}
 
 /**
  * Per-call timeout (ms) for a sequential-phase warm, so one slow aggregate
@@ -271,37 +312,154 @@ export function sequentialWarmStartIndex(scheduledTimeMs: number, n: number): nu
  * counted as failed. Effective timeout = min(this, budget remaining). A
  * timeout means D1 is saturated, so it also ENDS the phase (reason
  * `call_timeout`): starting the next target would run it concurrently with
- * the abandoned scan — the overlap the phase is sequential to avoid.
+ * the abandoned scan — the overlap the phase is sequential to avoid. 12s is
+ * past D1's 10 s overload window: a read that takes longer is queued behind
+ * an overloaded store, not merely slow.
  */
 export const NAVIGATOR_WARM_CALL_TIMEOUT_MS = 12_000;
+
+/** Bounds and rotation for one sequential warm phase. */
+export interface NavigatorSequentialPhaseLimits {
+  /** Wall-clock budget for the whole phase (ms). */
+  budgetMs: number;
+  /** Per-call cap (ms); the effective cap is min(this, budget remaining). */
+  callTimeoutMs: number;
+  /** A target is started only while at least this much budget is left (ms). */
+  minRemainingMs: number;
+  /**
+   * Length (ms) of one start-index rotation slot — the phase's own cadence,
+   * so each slot holds exactly one tick of the phase and the head target
+   * advances by one per tick (sequentialWarmStartIndex).
+   */
+  rotationSlotMs: number;
+}
+
+/** Phase D's limits — also runWarmTargets' / sequentialWarmStartIndex's defaults. */
+const PHASE_D_LIMITS: NavigatorSequentialPhaseLimits = {
+  budgetMs: NAVIGATOR_SEQUENTIAL_BUDGET_MS,
+  callTimeoutMs: NAVIGATOR_WARM_CALL_TIMEOUT_MS,
+  minRemainingMs: NAVIGATOR_WARM_MIN_REMAINING_MS,
+  rotationSlotMs: 30 * 60_000, // D fires once per 30-min slot (:25/:55)
+};
+
+/**
+ * The sequential phases and their bounds. A phase listed here is warmed one
+ * target at a time (each awaited) under its own budget; every other phase
+ * runs its targets in parallel. Add a phase here, never special-case it in
+ * runWarmTargets / runMeteredWarmPhase.
+ */
+export const NAVIGATOR_SEQUENTIAL_PHASE_LIMITS: Readonly<Partial<Record<NavigatorWarmPhase, NavigatorSequentialPhaseLimits>>> = {
+  B: {
+    budgetMs: NAVIGATOR_PHASE_B_BUDGET_MS,
+    callTimeoutMs: NAVIGATOR_WARM_CALL_TIMEOUT_MS,
+    minRemainingMs: NAVIGATOR_WARM_MIN_REMAINING_MS,
+    rotationSlotMs: 15 * 60_000, // B fires once per 15-min slot (:05/:20/:35/:50)
+  },
+  D: PHASE_D_LIMITS,
+};
+
+/** Phases whose targets are warmed one at a time (each awaited) instead of in parallel. */
+export const NAVIGATOR_SEQUENTIAL_PHASES: ReadonlySet<NavigatorWarmPhase> = new Set<NavigatorWarmPhase>(
+  Object.keys(NAVIGATOR_SEQUENTIAL_PHASE_LIMITS) as NavigatorWarmPhase[],
+);
+
+/**
+ * Index of the target a sequential phase starts with on the tick scheduled at
+ * `scheduledTimeMs`. Advances by one per `slotMs` (the phase's cadence — one
+ * tick per slot, see NAVIGATOR_SEQUENTIAL_PHASE_LIMITS), so over any `n`
+ * consecutive ticks of the phase every target gets the head slot once and a
+ * slow target near the front can't keep the ones behind it from ever being
+ * warmed. Pure; deterministic from the tick time.
+ */
+export function sequentialWarmStartIndex(
+  scheduledTimeMs: number,
+  n: number,
+  slotMs: number = PHASE_D_LIMITS.rotationSlotMs,
+): number {
+  if (n <= 0 || !Number.isFinite(scheduledTimeMs) || !(slotMs > 0)) return 0;
+  const slot = Math.floor(scheduledTimeMs / slotMs);
+  return ((slot % n) + n) % n;
+}
 
 /**
  * Which warm phases a Navigator tick at UTC `minute` runs (before the D1
  * budget soft-cap, which drops everything but A). Navigator fires every
- * 5 min. D runs at :25/:55 — minutes no other phase uses (A :x0, A2/B
- * :00/:15/:30/:45, C :00/:30), so its sequential scans never stack on the
- * A/A2/B/C warms, and well clear of the hourly :07 orchestrator tick (with
- * its ≤20s budget the phase is done inside the :25/:55 minute, ≥11 min before
- * :07). It was :05/:35, two minutes before :07 (2026-11-09 incident, see
+ * 5 min (minute is always a multiple of 5). Grid, minute mod 30:
+ *
+ *   :00 A+A2  :05 B  :10 A+C  :15 A2  :20 A+B  :25 D
+ *   :30 A+A2  :35 B  :40 A+C  :45 A2  :50 A+B  :55 D
+ *
+ * No tick runs more than one of A2/B/C/D. What this removes is the
+ * four-phase parallel pile-up at :00: until 2026-12-03 A, A2, B (9 parallel
+ * warms) and C all fired there, beside page_capture's 10-minute tick, and at
+ * 03:00 UTC page_capture failed "D1 DB is overloaded". It does NOT isolate the
+ * phases from everything: Phase A (which recomputes the observatory 7d
+ * nodes/stats every other tick, arcs ~1 in 9) still shares :20/:50 with B and
+ * :10/:40 with C, and page_capture's tick fires on every :x0 (any 15-min B
+ * cadence must hit one of them). B relies on being sequential (one D1 read
+ * stream at a time) for those shared ticks.
+ * Other neighbours: B's :35 tick overlaps NEXUS's workflow lanes on
+ * hour % 4 === 0 hours (they start at HH:34, NEXUS_CRON_START_MINUTE), and
+ * B's :05 tick sits two minutes before the hourly :07 orchestrator tick; the
+ * B walk ends by ~80s (NAVIGATOR_PHASE_B_BUDGET_MS), though a timed-out call
+ * can run on in the background. This is the only grid that keeps the
+ * cadences, keeps A2/B/C/D on separate ticks and keeps B and C off :00.
+ * Cadences are unchanged (A 10 min, A2/B 15, C/D 30), so every TTL and
+ * refresh-margin rationale that depends on a phase's interval still holds;
+ * none depends on the minute it fires at. D stays on :25/:55, well clear of
+ * the hourly :07 orchestrator tick (2026-11-09 incident, see
  * NAVIGATOR_SEQUENTIAL_BUDGET_MS).
  */
 export function navigatorWarmPhases(minute: number): Record<NavigatorWarmPhase, boolean> {
   return {
     A: minute % 10 === 0,  // :00, :10, :20, :30, :40, :50
     A2: minute % 15 === 0, // :00, :15, :30, :45
-    B: minute % 15 === 0,
-    C: minute % 30 === 0,  // :00, :30
+    B: minute % 15 === 5,  // :05, :20, :35, :50
+    C: minute % 30 === 10, // :10, :40
     D: minute % 30 === 25, // :25, :55
   };
 }
 
+/** Query params that never distinguish two warm targets (paging only). */
+const WARM_SLUG_IGNORED_PARAMS: ReadonlySet<string> = new Set(['limit', 'offset']);
+
 /**
- * D1-meter endpoint for one warm phase's reads (lib/d1-meter.ts). Shows up in
- * diagnostics `d1_attribution_hourly` / `d1_attribution_24h` next to
- * `agent:navigator`, which since 2026-11-23 holds only the non-warm stages.
+ * Short, stable slug for a warm target's path, used in its D1-meter label:
+ * path segments after `/api` (minus `v1`), then the values of the query
+ * params other than limit / offset, joined by `_`, lowercased, and every run
+ * of non-alphanumerics folded to one `_`. E.g.
+ * `/api/threats/inflow?window=7d` → `threats_inflow_7d`,
+ * `/api/v1/operations?limit=4&offset=0&status=active` → `operations_active`.
+ * Derived from the path TEXT: editing a target's path or query string
+ * renames its meter label (and splits its history across two labels).
+ * Pinned unique per phase by test/navigator-warm-targets.test.ts.
  */
-export function navigatorWarmMeterLabel(phase: NavigatorWarmPhase): string {
-  return `agent:navigator:warm_${phase}`;
+export function navigatorWarmTargetSlug(path: string): string {
+  const url = new URL(path, 'https://averrow.com');
+  const segments = url.pathname.split('/').filter((s) => s !== '' && s !== 'api' && s !== 'v1');
+  const values = [...url.searchParams.entries()]
+    .filter(([k, v]) => !WARM_SLUG_IGNORED_PARAMS.has(k) && v !== '')
+    .map(([, v]) => v);
+  return [...segments, ...values]
+    .join('_')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+/**
+ * D1-meter endpoint for one warm target's reads (lib/d1-meter.ts):
+ * `agent:navigator:warm_<phase>:<slug>` (navigatorWarmTargetSlug), plus
+ * `<label>:bg` for reads an abandoned (timed-out) call issues after its
+ * phase returned. Shows up in diagnostics `d1_attribution_hourly` /
+ * `d1_attribution_24h` next to `agent:navigator`, which since 2026-11-23
+ * holds only the non-warm stages. Per target since 2026-12-03 (was one row
+ * per phase, `agent:navigator:warm_<phase>`), so a spike names its endpoint;
+ * the phase is still the label's prefix. 31 targets → 31 labels (+ `:bg`),
+ * each well under AE's 96-byte index limit.
+ */
+export function navigatorWarmMeterLabel(phase: NavigatorWarmPhase, path: string): string {
+  return `${NAVIGATOR_WARM_METER_PREFIX}${phase}:${navigatorWarmTargetSlug(path)}`;
 }
 
 /** Outcome of one runWarmTargets call. */
@@ -321,17 +479,27 @@ export interface WarmRunOptions {
   budgetMs?: number;
   callTimeoutMs?: number;
   minRemainingMs?: number;
-  /** Index of the target to start with; the order wraps around (see sequentialWarmStartIndex). */
+  /**
+   * Index of the fill-on-miss target to start with (after the refreshAhead
+   * group); the order wraps around (see sequentialWarmStartIndex).
+   */
   startIndex?: number;
+  /** Walk the refreshAhead group in reverse declared order (odd rotation slots). */
+  reverseRefreshAhead?: boolean;
   /** Label for the budget-exhausted log line. */
   phase?: NavigatorWarmPhase;
   /**
-   * Sequential only: the invocation's ExecutionContext (the D1-meter
-   * TRACKED ctx when metered). A call abandoned at the per-call timeout is
-   * handed to its waitUntil, so the invocation keeps it alive and the
-   * meter records its late reads in the phase's `:bg` point.
+   * The invocation's ExecutionContext. A sequential call abandoned at its
+   * timeout is handed to its waitUntil so the invocation keeps it alive —
+   * when metered, via the target's meter layer's TRACKED copy, so its late
+   * reads are recorded once, in `<label>:bg`.
    */
-  ctx?: Pick<ExecutionContext, 'waitUntil'>;
+  ctx?: ExecutionContext;
+  /**
+   * Meter each target under its own D1-meter layer
+   * (navigatorWarmMeterLabel(target.phase, target.path)).
+   */
+  meter?: boolean;
 }
 
 const WARM_TIMED_OUT = Symbol('warm_timed_out');
@@ -368,15 +536,41 @@ async function warmWithTimeout(
 }
 
 /**
+ * The order a sequential phase walks `targets` in: the `refreshAhead` group
+ * first, in declared order (reversed when `reverseRefreshAhead`), then the
+ * rest rotated to start at `startIndex` (mod their count). With alternating
+ * directions on consecutive ticks, any two refreshAhead targets swap order
+ * from one tick to the next, so a single hanging target (whose timeout ends
+ * the phase) never skips the same other refreshAhead target twice in a row.
+ * Without refreshAhead targets (Phase D) this is the plain rotation. Pure;
+ * exported for tests.
+ */
+export function sequentialWarmOrder(
+  targets: readonly NavigatorWarmTarget[],
+  startIndex: number,
+  reverseRefreshAhead: boolean,
+): NavigatorWarmTarget[] {
+  const ahead = targets.filter((t) => t.refreshAhead);
+  if (reverseRefreshAhead) ahead.reverse();
+  const rest = targets.filter((t) => !t.refreshAhead);
+  const n = rest.length;
+  const start = n > 0 ? ((startIndex % n) + n) % n : 0;
+  return [...ahead, ...rest.slice(start), ...rest.slice(0, start)];
+}
+
+/**
  * Warm `targets`: in parallel (allSettled — one bad target can't sink the
  * rest), or one at a time when `sequential`. Counts only real warms —
  * handlers catch their own errors and resolve with a 500 Response, so a
  * fulfilled promise alone doesn't mean the KV key was written.
  *
- * Sequential runs start at `startIndex` (wrapping) and are bounded: a target
+ * Sequential runs walk sequentialWarmOrder (refreshAhead targets first, then
+ * the rest from `startIndex`, wrapping) and are bounded: a target
  * is started only while at least `minRemainingMs`
  * (NAVIGATOR_WARM_MIN_REMAINING_MS) of `budgetMs`
- * (NAVIGATOR_SEQUENTIAL_BUDGET_MS) is left; each call is capped at
+ * (default: Phase D's limits; per phase,
+ * NAVIGATOR_SEQUENTIAL_PHASE_LIMITS via runMeteredWarmPhase) is left; each
+ * call is capped at
  * min(`callTimeoutMs`, budget remaining), and the first timeout ends the
  * phase. Either stop skips the rest and logs
  * `navigator_warm_phase_budget_exhausted` with a `reason`. At most one
@@ -392,13 +586,22 @@ export async function runWarmTargets(
   let ok = 0;
   const timedOut: string[] = [];
   const skipped: string[] = [];
+  // One target's call, inside its own exclusive D1-meter layer when metered
+  // (withD1Meter unwraps an already-metered env, so the enclosing
+  // `agent:navigator` layer never counts these reads too).
+  const runTarget = <R>(
+    t: NavigatorWarmTarget,
+    fn: (e: Env, c: Pick<ExecutionContext, 'waitUntil'> | undefined) => Promise<R>,
+  ): Promise<R> => opts.meter
+    ? withD1Meter(env, navigatorWarmMeterLabel(t.phase, t.path), (meteredEnv, trackedCtx) => fn(meteredEnv, trackedCtx), opts.ctx)
+    : fn(env, opts.ctx);
   if (sequential) {
-    const budgetMs = opts.budgetMs ?? NAVIGATOR_SEQUENTIAL_BUDGET_MS;
-    const callTimeoutMs = opts.callTimeoutMs ?? NAVIGATOR_WARM_CALL_TIMEOUT_MS;
-    const minRemainingMs = opts.minRemainingMs ?? NAVIGATOR_WARM_MIN_REMAINING_MS;
-    const n = targets.length;
+    const budgetMs = opts.budgetMs ?? PHASE_D_LIMITS.budgetMs;
+    const callTimeoutMs = opts.callTimeoutMs ?? PHASE_D_LIMITS.callTimeoutMs;
+    const minRemainingMs = opts.minRemainingMs ?? PHASE_D_LIMITS.minRemainingMs;
+    const ordered = sequentialWarmOrder(targets, opts.startIndex ?? 0, opts.reverseRefreshAhead ?? false);
+    const n = ordered.length - ordered.filter((t) => t.refreshAhead).length;
     const start = n > 0 ? (((opts.startIndex ?? 0) % n) + n) % n : 0;
-    const ordered = [...targets.slice(start), ...targets.slice(0, start)];
     const phaseStart = Date.now();
     const stopPhase = (i: number, reason: 'budget' | 'call_timeout'): void => {
       skipped.push(...ordered.slice(i).map((s) => s.path));
@@ -423,7 +626,8 @@ export async function runWarmTargets(
       }
       let res: Response | typeof WARM_TIMED_OUT | null = null;
       try {
-        res = await warmWithTimeout(t, env, overBudget, Math.min(callTimeoutMs, remaining), opts.ctx);
+        const timeoutMs = Math.min(callTimeoutMs, remaining);
+        res = await runTarget(t, (e, c) => warmWithTimeout(t, e, overBudget, timeoutMs, c));
       } catch {
         // Counted as failed below; the next target still runs.
       }
@@ -437,40 +641,72 @@ export async function runWarmTargets(
       if (res?.ok) ok++;
     }
   } else {
-    const results = await Promise.allSettled(targets.map((t) => t.handler(warmRequest(t.path, overBudget), env)));
+    const results = await Promise.allSettled(targets.map((t) =>
+      runTarget(t, (e) => Promise.resolve().then(() => t.handler(warmRequest(t.path, overBudget), e)))));
     ok = results.filter((r) => r.status === 'fulfilled' && r.value.ok).length;
   }
   return { ok, failed: targets.length - skipped.length - ok, timedOut, skipped };
 }
 
 /**
- * One warm phase under its own D1-meter layer (navigatorWarmMeterLabel).
- * `ctx` is the invocation's ExecutionContext: withD1Meter hands the callback
- * a TRACKED copy, which runWarmTargets passes to warmWithTimeout, so a Phase
- * D call abandoned at its timeout is waitUntil'd on the tracked ctx and its
- * late reads are recorded once, in `<label>:bg` — never lost, never counted
- * in `agent:navigator` (the layers are exclusive). Exported for tests.
+ * One warm phase, each target under its own D1-meter layer
+ * (navigatorWarmMeterLabel → `agent:navigator:warm_<phase>:<slug>`). A phase
+ * listed in NAVIGATOR_SEQUENTIAL_PHASE_LIMITS runs one target at a time under
+ * its limits (`opts` overrides them — test seam); any other phase runs in
+ * parallel. `ctx` is the invocation's ExecutionContext: each target's layer
+ * hands its call a TRACKED copy, so a sequential call abandoned at its
+ * timeout is waitUntil'd there and its late reads are recorded once, in that
+ * target's `<label>:bg` — never lost, never counted in `agent:navigator` or in
+ * another target's row (the layers are exclusive). Exported for tests.
  */
 export function runMeteredWarmPhase(
   env: Env,
   phase: NavigatorWarmPhase,
   targets: readonly NavigatorWarmTarget[],
   overBudget: boolean,
-  opts: Omit<WarmRunOptions, 'phase' | 'ctx'>,
+  opts: Omit<WarmRunOptions, 'phase' | 'ctx' | 'meter'>,
   ctx: ExecutionContext,
 ): Promise<WarmRunResult> {
-  return withD1Meter(
+  const limits = NAVIGATOR_SEQUENTIAL_PHASE_LIMITS[phase];
+  return runWarmTargets(
+    targets,
     env,
-    navigatorWarmMeterLabel(phase),
-    (meteredEnv, trackedCtx) => runWarmTargets(
-      targets,
-      meteredEnv,
-      overBudget,
-      NAVIGATOR_SEQUENTIAL_PHASES.has(phase),
-      { ...opts, phase, ctx: trackedCtx },
-    ),
-    ctx,
+    overBudget,
+    limits !== undefined,
+    {
+      ...(limits && {
+        budgetMs: limits.budgetMs,
+        callTimeoutMs: limits.callTimeoutMs,
+        minRemainingMs: limits.minRemainingMs,
+      }),
+      ...opts,
+      phase,
+      ctx,
+      meter: true,
+    },
   );
+}
+
+/**
+ * Walk options for `phase`'s `targets` on the tick scheduled at
+ * `scheduledTimeMs`, from the phase's own rotation slot (its cadence, one tick
+ * per slot): the fill-on-miss start index rotates by one per slot and the
+ * refreshAhead group alternates direction (reversed on odd slots). A parallel
+ * phase gets the identity walk (order is irrelevant there).
+ */
+export function navigatorPhaseWalk(
+  phase: NavigatorWarmPhase,
+  scheduledTimeMs: number,
+  targets: readonly NavigatorWarmTarget[],
+): { startIndex: number; reverseRefreshAhead: boolean } {
+  const limits = NAVIGATOR_SEQUENTIAL_PHASE_LIMITS[phase];
+  if (!limits || !Number.isFinite(scheduledTimeMs)) return { startIndex: 0, reverseRefreshAhead: false };
+  const rest = targets.filter((t) => !t.refreshAhead).length;
+  const slot = Math.floor(scheduledTimeMs / limits.rotationSlotMs);
+  return {
+    startIndex: sequentialWarmStartIndex(scheduledTimeMs, rest, limits.rotationSlotMs),
+    reverseRefreshAhead: ((slot % 2) + 2) % 2 === 1,
+  };
 }
 
 /**
@@ -1017,14 +1253,20 @@ async function runNavigatorImpl(
   // recompute the same page-load queries 288 times a day just because
   // someone *might* visit.
   //
-  //   Phase A   — every 10 min (Observatory 7d + side-panel live/operations)
-  //   Phase A2  — every 15 min (Observatory 24h/30d alt periods + 7d heatmap)
-  //   Phase B   — every 15 min (Dashboard + agents + operations + feeds +
-  //               Home inflow 24h/7d + critical banner)
-  //   Phase C   — every 30 min (Top Targeted Brands + Threat Actors)
+  //   Phase A   — every 10 min at :x0 (Observatory 7d + side-panel live/operations)
+  //   Phase A2  — every 15 min at :00/:15/:30/:45 (Observatory 24h/30d alt
+  //               periods + 7d heatmap)
+  //   Phase B   — every 15 min at :05/:20/:35/:50, SEQUENTIAL (Dashboard +
+  //               agents + operations + feeds + Home inflow 24h/7d + critical
+  //               banner), bounded by NAVIGATOR_PHASE_B_BUDGET_MS (45s) + a
+  //               per-call timeout
+  //   Phase C   — every 30 min at :10/:40 (Top Targeted Brands + Threat Actors)
   //   Phase D   — every 30 min at :25/:55, SEQUENTIAL (brand stats, movers,
   //               the four Explore → Brands catalog aggregates), bounded by
   //               NAVIGATOR_SEQUENTIAL_BUDGET_MS (20s) + a per-call timeout
+  // No tick runs more than one of A2/B/C/D; Phase A (and page_capture's
+  // 10-minute tick) still share :10/:20/:40/:50 with C or B — see
+  // navigatorWarmPhases for what the grid does and doesn't isolate.
   //
   // The exact targets (and the consumer each serves) are the module-level
   // NAVIGATOR_WARM_TARGETS table — 31 warms across the five phases; the
@@ -1034,8 +1276,9 @@ async function runNavigatorImpl(
   // 8,640 ticks; the minute gates below pick the subset each phase runs on):
   //   A:  6 warms × 4,320 ticks (minute % 10) = 25,920
   //   A2: 7 warms × 2,880 ticks (minute % 15) = 20,160
-  //   B:  9 warms × 2,880 ticks (minute % 15) = 25,920
-  //   C:  3 warms × 1,440 ticks (minute % 30) =  4,320
+  //   B:  9 warms × 2,880 ticks (minute % 15 === 5) = 25,920 (upper bound —
+  //       the phase budget can skip the tail of a tick)
+  //   C:  3 warms × 1,440 ticks (minute % 30 === 10) =  4,320
   //   D:  6 warms × 1,440 ticks (minute % 30 === 25) = 8,640 (upper bound —
   //       the phase budget can skip the tail of a tick)
   // A warm call is not a D1 recompute. A refresh-marked Observatory warm
@@ -1063,7 +1306,9 @@ async function runNavigatorImpl(
   //     (13500s) before the key could lapse.
   //   - B admin dashboard / inflow / critical banner (cachedValue
   //     staleWhileRevalidate, 1200s servable): threshold 540s, so every B
-  //     warm (age ≈900s) recomputes (4/h per key; the admin dashboard's
+  //     warm (age ≈900s; sequential B shifts a target by its position in the
+  //     walk, ≤ the 45s budget, so the age stays well inside 540s..1200s)
+  //     recomputes (4/h per key; the admin dashboard's
   //     super_admin compute also writes the plain-admin key). Live reads
   //     accept 75s / 300s / 60s old entries and have the refill-lock holder
   //     refresh older ones in the background — the same compute rate the
@@ -1077,7 +1322,14 @@ async function runNavigatorImpl(
   //     per-call timeout, so it never starts a scan beside another (an
   //     abandoned scan may finish on its own). The start target rotates
   //     each tick, so these cadences assume a target isn't budget-skipped.
+  //     Phase B works the same way (own 45s budget, 15-min rotation slot),
+  //     except its four refresh-ahead keys are walked first in alternating
+  //     order (sequentialWarmOrder), so one hanging target can't make the
+  //     same one miss two consecutive warms.
   // The operations list warms are plain fill-on-miss (1800s TTL).
+  // The operations-stats / feeds-aggregate keys (900s TTL, fill-on-miss) are
+  // warmed once per 900s, so a warm usually finds them just expired either
+  // way; sequential B does not change that.
   // Over the D1 soft-cap, A2/B/C/D drop out entirely and Phase A runs
   // unmarked (fill-on-miss), so no warm forces a recompute.
   const phases = navigatorWarmPhases(scheduledTime.getUTCMinutes());
@@ -1112,22 +1364,23 @@ async function runNavigatorImpl(
     const warmStart = Date.now();
     let cacheWarmFailed = 0;
     let cacheWarmSkipped = 0;
-    // One phase's targets: in parallel, or one at a time for the
-    // NAVIGATOR_SEQUENTIAL_PHASES (runWarmTargets).
+    // One phase's targets: in parallel, or one at a time under the phase's
+    // own limits for the NAVIGATOR_SEQUENTIAL_PHASE_LIMITS phases (B, D).
     const warmPhase = async (phase: NavigatorWarmPhase): Promise<number> => {
       const targets = NAVIGATOR_WARM_TARGETS.filter(t => t.phase === phase);
-      // Own D1-meter row per phase (navigatorWarmMeterLabel): the warms'
-      // page-load recomputes are split out of `agent:navigator`, so the
-      // hourly attribution separates warm spend from the DNS / cube / reaper
-      // stages. Layers are exclusive — nothing is counted twice. With _ctx,
-      // reads an abandoned (timed-out) Phase D call issues after the phase
-      // returns land in the same label's `:bg` row instead of being lost.
+      // Own D1-meter row per TARGET (navigatorWarmMeterLabel,
+      // `agent:navigator:warm_<phase>:<slug>`): the warms' page-load
+      // recomputes are split out of `agent:navigator`, and a spike hour names
+      // the endpoint, not just the phase. Layers are exclusive — nothing is
+      // counted twice. With _ctx, reads an abandoned (timed-out) sequential
+      // call issues after its phase returns land in that target's `:bg` row
+      // instead of being lost.
       const { ok, failed, skipped } = await runMeteredWarmPhase(
         env,
         phase,
         targets,
         skipNonEssential,
-        { startIndex: sequentialWarmStartIndex(scheduledTime.getTime(), targets.length) },
+        navigatorPhaseWalk(phase, scheduledTime.getTime(), targets),
         _ctx,
       );
       cacheWarmFailed += failed;
@@ -1149,7 +1402,10 @@ async function runNavigatorImpl(
         cacheWarmed += await warmPhase('A2');
       }
 
-      // Phase B: Dashboard + agents + operations — every 15 min
+      // Phase B: Dashboard + agents + operations — every 15 min at
+      // :05/:20/:35/:50, one target at a time under NAVIGATOR_PHASE_B_BUDGET_MS
+      // (refresh-ahead keys first in alternating order, then the rest
+      // rotating; first timeout ends the phase).
       // Includes the Tier 2a admin dashboard snapshot (P7): servable 1200s
       // (cachedValue staleWhileRevalidate) so the 15-min warm covers the gap;
       // live reads keep the 75s freshness via a background refresh.
@@ -1157,7 +1413,7 @@ async function runNavigatorImpl(
         cacheWarmed += await warmPhase('B');
       }
 
-      // Phase C: Top Targeted Brands, Threat Actors — every 30 min
+      // Phase C: Top Targeted Brands, Threat Actors — every 30 min at :10/:40
       // (Breaches / ATO / Email-auth / Cloud-incidents pre-warm dropped
       // in WS-B cull — those endpoints had no producers and warming the
       // empty cache was burning ~4 D1 reads per Navigator tick.)

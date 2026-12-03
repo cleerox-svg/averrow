@@ -22,6 +22,7 @@
 
 import type { Env } from "../types";
 import { cachedValue } from "./cached-value";
+import { NAVIGATOR_WARM_METER_PREFIX } from "./d1-meter";
 import {
   computeBillingCycle,
   fetchBillingCycleMetrics,
@@ -272,12 +273,18 @@ export function noteFor(store: StoreId, card: { writes_cycle: number | null; siz
   return null;
 }
 
+/** Edge-graph source every Navigator warm target folds into. */
+export const NAVIGATOR_WARM_EDGE_SOURCE = "navigator:warm";
+
 /**
  * `agent:navigator:bg` → { kind: 'agent', source: 'navigator' }.
  * `job:<name>` (a handler-dispatched scheduled job metered on its own, e.g.
- * job:db_inventory) maps to kind 'cron'.
+ * job:db_inventory) maps to kind 'cron'. Navigator's per-target warm labels
+ * (`agent:navigator:warm_<phase>:<slug>[:bg]`, 31 of them) fold into ONE
+ * source, `navigator:warm`, so the edge graph keeps one warm node.
  */
 export function parseEndpointLabel(label: string): { kind: EdgeKind; source: string } {
+  if (label.startsWith(NAVIGATOR_WARM_METER_PREFIX)) return { kind: "agent", source: NAVIGATOR_WARM_EDGE_SOURCE };
   const m = /^(agent|feed|cron|workflow|http|job):(.*)$/.exec(label);
   if (!m) return { kind: "http", source: label };
   const kind: EdgeKind = m[1] === "job" ? "cron" : (m[1] as EdgeKind);

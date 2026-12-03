@@ -36,9 +36,15 @@ import {
   runWarmTargets,
   warmRequest,
   NAVIGATOR_SEQUENTIAL_BUDGET_MS,
+  NAVIGATOR_PHASE_B_BUDGET_MS,
+  NAVIGATOR_SEQUENTIAL_PHASE_LIMITS,
   NAVIGATOR_WARM_CALL_TIMEOUT_MS,
   NAVIGATOR_WARM_MIN_REMAINING_MS,
   sequentialWarmStartIndex,
+  navigatorPhaseWalk,
+  sequentialWarmOrder,
+  navigatorWarmMeterLabel,
+  navigatorWarmTargetSlug,
   type NavigatorWarmTarget,
 } from "../src/cron/navigator";
 import { isCacheRefresh, refreshAfterSeconds } from "../src/lib/cache-refresh";
@@ -215,6 +221,26 @@ describe("NAVIGATOR_WARM_TARGETS — pinned list", () => {
     // Daily-moving data (6h TTL, 2026-11-23): refreshed every 11th Phase D warm (~5.5h), never lapses.
     { name: "composition / posture aggregates", phase: "D", ttl: BRAND_SLOW_AGGREGATE_TTL_S, everyWarm: false },
   ];
+  // Sequential B (2026-12-03): a key's warm lands at tick start + (Navigator's
+  // earlier stages, ≤ the 25 s soft cap past which the warm block is not
+  // started) + (Phase A's parallel warms on :20/:50 — no per-call bound; a
+  // 60 s allowance here, double A's usual worst case) + (its position in the B
+  // walk, ≤ the 45 s budget). Two consecutive warms of one key are therefore
+  // 900 s ± that spread apart. EXCLUDES a skipped warm (covered by the
+  // walk-order tests below) and a Phase A that hangs past 60 s.
+  it("sequential Phase B: a warm shifted by earlier stages + Phase A + the B walk still refreshes every B key before it lapses", () => {
+    const NAVIGATOR_SOFT_CAP_S = 25;
+    const PHASE_A_ALLOWANCE_S = 60;
+    const shift = NAVIGATOR_SOFT_CAP_S + PHASE_A_ALLOWANCE_S + NAVIGATOR_PHASE_B_BUDGET_MS / 1000;
+    expect(readSource("averrow-worker/src/cron/navigator.ts")).toContain("const NAVIGATOR_SOFT_CAP_MS = 25_000;");
+    for (const { phase, ttl, everyWarm } of TTLS) {
+      if (phase !== "B") continue;
+      expect(everyWarm).toBe(true);
+      expect(refreshAfterSeconds(ttl)).toBeLessThanOrEqual(PHASE_INTERVAL_S.B - shift);
+      expect(PHASE_INTERVAL_S.B + shift).toBeLessThan(ttl);
+    }
+  });
+
   for (const { name, phase, ttl, everyWarm } of TTLS) {
     it(`${name}: TTL ${ttl}s outlives the Phase ${phase} warm and a warm refreshes it before it lapses`, () => {
       const interval = PHASE_INTERVAL_S[phase];
@@ -244,7 +270,7 @@ describe("NAVIGATOR_WARM_TARGETS — pinned list", () => {
       "/api/brands/aggregate/composition",
       "/api/brands/aggregate/posture",
     ]);
-    expect([...NAVIGATOR_SEQUENTIAL_PHASES]).toEqual(["D"]);
+    expect([...NAVIGATOR_SEQUENTIAL_PHASES].sort()).toEqual(["B", "D"]);
     // No brand-catalog aggregate is left in a parallel phase.
     for (const t of NAVIGATOR_WARM_TARGETS) {
       if (/^\/api\/brands\/(stats|movers|aggregate\/)/.test(t.path)) expect(t.phase).toBe("D");
@@ -262,10 +288,183 @@ describe("NAVIGATOR_WARM_TARGETS — pinned list", () => {
       const p = navigatorWarmPhases(m);
       expect([p.A, p.A2, p.B, p.C]).toEqual([false, false, false, false]);
     }
-    // The other gates are unchanged.
     expect(fires.filter((m) => navigatorWarmPhases(m).A)).toEqual([0, 10, 20, 30, 40, 50]);
-    expect(fires.filter((m) => navigatorWarmPhases(m).B)).toEqual([0, 15, 30, 45]);
-    expect(fires.filter((m) => navigatorWarmPhases(m).C)).toEqual([0, 30]);
+    expect(fires.filter((m) => navigatorWarmPhases(m).A2)).toEqual([0, 15, 30, 45]);
+  });
+
+  it("de-stacked grid (2026-12-03): B at :05/:20/:35/:50, C at :10/:40, never at :00", () => {
+    const fires = Array.from({ length: 12 }, (_, i) => i * 5); // */5 cron
+    const on = (ph: "A" | "A2" | "B" | "C" | "D") => fires.filter((m) => navigatorWarmPhases(m)[ph]);
+    expect(on("B")).toEqual([5, 20, 35, 50]);
+    expect(on("C")).toEqual([10, 40]);
+    expect(on("B")).not.toContain(0);
+    expect(on("C")).not.toContain(0);
+    // Cadences unchanged: B every 15 min, C every 30.
+    expect(on("B").map((m, i, a) => (a[(i + 1) % a.length] - m + 60) % 60)).toEqual([15, 15, 15, 15]);
+    expect(on("C").map((m, i, a) => (a[(i + 1) % a.length] - m + 60) % 60)).toEqual([30, 30]);
+    // The full grid: no tick runs more than one of A2/B/C/D.
+    const grid = fires.map((m) => {
+      const p = navigatorWarmPhases(m);
+      return (["A", "A2", "B", "C", "D"] as const).filter((k) => p[k]).join("+");
+    });
+    expect(grid).toEqual(["A+A2", "B", "A+C", "A2", "A+B", "D", "A+A2", "B", "A+C", "A2", "A+B", "D"]);
+    for (const m of fires) {
+      const p = navigatorWarmPhases(m);
+      expect([p.A2, p.B, p.C, p.D].filter(Boolean).length).toBeLessThanOrEqual(1);
+    }
+  });
+
+  it("Phase B runs sequentially under its own limits; Phase D keeps its 20s budget", () => {
+    expect(NAVIGATOR_SEQUENTIAL_PHASE_LIMITS.B).toEqual({
+      budgetMs: NAVIGATOR_PHASE_B_BUDGET_MS,
+      callTimeoutMs: NAVIGATOR_WARM_CALL_TIMEOUT_MS,
+      minRemainingMs: NAVIGATOR_WARM_MIN_REMAINING_MS,
+      rotationSlotMs: 15 * 60_000,
+    });
+    expect(NAVIGATOR_SEQUENTIAL_PHASE_LIMITS.D).toEqual({
+      budgetMs: NAVIGATOR_SEQUENTIAL_BUDGET_MS,
+      callTimeoutMs: NAVIGATOR_WARM_CALL_TIMEOUT_MS,
+      minRemainingMs: NAVIGATOR_WARM_MIN_REMAINING_MS,
+      rotationSlotMs: 30 * 60_000,
+    });
+    expect(NAVIGATOR_PHASE_B_BUDGET_MS).toBe(45_000);
+    // Room for several full-length calls, bounded well inside the 5-min tick.
+    expect(NAVIGATOR_PHASE_B_BUDGET_MS).toBeGreaterThanOrEqual(3 * NAVIGATOR_WARM_CALL_TIMEOUT_MS);
+    expect(NAVIGATOR_PHASE_B_BUDGET_MS).toBeLessThanOrEqual(60_000);
+    for (const ph of ["A", "A2", "C"] as const) expect(NAVIGATOR_SEQUENTIAL_PHASE_LIMITS[ph]).toBeUndefined();
+    expect(NAVIGATOR_WARM_TARGETS.filter((t) => t.phase === "B")).toHaveLength(9);
+  });
+
+  it("each sequential phase's rotation slot holds exactly one of its ticks, so the head advances every tick", () => {
+    for (const ph of ["B", "D"] as const) {
+      const slot = NAVIGATOR_SEQUENTIAL_PHASE_LIMITS[ph]!.rotationSlotMs;
+      const ticks = Array.from({ length: 24 * 12 }, (_, i) => i * 5).filter((m) => navigatorWarmPhases(m % 60)[ph]);
+      const slots = ticks.map((m) => Math.floor((m * 60_000) / slot));
+      expect(new Set(slots).size).toBe(ticks.length);
+    }
+    // B: consecutive ticks (:05 → :20 → :35) advance the fill-on-miss head by
+    // one (5 fill-on-miss targets) and flip the refresh-ahead direction.
+    const bTargets = NAVIGATOR_WARM_TARGETS.filter((t) => t.phase === "B");
+    const n = bTargets.filter((t) => !t.refreshAhead).length;
+    expect(n).toBe(5);
+    const at = (iso: string) => navigatorPhaseWalk("B", new Date(iso).getTime(), bTargets);
+    const a = at("2026-12-03T03:05:00Z");
+    expect(at("2026-12-03T03:20:00Z")).toEqual({ startIndex: (a.startIndex + 1) % n, reverseRefreshAhead: !a.reverseRefreshAhead });
+    expect(at("2026-12-03T03:35:00Z")).toEqual({ startIndex: (a.startIndex + 2) % n, reverseRefreshAhead: a.reverseRefreshAhead });
+    expect(at("2026-12-03T03:05:04Z")).toEqual(a); // tick jitter, same slot
+    // Parallel phases don't rotate.
+    expect(navigatorPhaseWalk("A", new Date("2026-12-03T03:20:00Z").getTime(), bTargets)).toEqual({ startIndex: 0, reverseRefreshAhead: false });
+  });
+
+  describe("Phase B walk order: refresh-ahead keys first, alternating (review M1)", () => {
+    const B_SWR = ["/api/admin/dashboard", "/api/threats/inflow?window=24h", "/api/threats/inflow?window=7d", "/api/intel/critical-banner"];
+    const bTargets = NAVIGATOR_WARM_TARGETS.filter((t) => t.phase === "B");
+
+    it("exactly the four 1200s-servable keys are flagged refreshAhead, and only in Phase B", () => {
+      expect(NAVIGATOR_WARM_TARGETS.filter((t) => t.refreshAhead).map((t) => t.path)).toEqual(B_SWR);
+      for (const t of NAVIGATOR_WARM_TARGETS) if (t.refreshAhead) expect(t.phase).toBe("B");
+    });
+
+    it("the budget can never skip a refresh-ahead key: (n − 1) full calls still leave the start floor", () => {
+      const b = NAVIGATOR_SEQUENTIAL_PHASE_LIMITS.B!;
+      expect((B_SWR.length - 1) * b.callTimeoutMs + b.minRemainingMs).toBeLessThanOrEqual(b.budgetMs);
+    });
+
+    it("sequentialWarmOrder: refresh-ahead group first (forward / reversed), rest rotated after it; D order is the plain rotation", () => {
+      const fwd = sequentialWarmOrder(bTargets, 2, false).map((t) => t.path);
+      expect(fwd.slice(0, 4)).toEqual(B_SWR);
+      expect(fwd.slice(4)).toEqual(["/api/v1/operations?limit=12&offset=0", "/api/v1/operations/stats", "/api/feeds/aggregate-stats", "/api/dashboard/overview", "/api/agents"]);
+      expect(sequentialWarmOrder(bTargets, 2, true).map((t) => t.path).slice(0, 4)).toEqual([...B_SWR].reverse());
+      const d = NAVIGATOR_WARM_TARGETS.filter((t) => t.phase === "D");
+      expect(sequentialWarmOrder(d, 2, true)).toEqual([...d.slice(2), ...d.slice(0, 2)]);
+    });
+
+    // Drive the real B targets (handlers stubbed) through consecutive B ticks
+    // with one hanging target, under Phase B's real limits.
+    const simulate = async (hangPath: string, ticks: number): Promise<string[][]> => {
+      const skippedPerTick: string[][] = [];
+      vi.useFakeTimers({ now: new Date("2026-12-03T03:05:00Z") });
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        const targets: NavigatorWarmTarget[] = bTargets.map((t) => ({
+          ...t,
+          handler: async () => {
+            if (t.path === hangPath) await new Promise((r) => setTimeout(r, 10 * 60_000));
+            else await new Promise((r) => setTimeout(r, 200));
+            return new Response("{}");
+          },
+        }));
+        const b = NAVIGATOR_SEQUENTIAL_PHASE_LIMITS.B!;
+        for (let k = 0; k < ticks; k++) {
+          const tick = new Date("2026-12-03T03:05:00Z").getTime() + k * 15 * 60_000;
+          vi.setSystemTime(tick);
+          const p = runWarmTargets(targets, {} as Env, false, true, {
+            budgetMs: b.budgetMs, callTimeoutMs: b.callTimeoutMs, minRemainingMs: b.minRemainingMs,
+            ...navigatorPhaseWalk("B", tick, targets),
+          });
+          await vi.advanceTimersByTimeAsync(b.budgetMs + 1_000);
+          const r = await p;
+          // A refresh-ahead key "misses" a warm when it is skipped or is the hung call.
+          skippedPerTick.push([...r.skipped, ...r.timedOut]);
+        }
+      } finally {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+      }
+      return skippedPerTick;
+    };
+
+    for (const hang of B_SWR) {
+      it(`a hanging ${hang} never makes another refresh-ahead key miss two consecutive warms`, async () => {
+        const misses = await simulate(hang, 8);
+        let anySkipped = false;
+        for (const x of B_SWR) {
+          if (x === hang) continue;
+          for (let k = 0; k + 1 < misses.length; k++) {
+            expect(misses[k].includes(x) && misses[k + 1].includes(x)).toBe(false);
+          }
+          anySkipped ||= misses.some((m) => m.includes(x));
+        }
+        // The hung target itself ends the phase on every tick (first-timeout rule kept).
+        for (const m of misses) expect(m).toContain(hang);
+        if (hang !== B_SWR[0] && hang !== B_SWR[B_SWR.length - 1]) expect(anySkipped).toBe(true);
+      });
+    }
+
+    it("a hanging fill-on-miss target never skips a refresh-ahead key", async () => {
+      for (const hang of bTargets.filter((t) => !t.refreshAhead).map((t) => t.path)) {
+        const misses = await simulate(hang, 6);
+        for (const m of misses) for (const x of B_SWR) expect(m).not.toContain(x);
+      }
+    });
+  });
+
+  it("per-target meter labels: one stable, unique `agent:navigator:warm_<phase>:<slug>` per warm", () => {
+    const labels = NAVIGATOR_WARM_TARGETS.map((t) => navigatorWarmMeterLabel(t.phase, t.path));
+    expect(new Set(labels).size).toBe(labels.length);
+    expect(labels).toHaveLength(31);
+    for (const [i, l] of labels.entries()) {
+      expect(l).toMatch(/^agent:navigator:warm_(A|A2|B|C|D):[a-z0-9]+(_[a-z0-9]+)*$/);
+      expect(l.startsWith(`agent:navigator:warm_${NAVIGATOR_WARM_TARGETS[i].phase}:`)).toBe(true);
+      // `:bg` tail must stay under AE's 96-byte blob/index limit.
+      expect(`${l}:bg`.length).toBeLessThanOrEqual(96);
+    }
+    expect(NAVIGATOR_WARM_TARGETS.filter((t) => t.phase === "B").map((t) => navigatorWarmTargetSlug(t.path))).toEqual([
+      "dashboard_overview",
+      "agents",
+      "operations",
+      "operations_stats",
+      "feeds_aggregate_stats",
+      "admin_dashboard",
+      "threats_inflow_24h",
+      "threats_inflow_7d",
+      "intel_critical_banner",
+    ]);
+    expect(navigatorWarmTargetSlug("/api/v1/operations?limit=4&offset=0&status=active")).toBe("operations_active");
+    expect(navigatorWarmTargetSlug("/api/observatory/nodes?period=30d")).toBe("observatory_nodes_30d");
+    expect(navigatorWarmTargetSlug("/api/brands?view=top&limit=8&offset=0&range=7d")).toBe("brands_top_7d");
+    expect(navigatorWarmTargetSlug("/api/brands/aggregate/email-security")).toBe("brands_aggregate_email_security");
+    expect(navigatorWarmMeterLabel("B", "/api/threats/inflow?window=7d")).toBe("agent:navigator:warm_B:threats_inflow_7d");
   });
 
   it("runWarmTargets: sequential runs one handler at a time; parallel overlaps; failures are counted, not fatal", async () => {
