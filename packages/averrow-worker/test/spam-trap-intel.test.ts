@@ -278,6 +278,19 @@ describe("extractActorIocs", () => {
     expect(iocs?.phones).toEqual(["+2348031234567"]);
   });
 
+  // M-1: a short trailing group before "/…" or a word is not part of the number.
+  it.each([
+    ["Call +234 803 123 4567 24/7", "+2348031234567"],
+    ["Call +44 7700 900123 24 hours a day", "+447700900123"],
+    ["Tel: +33 1 23 45 67 89.", "+33123456789"],
+    ["Call +1 (555) 123-4567 now", "+15551234567"],
+    ["Call +234 803 123 4567 - 24/7", "+2348031234567"],
+    ["Call +33 1 23 45 67 89 call me", "+33123456789"],
+  ])("phone in %j", async (body, phone) => {
+    const iocs = await extractActorIocs({ ...base, replyTo: null, body });
+    expect(iocs?.phones).toEqual([phone]);
+  });
+
   // B3: a '+' inside a token is not a phone.
   it("ignores a '+' preceded by a word character", async () => {
     expect(await extractActorIocs({ ...base, replyTo: null, body: "token abc+123456789012 here" })).toBeNull();
@@ -322,7 +335,16 @@ describe("extractActorIocs", () => {
     const iocs = await extractActorIocs({
       ...base, replyTo: null, body: "Send to BC1QAR0SRRR7XFKVY5L643LYDNW9RE59GTZZWF5MDQ today",
     });
-    expect(iocs?.wallets.btc).toEqual(["BC1QAR0SRRR7XFKVY5L643LYDNW9RE59GTZZWF5MDQ"]);
+    expect(iocs?.wallets.btc).toEqual(["bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"]);
+  });
+
+  // L-2: upper- and lower-case spellings of one bech32 address dedupe.
+  it("dedupes a bech32 address across case", async () => {
+    const iocs = await extractActorIocs({
+      ...base, replyTo: null,
+      body: "BC1QAR0SRRR7XFKVY5L643LYDNW9RE59GTZZWF5MDQ or bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq",
+    });
+    expect(iocs?.wallets.btc).toEqual(["bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"]);
   });
 
   // H2: random base64 never yields wallets (the review saw fakes in 120/200).
@@ -446,6 +468,17 @@ describe("extractDecodedTextBody", () => {
     const text = extractDecodedTextBody(raw);
     expect(performance.now() - t0).toBeLessThan(200);
     expect(text.length).toBeLessThanOrEqual(IOC_SCAN_MAX_CHARS);
+  });
+
+  // L-3: nested multiparts don't copy the whole part per level.
+  it("walks a deeply nested 5 MB message quickly", () => {
+    const lines: string[] = ["Content-Type: multipart/mixed; boundary=L0", ""];
+    for (let d = 1; d <= 4; d++) lines.push(`--L${d - 1}`, `Content-Type: multipart/mixed; boundary=L${d}`, "");
+    lines.push("--L4", "Content-Type: text/plain", "", "call +44 20 7946 0958 " + "x".repeat(5_000_000));
+    const t0 = performance.now();
+    const text = extractDecodedTextBody(lines.join("\r\n"));
+    expect(performance.now() - t0).toBeLessThan(200);
+    expect(text.startsWith("call +44 20 7946 0958")).toBe(true);
   });
 
   it("keeps multi-byte characters split by a soft line break", () => {

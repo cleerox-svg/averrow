@@ -298,6 +298,30 @@ const ETH_RE = /(?<![0-9A-Za-z])0x[0-9a-fA-F]{40}(?![0-9A-Za-z])/g;
 const BTC_BECH32_RE = /(?<![0-9A-Za-z])bc1[ac-hj-np-z02-9]{11,71}(?![0-9A-Za-z])/gi;
 const BTC_LEGACY_RE = /(?<![0-9A-Za-z])[13][1-9A-HJ-NP-Za-km-z]{25,34}(?![0-9A-Za-z])/g;
 const TRON_RE = /(?<![0-9A-Za-z])T[1-9A-HJ-NP-Za-km-z]{33}(?![0-9A-Za-z])/g;
+/**
+ * E.164 digits (9–15) of a PHONE_RE match, or null. A trailing
+ * SPACE-separated group is dropped when the text right after the match is
+ * `/` or a word ("… 4567 24/7", "… 900123 24 hours"), the group has ≤ 2
+ * digits and fewer than the group before it, and the rest still has ≥ 9
+ * digits: that group is "24/7" / "24 hours", not part of the number. (So
+ * "+234 803 123 4567 or …" and "+33 1 23 45 67 89 call …" are kept whole.)
+ */
+function phoneDigits(match: string, after: string): string | null {
+  let m = match;
+  if (after.startsWith("/") || /^\s+[A-Za-z]/.test(after)) {
+    const groups = m.split(" ");
+    const last = (groups[groups.length - 1] ?? "").replace(/\D/g, "");
+    const prev = (groups[groups.length - 2] ?? "").replace(/\D/g, "");
+    const head = groups.slice(0, -1).join(" ");
+    if (groups.length > 1 && last.length <= 2 && last.length < prev.length
+        && head.replace(/\D/g, "").length >= 9) {
+      m = head;
+    }
+  }
+  const digits = m.replace(/\D/g, "");
+  return digits.length < 9 || digits.length > 15 ? null : digits;
+}
+
 /** A line that is still a base64 block (an undecoded part): skipped. */
 const BASE64_LINE_RE = /^[A-Za-z0-9+/=]{64,}$/;
 
@@ -416,15 +440,16 @@ export async function extractActorIocs(input: ActorIocInput): Promise<ActorIocs 
     .replace(EMAIL_RE, " ");
 
   for (const m of text.matchAll(PHONE_RE)) {
-    const digits = m[0].replace(/\D/g, "");
-    if (digits.length < 9 || digits.length > 15) continue;
+    const digits = phoneDigits(m[0], text.slice(m.index + m[0].length, m.index + m[0].length + 32));
+    if (digits === null) continue;
     pushCapped(out.phones, `+${digits}`, ACTOR_IOC_LIMITS.phones);
   }
   for (const m of text.matchAll(ETH_RE)) {
     pushCapped(out.wallets.eth, m[0].toLowerCase(), ACTOR_IOC_LIMITS.wallets);
   }
   for (const m of text.matchAll(BTC_BECH32_RE)) {
-    if (isValidBech32BtcAddress(m[0])) pushCapped(out.wallets.btc, m[0], ACTOR_IOC_LIMITS.wallets);
+    // bech32 is case-insensitive: store lower case so BC1Q… / bc1q… dedupe.
+    if (isValidBech32BtcAddress(m[0])) pushCapped(out.wallets.btc, m[0].toLowerCase(), ACTOR_IOC_LIMITS.wallets);
   }
   // Bounded checksum work per message (two SHA-256 digests per candidate).
   let checks = 0;
@@ -563,10 +588,16 @@ const PART_HEADER_MAX_CHARS = 16_000;
 
 const UTF8 = new TextDecoder("utf-8");
 
-function splitHeadersBody(raw: string): { headers: string; body: string } {
-  const m = raw.match(/\r?\n\r?\n/);
-  if (!m || m.index === undefined) return { headers: raw.slice(0, PART_HEADER_MAX_CHARS), body: "" };
-  return { headers: raw.slice(0, Math.min(m.index, PART_HEADER_MAX_CHARS)), body: raw.slice(m.index + m[0].length) };
+/** Header block + body of an entity starting at `start` in `raw` (no copy of
+ *  the part before slicing; the blank-line search is bounded to the header cap). */
+function splitHeadersBody(raw: string, start = 0): { headers: string; body: string } {
+  const re = /\r?\n\r?\n/g;
+  re.lastIndex = start;
+  const m = re.exec(raw);
+  if (!m || m.index - start > PART_HEADER_MAX_CHARS) {
+    return { headers: raw.slice(start, start + PART_HEADER_MAX_CHARS), body: "" };
+  }
+  return { headers: raw.slice(start, m.index), body: raw.slice(m.index + m[0].length) };
 }
 
 function headerValue(headers: string, name: string): string {
@@ -616,7 +647,9 @@ function textOfEntity(headers: string, body: string, depth: number, st: WalkStat
     for (const part of parts) {
       if (st.chars >= IOC_SCAN_MAX_CHARS || st.parts >= MIME_MAX_PARTS) return;
       if (part.startsWith("--")) break; // closing delimiter
-      const { headers: ph, body: pb } = splitHeadersBody(part.replace(/^[ \t]*\r?\n/, ""));
+      // Skip the rest of the delimiter line without copying the part.
+      const lead = /^[ \t]*\r?\n/.exec(part.slice(0, 256));
+      const { headers: ph, body: pb } = splitHeadersBody(part, lead ? lead[0].length : 0);
       textOfEntity(ph, pb, depth + 1, st);
     }
     return;

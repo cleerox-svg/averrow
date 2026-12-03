@@ -322,7 +322,7 @@ describe("POST /api/spam-trap/reparse-auth", () => {
     db.batch = async (s: never[]) => { batches++; expect(s.length).toBe(3); return orig(s); };
     await handleSpamTrapReparseAuth(new Request("https://x/api/spam-trap/reparse-auth", { method: "POST" }), env, "usr_1");
     expect(batches).toBe(1);
-    expect(REPARSE_MAX_LIMIT).toBe(300);
+    expect(REPARSE_MAX_LIMIT).toBe(200);
   });
 
   // L-b: a 500 never echoes the raw error.

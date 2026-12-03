@@ -383,8 +383,10 @@ function reparseAuthColumns(rawHeaders: string): Array<string | null> | null {
 /** Sending-IP geo lookups per reparse-auth page (fan-out repeats are KV-cached). */
 const REPARSE_GEO_MAX = 50;
 export const REPARSE_DEFAULT_LIMIT = 200;
-/** Rows per page. Each row costs one D1 batch (+ at most one geo lookup). */
-export const REPARSE_MAX_LIMIT = 300;
+/** Rows per page. Each row costs one D1 batch of ≤ 4 statements (+ at most
+ *  one geo lookup); 200 keeps the worst case inside D1's per-invocation query
+ *  limit even if batch statements are counted individually. */
+export const REPARSE_MAX_LIMIT = 200;
 
 /**
  * POST /api/spam-trap/reparse-auth?cursor=<id>&limit=<n>&dry_run=1
