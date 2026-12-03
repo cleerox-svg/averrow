@@ -255,6 +255,10 @@ runThreatFeedScan
         └─► NEXUS_RUN workflow
               ├─ ASN correlation → infrastructure_clusters
               ├─ pivot detection → agent_events pivot_detected → observer (one wired edge)
+              ├─ infra-movement → `operation-movement-alerts` step → org-private `alerts`
+              │    (alert_type `operation_movement`; lib/operation-movement-alerts.ts, strict gate,
+              │     168h dedupe per org+brand+cluster; independent of the observer edge above;
+              │     counts in batch_complete `operation_movement_alerts_*`)
               └─ provider trends → hosting_providers.trend_7d/30d
                  (lib/provider-trends.ts — the columns' ONLY writer; 7d/30d
                   new-threat COUNTS from threat_cube_provider, zeroes providers

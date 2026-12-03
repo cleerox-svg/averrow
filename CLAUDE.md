@@ -531,6 +531,13 @@ Active edges (event-driven):
                                              row, severity high if any infra_movement else
                                              medium) — no AI call, no weekly report, no D1
                                              aggregate reads.)
+                                             Separate from this edge, NEXUS (both the NEXUS_RUN
+                                             workflow step `operation-movement-alerts` after
+                                             `infra-movement`, and `agents/nexus.ts`) hands each
+                                             emitted infra_movement to `createOperationMovementAlerts`
+                                             (`lib/operation-movement-alerts.ts`) — customer
+                                             `operation_movement` alerts, independent of the :07
+                                             consumer. See §8 `alerts`.)
 
 Telemetry only (target_agent=NULL):
   Sentinel        → [feed_pulled]         — operator sees "new items found"
@@ -1897,7 +1904,17 @@ dmarc_source_daily        ← Brand x day x source-IP rollup of non-passing DMAR
 org_executives            ← Org-scoped executive identity registry (migration 0244); watched
                             by the executive_monitor agent (Doppelganger) for name→handle
                             impersonation, raising executive_impersonation alerts
-alerts                    ← Platform alerts
+alerts                    ← Platform alerts. `operation_movement` (migration 0347 rebuilt the table for the
+                            alert_type CHECK): org-private (`org_id` set), raised by NEXUS's
+                            `lib/operation-movement-alerts.ts`, medium severity, source_type
+                            'infrastructure_cluster' / source_id = cluster id. Strict gate: new IP or new ASN
+                            (serial-only never), cluster brand fan-out ≤ 25, no `MULTI_TENANT_ASNS` ASN in the
+                            current/new set, cluster not retired, org holds `threat_actor`, ≥ 3 active threats
+                            on the org's brand in the cluster and ≥ 1 of THAT brand's threats on the new
+                            infrastructure. 168h dedupe per (org, brand, cluster) inside createAlert's atomic
+                            insert (`dedupeBySource.withinHours` + `matchOrgAndBrand`, `lib/alerts.ts`).
+                            `details` = brand-scoped counts/ASNs only (never cluster id/name, IPs, serials).
+                            Non-fatal; a failure deliberately under-emits (the movement is not re-emitted).
 agent_runs                ← Agent execution log
 agent_events              ← Inter-agent event queue
 agent_outputs             ← AI-generated insights
