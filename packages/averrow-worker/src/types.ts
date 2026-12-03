@@ -82,6 +82,9 @@ export interface Env {
   // Dedicated ops token (Account > URL Scanner > Edit + Account > D1 > Read) for the
   // cloudflare_scanner feed and D1 size lookups (lib/db-sizes.ts); falls back to CF_API_TOKEN.
   CF_OPS_API_TOKEN?: string;
+  // Dedicated read-only token (Zone > Analytics > Read + Zone > Zone > Read on the
+  // spam-trap zones) for the cf_email_routing feed; falls back to CF_API_TOKEN.
+  CF_EMAIL_ANALYTICS_API_TOKEN?: string;
   // GeoIP
   IPINFO_TOKEN?: string;
   // MaxMind GeoLite2 license key — required by the geoip_refresh

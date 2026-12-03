@@ -106,6 +106,11 @@ import { actor_reference } from "./actorReference";
 // 0336). Infoblox's actor/campaign labels as staff-only context; writes no
 // threats and always reports itemsNew = 0 (never triggers Sentinel).
 import { infoblox_reference } from "./infobloxReference";
+// Cloudflare Email Routing events on the spam-trap zones that never reached
+// the Worker (rejected / dropped / error / delivery failed) ->
+// email_routing_events (migration 0346). Writes no threats and always
+// reports itemsNew = 0 (never triggers Sentinel).
+import { cf_email_routing } from "./cf_email_routing";
 
 // ─── Free phishing feeds (2026-11-15, migrations 0330 / 0331) ───
 // phishunt.io (CC0, hourly, brand-labelled URLs) and the CERT Polska
@@ -176,6 +181,9 @@ export const feedModules: Record<string, FeedModule> = {
 
   // Reference data — Infoblox published indicators + labels (no threats).
   infoblox_reference,
+
+  // Platform context — spam-trap mail Email Routing refused (no threats).
+  cf_email_routing,
 
   // Free phishing feeds — phishunt.io + CERT Polska Warning List.
   phishunt,

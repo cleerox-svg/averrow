@@ -60,6 +60,19 @@ export const WORKER_ROUTED_MAIL_DOMAINS: ReadonlySet<string> = new Set([
   "trustradar.ca",
   "lrxradar.com",
 ]);
+/**
+ * Local parts of the fixed trap addresses serveHoneypotPage publishes
+ * (on every WORKER_ROUTED_MAIL_DOMAINS domain). The cf_email_routing feed
+ * classifies a rejected recipient with one of these as `static`; the
+ * date-stamped `spider-…` page addresses count as static too. Kept in sync
+ * with the page by test/cf-email-routing.test.ts.
+ */
+export const HONEYPOT_STATIC_LOCAL_PARTS: ReadonlySet<string> = new Set([
+  "info-cp01",
+  "hr-hp01",
+  "admin-wh01",
+  "dev-gp01",
+]);
 /** Default trap mail domain (EMAIL_ROUTING_RUNBOOK.md: averrow.ca). */
 export const DEFAULT_TRAP_MAIL_DOMAIN = "averrow.ca";
 
