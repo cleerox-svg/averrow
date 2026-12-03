@@ -2,6 +2,7 @@ import type { FeedModule, FeedContext, FeedResult } from "./types";
 import type { Env } from "../types";
 import { store, type StoreDb } from "../lib/db-registry";
 import { HONEYPOT_STATIC_LOCAL_PARTS, WORKER_ROUTED_MAIL_DOMAINS } from "../honeypot";
+import { inboundMailRoute } from "../lib/inbound-mail-route";
 
 /**
  * Cloudflare Email Routing — trap rejections (feed key `cf_email_routing`).
@@ -20,18 +21,34 @@ import { HONEYPOT_STATIC_LOCAL_PARTS, WORKER_ROUTED_MAIL_DOMAINS } from "../hone
  * error; an unknown new status is stored too rather than lost. The dataset
  * has no sender IP; none is invented.
  *
+ * Only spam-trap recipients are stored. The trap zones also receive real
+ * mail the Worker routes elsewhere — the DMARC rua address and the Abuse
+ * Mailbox (Averrow self-mailboxes, tenant `verify-` / `report-` / `abuse-`
+ * aliases). A rejected event for one of those is customer / abuse-report
+ * mail, so it is skipped (counted as `skipped_non_trap`), decided by the
+ * same predicate the Worker's email() routes on (lib/inbound-mail-route.ts).
+ *
+ * Every stored attacker-controlled string is length-capped (addresses
+ * ADDRESS_MAX, ids / verdicts FIELD_MAX, subject SUBJECT_MAX, error detail
+ * ERROR_DETAIL_MAX).
+ *
  * Cursor: per zone in KV (`cf_email_routing:cursor:<zoneId>`, the time the
  * zone has been read up to). Each run re-reads OVERLAP_MS before it (late
  * events), the first run backfills BACKFILL_DAYS, and a cursor older than
  * that is clamped. Queries are ≤ 24h windows, PAGE_LIMIT rows each,
- * datetime ASC; a full page continues from its last datetime. Dedupe is
+ * datetime ASC; a full page continues from its last datetime. A saved
+ * cursor only ever moves forward (max of the old cursor and the progress
+ * reached). Dedupe is
  * the table's UNIQUE (zone_id, event_key, to_addr, status) with
  * ON CONFLICT DO NOTHING. A run reads at most MAX_ROWS_PER_ZONE events per
- * zone and MAX_ROWS_PER_RUN in total, within RUN_BUDGET_MS (the feed's
- * default 120 s pull timeout); what is left continues on the next run.
+ * zone and MAX_ROWS_PER_RUN in total, and starts no zone lookup or query
+ * after RUN_BUDGET_MS (80 s, so the last ≤ 20 s query plus its writes stays
+ * inside the feed's default 120 s pull timeout); what is left continues on
+ * the next run.
  *
  * Zone ids are resolved at runtime (GET /zones?name=…) and cached in KV
- * (`cf_email_routing:zone_id:<domain>`, 24h).
+ * (`cf_email_routing:zone_id:<domain>`, 24h). The lookup requires a zone
+ * whose name is exactly the domain; anything else fails that zone.
  *
  * Token: CF_EMAIL_ANALYTICS_API_TOKEN (dedicated, read-only) if set, else
  * CF_API_TOKEN. Needs Zone › Zone › Read (zone lookup) and Zone › Analytics ›
@@ -61,15 +78,19 @@ export const BACKFILL_DAYS = 7;
 export const OVERLAP_MS = 10 * 60_000;
 /** Largest time range per query. */
 export const WINDOW_MS = 24 * 3_600_000;
-/** Wall-clock budget for starting a query (pull timeout is 120 s). */
-export const RUN_BUDGET_MS = 90_000;
+/** Wall-clock budget for starting a zone lookup or query (pull timeout is 120 s; one fetch ≤ 20 s). */
+export const RUN_BUDGET_MS = 80_000;
 /** Insert statements per D1 batch. */
 const WRITE_BATCH = 50;
 /** seed_addresses lookup chunk (D1 100-bind cap). */
 const SEED_LOOKUP_CHUNK = 90;
 const ZONE_ID_TTL_S = 24 * 3600;
-const SUBJECT_MAX = 300;
-const ERROR_DETAIL_MAX = 500;
+export const SUBJECT_MAX = 300;
+export const ERROR_DETAIL_MAX = 500;
+/** from / to addresses (RFC 5321 path limit is 256; generous). */
+export const ADDRESS_MAX = 320;
+/** session / message id, action, spf / dkim / dmarc / arc verdicts. */
+export const FIELD_MAX = 256;
 
 /** Statuses that reached a destination or the Worker — not stored. */
 export const PASSED_STATUSES: ReadonlySet<string> = new Set(["delivered", "forwarded", "handled"]);
@@ -131,6 +152,11 @@ export function parseAddress(v: unknown): string | null {
   return /^[^\s@]+@[^\s@]+$/.test(addr) ? addr : null;
 }
 
+/** Trimmed, non-empty string capped at `max` chars; null otherwise. */
+function capped(v: unknown, max: number): string | null {
+  return str(v)?.slice(0, max) ?? null;
+}
+
 function domainOf(addr: string | null): string | null {
   if (!addr) return null;
   const d = addr.slice(addr.lastIndexOf("@") + 1).replace(/\.$/, "");
@@ -148,30 +174,39 @@ export function parseRoutingRow(row: unknown): RoutingEvent | null {
   const datetime = str(row.datetime);
   const status = str(row.status)?.toLowerCase() ?? null;
   if (!datetime || !status || Number.isNaN(Date.parse(datetime))) return null;
-  const messageId = str(row.messageId);
-  const from = parseAddress(row.from);
-  const to = parseAddress(row.to) ?? (str(row.to)?.toLowerCase() ?? "");
+  const messageId = capped(row.messageId, FIELD_MAX);
+  const from = parseAddress(row.from)?.slice(0, ADDRESS_MAX) ?? null;
+  const to = (parseAddress(row.to) ?? (str(row.to)?.toLowerCase() ?? "")).slice(0, ADDRESS_MAX);
   const at = to.lastIndexOf("@");
   const isSpam = num(row.isSpam);
   return {
-    datetime,
-    eventKey: str(row.sessionId) ?? `${datetime}|${messageId ?? ""}`,
+    datetime: datetime.slice(0, 64),
+    eventKey: (capped(row.sessionId, FIELD_MAX) ?? `${datetime.slice(0, 64)}|${messageId ?? ""}`).slice(0, FIELD_MAX * 2),
     messageId,
     from,
     fromDomain: domainOf(from),
     to,
     toLocal: at > 0 ? to.slice(0, at) : null,
-    subject: str(row.subject)?.slice(0, SUBJECT_MAX) ?? null,
-    status,
-    action: str(row.action),
-    spf: str(row.spf),
-    dkim: str(row.dkim),
-    dmarc: str(row.dmarc),
-    arc: str(row.arc),
-    errorDetail: str(row.errorDetail)?.slice(0, ERROR_DETAIL_MAX) ?? null,
+    subject: capped(row.subject, SUBJECT_MAX),
+    status: status.slice(0, FIELD_MAX),
+    action: capped(row.action, FIELD_MAX),
+    spf: capped(row.spf, FIELD_MAX),
+    dkim: capped(row.dkim, FIELD_MAX),
+    dmarc: capped(row.dmarc, FIELD_MAX),
+    arc: capped(row.arc, FIELD_MAX),
+    errorDetail: capped(row.errorDetail, ERROR_DETAIL_MAX),
     isSpam: isSpam === null ? null : isSpam ? 1 : 0,
     spamScore: num(row.spamScore),
   };
+}
+
+/**
+ * True when the recipient is a spam-trap address, i.e. the Worker's email()
+ * would route it to the trap — not the DMARC rua receiver or the Abuse
+ * Mailbox (lib/inbound-mail-route.ts, the same predicate email() uses).
+ */
+export function isTrapRecipient(to: string): boolean {
+  return inboundMailRoute(to) === "spam_trap";
 }
 
 /** Recipient classification: a seed_addresses row wins, then the honeypot pages' fixed addresses. */
@@ -202,6 +237,19 @@ export function readStartMs(cursorIso: string | null, nowMs: number): number {
   const cursor = cursorIso ? Date.parse(cursorIso) : NaN;
   if (!Number.isFinite(cursor)) return floor;
   return Math.max(floor, Math.min(cursor, nowMs) - OVERLAP_MS);
+}
+
+/**
+ * The cursor to save: the later of the stored cursor and the progress
+ * reached, so a run that re-read the overlap (or stopped early) never moves
+ * it backwards. null = nothing to save.
+ */
+export function advanceCursor(oldIso: string | null, progressIso: string | null): string | null {
+  const progress = progressIso ? Date.parse(progressIso) : NaN;
+  if (!Number.isFinite(progress)) return null;
+  const old = oldIso ? Date.parse(oldIso) : NaN;
+  if (Number.isFinite(old) && old >= progress) return null;
+  return progressIso;
 }
 
 // ─── HTTP ────────────────────────────────────────────────────────
@@ -275,9 +323,14 @@ export async function resolveZoneId(
     throw new Error(`CF zones lookup ${domain}: HTTP ${res.status} ${errs}`);
   }
   const results = isRecord(body) && Array.isArray(body.result) ? body.result : [];
-  const zone = results.find((z): z is Record<string, unknown> => isRecord(z) && z.name === domain) ?? results[0];
+  // Exact name match only — never fall back to another zone the token can see.
+  const zone = results.find((z): z is Record<string, unknown> => isRecord(z) && z.name === domain);
   const id = isRecord(zone) && typeof zone.id === "string" ? zone.id : null;
   if (!id) {
+    if (results.length > 0) {
+      // Zones came back but none is named exactly `domain`: fail this zone only.
+      throw new Error(`CF zones lookup ${domain}: no zone named exactly ${domain} in ${results.length} result(s)`);
+    }
     throw new EmailRoutingAuthError(
       `CF Email Routing: zone ${domain} is not visible to ${tokenName} (needs Zone › Zone › Read on it)`,
     );
@@ -295,8 +348,8 @@ const routingQuery = (limit: number): string => `query EmailRoutingEvents($zoneT
   viewer {
     zones(filter: { zoneTag: $zoneTag }) {
       emailRoutingAdaptive(filter: { datetime_geq: $start, datetime_leq: $end }, limit: ${Math.max(1, Math.min(10_000, Math.floor(limit)))}, orderBy: [datetime_ASC]) {
-        datetime sessionId messageId from to subject status action ruleMatched
-        spf dkim dmarc arc errorDetail isSpam isNDR spamScore
+        datetime sessionId messageId from to subject status action
+        spf dkim dmarc arc errorDetail isSpam spamScore
       }
     }
   }
@@ -391,6 +444,8 @@ export async function writeRoutingEvents(
 export interface ZoneReadResult {
   read: number;
   stored: number;
+  /** Rejected events for non-trap recipients (DMARC rua, Abuse Mailbox) — not stored. */
+  skippedNonTrap: number;
   inserted: number;
   /** Where the next run continues from (ISO). */
   cursor: string;
@@ -417,7 +472,7 @@ export async function readZone(opts: {
   onProgress?: (cursorIso: string) => void;
 }): Promise<ZoneReadResult> {
   let start = readStartMs(opts.cursorIso, opts.nowMs);
-  const out: ZoneReadResult = { read: 0, stored: 0, inserted: 0, cursor: new Date(start).toISOString(), capped: false, skippedSeconds: 0 };
+  const out: ZoneReadResult = { read: 0, stored: 0, skippedNonTrap: 0, inserted: 0, cursor: new Date(start).toISOString(), capped: false, skippedSeconds: 0 };
   while (start < opts.nowMs) {
     if (out.read >= opts.maxRows || Date.now() >= opts.deadlineMs) {
       out.capped = true;
@@ -428,7 +483,9 @@ export async function readZone(opts: {
     const rows = await fetchRoutingPage(opts.token, opts.tokenName, opts.zoneId, opts.domain, start, end, limit);
     out.read += rows.length;
     const events = rows.map(parseRoutingRow).filter((e): e is RoutingEvent => e !== null);
-    const stored = events.filter((e) => isStoredStatus(e.status));
+    const rejected = events.filter((e) => isStoredStatus(e.status));
+    const stored = rejected.filter((e) => isTrapRecipient(e.to));
+    out.skippedNonTrap += rejected.length - stored.length;
     out.stored += stored.length;
     out.inserted += await writeRoutingEvents(opts.db, opts.zoneId, opts.domain, stored);
 
@@ -439,11 +496,14 @@ export async function readZone(opts: {
       const last = events.length > 0 ? Date.parse(events[events.length - 1]!.datetime) : NaN;
       if (Number.isFinite(last) && last > start) {
         start = last;
-      } else {
-        // A full page inside one second: step past it (rows beyond the page are lost).
+      } else if (limit >= PAGE_LIMIT) {
+        // A genuinely full PAGE_LIMIT page inside one second: step past it
+        // (rows beyond the page are lost).
         start += 1000;
         out.skippedSeconds++;
       }
+      // else: the row cap shrank `limit` — the zone is capped now; keep
+      // `start` so the next run re-reads this second instead of skipping it.
     }
     out.cursor = new Date(start).toISOString();
     opts.onProgress?.(out.cursor);
@@ -467,6 +527,7 @@ export async function runCfEmailRouting(ctx: FeedContext, nowMs = Date.now()): P
 
   let read = 0;
   let stored = 0;
+  let skippedNonTrap = 0;
   let inserted = 0;
   let capped = false;
   const failures: string[] = [];
@@ -474,11 +535,16 @@ export async function runCfEmailRouting(ctx: FeedContext, nowMs = Date.now()): P
   const domains = [...WORKER_ROUTED_MAIL_DOMAINS].sort();
 
   for (const domain of domains) {
+    if (Date.now() >= deadlineMs) {
+      // Out of budget: don't start a zone lookup that could outrun the pull timeout.
+      capped = true;
+      break;
+    }
     let zoneId: string | null = null;
     let progress: string | null = null;
+    let cursorIso: string | null = null;
     try {
       zoneId = await resolveZoneId(env, token, tokenName, domain);
-      let cursorIso: string | null = null;
       try {
         cursorIso = await env.CACHE.get(cursorKey(zoneId));
       } catch {
@@ -492,6 +558,7 @@ export async function runCfEmailRouting(ctx: FeedContext, nowMs = Date.now()): P
       });
       read += r.read;
       stored += r.stored;
+      skippedNonTrap += r.skippedNonTrap;
       inserted += r.inserted;
       if (r.capped) capped = true;
       if (r.skippedSeconds > 0) failures.push(`${domain}: ${r.skippedSeconds} saturated second(s) skipped`);
@@ -502,8 +569,9 @@ export async function runCfEmailRouting(ctx: FeedContext, nowMs = Date.now()): P
       if (err instanceof EmailRoutingAuthError) authFailures.push(msg);
       else failures.push(`${domain}: ${msg}`);
     }
-    // Save progress, including a partial read before a failure.
-    const reached: string | null = progress;
+    // Save progress, including a partial read before a failure — never
+    // behind the stored cursor.
+    const reached = advanceCursor(cursorIso, progress);
     if (zoneId && reached) {
       try {
         await env.CACHE.put(cursorKey(zoneId), reached);
@@ -522,6 +590,7 @@ export async function runCfEmailRouting(ctx: FeedContext, nowMs = Date.now()): P
   }
 
   const notes = [...failures];
+  if (skippedNonTrap > 0) notes.push(`skipped_non_trap ${skippedNonTrap} (DMARC rua / abuse mailbox recipients)`);
   if (capped) notes.push(`row/time cap reached (read ${read}); continues next run`);
   return {
     itemsFetched: read,

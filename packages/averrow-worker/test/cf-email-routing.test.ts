@@ -6,7 +6,8 @@
  * Fixture rows follow the documented emailRoutingAdaptive shape
  * (developers.cloudflare.com/analytics/graphql-api/tutorials/querying-email-routing):
  * `from` with a display name, `status` camelCase (`deliveryFailed`),
- * isSpam / isNDR as 0/1, spamScore numeric.
+ * isSpam as 0/1, spamScore numeric. `ruleMatched` / `isNDR` are present in the
+ * fixture but no longer selected (an unknown field fails the whole query).
  */
 import { describe, it, expect, vi, afterEach } from "vitest";
 import {
@@ -17,6 +18,12 @@ import {
   isStoredStatus,
   classifyRecipient,
   readStartMs,
+  advanceCursor,
+  isTrapRecipient,
+  readZone,
+  ADDRESS_MAX,
+  FIELD_MAX,
+  RUN_BUDGET_MS,
   isGraphqlAuthError,
   resolveEmailAnalyticsToken,
   cursorKey,
@@ -28,6 +35,7 @@ import {
 } from "../src/feeds/cf_email_routing";
 import { feedModules } from "../src/feeds";
 import { HONEYPOT_STATIC_LOCAL_PARTS, WORKER_ROUTED_MAIL_DOMAINS, serveHoneypotPage } from "../src/honeypot";
+import { inboundMailRoute } from "../src/lib/inbound-mail-route";
 import { purgeExpiredEmailRoutingEvents } from "../src/lib/email-routing-retention";
 import { computeRoutingRejections } from "../src/lib/email-routing-stats";
 import { hasSqlite, openMigratedDb, d1FromSqlite, fakeKv, type SqliteDb } from "./sqlite-d1-harness";
@@ -84,6 +92,47 @@ describe("parsing", () => {
     expect(parseRoutingRow(row({ datetime: null }))).toBeNull();
     expect(parseRoutingRow(row({ status: "" }))).toBeNull();
     expect(parseRoutingRow("nope")).toBeNull();
+  });
+
+  it("length-caps every stored attacker-controlled string", () => {
+    const long = "x".repeat(2000);
+    const e = parseRoutingRow(row({
+      from: `${"a".repeat(400)}@evil.example`, to: `${"b".repeat(400)}@averrow.ca`,
+      sessionId: long, messageId: long, action: long, spf: long, dkim: long, dmarc: long, arc: long,
+      errorDetail: long, subject: long, status: `rejected${long}`,
+    }))!;
+    expect(e.from).toHaveLength(ADDRESS_MAX);
+    expect(e.to).toHaveLength(ADDRESS_MAX);
+    for (const v of [e.eventKey, e.messageId, e.action, e.spf, e.dkim, e.dmarc, e.arc, e.status]) expect(v!.length).toBe(FIELD_MAX);
+    expect(e.subject).toHaveLength(300);
+    expect(e.errorDetail).toHaveLength(500);
+    // Fallback key (no sessionId) stays bounded too.
+    expect(parseRoutingRow(row({ sessionId: "", messageId: long }))!.eventKey.length).toBeLessThanOrEqual(FIELD_MAX * 2);
+  });
+
+  it("only spam-trap recipients are trap traffic — the Worker's own email() routing", () => {
+    for (const to of [
+      "dmarc_rua@averrow.ca", "DMARC_RUA@trustradar.ca",
+      "abuse@averrow.ca", "phishing@lrxradar.com", "report@averrow.ca", "Security@trustradar.ca",
+      "report-acme@averrow.ca", "abuse-acme@averrow.ca", "verify-acme@averrow.ca", "verify_acme@averrow.ca",
+    ]) {
+      expect(isTrapRecipient(to), to).toBe(false);
+      expect(inboundMailRoute(to)).not.toBe("spam_trap");
+    }
+    expect(inboundMailRoute("dmarc_rua@averrow.ca")).toBe("dmarc_rua");
+    expect(inboundMailRoute("report-acme@averrow.ca")).toBe("abuse_mailbox");
+    for (const to of ["info-cp01@averrow.ca", "ceo@averrow.ca", "reporter@averrow.ca", "abuser@averrow.ca", "dmarc_rua@lrxradar.com", ""]) {
+      expect(isTrapRecipient(to), to).toBe(true);
+    }
+  });
+
+  it("advanceCursor never moves a cursor backwards", () => {
+    expect(advanceCursor(null, "2026-12-03T10:00:00.000Z")).toBe("2026-12-03T10:00:00.000Z");
+    expect(advanceCursor("garbage", "2026-12-03T10:00:00.000Z")).toBe("2026-12-03T10:00:00.000Z");
+    expect(advanceCursor("2026-12-03T09:00:00.000Z", "2026-12-03T10:00:00.000Z")).toBe("2026-12-03T10:00:00.000Z");
+    expect(advanceCursor("2026-12-03T11:00:00.000Z", "2026-12-03T10:00:00.000Z")).toBeNull();
+    expect(advanceCursor("2026-12-03T10:00:00.000Z", "2026-12-03T10:00:00.000Z")).toBeNull();
+    expect(advanceCursor("2026-12-03T10:00:00.000Z", null)).toBeNull();
   });
 
   it("parseAddress handles bare, bracketed and invalid input", () => {
@@ -144,7 +193,12 @@ type ZoneRows = (zoneId: string, start: string, end: string, limit: number) => u
 
 interface Rig { raw: SqliteDb; env: Env; kv: ReturnType<typeof fakeKv>; gql: Array<{ zone: string; start: string; end: string; query: string }> }
 
-function rig(rowsFor: ZoneRows, opts: { token?: string; zonesStatus?: number } = {}): Rig {
+function rig(rowsFor: ZoneRows, opts: {
+  token?: string;
+  zonesStatus?: number;
+  zonesResult?: (name: string) => unknown[];
+  onZoneLookup?: (name: string) => void;
+} = {}): Rig {
   const raw = openMigratedDb();
   const kv = fakeKv();
   const env = { DB: d1FromSqlite(raw), CACHE: kv, CF_API_TOKEN: opts.token ?? "tok" } as unknown as Env;
@@ -154,7 +208,9 @@ function rig(rowsFor: ZoneRows, opts: { token?: string; zonesStatus?: number } =
     if (u.includes("/zones?name=")) {
       if (opts.zonesStatus) return new Response("denied", { status: opts.zonesStatus });
       const name = decodeURIComponent(u.split("name=")[1] ?? "");
-      return new Response(JSON.stringify({ success: true, result: [{ id: ZONES[name], name }] }), { status: 200 });
+      opts.onZoneLookup?.(name);
+      const result = opts.zonesResult ? opts.zonesResult(name) : [{ id: ZONES[name], name }];
+      return new Response(JSON.stringify({ success: true, result }), { status: 200 });
     }
     if (u.endsWith("/graphql")) {
       const body = JSON.parse(String(init?.body)) as { query: string; variables: { zoneTag: string; start: string; end: string } };
@@ -221,6 +277,99 @@ describe.skipIf(!hasSqlite())("cf_email_routing feed", () => {
     expect(r.gql.find((g) => g.zone === "zone-averrow")!.start).toBe(new Date(NOW - BACKFILL_DAYS * 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z"));
     expect(r.gql.every((g) => g.query.includes("orderBy: [datetime_ASC]"))).toBe(true);
     for (const id of Object.values(ZONES)) expect(r.kv.store.get(cursorKey(id))).toBe(new Date(NOW).toISOString());
+  });
+
+  it("never stores rejected mail for the DMARC rua address or the Abuse Mailbox (skipped_non_trap)", async () => {
+    const r = rig((zone) => zone === "zone-averrow"
+      ? [
+          row({ sessionId: "T1", to: "info-cp01@averrow.ca" }),
+          row({ sessionId: "N1", to: "dmarc_rua@averrow.ca" }),
+          row({ sessionId: "N2", to: "Abuse@averrow.ca" }),
+          row({ sessionId: "N3", to: "security@averrow.ca" }),
+          row({ sessionId: "N4", to: "report-acme@averrow.ca" }),
+          row({ sessionId: "N5", to: "abuse-acme@averrow.ca" }),
+          row({ sessionId: "N6", to: "verify-acme@averrow.ca" }),
+          row({ sessionId: "N7", to: "report-acme@averrow.ca", status: "delivered" }),
+        ]
+      : []);
+    const res = await runCfEmailRouting(ctxOf(r.env), NOW);
+    expect(res).toMatchObject({ itemsFetched: 8, itemsNew: 0, itemsDuplicate: 0, itemsError: 0 });
+    // Delivered N7 is not counted: only rejected non-trap events are "skipped".
+    expect(res.warning).toMatch(/skipped_non_trap 6\b/);
+    const keys = r.raw.prepare("SELECT event_key FROM email_routing_events").all() as Array<{ event_key: string }>;
+    expect(keys.map((k) => k.event_key)).toEqual(["T1"]);
+  });
+
+  it("a saved cursor never moves backwards when a run re-reads the overlap and stops early", async () => {
+    const cursor = new Date(NOW - 3_600_000).toISOString();
+    let calls = 0;
+    const r = rig((zone, start) => {
+      if (zone !== "zone-lrx") return [];
+      calls++;
+      if (calls > 1) return new Response("boom", { status: 500 });
+      // One full page, 100 ms apart: progress = start + 100 s, still inside the overlap.
+      const base = Date.parse(start);
+      return Array.from({ length: PAGE_LIMIT }, (_, i) => row({ sessionId: `C${i}`, datetime: new Date(base + (i + 1) * 100).toISOString() }));
+    });
+    r.kv.store.set(cursorKey("zone-lrx"), cursor);
+    const res = await runCfEmailRouting(ctxOf(r.env), NOW);
+    expect(res.itemsError).toBe(1);
+    expect(r.kv.store.get(cursorKey("zone-lrx"))).toBe(cursor);
+    // A zone that read past its cursor still advances.
+    expect(r.kv.store.get(cursorKey("zone-averrow"))).toBe(new Date(NOW).toISOString());
+  });
+
+  it("only a genuinely full PAGE_LIMIT page in one second is stepped past", async () => {
+    const raw = openMigratedDb();
+    const db = d1FromSqlite(raw) as unknown as Parameters<typeof readZone>[0]["db"];
+    const cursorIso = new Date(NOW - 3_600_000).toISOString();
+    const sameSecond = (n: number) => Array.from({ length: n }, (_, i) => row({ sessionId: `S${n}-${i}`, datetime: new Date(NOW - 3_600_000 - OVERLAP_MS).toISOString() }));
+    const run = async (maxRows: number) => {
+      vi.stubGlobal("fetch", vi.fn(async (_u: string, init?: RequestInit) => {
+        const limit = Number(/limit: (\d+)/.exec(JSON.parse(String(init?.body)).query)?.[1]);
+        return new Response(JSON.stringify({ data: { viewer: { zones: [{ emailRoutingAdaptive: sameSecond(limit) }] } } }), { status: 200 });
+      }));
+      return readZone({ db, token: "t", tokenName: "CF_API_TOKEN", zoneId: "z", domain: "averrow.ca", cursorIso, nowMs: NOW, maxRows, deadlineMs: Date.now() + 60_000 });
+    };
+    // The cap shrank `limit` to 300: not a saturated second — keep the start, no skip.
+    const shrunk = await run(300);
+    expect(shrunk).toMatchObject({ read: 300, capped: true, skippedSeconds: 0 });
+    expect(shrunk.cursor).toBe(new Date(NOW - 3_600_000 - OVERLAP_MS).toISOString());
+    // A full PAGE_LIMIT page inside one second is stepped past and counted.
+    const full = await run(PAGE_LIMIT);
+    expect(full).toMatchObject({ read: PAGE_LIMIT, capped: true, skippedSeconds: 1 });
+    expect(full.cursor).toBe(new Date(NOW - 3_600_000 - OVERLAP_MS + 1000).toISOString());
+  });
+
+  it("starts no zone lookup or query once the 80 s budget is spent", async () => {
+    expect(RUN_BUDGET_MS).toBe(80_000);
+    let clock = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    const lookups: string[] = [];
+    const r = rig(() => [row()], {
+      onZoneLookup: (name) => { lookups.push(name); clock += RUN_BUDGET_MS; },
+    });
+    const res = await runCfEmailRouting(ctxOf(r.env), NOW);
+    vi.restoreAllMocks();
+    expect(lookups).toEqual(["averrow.ca"]);
+    expect(r.gql).toEqual([]);
+    expect(res.warning).toMatch(/row\/time cap reached/);
+  });
+
+  it("the zone lookup requires an exact name match (no first-result fallback)", async () => {
+    const r = rig((zone) => [row({ sessionId: `ok-${zone}` })], {
+      zonesResult: (name) => (name === "lrxradar.com" ? [{ id: "zone-wrong", name: "notlrxradar.com" }] : [{ id: ZONES[name], name }]),
+    });
+    const res = await runCfEmailRouting(ctxOf(r.env), NOW);
+    expect(res.itemsError).toBe(1);
+    expect(res.warning).toMatch(/lrxradar\.com: CF zones lookup lrxradar\.com: no zone named exactly/);
+    expect(r.gql.some((g) => g.zone === "zone-wrong")).toBe(false);
+  });
+
+  it("selects only fields the feed stores (no ruleMatched / isNDR)", async () => {
+    const r = rig(() => []);
+    await runCfEmailRouting(ctxOf(r.env), NOW);
+    expect(r.gql[0]!.query).not.toMatch(/ruleMatched|isNDR/);
   });
 
   it("a rerun re-reads the overlap and dedupes (ON CONFLICT DO NOTHING)", async () => {
@@ -340,6 +489,14 @@ describe.skipIf(!hasSqlite())("retention and stats", () => {
   it("the purge is an indexed range on event_at", () => {
     const raw = openMigratedDb();
     const plan = raw.prepare("EXPLAIN QUERY PLAN SELECT id FROM email_routing_events WHERE event_at < datetime('now', '-90 days') ORDER BY event_at LIMIT 500").all() as Array<{ detail: string }>;
+    expect(plan.map((p) => p.detail).join(" ")).toMatch(/idx_email_routing_events_event_at/);
+  });
+
+  it("the top-sender-domains read is an event_at range (no from_domain index)", () => {
+    const raw = openMigratedDb();
+    const plan = raw.prepare(`EXPLAIN QUERY PLAN SELECT from_domain, COUNT(*) AS count FROM email_routing_events
+      WHERE event_at >= datetime('now', '-30 days') AND from_domain IS NOT NULL
+      GROUP BY from_domain ORDER BY count DESC, from_domain ASC LIMIT 10`).all() as Array<{ detail: string }>;
     expect(plan.map((p) => p.detail).join(" ")).toMatch(/idx_email_routing_events_event_at/);
   });
 

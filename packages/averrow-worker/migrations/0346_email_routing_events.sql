@@ -10,7 +10,12 @@
 -- `emailRoutingAdaptive` (docs/SPAM_TRAP_ASSESSMENT_2026-09.md roadmap #1/#5).
 --
 -- Stored: only events whose status is NOT delivered / forwarded / handled
--- (handled = reached the Worker, already in spam_trap_captures). The dataset
+-- (handled = reached the Worker, already in spam_trap_captures), and only for
+-- spam-trap recipients — rejected mail for the DMARC rua address or an Abuse
+-- Mailbox address (lib/inbound-mail-route.ts, the Worker's own email()
+-- routing) is customer / abuse-report mail and is skipped. Attacker-controlled
+-- strings are length-capped by the feed (addresses 320, ids / verdicts 256,
+-- subject 300, error_detail 500). The dataset
 -- carries no sender IP. Context only: never threats, alerts or triage.
 -- Retention 90 days (lib/email-routing-retention.ts, Navigator hour 0).
 --
@@ -18,7 +23,7 @@
 -- empty. One row per (zone, event, recipient, status): a re-read of the
 -- feed's overlap window is a no-op (INSERT ... ON CONFLICT DO NOTHING).
 --
--- Additive only: one new table, two indexes, a feed_configs / feed_status
+-- Additive only: one new table, one index, a feed_configs / feed_status
 -- seed. The seed is mirrored on TELEMETRY_DB (the live feeds store since the
 -- 2026-11-23 cut-over) by migrations-telemetry/0005_cf_email_routing_feed.sql.
 
@@ -51,8 +56,10 @@ CREATE TABLE IF NOT EXISTS email_routing_events (
 
 CREATE INDEX IF NOT EXISTS idx_email_routing_events_event_at
   ON email_routing_events(event_at);
-CREATE INDEX IF NOT EXISTS idx_email_routing_events_from_domain
-  ON email_routing_events(from_domain, event_at);
+-- No from_domain index: SQLite picks a (from_domain, event_at) index for the
+-- top-sender-domains stats query but walks every non-NULL sender over the
+-- whole 90-day table to do it (EXPLAIN QUERY PLAN, 2026-12-03); the event_at
+-- range reads only the 30-day window. Every stats read stays on event_at.
 
 -- schedule_cron is a poll INTERVAL (parseCronIntervalMs, lib/feedRunner.ts):
 -- '0 * * * *' = hourly from the orchestrator's runAllFeeds.
