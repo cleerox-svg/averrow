@@ -220,12 +220,12 @@ describe.skipIf(!hasSqlite())("page state + scheduled re-captures (real SQLite)"
     expect(rows(`SELECT COUNT(*) AS n FROM page_captures WHERE next_recapture_at IS NOT NULL`)[0]!["n"]).toBe(0);
   });
 
-  it("H2: an identity-only page (newsletter footer) is live_login for display but keeps the re-capture chain", async () => {
+  it("H2: an identity-only page (newsletter footer) is other / identity_field and keeps the re-capture chain", async () => {
     const NEWSLETTER = raw({ title: "Acme blog", bodyText: "Latest posts from Acme. Subscribe to our newsletter for updates.",
       formActions: ["/subscribe"], identityInputs: 1, identityNearForm: true });
     const s = await run(T0, [NEWSLETTER]);
-    expect(s).toMatchObject({ recaptures_scheduled: 1, page_states: { live_login: 1 } });
-    expect(caps()[0]).toMatchObject({ page_state: "live_login", page_state_reason: "identity_field", next_recapture_at: d1Ts(hours(6)) });
+    expect(s).toMatchObject({ recaptures_scheduled: 1, page_states: { other: 1 } });
+    expect(caps()[0]).toMatchObject({ page_state: "other", page_state_reason: "identity_field", next_recapture_at: d1Ts(hours(6)) });
     // A later password-field capture ends it.
     await run(hours(6.1), [LIVE]);
     expect(caps().every((c) => c["next_recapture_at"] === null)).toBe(true);
@@ -236,8 +236,27 @@ describe.skipIf(!hasSqlite())("page state + scheduled re-captures (real SQLite)"
       VALUES ('td1', 'b1', 'domain', 'x', 'x', 'threat', 't1', 'draft', '${d1Ts(T0)}')`);
     await run(T0, [raw({ title: "acme-sso-login.com is for sale", bodyText: "This domain may be for sale! Make an offer with your email.",
       formActions: ["/offer"], identityInputs: 1, identityNearForm: true })]);
-    expect(caps()[0]).toMatchObject({ page_state: "parked_or_empty", page_state_reason: "parking_page", next_recapture_at: d1Ts(hours(6)) });
+    expect(caps()[0]).toMatchObject({ page_state: "parked_or_empty", page_state_reason: "domain_for_sale", next_recapture_at: d1Ts(hours(6)) });
     expect(rows(`SELECT COUNT(*) AS n FROM takedown_evidence`)[0]!["n"]).toBe(0);
+  });
+
+  it("a redirect to the GENUINE vendor IdP sign-in is other / redirected_to_official_idp: linked as evidence, chain continues, no live upgrade", async () => {
+    rawDb.exec(`INSERT INTO takedown_requests (id, brand_id, target_type, target_value, evidence_summary, source_type, source_id, status, created_at)
+      VALUES ('td1', 'b1', 'domain', 'x', 'x', 'threat', 't1', 'draft', '${d1Ts(T0)}')`);
+    const s = await run(T0, [raw({
+      finalUrl: "https://diligent.okta.com/oauth2/v1/authorize?client_id=0oa1b2c3d4&response_type=code",
+      title: "Diligent Corporation - Sign In", formActions: [""], bodyText: "Sign In Username Password Remember me",
+      passwordFields: 1, identityInputs: 1, identityNearForm: true,
+    })]);
+    expect(s).toMatchObject({ evidence_linked: 1, recaptures_scheduled: 1, page_states: { other: 1 } });
+    expect(caps()[0]).toMatchObject({ page_state: "other", page_state_reason: "redirected_to_official_idp", has_password_field: 1, next_recapture_at: d1Ts(hours(6)) });
+    // A later identity-only capture never displaces it; a strong live one does.
+    const linked = rows(`SELECT screenshot_url FROM takedown_requests WHERE id = 'td1'`)[0]!["screenshot_url"];
+    expect(linked).toMatch(/^\/api\/intel\/captures\//);
+    await run(hours(6.1), [raw({ title: "Acme", bodyText: "Subscribe with your email for news and updates.", formActions: ["/s"], identityInputs: 1, identityNearForm: true })]);
+    expect(rows(`SELECT screenshot_url FROM takedown_requests WHERE id = 'td1'`)[0]!["screenshot_url"]).toBe(linked);
+    await run(hours(24.1), [LIVE]);
+    expect(rows(`SELECT screenshot_url FROM takedown_requests WHERE id = 'td1'`)[0]!["screenshot_url"]).not.toBe(linked);
   });
 
   it("M1: a near-empty page whose login lives in a large iframe is linked as evidence (not blank, not empty)", async () => {
