@@ -17,9 +17,10 @@ import { ReparseSenderData } from './ReparseSenderData';
 
 const post = api.post as ReturnType<typeof vi.fn>;
 
+// The worker's real shape: `{ success: true, ...page }`, fields top-level.
 const page = (over: Record<string, unknown>) => ({
   success: true,
-  data: { dry_run: false, scanned: 200, updated: 5, cursor: 0, next_cursor: null, done: true, ...over },
+  dry_run: false, scanned: 200, updated: 5, cursor: 0, next_cursor: null, done: true, ...over,
 });
 
 async function start() {
@@ -54,6 +55,14 @@ describe('ReparseSenderData', () => {
     expect(post).toHaveBeenCalledTimes(2);
     expect(post.mock.calls[0]![0]).toBe('/api/spam-trap/reparse-auth?cursor=0&limit=200');
     expect(post.mock.calls[1]![0]).toBe('/api/spam-trap/reparse-auth?cursor=200&limit=200');
+  });
+
+  it('shows the worker error message when a page answers success:false', async () => {
+    post.mockResolvedValueOnce({ success: false, error: 'boom' });
+    renderWithProviders(<ReparseSenderData />);
+    await start();
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('boom'));
+    expect(post).toHaveBeenCalledTimes(1);
   });
 
   it('stops and shows the error when a page fails', async () => {

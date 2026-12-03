@@ -395,18 +395,24 @@ export function useReparseSpamTrapSenders() {
       const total: ReparseProgress = { pages: 0, scanned: 0, updated: 0 };
       let cursor = 0;
       for (;;) {
-        const res = await api.post<ReparsePage>(
+        // The worker answers `{ success: true, ...page }`: the page fields are
+        // TOP-LEVEL, not under `data`. Accept a `data` envelope too.
+        const res = (await api.post<ReparsePage>(
           `/api/spam-trap/reparse-auth?cursor=${cursor}&limit=${REPARSE_PAGE_LIMIT}`,
-        );
-        const page = res.data;
-        if (!res.success || !page) throw new Error('Re-parse failed');
+        )) as { success: boolean; error?: string; data?: ReparsePage } & Partial<ReparsePage>;
+        if (!res.success) throw new Error(res.error || 'Re-parse failed');
+        const page: Partial<ReparsePage> = res.data ?? res;
+        if (typeof page.scanned !== 'number' || typeof page.updated !== 'number') {
+          throw new Error('Re-parse failed');
+        }
         total.pages += 1;
         total.scanned += page.scanned;
         total.updated += page.updated;
         onProgress?.({ ...total });
-        if (page.done || page.next_cursor === null) return total;
-        if (page.next_cursor <= cursor) throw new Error('Re-parse made no progress');
-        cursor = page.next_cursor;
+        const next = page.next_cursor ?? null;
+        if (page.done || next === null) return total;
+        if (next <= cursor) throw new Error('Re-parse made no progress');
+        cursor = next;
       }
     },
     onSettled: () => {
