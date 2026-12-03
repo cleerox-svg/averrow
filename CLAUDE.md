@@ -1848,9 +1848,14 @@ page_captures             ← Phishing-page capture queue + evidence index (migr
                             "Live" means password_field / kit_match only: an identity-only page is
                             `other` / `identity_field` (legacy `live_login` / `identity_field` rows are read as
                             `other`); for-sale / marketplace pages are `parked_or_empty` / `domain_for_sale`; a
-                            redirect to a genuine vendor IdP sign-in (not an OAuth `client_id` consent URL) is
-                            `other` / `redirected_to_official_idp`. The capture fetch guard blocks only our own
-                            `cleerox.workers.dev` account, not all of workers.dev (webhook guard still does)
+                            redirect to the vendor's OWN sign-in host (never an Okta/Auth0/OneLogin/ForgeRock
+                            tenant; not an OAuth `client_id` consent URL; forms must post to the vendor) is
+                            `other` / `redirected_to_official_idp` and is NOT evidence. The capture fetch guard
+                            blocks only our own `cleerox.workers.dev` account plus the Worker's custom domains
+                            (averrow.com/.ca, trustradar.ca, lrxradar.com), not all of workers.dev (the webhook
+                            guard still does). CertStream capture enqueues use per-tier daily quotas (idp 250,
+                            tenant 100, lure 40, other 10; non-IdP tiers paced over the UTC day;
+                            lib/ct-capture-priority.ts)
 page_capture_kit_matches  ← IOK phishing-kit rule matches per capture (migration 0333; PK capture_id + rule_id),
                             replaced on re-evaluation, deleted when the capture expires. Staff-only context:
                             read only by `GET /api/intel/identity-threats/detections/:threatId`, never a
