@@ -80,7 +80,7 @@ export function registerSpamTrapRoutes(router: RouterType<IRequest>): void {
   router.post("/api/spam-trap/reparse-auth", async (request: Request, env: Env) => {
     const ctx = await requireAdmin(request, env);
     if (!isAuthContext(ctx)) return ctx;
-    return handleSpamTrapReparseAuth(request, env);
+    return handleSpamTrapReparseAuth(request, env, ctx.userId);
   });
   // Wave-1 PR-AB: operator-driven REPLANT — soft-retire a dead seed
   // address. Auto-seeder picks up retired locations on its next tick.

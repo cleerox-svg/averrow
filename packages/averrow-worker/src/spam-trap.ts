@@ -14,7 +14,12 @@ import type { EmailMessage } from "./dmarc-receiver";
 import { extractDomain } from "./lib/domain-utils";
 import { createNotification } from "./lib/notifications";
 import { bumpBrandThreatCountStmt } from "./db/brands";
+import { store } from "./lib/db-registry";
 import { isGenericBrandName, matchGenericBrand } from "./lib/brandDetect";
+import {
+  extractReceivedHeaders, extractSendingIp, extractHeloHostname,
+  deriveSpamTrapFanoutKey, extractActorIocs, geolocateSendingIp, extractDecodedTextBody,
+} from "./lib/spam-trap-intel";
 
 // ─── Interfaces ────────────────────────────────────────────────────
 
@@ -64,8 +69,10 @@ export async function handleSpamTrapEmail(message: EmailMessage, env: Env): Prom
     || "";
   const authResults = parseAuthenticationResults(authHeader);
 
-  // Extract sending IP from Received headers
-  const sendingIp = extractSendingIp(headers);
+  // Sending IP + HELO from the hop our MX (Cloudflare Email Routing) added.
+  const received = extractReceivedHeaders(rawText);
+  const sendingIp = extractSendingIp(received);
+  const heloHostname = extractHeloHostname(received);
 
   // Extract From domain
   const fromDomain = extractDomain(from) ?? '';
@@ -86,6 +93,11 @@ export async function handleSpamTrapEmail(message: EmailMessage, env: Env): Prom
   // Calculate severity
   const severity = calculateSeverity(authResults, brandMatch, urls.length, attachments.length);
 
+  // Campaign grouping key (one run fans out across many traps). Actor IOCs
+  // are extracted after the capture is stored (below).
+  const replyTo = headers["reply-to"] || null;
+  const fanoutKey = deriveSpamTrapFanoutKey({ subject, fromAddress: from, replyTo, trapAddress: to });
+
   // Store the capture
   const captureResult = await env.DB.prepare(`
     INSERT INTO spam_trap_captures (
@@ -96,12 +108,14 @@ export async function handleSpamTrapEmail(message: EmailMessage, env: Env): Prom
       urls_found, url_count, attachment_hashes, attachment_count,
       spoofed_brand_id, spoofed_domain, brand_match_method, brand_confidence,
       category, severity,
-      raw_headers, body_preview
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      raw_headers, body_preview,
+      fanout_key
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+              ?)
   `).bind(
     to, trapInfo.domain, trapInfo.channel, trapInfo.campaignId,
-    from, fromDomain, headers["reply-to"] || null, headers["return-path"] || null,
-    extractHeloHostname(headers), subject.substring(0, 500),
+    from, fromDomain, replyTo, headers["return-path"] || null,
+    heloHostname, subject.substring(0, 500),
     authResults.spf, authResults.spfDomain, authResults.dkim, authResults.dkimDomain,
     authResults.dmarc, authResults.dmarcDisposition,
     sendingIp, headers["x-mailer"] || null,
@@ -110,10 +124,31 @@ export async function handleSpamTrapEmail(message: EmailMessage, env: Env): Prom
     brandMatch?.brandId || null, brandMatch?.spoofedDomain || fromDomain,
     brandMatch?.method || null, brandMatch?.confidence || 0,
     classification.category, severity,
-    truncateHeaders(rawText, 5000), body.substring(0, 500)
+    truncateHeaders(rawText, 5000), body.substring(0, 500),
+    fanoutKey
   ).run();
 
   const captureId = captureResult.meta?.last_row_id;
+
+  // Actor contact IOCs (no-link 419 scams) — staff-only evidence, never
+  // threats. Extracted AFTER the INSERT, from the decoded text parts, and
+  // written by a follow-up UPDATE: the decode is bounded
+  // (extractDecodedTextBody) but a slow or failing extraction must never
+  // delay or lose the capture.
+  if (captureId) {
+    try {
+      const actorIocs = await extractActorIocs({
+        fromAddress: from, replyTo, trapAddress: to, body: extractDecodedTextBody(rawText),
+      });
+      if (actorIocs) {
+        await store(env, "core").prepare(
+          "UPDATE spam_trap_captures SET actor_iocs = ? WHERE id = ?"
+        ).bind(JSON.stringify(actorIocs), captureId).run();
+      }
+    } catch {
+      // best-effort
+    }
+  }
 
   // Update seed address catch count
   await env.DB.prepare(`
@@ -184,6 +219,21 @@ export async function handleSpamTrapEmail(message: EmailMessage, env: Env): Prom
     }
   }
 
+  // Geo / ASN of the sending IP AFTER the capture is stored: the ipinfo
+  // fallback can take seconds, and a failure must never lose the capture.
+  // (This handler already runs under the email event's ctx.waitUntil.)
+  if (captureId && sendingIp) {
+    try {
+      const geo = await geolocateSendingIp(env, sendingIp);
+      if (geo) {
+        await store(env, "core").prepare(
+          "UPDATE spam_trap_captures SET country_code = ?, city = ?, lat = ?, lng = ?, asn = ?, org = ? WHERE id = ?"
+        ).bind(geo.countryCode, geo.city, geo.lat, geo.lng, geo.asn, geo.org, captureId).run();
+      }
+    } catch {
+      // best-effort
+    }
+  }
 }
 
 // ─── Trap Address Parser ───────────────────────────────────────────
@@ -460,12 +510,6 @@ function extractHeaders(rawText: string): Record<string, string> {
   return headers;
 }
 
-function extractSendingIp(headers: Record<string, string>): string | null {
-  const received = headers["received"] || "";
-  const ipMatch = received.match(/\[(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\]/);
-  return ipMatch?.[1] || null;
-}
-
 
 function extractBody(rawText: string): string {
   // Try \r\n\r\n first (standard), then \n\n (Cloudflare Email Routing often normalises)
@@ -556,12 +600,6 @@ function extractAttachmentInfo(raw: ArrayBuffer): Array<{ filename: string; sha2
     }
   }
   return attachments;
-}
-
-function extractHeloHostname(headers: Record<string, string>): string | null {
-  const received = headers["received"] || "";
-  const heloMatch = received.match(/helo=([^\s)]+)/i) || received.match(/ehlo=([^\s)]+)/i);
-  return heloMatch?.[1] || null;
 }
 
 function truncateHeaders(rawText: string, maxLen: number): string {

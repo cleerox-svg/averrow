@@ -14,10 +14,17 @@
  */
 
 import { json } from "../lib/cors";
-import { handler, parsePagination, success, error, parseBody } from "../lib/handler-utils";
+import { handler, parsePagination, success, error, parseBody, safeErrorMessage } from "../lib/handler-utils";
 import type { Env } from "../types";
 import { executePasteSeeding } from "../seeders/paste-seeder";
 import { byDesc, byId, historyParts, preferFinalizedRun, unionFirst, unionRows } from '../lib/telemetry-read';
+import { store } from "../lib/db-registry";
+import { audit } from "../lib/audit";
+import { DEFAULT_TRAP_MAIL_DOMAIN, WORKER_ROUTED_MAIL_DOMAINS } from "../honeypot";
+import {
+  deriveSpamTrapFanoutKey, extractReceivedHeaders, extractSendingIp, extractHeloHostname,
+  geolocateSendingIp, isPublicSendingIp,
+} from "../lib/spam-trap-intel";
 
 // ── GET /api/spam-trap/stats ──────────────────────────────────────
 
@@ -25,6 +32,8 @@ export const handleSpamTrapStats = handler(async (_request, env, ctx) => {
   const stats = await env.DB.prepare(`
     SELECT
       COUNT(*) as total_captures,
+      COUNT(DISTINCT fanout_key) as distinct_campaigns,
+      SUM(CASE WHEN fanout_key IS NULL THEN 1 ELSE 0 END) as unkeyed_captures,
       COUNT(DISTINCT spoofed_brand_id) as brands_spoofed,
       COUNT(DISTINCT sending_ip) as unique_ips,
       ROUND(
@@ -67,7 +76,8 @@ export const handleSpamTrapCaptures = handler(async (request, env, ctx) => {
     SELECT id, trap_address, trap_channel, from_address, from_domain, subject,
       spf_result, dkim_result, dmarc_result, dmarc_disposition,
       sending_ip, spoofed_brand_id, spoofed_domain, category, severity,
-      url_count, attachment_count, country_code, captured_at, threat_id,
+      url_count, attachment_count, country_code, asn, org, captured_at, threat_id,
+      fanout_key, actor_iocs,
       SUBSTR(body_preview, 1, 80) as body_preview
     FROM spam_trap_captures
     ORDER BY captured_at DESC
@@ -87,6 +97,7 @@ export async function handleSpamTrapCapturesByBrand(request: Request, env: Env, 
     const summary = await env.DB.prepare(`
       SELECT
         COUNT(*) as total,
+        COUNT(DISTINCT fanout_key) as distinct_campaigns,
         COUNT(DISTINCT sending_ip) as unique_ips,
         ROUND(
           CAST(SUM(CASE WHEN spf_result = 'fail' OR dkim_result = 'fail' OR dmarc_result = 'fail' THEN 1 ELSE 0 END) AS REAL)
@@ -107,6 +118,7 @@ export async function handleSpamTrapCapturesByBrand(request: Request, env: Env, 
 
     return success({
       total: summary?.total || 0,
+      distinct_campaigns: summary?.distinct_campaigns || 0,
       unique_ips: summary?.unique_ips || 0,
       auth_fail_pct: summary?.auth_fail_pct || 0,
       recent: recent.results,
@@ -277,7 +289,10 @@ export const handleInitialSeed = handler(async (_request, env, ctx) => {
 
   let created = 0;
 
-  for (const domain of ["averrow.com", "trustradar.ca", "lrxradar.com"]) {
+  // Only Worker-routed trap mail domains (src/honeypot.ts). averrow.com's MX
+  // is Google Workspace: seeds there bounce and never reach the trap.
+  const trapDomain = DEFAULT_TRAP_MAIL_DOMAIN;
+  for (const domain of WORKER_ROUTED_MAIL_DOMAINS) {
     for (const prefix of genericPrefixes) {
       await env.DB.prepare(`
         INSERT OR IGNORE INTO seed_addresses (address, domain, channel, brand_target)
@@ -290,16 +305,16 @@ export const handleInitialSeed = handler(async (_request, env, ctx) => {
   for (const trap of brandTraps) {
     await env.DB.prepare(`
       INSERT OR IGNORE INTO seed_addresses (address, domain, channel, brand_target)
-      VALUES (?, 'averrow.com', 'brand', ?)
-    `).bind(`${trap.prefix}@averrow.com`, trap.brand).run();
+      VALUES (?, ?, 'brand', ?)
+    `).bind(`${trap.prefix}@${trapDomain}`, trapDomain, trap.brand).run();
     created++;
   }
 
   for (const prefix of employeePrefixes) {
     await env.DB.prepare(`
       INSERT OR IGNORE INTO seed_addresses (address, domain, channel)
-      VALUES (?, 'averrow.com', 'employee')
-    `).bind(`${prefix}@averrow.com`).run();
+      VALUES (?, ?, 'employee')
+    `).bind(`${prefix}@${trapDomain}`, trapDomain).run();
     created++;
   }
 
@@ -338,39 +353,180 @@ export async function handleSpamTrapCaptureDetail(request: Request, env: Env, id
 
 // ── POST /api/spam-trap/reparse-auth ──────────────────────────────
 
-export const handleSpamTrapReparseAuth = handler(async (_request, env, ctx) => {
-  const rows = await env.DB.prepare(
-    "SELECT id, raw_headers FROM spam_trap_captures WHERE raw_headers IS NOT NULL"
-  ).all();
+export interface ReparseAuthRow {
+  id: number; raw_headers: string; subject: string | null; from_address: string | null;
+  reply_to: string | null; trap_address: string | null; sending_ip: string | null;
+  helo_hostname: string | null; fanout_key: string | null; country_code: string | null;
+  spf_result: string | null; spf_domain: string | null; dkim_result: string | null;
+  dkim_domain: string | null; dmarc_result: string | null; dmarc_disposition: string | null;
+}
 
-  let updated = 0;
-  for (const row of rows.results) {
-    const headers = row.raw_headers as string;
-    const authMatch = headers.match(/(?:arc-)?authentication-results:\s*([^\n]+(?:\n\s+[^\n]+)*)/i);
-    if (!authMatch) continue;
+/** Auth columns re-parsed from raw_headers, or null when the header carries none. */
+function reparseAuthColumns(rawHeaders: string): Array<string | null> | null {
+  const authMatch = rawHeaders.match(/(?:arc-)?authentication-results:\s*([^\n]+(?:\n\s+[^\n]+)*)/i);
+  if (!authMatch) return null;
+  const auth = (authMatch[1] ?? '').replace(/\n\s+/g, ' ');
+  const spf = auth.match(/spf=(pass|fail|softfail|neutral|none|temperror|permerror)/i);
+  const spfDomain = auth.match(/spf=\S+[^;]*?(?:domain|sender|from)=([^\s;]+)/i);
+  const dkim = auth.match(/dkim=(pass|fail|neutral|none|temperror|permerror)/i);
+  const dkimDomain = auth.match(/dkim=\S+[^;]*?(?:header\.d|d)=([^\s;]+)/i);
+  const dmarc = auth.match(/dmarc=(pass|fail|none|bestguesspass)/i);
+  const dmarcDisp = auth.match(/dmarc=\S+[^;]*?(?:action|disposition)=([^\s;]+)/i);
+  if (!spf && !dkim && !dmarc) return null;
+  return [
+    spf?.[1] || null, spfDomain?.[1] || null,
+    dkim?.[1] || null, dkimDomain?.[1] || null,
+    dmarc?.[1] || null, dmarcDisp?.[1] || null,
+  ];
+}
 
-    const auth = (authMatch[1] ?? '').replace(/\n\s+/g, ' ');
-    const spf = auth.match(/spf=(pass|fail|softfail|neutral|none|temperror|permerror)/i);
-    const spfDomain = auth.match(/spf=\S+[^;]*?(?:domain|sender|from)=([^\s;]+)/i);
-    const dkim = auth.match(/dkim=(pass|fail|neutral|none|temperror|permerror)/i);
-    const dkimDomain = auth.match(/dkim=\S+[^;]*?(?:header\.d|d)=([^\s;]+)/i);
-    const dmarc = auth.match(/dmarc=(pass|fail|none|bestguesspass)/i);
-    const dmarcDisp = auth.match(/dmarc=\S+[^;]*?(?:action|disposition)=([^\s;]+)/i);
+/** Sending-IP geo lookups per reparse-auth page (fan-out repeats are KV-cached). */
+const REPARSE_GEO_MAX = 50;
+export const REPARSE_DEFAULT_LIMIT = 200;
+/** Rows per page. Each row costs one D1 batch of ≤ 4 statements (+ at most
+ *  one geo lookup); 200 keeps the worst case inside D1's per-invocation query
+ *  limit even if batch statements are counted individually. */
+export const REPARSE_MAX_LIMIT = 200;
 
-    if (spf || dkim || dmarc) {
-      await env.DB.prepare(
-        "UPDATE spam_trap_captures SET spf_result=?, spf_domain=?, dkim_result=?, dkim_domain=?, dmarc_result=?, dmarc_disposition=? WHERE id=?"
-      ).bind(
-        spf?.[1] || null, spfDomain?.[1] || null,
-        dkim?.[1] || null, dkimDomain?.[1] || null,
-        dmarc?.[1] || null, dmarcDisp?.[1] || null,
-        row.id
-      ).run();
-      updated++;
+/**
+ * POST /api/spam-trap/reparse-auth?cursor=<id>&limit=<n>&dry_run=1
+ *
+ * One keyset page (`id > cursor ORDER BY id LIMIT n`) of re-parsing stored
+ * captures: auth columns (written only when they changed), sending IP +
+ * HELO from the Cloudflare hop, sending-IP geo for rows without a country,
+ * and fanout_key where NULL. A row's writes go in one D1 batch.
+ *
+ * Geo is capped at REPARSE_GEO_MAX lookups per page. The page ENDS at the
+ * first row that still needs geo once the cap is spent (that row is not
+ * touched, and next_cursor is the last row fully processed), so calling
+ * again with next_cursor until `done` geolocates every row. A row whose
+ * lookup was attempted but resolved nothing is passed, not retried.
+ * dry_run counts what would change, writes nothing and does no lookups.
+ * Every non-dry call writes one audit_log row (`spam_trap_reparse`).
+ */
+export async function handleSpamTrapReparseAuth(request: Request, env: Env, userId: string | null): Promise<Response> {
+  const origin = request.headers.get("Origin");
+  try {
+    const url = new URL(request.url);
+    const cursorRaw = url.searchParams.get("cursor");
+    const cursor = cursorRaw === null ? 0 : Number(cursorRaw);
+    if (!Number.isInteger(cursor) || cursor < 0) return error("cursor must be a non-negative integer", 400, origin);
+    const limitRaw = url.searchParams.get("limit");
+    const limitNum = limitRaw === null ? REPARSE_DEFAULT_LIMIT : Number(limitRaw);
+    if (!Number.isInteger(limitNum) || limitNum < 1) return error("limit must be a positive integer", 400, origin);
+    const limit = Math.min(limitNum, REPARSE_MAX_LIMIT);
+    const dryRun = url.searchParams.get("dry_run") === "1";
+
+    const db = store(env, "core");
+    const rows = await db.prepare(
+      `SELECT id, raw_headers, subject, from_address, reply_to, trap_address,
+              sending_ip, helo_hostname, fanout_key, country_code,
+              spf_result, spf_domain, dkim_result, dkim_domain, dmarc_result, dmarc_disposition
+       FROM spam_trap_captures
+       WHERE id > ? AND raw_headers IS NOT NULL
+       ORDER BY id
+       LIMIT ?`
+    ).bind(cursor, limit).all<ReparseAuthRow>();
+    const list = rows.results ?? [];
+
+    let scanned = 0;
+    let lastProcessedId: number | null = null;
+    let geoBudgetHit = false;
+    let updated = 0;
+    let ipFixed = 0;
+    let fanoutKeyed = 0;
+    let geolocated = 0;
+    let geoBudget = REPARSE_GEO_MAX;
+    for (const row of list) {
+      // Sending IP / HELO from the Cloudflare hop (the pre-fix parser only
+      // read `[ip]` and stored loopback / private / wrong addresses). A
+      // changed IP clears the old geo so it is re-resolved below. A stored
+      // public IP is never replaced by "not found" (truncated headers).
+      const received = extractReceivedHeaders(row.raw_headers);
+      const parsedIp = extractSendingIp(received);
+      const ip = parsedIp ?? (row.sending_ip && isPublicSendingIp(row.sending_ip) ? row.sending_ip : null);
+      const helo = extractHeloHostname(received) ?? row.helo_hostname;
+      const ipChanged = ip !== row.sending_ip;
+      const needsGeo = !dryRun && ip !== null && (ipChanged || row.country_code === null);
+      if (needsGeo && geoBudget <= 0) {
+        geoBudgetHit = true;
+        break; // this row starts the next page
+      }
+
+      const writes: D1PreparedStatement[] = [];
+      const auth = reparseAuthColumns(row.raw_headers);
+      const stored = [row.spf_result, row.spf_domain, row.dkim_result, row.dkim_domain, row.dmarc_result, row.dmarc_disposition];
+      if (auth && auth.some((v, i) => v !== stored[i])) {
+        writes.push(db.prepare(
+          "UPDATE spam_trap_captures SET spf_result=?, spf_domain=?, dkim_result=?, dkim_domain=?, dmarc_result=?, dmarc_disposition=? WHERE id=?"
+        ).bind(...auth, row.id));
+        updated++;
+      }
+
+      if (ipChanged || helo !== row.helo_hostname) {
+        writes.push(db.prepare(
+          ipChanged
+            ? `UPDATE spam_trap_captures SET sending_ip = ?, helo_hostname = ?,
+                 country_code = NULL, city = NULL, lat = NULL, lng = NULL, asn = NULL, org = NULL
+               WHERE id = ?`
+            : "UPDATE spam_trap_captures SET sending_ip = ?, helo_hostname = ? WHERE id = ?"
+        ).bind(ip, helo, row.id));
+        if (ipChanged) ipFixed++;
+      }
+
+      if (needsGeo && ip) {
+        geoBudget--;
+        const geo = await geolocateSendingIp(env, ip).catch(() => null);
+        if (geo) {
+          writes.push(db.prepare(
+            "UPDATE spam_trap_captures SET country_code = ?, city = ?, lat = ?, lng = ?, asn = ?, org = ? WHERE id = ?"
+          ).bind(geo.countryCode, geo.city, geo.lat, geo.lng, geo.asn, geo.org, row.id));
+          geolocated++;
+        }
+      }
+
+      if (row.fanout_key === null) {
+        const key = deriveSpamTrapFanoutKey({
+          subject: row.subject, fromAddress: row.from_address,
+          replyTo: row.reply_to, trapAddress: row.trap_address,
+        });
+        if (key) {
+          writes.push(db.prepare(
+            "UPDATE spam_trap_captures SET fanout_key = ? WHERE id = ? AND fanout_key IS NULL"
+          ).bind(key, row.id));
+          fanoutKeyed++;
+        }
+      }
+
+      // One round-trip per row; statements run in order (an IP change's
+      // geo reset lands before the new geo).
+      if (!dryRun && writes.length > 0) await db.batch(writes);
+      scanned++;
+      lastProcessedId = row.id;
     }
+
+    const nextCursor = geoBudgetHit
+      ? lastProcessedId
+      : (list.length === limit ? lastProcessedId : null);
+    const data = {
+      dry_run: dryRun, scanned, updated,
+      ip_fixed: ipFixed, fanout_keyed: fanoutKeyed, geolocated,
+      cursor, next_cursor: nextCursor, done: nextCursor === null,
+    };
+    if (!dryRun) {
+      await audit(env, {
+        action: "spam_trap_reparse",
+        userId,
+        resourceType: "spam_trap_captures",
+        details: data,
+        request,
+      });
+    }
+    return json({ success: true, ...data }, 200, origin);
+  } catch (err) {
+    return error(safeErrorMessage(err), 500, origin);
   }
-  return json({ success: true, updated }, 200, ctx.origin);
-});
+}
 
 // ── GET /api/spam-trap/seeding-sources ────────────────────────────
 

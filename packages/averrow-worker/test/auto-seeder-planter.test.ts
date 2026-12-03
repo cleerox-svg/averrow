@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  roleLocalPartVariants, plantBatch, readRoster, isRoleMailboxAddress, ROLE_WORDS,
+  roleLocalPartVariants, plantBatch, readRoster, isRoleMailboxAddress, ROLE_WORDS, isTrapMailDomain,
 } from '../src/lib/auto-seeder-planter';
 import { parseTrapAddress } from '../src/spam-trap';
 
@@ -139,12 +139,32 @@ describe('plantBatch', () => {
   it('falls back to the cohort-tagged form with exactly 2 queries per seed when saturated', async () => {
     // Pre-fill every `<word>-hp<100–999>` candidate.
     const existing = new Set<string>();
-    for (const w of ROLE_WORDS) for (let n = 100; n < 1000; n++) existing.add(`${w}-hp${n}@x.test`);
+    for (const w of ROLE_WORDS) for (let n = 100; n < 1000; n++) existing.add(`${w}-hp${n}@lrxradar.com`);
     const { env, calls } = fakeEnv(existing);
-    const planted = await plantBatch(env, { domain: 'x.test', seedLocationKey: 'k', count: 5, cohortTag: '20260101' });
+    const planted = await plantBatch(env, { domain: 'lrxradar.com', seedLocationKey: 'k', count: 5, cohortTag: '20260101' });
     expect(planted.length).toBeGreaterThan(0);
-    for (const p of planted) expect(p.email).toMatch(/^[a-z]+-hp20260101@x\.test$/);
+    for (const p of planted) expect(p.email).toMatch(/^[a-z]+-hp20260101@lrxradar\.com$/);
     expect(calls).toHaveLength(10);
+  });
+
+  it.each(['averrow.com', 'www.averrow.com', 'x.test'])(
+    'refuses %s (mail does not reach the trap) without touching D1',
+    async (domain) => {
+      const { env, calls } = fakeEnv(new Set());
+      const planted = await plantBatch(env, { domain, seedLocationKey: 'k', count: 5, cohortTag: '20260101' });
+      expect(planted).toEqual([]);
+      expect(calls).toEqual([]);
+    },
+  );
+});
+
+describe('isTrapMailDomain', () => {
+  it('admits only Worker-routed mail domains', () => {
+    expect(isTrapMailDomain('averrow.ca')).toBe(true);
+    expect(isTrapMailDomain('TrustRadar.ca')).toBe(true);
+    expect(isTrapMailDomain('lrxradar.com')).toBe(true);
+    expect(isTrapMailDomain('averrow.com')).toBe(false);
+    expect(isTrapMailDomain('example.com')).toBe(false);
   });
 });
 
