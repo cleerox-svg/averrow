@@ -8,7 +8,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
-  sentinelAgent, SENTINEL_READ_DEADLINE_MS, SENTINEL_WRITE_DEADLINE_MS, SENTINEL_TICK_GRACE_MS,
+  sentinelAgent, SENTINEL_READ_DEADLINE_MS, SENTINEL_WRITE_DEADLINE_MS, SENTINEL_TICK_GRACE_MS, SENTINEL_BATCH_SIZE,
 } from "../src/agents/sentinel";
 import type { AgentContext, AgentResult } from "../src/lib/agentRunner";
 import type { Env } from "../src/types";
@@ -128,6 +128,7 @@ describe("deadline constants", () => {
     expect(SENTINEL_READ_DEADLINE_MS).toBe(60_000);
     expect(SENTINEL_WRITE_DEADLINE_MS).toBe(150_000);
     expect(SENTINEL_TICK_GRACE_MS).toBe(30_000);
+    expect(SENTINEL_BATCH_SIZE).toBe(300);
   });
 });
 
