@@ -25,7 +25,10 @@ import { familyStore } from '../lib/db-route';
 import { computeSanHash } from '../lib/ssl-cert-identity';
 import { tagThreat, isIdpFamilyTag } from '../lib/idp-tagging';
 import { enqueueAutoCaptures } from '../lib/page-capture';
-import { allocateCtCaptures, ctCaptureTier, type CtCaptureTier, type CtTierCounts } from '../lib/ct-capture-priority';
+import {
+  CT_TIER_QUOTAS, allocateCtCaptures, ctCaptureTier, idpRollover, tierAllowance, usedFromRecord,
+  type CtCaptureTier, type CtTierCounts,
+} from '../lib/ct-capture-priority';
 import { enqueueIdpDns } from '../lib/dns-queue-priority';
 import { cachedValue, seedValue } from '../lib/cached-value';
 import { threatId64 } from '../feeds/types';
@@ -154,14 +157,14 @@ export const CT_MAX_PENDING_MATCHES = 1_000;
 /** Rolling sample size of score-only (unwritten) domains exposed in /stats. */
 export const CT_SCORE_ONLY_SAMPLE = 20;
 /**
- * CertStream-sourced page-capture enqueues per UTC day (DO-storage counter,
- * `ct:captures`) — lib/ct-capture-priority.ts: 400/day, spent best-first
- * (IdP-family → shared-hosting tenant → credential-lure name → the rest),
- * with the last 100 reserved for the first two tiers. Protects the shared
- * page_capture queue (8 captures per 10-min tick); threat writes continue
- * past the cap, only the capture enqueue is skipped (`capturesCapped`).
+ * CertStream-sourced page-capture enqueues per UTC day (DO-storage record
+ * `ct:captures` = {day, count, tiers}) — lib/ct-capture-priority.ts: 400/day
+ * as per-tier quotas (idp 250 unpaced; tenant 100 / lure 40 / other 10 paced
+ * over the UTC day). Protects the shared page_capture queue (8 captures per
+ * 10-min tick); threat writes continue past the cap, only the capture
+ * enqueue is skipped (`capturesCapped`).
  */
-export { CT_CAPTURES_PER_DAY, CT_CAPTURE_PRIORITY_RESERVE } from '../lib/ct-capture-priority';
+export { CT_CAPTURES_PER_DAY, CT_TIER_QUOTAS } from '../lib/ct-capture-priority';
 const CAPTURE_COUNTER_KEY = 'ct:captures';
 /** Candidate-key dedupe window: two generations of this many registrable-domain / tenant keys. */
 const CT_DEDUPE_GENERATION = 50_000;
@@ -463,6 +466,7 @@ export class CertStreamMonitor {
       })),
       logList: { source: this.logListSource, fetchedAt: this.logListFetchedAt, active: this.activeLogs.length },
       scoreOnlySample: this.scoreOnlySample,
+      captureBudget: await this.captureBudgetView(),
       pendingBatch: this.pendingMatches.length,
       brands: this.matcher.brandCount,
       ownDomains: this.matcher.ownCount,
@@ -1033,11 +1037,10 @@ export class CertStreamMonitor {
         }
       }
       // Every inserted CT threat is a page-capture candidate
-      // (lib/page-capture.ts), spent best-first from the daily budget
-      // (lib/ct-capture-priority.ts: IdP-family → shared-hosting tenant →
-      // credential-lure name → the rest; the last 100 of the day reserved
-      // for the first two). Best-effort, never throws, never awaits the
-      // browser.
+      // (lib/page-capture.ts), spent from per-tier daily quotas
+      // (lib/ct-capture-priority.ts: idp 250 unpaced, tenant 100 / lure 40 /
+      // other 10 paced over the UTC day). Best-effort, never throws, never
+      // awaits the browser.
       const captureItems = matches.flatMap((m, i) => {
         if (!inserted[i]) return [];
         const idpFamily = !!idpTags[i] && isIdpFamilyTag(idpTags[i]);
@@ -1082,19 +1085,46 @@ export class CertStreamMonitor {
   }
 
   /**
-   * Reserve page captures from today's CT_CAPTURES_PER_DAY budget (UTC day,
-   * DO storage) for candidates of the given tiers (allocateCtCaptures:
-   * priority order, last CT_CAPTURE_PRIORITY_RESERVE for idp / tenant).
-   * Returns the allowed candidate indexes in enqueue order. A storage
-   * failure allows none (fail closed: the queue is shared).
+   * Reserve page captures from today's per-tier quotas (UTC day, DO storage
+   * record {day, count, tiers}; a new UTC day starts at zero) for candidates
+   * of the given tiers (allocateCtCaptures). Returns the allowed candidate
+   * indexes in enqueue order. A storage failure allows none (fail closed:
+   * the queue is shared). `count` keeps the day total for older readers.
    */
-  private async takeCaptureBudget(tiers: CtCaptureTier[]): Promise<number[]> {
-    const day = new Date().toISOString().slice(0, 10);
+  /** Today's per-tier capture spend vs. quota and current paced allowance (/stats). */
+  private async captureBudgetView(): Promise<{
+    day: string; used: CtTierCounts; quotas: CtTierCounts; allowanceNow: CtTierCounts;
+  } | null> {
+    const now = new Date();
+    const day = now.toISOString().slice(0, 10);
     try {
-      const cur = await this.ctx.storage.get<{ day: string; count: number }>(CAPTURE_COUNTER_KEY);
-      const used = cur && cur.day === day ? cur.count : 0;
-      const alloc = allocateCtCaptures(tiers, used);
-      if (alloc.allowed.length > 0) await this.ctx.storage.put(CAPTURE_COUNTER_KEY, { day, count: alloc.usedAfter });
+      const used = usedFromRecord(await this.ctx.storage.get<unknown>(CAPTURE_COUNTER_KEY), day);
+      return {
+        day,
+        used,
+        quotas: { ...CT_TIER_QUOTAS },
+        allowanceNow: {
+          idp: tierAllowance('idp', now),
+          tenant: tierAllowance('tenant', now) + idpRollover(used.idp, now),
+          lure: tierAllowance('lure', now),
+          other: tierAllowance('other', now),
+        },
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async takeCaptureBudget(tiers: CtCaptureTier[]): Promise<number[]> {
+    const now = new Date();
+    const day = now.toISOString().slice(0, 10);
+    try {
+      const cur = await this.ctx.storage.get<unknown>(CAPTURE_COUNTER_KEY);
+      const alloc = allocateCtCaptures(tiers, usedFromRecord(cur, day), now);
+      if (alloc.allowed.length > 0) {
+        const u = alloc.usedAfter;
+        await this.ctx.storage.put(CAPTURE_COUNTER_KEY, { day, count: u.idp + u.tenant + u.lure + u.other, tiers: u });
+      }
       return alloc.allowed;
     } catch {
       return [];

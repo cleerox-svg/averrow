@@ -3,51 +3,89 @@
  * browser capture (durableObjects/CertStreamMonitor.ts flushMatches). Pure;
  * unit-tested in test/ct-capture-priority.test.ts.
  *
- * CertStream writes ~5,300 threats/day; the shared page_capture queue
+ * CertStream writes ~5,000 threats/day (prod, 2026-12-03: ~250 IdP-family,
+ * ~600-800 on shared-hosting tenant suffixes); the shared page_capture queue
  * renders CAPTURE_BATCH (8) pages per 10-min tick (~1,150/day, shared with
- * every other enqueuer and the re-capture chain). So CT gets a daily budget
- * (CT_CAPTURES_PER_DAY) and spends it best-first:
+ * every other enqueuer and the re-capture chain). CT gets 400/day, split into
+ * per-tier daily quotas (CT_TIER_QUOTAS):
  *
- *   tier 1 `idp`    — IdP-family hosts (tagThreat → isIdpFamilyTag);
- *   tier 2 `tenant` — a name on a shared-hosting / SaaS tenant suffix
- *                     (pages.dev, workers.dev, … — CtCandidate.sharedSuffix):
- *                     throwaway attacker hosting, usually live on day one;
- *   tier 3 `lure`   — a credential-lure word in the name (CT_LURE_WORDS);
- *   tier 4 `other`  — the rest (brand typosquats with no lure in the name).
+ *   `idp`    250 — IdP-family hosts (tagThreat → isIdpFamilyTag). NOT paced:
+ *                  enqueued immediately until the quota is used.
+ *   `tenant` 100 — a name on a shared-hosting / SaaS tenant suffix
+ *                  (pages.dev, workers.dev, … — CtCandidate.sharedSuffix).
+ *   `lure`    40 — a credential-lure word in the name (hasCredentialLure).
+ *   `other`   10 — the rest (brand typosquats with no lure in the name).
  *
- * Within a flush items are taken in tier order (stable within a tier). The
- * last CT_CAPTURE_PRIORITY_RESERVE captures of the day are reserved for tiers
- * 1-2, so bulk lower-tier names cannot spend the whole budget before the
- * day's best candidates arrive.
+ * tenant / lure / other are PACED: by a given moment of the UTC day a tier may
+ * have spent at most max(floor, quota × elapsed fraction of the day), with a
+ * floor of CT_PACED_FLOOR_FRACTION (10%) of the quota available from 00:00 —
+ * so a burst in the first hour cannot spend the day. From 18:00 UTC
+ * (CT_IDP_ROLLOVER_HOUR) the tenant tier may also borrow IdP quota the IdP
+ * tier is not on pace to need: unused IdP quota minus what the rest of the
+ * day would earn at the IdP daily rate. The total never exceeds
+ * CT_CAPTURES_PER_DAY. Items are taken in tier order within a flush (stable
+ * within a tier).
  */
-
-/** CertStream-sourced page-capture enqueues per UTC day. */
-export const CT_CAPTURES_PER_DAY = 400;
-/** The last N of the daily budget: tiers 1-2 (idp, tenant) only. */
-export const CT_CAPTURE_PRIORITY_RESERVE = 100;
 
 export const CT_CAPTURE_TIERS = ["idp", "tenant", "lure", "other"] as const;
 export type CtCaptureTier = (typeof CT_CAPTURE_TIERS)[number];
-/** Tiers that may spend the reserve. */
-const RESERVE_TIERS: ReadonlySet<CtCaptureTier> = new Set(["idp", "tenant"]);
+export type CtTierCounts = Record<CtCaptureTier, number>;
+
+/** Per-tier daily quotas (sum = CT_CAPTURES_PER_DAY). */
+export const CT_TIER_QUOTAS: Readonly<CtTierCounts> = { idp: 250, tenant: 100, lure: 40, other: 10 };
+/** CertStream-sourced page-capture enqueues per UTC day. */
+export const CT_CAPTURES_PER_DAY = CT_TIER_QUOTAS.idp + CT_TIER_QUOTAS.tenant + CT_TIER_QUOTAS.lure + CT_TIER_QUOTAS.other;
+/** Share of a paced tier's quota available from 00:00 UTC. */
+export const CT_PACED_FLOOR_FRACTION = 0.1;
+/** From this UTC hour the tenant tier may borrow IdP quota IdP won't need. */
+export const CT_IDP_ROLLOVER_HOUR = 18;
+const PACED_TIERS: ReadonlySet<CtCaptureTier> = new Set(["tenant", "lure", "other"]);
+
+export const zeroTierCounts = (): CtTierCounts => ({ idp: 0, tenant: 0, lure: 0, other: 0 });
+
+/** Fraction of the UTC day elapsed at `now` (0 at 00:00, → 1 at 24:00). */
+export function utcDayFraction(now: Date): number {
+  const ms = now.getUTCHours() * 3_600_000 + now.getUTCMinutes() * 60_000 + now.getUTCSeconds() * 1000 + now.getUTCMilliseconds();
+  return Math.min(1, Math.max(0, ms / 86_400_000));
+}
+
+/** How many captures a tier may have spent by `now` (before any rollover). */
+export function tierAllowance(tier: CtCaptureTier, now: Date): number {
+  const quota = CT_TIER_QUOTAS[tier];
+  if (!PACED_TIERS.has(tier)) return quota;
+  const floor = Math.ceil(quota * CT_PACED_FLOOR_FRACTION);
+  return Math.min(quota, Math.max(floor, Math.floor(quota * utcDayFraction(now))));
+}
+
+/** IdP quota the tenant tier may borrow at `now` given IdP's spend so far. */
+export function idpRollover(idpUsed: number, now: Date): number {
+  if (now.getUTCHours() < CT_IDP_ROLLOVER_HOUR) return 0;
+  const stillNeeded = Math.ceil(CT_TIER_QUOTAS.idp * (1 - utcDayFraction(now)));
+  return Math.max(0, CT_TIER_QUOTAS.idp - Math.max(0, idpUsed) - stillNeeded);
+}
 
 /**
- * Credential-lure words. A long word matches anywhere inside a label token
- * (`gcash-login-web`, `securelogin`); the short ones (`sso`, `auth`) only as
- * a whole token or a token prefix (`ssoportal`, `authverify`) — as plain
- * substrings they fire on ordinary words (association, lesson). `author…`
- * is not `auth` unless it is `authoriz…` / `authoris…`.
+ * Credential-lure words, matched as whole tokens of the attacker-chosen part
+ * of the name (split on `.`, `-`, `_`), with trailing digits ignored
+ * (`login2`), or a token made only of lure words (`securelogin`,
+ * `loginverify`), or two adjacent tokens that join into one (`sign-in`).
+ * Never a substring: accountant, insecure, association, author do not match.
  */
-export const CT_LURE_WORDS: readonly string[] = ["login", "signin", "verify", "secure", "account", "password", "wallet"];
-const CT_SHORT_LURE_WORDS: readonly string[] = ["sso", "auth"];
+export const CT_LURE_WORDS: readonly string[] = [
+  "login", "signin", "verify", "secure", "account", "password", "wallet", "sso", "auth",
+];
 
-function tokenIsShortLure(token: string): boolean {
-  for (const w of CT_SHORT_LURE_WORDS) {
-    if (!token.startsWith(w)) continue;
-    if (w === "auth" && token.startsWith("author") && !token.startsWith("authoriz") && !token.startsWith("authoris")) continue;
-    return true;
+/** True when `token` is a concatenation of one or more lure words. */
+function isLureCompound(token: string): boolean {
+  const t = token.replace(/\d+$/, "");
+  if (!t || t.length > 64) return false;
+  const ok: boolean[] = new Array<boolean>(t.length + 1).fill(false);
+  ok[0] = true;
+  for (let i = 0; i < t.length; i++) {
+    if (!ok[i]) continue;
+    for (const w of CT_LURE_WORDS) if (t.startsWith(w, i)) ok[i + w.length] = true;
   }
-  return false;
+  return ok[t.length] === true;
 }
 
 /**
@@ -65,9 +103,9 @@ export function ctChosenLabels(host: string, key: string, sharedSuffix: string |
 /** True when the attacker-chosen part of the name carries a credential lure. */
 export function hasCredentialLure(host: string, key: string, sharedSuffix: string | null): boolean {
   const tokens = ctChosenLabels(host, key, sharedSuffix).split(/[.\-_]+/).filter((t) => t.length > 0);
-  for (const t of tokens) {
-    if (CT_LURE_WORDS.some((w) => t.includes(w))) return true;
-    if (tokenIsShortLure(t)) return true;
+  for (let i = 0; i < tokens.length; i++) {
+    if (isLureCompound(tokens[i]!)) return true;
+    if (i + 1 < tokens.length && isLureCompound(tokens[i]! + tokens[i + 1]!)) return true;
   }
   return false;
 }
@@ -88,45 +126,69 @@ export function ctCaptureTier(c: CtCaptureCandidate): CtCaptureTier {
   return hasCredentialLure(c.host, c.key, c.sharedSuffix) ? "lure" : "other";
 }
 
-export type CtTierCounts = Record<CtCaptureTier, number>;
-const zeroCounts = (): CtTierCounts => ({ idp: 0, tenant: 0, lure: 0, other: 0 });
-
 export interface CtCaptureAllocation {
   /** Indexes into the input, in enqueue (priority) order. */
   allowed: number[];
-  /** Captures used today after this allocation. */
-  usedAfter: number;
+  /** Per-tier spend today after this allocation (persist this). */
+  usedAfter: CtTierCounts;
   queuedByTier: CtTierCounts;
   cappedByTier: CtTierCounts;
 }
 
+const total = (c: CtTierCounts): number => c.idp + c.tenant + c.lure + c.other;
+
 /**
- * Spend today's budget on `tiers` (one tier per candidate): priority order,
- * stable within a tier; tiers 3-4 stop once `used` reaches
- * `perDay - reserve`, tiers 1-2 may go up to `perDay`.
+ * Spend today's per-tier budget on `tiers` (one tier per candidate), given
+ * what each tier has spent today (`used`) and the time (`now`, for pacing).
  */
 export function allocateCtCaptures(
   tiers: readonly CtCaptureTier[],
-  used: number,
-  perDay: number = CT_CAPTURES_PER_DAY,
-  reserve: number = CT_CAPTURE_PRIORITY_RESERVE,
+  used: Readonly<CtTierCounts>,
+  now: Date,
 ): CtCaptureAllocation {
   const order = tiers.map((t, i) => ({ t, i, rank: CT_CAPTURE_TIERS.indexOf(t) }))
     .sort((a, b) => a.rank - b.rank || a.i - b.i);
-  const openLimit = Math.max(0, perDay - reserve);
-  let n = Math.max(0, used);
+  const n: CtTierCounts = { idp: Math.max(0, used.idp), tenant: Math.max(0, used.tenant), lure: Math.max(0, used.lure), other: Math.max(0, used.other) };
+  const allowance: CtTierCounts = {
+    idp: tierAllowance("idp", now),
+    tenant: tierAllowance("tenant", now) + idpRollover(n.idp, now),
+    lure: tierAllowance("lure", now),
+    other: tierAllowance("other", now),
+  };
   const allowed: number[] = [];
-  const queuedByTier = zeroCounts();
-  const cappedByTier = zeroCounts();
+  const queuedByTier = zeroTierCounts();
+  const cappedByTier = zeroTierCounts();
   for (const { t, i } of order) {
-    const limit = RESERVE_TIERS.has(t) ? perDay : openLimit;
-    if (n < limit) {
+    if (n[t] < allowance[t] && total(n) < CT_CAPTURES_PER_DAY) {
       allowed.push(i);
       queuedByTier[t]++;
-      n++;
+      n[t]++;
     } else {
       cappedByTier[t]++;
     }
   }
   return { allowed, usedAfter: n, queuedByTier, cappedByTier };
+}
+
+/**
+ * Today's per-tier spend from the DO-storage record. A record from another
+ * UTC day is zero. A record written before per-tier counters existed
+ * ({day, count}) counts its whole total as IdP spend (every CT capture was
+ * IdP-family then) — conservative for the IdP tier only.
+ */
+export function usedFromRecord(rec: unknown, day: string): CtTierCounts {
+  if (!rec || typeof rec !== "object") return zeroTierCounts();
+  const r = rec as { day?: unknown; count?: unknown; tiers?: unknown };
+  if (r.day !== day) return zeroTierCounts();
+  const out = zeroTierCounts();
+  if (r.tiers && typeof r.tiers === "object") {
+    const t = r.tiers as Record<string, unknown>;
+    for (const k of CT_CAPTURE_TIERS) {
+      const v = t[k];
+      out[k] = typeof v === "number" && Number.isFinite(v) ? Math.max(0, v) : 0;
+    }
+    return out;
+  }
+  if (typeof r.count === "number" && Number.isFinite(r.count)) out.idp = Math.max(0, r.count);
+  return out;
 }
