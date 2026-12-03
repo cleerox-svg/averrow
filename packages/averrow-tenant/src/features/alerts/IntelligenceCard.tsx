@@ -425,7 +425,19 @@ const DETAIL_LABELS: Record<string, string> = {
   impersonation_score: 'Impersonation score', check_type: 'Check type',
   store: 'Store', app_id: 'App ID', bundle_id: 'Bundle ID', app_name: 'App name',
   developer_name: 'Developer', developer_id: 'Developer ID', app_url: 'App URL',
+  // operation_movement — infrastructure behind threats to the brand moved.
+  new_asns: 'New networks (ASN)', prev_asns: 'Previous networks',
+  new_ip_count: 'New IP addresses', new_asn_count: 'New networks',
+  your_active_threats: 'Your active threats in this operation',
+  movement_detected_at: 'Detected',
 };
+
+// Internal ids that must never reach a customer (cluster ids can embed an
+// IP, e.g. cluster_ip_1.2.3.4).
+const HIDDEN_DETAIL_KEYS = new Set(['cluster_id']);
+
+// Detail keys holding an ISO timestamp, shown in the viewer's locale.
+const DATETIME_DETAIL_KEYS = new Set(['movement_detected_at']);
 
 function parseEvidenceRows(raw: string | null): Array<[string, ReactNode]> {
   if (!raw) return [];
@@ -440,11 +452,16 @@ function parseEvidenceRows(raw: string | null): Array<[string, ReactNode]> {
   const rows: Array<[string, ReactNode]> = [];
   for (const [k, v] of Object.entries(obj)) {
     if (v === null || v === undefined || v === '') continue;
+    if (HIDDEN_DETAIL_KEYS.has(k)) continue;
     if (typeof v === 'object') continue; // skip nested signals arrays etc.
     const label = DETAIL_LABELS[k] ?? k.replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
     let display: string = String(v);
     if ((k === 'score' || k === 'impersonation_score') && typeof v === 'number') {
       display = v <= 1 ? `${Math.round(v * 100)}%` : `${v}`;
+    }
+    if (DATETIME_DETAIL_KEYS.has(k)) {
+      const d = new Date(display);
+      if (!Number.isNaN(d.getTime())) display = d.toLocaleString();
     }
     rows.push([label, display]);
   }
