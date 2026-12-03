@@ -25,6 +25,10 @@ import { familyStore } from '../lib/db-route';
 import { computeSanHash } from '../lib/ssl-cert-identity';
 import { tagThreat, isIdpFamilyTag } from '../lib/idp-tagging';
 import { enqueueAutoCaptures } from '../lib/page-capture';
+import {
+  CT_TIER_QUOTAS, allocateCtCaptures, ctCaptureTier, idpRollover, tierAllowance, usedFromRecord,
+  type CtCaptureTier, type CtTierCounts,
+} from '../lib/ct-capture-priority';
 import { enqueueIdpDns } from '../lib/dns-queue-priority';
 import { cachedValue, seedValue } from '../lib/cached-value';
 import { threatId64 } from '../feeds/types';
@@ -153,12 +157,14 @@ export const CT_MAX_PENDING_MATCHES = 1_000;
 /** Rolling sample size of score-only (unwritten) domains exposed in /stats. */
 export const CT_SCORE_ONLY_SAMPLE = 20;
 /**
- * CertStream-sourced page-capture enqueues per UTC day (DO-storage counter,
- * `ct:captures`). Protects the shared page_capture queue (5 captures per
+ * CertStream-sourced page-capture enqueues per UTC day (DO-storage record
+ * `ct:captures` = {day, count, tiers}) — lib/ct-capture-priority.ts: 400/day
+ * as per-tier quotas (idp 250 unpaced; tenant 100 / lure 40 / other 10 paced
+ * over the UTC day). Protects the shared page_capture queue (8 captures per
  * 10-min tick); threat writes continue past the cap, only the capture
  * enqueue is skipped (`capturesCapped`).
  */
-export const CT_CAPTURES_PER_DAY = 150;
+export { CT_CAPTURES_PER_DAY, CT_TIER_QUOTAS } from '../lib/ct-capture-priority';
 const CAPTURE_COUNTER_KEY = 'ct:captures';
 /** Candidate-key dedupe window: two generations of this many registrable-domain / tenant keys. */
 const CT_DEDUPE_GENERATION = 50_000;
@@ -180,6 +186,8 @@ interface PendingMatch {
   source: string;
   brandMatch: string | null;
   phishScore: number;
+  /** Shared-hosting / SaaS tenant suffix of the name, or null (capture priority). */
+  sharedSuffix?: string | null;
 }
 
 /** A certificate normalized from either a data-tile or a names-tile entry. */
@@ -321,6 +329,9 @@ export class CertStreamMonitor {
     /** Page captures enqueued / skipped by the daily cap (CT_CAPTURES_PER_DAY). */
     capturesQueued: 0,
     capturesCapped: 0,
+    /** The same two counters split by priority tier (lib/ct-capture-priority.ts). */
+    capturesQueuedByTier: { idp: 0, tenant: 0, lure: 0, other: 0 } as CtTierCounts,
+    capturesCappedByTier: { idp: 0, tenant: 0, lure: 0, other: 0 } as CtTierCounts,
     matchesDropped: 0,
     unenrichedMatches: 0,
     malformedEntries: 0,
@@ -455,6 +466,7 @@ export class CertStreamMonitor {
       })),
       logList: { source: this.logListSource, fetchedAt: this.logListFetchedAt, active: this.activeLogs.length },
       scoreOnlySample: this.scoreOnlySample,
+      captureBudget: await this.captureBudgetView(),
       pendingBatch: this.pendingMatches.length,
       brands: this.matcher.brandCount,
       ownDomains: this.matcher.ownCount,
@@ -843,6 +855,7 @@ export class CertStreamMonitor {
         source: rec.source,
         brandMatch: brand?.keyword ?? null,
         phishScore,
+        sharedSuffix: cand.sharedSuffix,
       };
       this.pendingMatches.push(m);
       return m; // one match per certificate is enough
@@ -1023,23 +1036,39 @@ export class CertStreamMonitor {
           console.error('[certstream] brand threat_count bump failed:', err);
         }
       }
-      // IdP-family certs → page-capture queue (lib/page-capture.ts).
-      // Best-effort, never throws, never awaits the browser.
-      const captureItems = matches.flatMap((m, i) => (inserted[i] && idpTags[i] && isIdpFamilyTag(idpTags[i])
-        ? [{ threatId: threatIds[i]!, maliciousDomain: m.key, maliciousUrl: `https://${m.domain}` }]
-        : []));
+      // Every inserted CT threat is a page-capture candidate
+      // (lib/page-capture.ts), spent from per-tier daily quotas
+      // (lib/ct-capture-priority.ts: idp 250 unpaced, tenant 100 / lure 40 /
+      // other 10 paced over the UTC day). Best-effort, never throws, never
+      // awaits the browser.
+      const captureItems = matches.flatMap((m, i) => {
+        if (!inserted[i]) return [];
+        const idpFamily = !!idpTags[i] && isIdpFamilyTag(idpTags[i]);
+        return [{
+          threatId: threatIds[i]!, maliciousDomain: m.key, maliciousUrl: `https://${m.domain}`, idpFamily,
+          tier: ctCaptureTier({ host: m.domain, key: m.key, sharedSuffix: m.sharedSuffix ?? null, idpFamily, brandKeyword: m.brandMatch }),
+        }];
+      });
       if (captureItems.length > 0) {
-        const allowed = await this.takeCaptureBudget(captureItems.length);
-        if (allowed > 0) await enqueueAutoCaptures(db, captureItems.slice(0, allowed));
-        this.stats.capturesQueued += allowed;
-        this.stats.capturesCapped += captureItems.length - allowed;
-        // …and straight into the DNS priority lane (lib/dns-queue-priority.ts)
+        const allowed = await this.takeCaptureBudget(captureItems.map((c) => c.tier));
+        if (allowed.length > 0) await enqueueAutoCaptures(db, allowed.map((i) => captureItems[i]!));
+        this.stats.capturesQueued += allowed.length;
+        this.stats.capturesCapped += captureItems.length - allowed.length;
+        const taken = new Set(allowed);
+        captureItems.forEach((c, i) => {
+          if (taken.has(i)) this.stats.capturesQueuedByTier[c.tier]++;
+          else this.stats.capturesCappedByTier[c.tier]++;
+        });
+        // IdP-family names → the DNS priority lane (lib/dns-queue-priority.ts)
         // so they resolve ahead of the backlog without waiting for the
         // 5-min reconciler. No-op without DNS_QUEUE_DB; never throws. Not
         // capped: a DNS lookup is cheap, a browser capture is not.
-        await enqueueIdpDns(this.env.DNS_QUEUE_DB, captureItems.map((c) => ({
-          malicious_domain: c.maliciousDomain, source_feed: 'certstream',
-        })));
+        const idpItems = captureItems.filter((c) => c.idpFamily);
+        if (idpItems.length > 0) {
+          await enqueueIdpDns(this.env.DNS_QUEUE_DB, idpItems.map((c) => ({
+            malicious_domain: c.maliciousDomain, source_feed: 'certstream',
+          })));
+        }
       }
     } catch (err) {
       console.error('[certstream] D1 write error:', err);
@@ -1055,21 +1084,50 @@ export class CertStreamMonitor {
     }
   }
 
-  /**
-   * Reserve up to `want` page captures from today's CT_CAPTURES_PER_DAY
-   * budget (UTC day, DO storage). Returns how many may be enqueued. A
-   * storage failure allows none (fail closed: the queue is shared).
-   */
-  private async takeCaptureBudget(want: number): Promise<number> {
-    const day = new Date().toISOString().slice(0, 10);
+  /** Today's per-tier capture spend vs. quota and current paced allowance (/stats). */
+  private async captureBudgetView(): Promise<{
+    day: string; used: CtTierCounts; quotas: CtTierCounts; allowanceNow: CtTierCounts;
+  } | null> {
+    const now = new Date();
+    const day = now.toISOString().slice(0, 10);
     try {
-      const cur = await this.ctx.storage.get<{ day: string; count: number }>(CAPTURE_COUNTER_KEY);
-      const used = cur && cur.day === day ? cur.count : 0;
-      const allowed = Math.max(0, Math.min(want, CT_CAPTURES_PER_DAY - used));
-      if (allowed > 0) await this.ctx.storage.put(CAPTURE_COUNTER_KEY, { day, count: used + allowed });
-      return allowed;
+      const used = usedFromRecord(await this.ctx.storage.get<unknown>(CAPTURE_COUNTER_KEY), day);
+      return {
+        day,
+        used,
+        quotas: { ...CT_TIER_QUOTAS },
+        allowanceNow: {
+          idp: tierAllowance('idp', now),
+          tenant: tierAllowance('tenant', now) + idpRollover(used.idp, now),
+          lure: tierAllowance('lure', now),
+          other: tierAllowance('other', now),
+        },
+      };
     } catch {
-      return 0;
+      return null;
+    }
+  }
+
+  /**
+   * Reserve page captures from today's per-tier quotas (UTC day, DO storage
+   * record {day, count, tiers}; a new UTC day starts at zero) for candidates
+   * of the given tiers (allocateCtCaptures). Returns the allowed candidate
+   * indexes in enqueue order. A storage failure allows none (fail closed:
+   * the queue is shared). `count` keeps the day total for older readers.
+   */
+  private async takeCaptureBudget(tiers: CtCaptureTier[]): Promise<number[]> {
+    const now = new Date();
+    const day = now.toISOString().slice(0, 10);
+    try {
+      const cur = await this.ctx.storage.get<unknown>(CAPTURE_COUNTER_KEY);
+      const alloc = allocateCtCaptures(tiers, usedFromRecord(cur, day), now);
+      if (alloc.allowed.length > 0) {
+        const u = alloc.usedAfter;
+        await this.ctx.storage.put(CAPTURE_COUNTER_KEY, { day, count: u.idp + u.tenant + u.lure + u.other, tiers: u });
+      }
+      return alloc.allowed;
+    } catch {
+      return [];
     }
   }
 

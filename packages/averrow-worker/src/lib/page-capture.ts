@@ -46,7 +46,11 @@ import {
 import { deleteKitMatchesStmt, recordKitMatches, toKitMatchingView, type KitMatchView, type KitMatchingView } from "./iok-kit-matches";
 import { telemetryStore } from "./db-route";
 import {
-  STRONG_LIVE_REASONS,
+  effectivePageState,
+  isStrongLive,
+  primaryRank,
+  primaryRankSql,
+  strongLiveSql,
   chainTerminalSql,
   evidenceEligibleSql,
   isNonEvidence,
@@ -60,9 +64,14 @@ import {
 
 // ─── Tunables ────────────────────────────────────────────────────────
 
-// Rows claimed per cron run (≈720/day max on the every-10-minutes cron).
+// Rows claimed per cron run (≈1,150/day max on the every-10-minutes cron;
+// was 5 ≈ 720/day until 2026-12-03). Fits the run budget: the loop starts a
+// page only while ≥ CAPTURE_PAGE_TIMEOUT_MS of CAPTURE_RUN_BUDGET_MS is left
+// (8 × 20 s = 160 s worst case < 220 s), so a run ends by ~240 s + one
+// page's store / kit-match tail, leaving Site Script Watch its ≥ 50 s of the
+// tick's 7-min window (lib/site-script-scan.ts) with minutes to spare.
 // Tune down if Browser Rendering spend rises (spec "Risks").
-export const CAPTURE_BATCH = 5;
+export const CAPTURE_BATCH = 8;
 /** Hard per-page wall-clock limit (navigation + both screenshots + HTML). */
 export const CAPTURE_PAGE_TIMEOUT_MS = 20_000;
 /** Total run budget; rows not started by then are released back to queued. */
@@ -878,8 +887,9 @@ export interface StoredCapture {
 }
 
 /** Classifier input from what the driver returned. */
-function pageStateInputOf(raw: RawCapture, antiBotWall: string | null): PageStateInput {
+function pageStateInputOf(raw: RawCapture, antiBotWall: string | null, targetUrl: string): PageStateInput {
   return {
+    targetUrl,
     httpStatus: raw.httpStatus,
     title: raw.title,
     bodyText: raw.bodyText,
@@ -911,7 +921,7 @@ export async function storeCapture(
   // Page state (lib/page-capture-state.ts). Kit matching runs after the row
   // is stored, so this verdict is kit-less; runPageCapture upgrades it to
   // live_login when a kit rule matched (upgradeStateOnKitMatch).
-  const stateInput = pageStateInputOf(raw, detectedWall);
+  const stateInput = pageStateInputOf(raw, detectedWall, row.target_url);
   const verdict = classifyCapturePage(stateInput);
   // A takedown notice (Cloudflare phishing interstitial, suspension page, a
   // 404 with no form) is proof of takedown, never an anti-bot wall: stored
@@ -1125,8 +1135,9 @@ function evidencePayload(captureId: string, stored: EvidenceSource):
  * idx_takedown_requests_threat_source:
  * one `takedown_evidence` row each (deterministic id → re-runs are no-ops)
  * and `takedown_requests.screenshot_url` when still NULL — or, when THIS
- * capture is live_login, also when the current screenshot is another
- * capture's that is not live_login (a wall / other screenshot linked first is
+ * capture is a STRONG live_login (password field / kit match), also when the
+ * current screenshot is another capture's that is not a strong live_login (a
+ * wall / other / identity-only screenshot linked first is
  * upgraded to the live fake login page; the current capture is found by the
  * id inside its API path, a PK lookup; a non-capture URL is never touched).
  * The URL is the staff API path, never a public URL. Returns evidence rows
@@ -1166,21 +1177,22 @@ export async function linkCaptureEvidence(
         WHERE source_type = 'threat' AND source_id IN (${threatSet})
           AND (screenshot_url IS NULL
                OR (? = 1 AND ${UPGRADABLE_SCREENSHOT_SQL}))`,
-    ).bind(apiPath, threatId, targetKey, MAX_LINKED_THREATS, stored.pageState === "live_login" ? 1 : 0),
+    ).bind(apiPath, threatId, targetKey, MAX_LINKED_THREATS, isStrongLive(stored.pageState, stored.pageStateReason) ? 1 : 0),
   ]);
   return ins?.meta?.changes ?? 0;
 }
 
 const CAPTURE_PATH_PREFIX = "/api/intel/captures/";
 /** `takedown_requests.screenshot_url` points at a capture (its staff API
- *  path) that is NOT live_login — upgradable to a live one. The capture id is
- *  the path segment after the prefix (PK lookup). */
+ *  path) that is NOT a strong live_login — upgradable to a strong live one
+ *  (a legacy identity-only `live_login` row is upgradable too). The capture
+ *  id is the path segment after the prefix (PK lookup). */
 const UPGRADABLE_SCREENSHOT_SQL =
   `substr(takedown_requests.screenshot_url, 1, ${CAPTURE_PATH_PREFIX.length}) = '${CAPTURE_PATH_PREFIX}'
    AND NOT EXISTS (SELECT 1 FROM page_captures c
                     WHERE c.id = substr(takedown_requests.screenshot_url, ${CAPTURE_PATH_PREFIX.length + 1},
                                         instr(substr(takedown_requests.screenshot_url, ${CAPTURE_PATH_PREFIX.length + 1}), '/') - 1)
-                      AND c.page_state = 'live_login')`;
+                      AND ${strongLiveSql("c.")})`;
 
 // ─── Evidence catch-up ───────────────────────────────────────────────
 
@@ -1214,10 +1226,14 @@ export const CATCHUP_CURSOR_KEY = "page_capture:catchup:cursor";
  */
 const NOT_DECOY_SQL = `IFNULL(pc.anti_bot_wall, '') <> '${OFFSITE_REDIRECT_WALL}'
                 AND ${evidenceEligibleSql("pc.")}`;
-/** Live fake login screens first (earliest), then the newest eligible one. */
+/** The same preference as the detail's primary capture (primaryRank /
+ *  selectPrimaryCapture): a strong live fake login screen first (earliest),
+ *  then the newest capture of the best rank. Rank 4
+ *  (redirected_to_official_idp) never reaches here — evidenceEligibleSql
+ *  excludes it. */
 const CATCHUP_ORDER_SQL =
-  `(IFNULL(pc.page_state, '') = 'live_login') DESC,
-   CASE WHEN pc.page_state = 'live_login' THEN pc.created_at END ASC,
+  `${primaryRankSql("pc.")} ASC,
+   CASE WHEN ${strongLiveSql("pc.")} THEN pc.created_at END ASC,
    pc.created_at DESC`;
 export const CATCHUP_SQL =
   `SELECT tr.id AS takedown_id, tr.created_at,
@@ -1823,7 +1839,7 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
           }
         }
         try {
-          stats.evidence_linked += await linkCaptureEvidence(db, row.id, row.threat_id, { ...stored, pageState: state }, clock(), row.target_key);
+          stats.evidence_linked += await linkCaptureEvidence(db, row.id, row.threat_id, { ...stored, pageState: state, pageStateReason: reason }, clock(), row.target_key);
         } catch (err) {
           console.warn(`[page-capture] evidence link failed for ${row.id}: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -1985,11 +2001,7 @@ export interface CaptureView {
  * direct branches remain.
  */
 const LIVE_WITH_SCREENSHOT_SQL = (alias: string): string =>
-  `${alias}page_state = 'live_login' AND (${alias}desktop_key IS NOT NULL OR ${alias}mobile_key IS NOT NULL)`;
-/** 0 for a STRONG live_login (password field / kit match), 1 for an
- *  identity-only one — strong live captures win the primary slot. */
-const STRONG_LIVE_LAST_SQL = (alias: string): string =>
-  `(IFNULL(${alias}page_state_reason, '') NOT IN (${STRONG_LIVE_REASONS.map((r) => `'${r}'`).join(", ")}))`;
+  `${strongLiveSql(alias)} AND (${alias}desktop_key IS NOT NULL OR ${alias}mobile_key IS NOT NULL)`;
 export const CAPTURE_DETAIL_SQL =
   `SELECT id, status, queued_at, captured_at, expires_at, final_url, http_status, page_title,
           redirect_chain_json, form_action_hosts_json, anti_bot_wall, error,
@@ -2010,12 +2022,12 @@ export const CAPTURE_DETAIL_SQL =
              UNION
             SELECT id FROM (SELECT id FROM page_captures
                              WHERE threat_id = ? AND ${LIVE_WITH_SCREENSHOT_SQL("")}
-                             ORDER BY ${STRONG_LIVE_LAST_SQL("")}, created_at ASC, id ASC LIMIT 1)
+                             ORDER BY created_at ASC, id ASC LIMIT 1)
              UNION
             SELECT id FROM (SELECT pc.id FROM page_capture_targets pt
                               CROSS JOIN page_captures pc ON pc.target_key = pt.target_key
                              WHERE pt.threat_id = ? AND ${LIVE_WITH_SCREENSHOT_SQL("pc.")}
-                             ORDER BY ${STRONG_LIVE_LAST_SQL("pc.")}, pc.created_at ASC, pc.id ASC LIMIT 1)
+                             ORDER BY pc.created_at ASC, pc.id ASC LIMIT 1)
           )
     ORDER BY created_at DESC, id DESC`;
 
@@ -2037,33 +2049,34 @@ function newerFirst(a: Pick<CaptureRow, "created_at" | "id">, b: Pick<CaptureRow
 }
 
 /**
- * The capture the UI shows as the main evidence, in order of preference:
- *   1. the EARLIEST live_login capture with a stored screenshot (the initial
- *      fake login screen — later visits may get a decoy or a takedown); a
- *      STRONG one (password field / kit match) wins over an identity-only
- *      one, which is used only when no strong live capture exists;
- *   2. else the newest stored screenshot that is not blocked / parked /
- *      takedown / unreachable (unclassified pre-0342 captures and `other`
- *      count here);
- *   3. else the newest stored screenshot of any kind (a wall, a lander or the
- *      takedown notice — still better than nothing);
- *   4. else null.
+ * The capture the UI shows as the main evidence: the stored screenshot with
+ * the best primaryRank (lib/page-capture-state.ts — the takedown catch-up
+ * uses the same rank in SQL, so the detail and the linked takedown
+ * screenshot agree):
+ *   0 the EARLIEST strong live_login (password field / kit match) — the
+ *     initial fake login screen; later visits may get a decoy or a takedown;
+ *   1 else the newest usable `captured` page (unclassified pre-0342, other
+ *     reasons such as iframe_content);
+ *   2 identity_field (incl. legacy live_login / identity_field rows);
+ *   3 plain other / rendered;
+ *   4 redirected_to_official_idp (the vendor's own page; never evidence);
+ *   5 the newest screenshot of any other kind (a wall, a lander or the
+ *     takedown notice — still better than nothing);
+ * else null.
  */
 export function selectPrimaryCapture(rows: CaptureRow[]): CaptureRow | null {
   const shots = rows.filter(hasScreenshot);
-  const strong = (r: CaptureRow): number => (STRONG_LIVE_REASONS.includes(r.page_state_reason ?? "") ? 0 : 1);
-  const live = shots.filter((r) => r.page_state === "live_login")
-    .sort((a, b) => strong(a) - strong(b) || -newerFirst(a, b));
-  if (live[0]) return live[0];
-  const sorted = [...shots].sort(newerFirst);
-  const neutral = sorted.find((r) => r.status === "captured" && !isNonEvidence(r.page_state, r.page_state_reason)
-    && r.page_state !== "blocked" && r.page_state !== "parked_or_empty");
-  return neutral ?? sorted[0] ?? null;
+  const rank = (r: CaptureRow): number => primaryRank(r.status, r.page_state, r.page_state_reason);
+  return [...shots].sort((a, b) => {
+    const d = rank(a) - rank(b);
+    if (d !== 0) return d;
+    return rank(a) === 0 ? -newerFirst(a, b) : newerFirst(a, b);
+  })[0] ?? null;
 }
 
 /**
  * Order CAPTURE_DETAIL_SQL's rows for the detail, cut to `limit`: a
- * live_login primary first, then the rest newest first (without a live_login
+ * strong live_login primary first, then the rest newest first (without a live_login
  * capture the list stays newest first). The primary is always in the list —
  * it takes the last slot when it is older than the newest `limit`. Returns
  * the primary's id too.
@@ -2073,7 +2086,7 @@ export function orderCaptureDetail(rows: CaptureRow[], limit: number = CAPTURE_D
   const primary = selectPrimaryCapture(rows);
   const rest = rows.filter((r) => r !== primary).sort(newerFirst);
   if (!primary) return { rows: rest.slice(0, max), primaryId: null };
-  if (primary.page_state === "live_login") {
+  if (isStrongLive(primary.page_state, primary.page_state_reason)) {
     return { rows: [primary, ...rest].slice(0, max), primaryId: primary.id };
   }
   const newest = [primary, ...rest].sort(newerFirst);
@@ -2116,7 +2129,9 @@ export function toCaptureView(r: CaptureRow, kitMatches?: KitMatchView[]): Captu
     html_download_url: r.html_key ? htmlApiPath(r.id) : null,
     sha256: { desktop: r.desktop_sha256, mobile: r.mobile_sha256, html: r.html_sha256 },
     kit_matching: toKitMatchingView(r, kitMatches),
-    page_state: r.page_state ?? null,
+    // Legacy identity-only rows (stored live_login / identity_field before
+    // 2026-12-03) read as `other`, like a new identity-only capture.
+    page_state: effectivePageState(r.page_state ?? null, r.page_state_reason),
     page_state_reason: r.page_state_reason ?? null,
     has_password_field: r.has_password_field === null || r.has_password_field === undefined ? null : r.has_password_field === 1,
     credential_inputs: r.credential_inputs ?? null,

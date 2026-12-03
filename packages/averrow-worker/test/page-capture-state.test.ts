@@ -11,9 +11,19 @@ import {
   classifyCaptureFailure,
   classifyCapturePage,
   nextRecaptureAt,
+  effectivePageState,
+  isStrongLive,
+  isOfficialIdpRedirect,
+  isOfficialIdpSignInHost,
+  isDomainMarketplaceUrl,
+  primaryRank,
+  primaryRankSql,
+  MICROSOFT_SIGNIN_HOSTS,
+  CONSENT_PLANE_HOSTS,
   type PageStateInput,
 } from "../src/lib/page-capture-state";
 import { OFFSITE_REDIRECT_WALL, detectAntiBotWall } from "../src/lib/page-capture";
+import { hasSqlite, openDerivedDb } from "./sqlite-d1-harness";
 
 function input(over: Partial<PageStateInput> = {}): PageStateInput {
   return {
@@ -37,9 +47,9 @@ describe("classifyCapturePage", () => {
       .toEqual({ state: "live_login", reason: "password_field" });
   });
 
-  it("an email/username step next to a form (two-step Microsoft-style kit) → live_login", () => {
+  it("an email/username step next to a form, with no password field → other / identity_field (never live_login)", () => {
     expect(classifyCapturePage(input({ identityInputs: 1, identityNearForm: true })))
-      .toEqual({ state: "live_login", reason: "identity_field" });
+      .toEqual({ state: "other", reason: "identity_field" });
     // A lone email box (newsletter field) with no form or submit control is not enough.
     expect(classifyCapturePage(input({ identityInputs: 1, identityNearForm: false })).state).toBe("other");
   });
@@ -84,24 +94,38 @@ describe("classifyCapturePage", () => {
     expect(classifyCapturePage(input({ title: "Suspected Phishing | Cloudflare", bodyText: "x".repeat(60) })).reason).toBe("cf_phishing_interstitial");
     expect(classifyCapturePage(input({ httpStatus: 403, title: "Suspected Phishing", bodyText: "x".repeat(60) })).reason).toBe("cf_phishing_interstitial");
     // Even Cloudflare's own body sentence is ignored on a page with a credential input.
-    expect(classifyCapturePage(input({ bodyText: "This link has been flagged as phishing.", identityInputs: 1, identityNearForm: true })).state).toBe("live_login");
+    expect(classifyCapturePage(input({ bodyText: "This link has been flagged as phishing.", identityInputs: 1, identityNearForm: true })))
+      .toEqual({ state: "other", reason: "identity_field" });
   });
 
-  it("H2: a sale lander's 'make an offer' email box is parked, not live_login", () => {
+  it("H2: a sale lander is parked — with or without an offer form's email box — unless it shows a password field", () => {
+    expect(classifyCapturePage(input({
+      title: "acme-sso-login.com is for sale",
+      bodyText: "This domain may be for sale! Make an offer today.",
+      formActions: [],
+    }))).toEqual({ state: "parked_or_empty", reason: "domain_for_sale" });
+    // An offer form's email box does not stop it (only a password field does)…
     expect(classifyCapturePage(input({
       title: "acme-sso-login.com is for sale",
       bodyText: "This domain may be for sale! Make an offer: enter your email below.",
       identityInputs: 1, identityNearForm: true, formActions: ["/offer"],
-    }))).toEqual({ state: "parked_or_empty", reason: "parking_page" });
+    }))).toEqual({ state: "parked_or_empty", reason: "domain_for_sale" });
+    // …and the marketplace host wins regardless.
+    expect(classifyCapturePage(input({
+      finalUrl: "https://dan.com/buy-domain/acme-sso-login.com", title: "acme-sso-login.com is for sale",
+      identityInputs: 1, identityNearForm: true, formActions: ["/offer"],
+    }))).toEqual({ state: "parked_or_empty", reason: "domain_for_sale" });
     // A suspension notice wins over an identity-only box too.
     expect(classifyCapturePage(input({ title: "Account Suspended", bodyText: "This account has been suspended.", identityInputs: 1, identityNearForm: true })).state).toBe("takedown");
-    // …but never over a password field.
+    // …but for-sale TEXT never wins over a password field.
     expect(classifyCapturePage(input({ title: "Domain for sale", bodyText: "This domain may be for sale", passwordFields: 1 })).state).toBe("live_login");
+    // "Make an offer" without "domain" is a shop listing, not a sale lander.
+    expect(classifyCapturePage(input({ title: "Vintage camera", bodyText: "Make an offer — free shipping", formActions: [] })).reason).not.toBe("domain_for_sale");
   });
 
-  it("H2: a footer newsletter box (own form with a submit) is identity_field — display only, it does not end the chain", () => {
+  it("H2: a footer newsletter box (own form with a submit) is other / identity_field — it does not end the chain", () => {
     const v = classifyCapturePage(input({ title: "Acme blog", bodyText: "Latest posts and news from Acme. Subscribe to our newsletter.", identityInputs: 1, identityNearForm: true }));
-    expect(v).toEqual({ state: "live_login", reason: "identity_field" });
+    expect(v).toEqual({ state: "other", reason: "identity_field" });
     expect(endsRecaptureChain(v.state, v.reason)).toBe(false);
   });
 
@@ -156,6 +180,8 @@ describe("classifyCapturePage", () => {
 
   it("parking / lander / empty pages → parked_or_empty", () => {
     expect(classifyCapturePage(input({ title: "mlcrosoft-online365.com", bodyText: "This domain may be for sale! Related searches", formActions: [] })))
+      .toEqual({ state: "parked_or_empty", reason: "domain_for_sale" });
+    expect(classifyCapturePage(input({ title: "mlcrosoft-online365.com", bodyText: "Related searches: cloud login, email", formActions: [] })))
       .toEqual({ state: "parked_or_empty", reason: "parking_page" });
     expect(classifyCapturePage(input({ title: "", bodyText: "Loading results for you", finalUrl: "https://mlcrosoft-online365.com/lander", formActions: [] })))
       .toEqual({ state: "parked_or_empty", reason: "lander_path" });
@@ -244,5 +270,256 @@ describe("nextRecaptureAt", () => {
     expect(endsRecaptureChain("live_login", "password_field")).toBe(true);
     expect(endsRecaptureChain("live_login", "kit_match")).toBe(true);
     expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "live_login", reason: "identity_field", baseAt: base, now: at(0.1) })).toEqual(at(6));
+  });
+});
+
+// Real captures from the first 24 h after PR #2007 (2026-12-02/03 prod).
+describe("2026-12-03 precision fixes — real fixtures", () => {
+  const at = (h: number): Date => new Date(Date.UTC(2026, 11, 2) + h * 3_600_000);
+
+  it("GoDaddy aftermarket page with an email box → parked_or_empty / domain_for_sale (marketplace host)", () => {
+    for (const d of ["ssoedge.com", "mfaedge.com"]) {
+      const v = classifyCapturePage(input({
+        targetUrl: `https://${d}/`,
+        finalUrl: `https://forsale.godaddy.com/forsale/${d}`,
+        title: `${d} is for sale — Get a price in 24 hours | GoDaddy`,
+        bodyText: `${d} is for sale. Get a price in 24 hours. Enter your email and phone and a domain broker will contact you.`,
+        identityInputs: 1, identityNearForm: true, formActions: ["/forsale/lead"],
+      }));
+      expect(v).toEqual({ state: "parked_or_empty", reason: "domain_for_sale" });
+      expect(isNonEvidence(v.state, v.reason)).toBe(true);
+      expect(endsRecaptureChain(v.state, v.reason)).toBe(false);
+    }
+    // A marketplace's own login page (password field) is never the kit.
+    expect(classifyCapturePage(input({ finalUrl: "https://sso.godaddy.com/login", title: "Sign In | GoDaddy", passwordFields: 1 })).state).toBe("live_login");
+    expect(classifyCapturePage(input({ finalUrl: "https://www.afternic.com/login", title: "Sign in", passwordFields: 1, identityInputs: 1, identityNearForm: true })))
+      .toEqual({ state: "parked_or_empty", reason: "domain_for_sale" });
+  });
+
+  it("for-sale text is domain-anchored and only counts on a page without inputs", () => {
+    // Plain-text GoDaddy-style lander on its own host, no inputs.
+    expect(classifyCapturePage(input({ title: "x.com is for sale — Get a price in 24 hours", bodyText: "Interested?", formActions: [] })).reason).toBe("domain_for_sale");
+    expect(classifyCapturePage(input({ title: "x.com", bodyText: "Make an offer on this domain", formActions: [] })).reason).toBe("domain_for_sale");
+    // eBay-clone listing: "Make an offer" + a card form → not parked.
+    const ebay = classifyCapturePage(input({
+      finalUrl: "https://ebay-deals-checkout.shop/item/123", title: "Apple iPhone 15 Pro | eBay",
+      bodyText: "Buy It Now or Make an offer. Card number Expiry CVV Pay now", formActions: ["/pay"],
+      identityInputs: 1, identityNearForm: true,
+    }));
+    expect(ebay.reason).not.toBe("domain_for_sale");
+    expect(ebay).toEqual({ state: "other", reason: "identity_field" });
+    // "<host> is for sale" with an offer form (email box) on its own host → parked.
+    expect(classifyCapturePage(input({
+      targetUrl: "https://example.com/", finalUrl: "https://www.example.com/",
+      title: "Example.com is for sale", bodyText: "Send us your best offer. Email Offer amount Submit",
+      identityInputs: 1, identityNearForm: true, formActions: ["/offer"],
+    }))).toEqual({ state: "parked_or_empty", reason: "domain_for_sale" });
+    // Short page, no inputs: domain_for_sale, not empty_page.
+    expect(classifyCapturePage(input({ targetUrl: "https://example.com/", finalUrl: "https://example.com/", title: "", bodyText: "example.com is for sale!", formActions: [] })))
+      .toEqual({ state: "parked_or_empty", reason: "domain_for_sale" });
+    // "Make an offer" with the host within ~80 chars counts (no inputs); a password field never yields to for-sale text.
+    expect(classifyCapturePage(input({ targetUrl: "https://example.com/", finalUrl: "https://example.com/", title: "Welcome", bodyText: "Make an offer on example.com today", formActions: [] })).reason)
+      .toBe("domain_for_sale");
+    expect(classifyCapturePage(input({ targetUrl: "https://example.com/", finalUrl: "https://example.com/", title: "Welcome", bodyText: "Like example.com? Make an offer", formActions: [] })).reason)
+      .toBe("domain_for_sale");
+    expect(classifyCapturePage(input({ targetUrl: "https://example.com/", finalUrl: "https://example.com/", title: "example.com is for sale", passwordFields: 1 })).state).toBe("live_login");
+    // "is for sale" alone (a car listing) is not a domain sale.
+    expect(classifyCapturePage(input({ title: "This car is for sale", bodyText: "Low mileage. Call us.", formActions: [] })).reason).not.toBe("domain_for_sale");
+  });
+
+  it("re-verify fixes: proximity, kits with inputs, word-bounded hosts", () => {
+    // Shop clone: "Make an offer" + card form, its own host only in the footer → not parked.
+    const filler = " Item specifics Condition New Brand Apple Model iPhone 15 Pro Storage 256 GB Colour Natural Titanium Seller ships within 1 day.";
+    const ebay = classifyCapturePage(input({
+      targetUrl: "https://ebay-deals-checkout.shop/item/123", finalUrl: "https://ebay-deals-checkout.shop/item/123",
+      title: "Apple iPhone 15 Pro | eBay", bodyText: `Buy It Now or Make an offer.${filler} Card number Expiry CVV Pay now © 2026 ebay-deals-checkout.shop`,
+      formActions: ["/pay"], identityInputs: 1, identityNearForm: true,
+    }));
+    expect(ebay).toEqual({ state: "other", reason: "identity_field" });
+    // …and the same page with NO inputs is not parked either (host is > 80 chars from the phrase).
+    expect(classifyCapturePage(input({
+      targetUrl: "https://ebay-deals-checkout.shop/item/123", finalUrl: "https://ebay-deals-checkout.shop/item/123",
+      title: "Apple iPhone 15 Pro | eBay", bodyText: `Buy It Now or Make an offer.${filler} © 2026 ebay-deals-checkout.shop`, formActions: [],
+    })).reason).not.toBe("domain_for_sale");
+    // Host-anchored sale page with an offer form's email box → parked.
+    expect(classifyCapturePage(input({
+      targetUrl: "https://example.com/", finalUrl: "https://example.com/", title: "example.com is for sale — make an offer",
+      bodyText: "Your email Offer Submit", identityInputs: 1, identityNearForm: true, formActions: ["/offer"],
+    }))).toEqual({ state: "parked_or_empty", reason: "domain_for_sale" });
+    // Email-first kit with one generic line → still identity_field (generic phrases need a page with no input).
+    expect(classifyCapturePage(input({
+      targetUrl: "https://acme-sso-login.com/", finalUrl: "https://acme-sso-login.com/signin", title: "Sign in",
+      bodyText: "Sign in with your Acme account. Email Next. This domain may be for sale.", identityInputs: 1, identityNearForm: true,
+    }))).toEqual({ state: "other", reason: "identity_field" });
+    // Word-bounded host: "ample.com" is not in "example.com is for sale".
+    expect(classifyCapturePage(input({
+      targetUrl: "https://ample.com/", finalUrl: "https://ample.com/", title: "Sign in", bodyText: "Note: example.com is for sale.",
+      identityInputs: 1, identityNearForm: true,
+    }))).toEqual({ state: "other", reason: "identity_field" });
+    expect(classifyCapturePage(input({
+      targetUrl: "https://ample.com/", finalUrl: "https://ample.com/", title: "Welcome", bodyText: "Make an offer on example.com today", formActions: [],
+    })).reason).not.toBe("domain_for_sale");
+  });
+
+  it("marketplace host list: aftermarket hosts and GoDaddy sale paths only", () => {
+    for (const u of ["https://www.afternic.com/forsale/x.com", "https://sedo.com/search/details/?domain=x.com", "https://dan.com/buy-domain/x.com",
+      "https://www.hugedomains.com/domain_profile.cfm?d=x.com", "https://www.atom.com/name/x", "https://www.squadhelp.com/name/x",
+      "https://x.com.undeveloped.com/", "https://www.bodis.com/", "https://x.parkingcrew.net/", "https://www.sav.com/domains/x.com",
+      "https://www.godaddy.com/domainsearch/find?domainToCheck=x.com", "https://godaddy.com/forsale/x.com"]) {
+      expect(isDomainMarketplaceUrl(u)).toBe(true);
+    }
+    for (const u of ["https://www.godaddy.com/", "https://sso.godaddy.com/login", "https://acme.godaddysites.com/",
+      "https://notsedo.com/", "https://sedo.com.evil.net/", null, "not a url"]) {
+      expect(isDomainMarketplaceUrl(u)).toBe(false);
+    }
+  });
+
+  it("IT-support / portfolio / newsletter sites with an email box → other / identity_field, the chain continues", () => {
+    for (const [finalUrl, title] of [
+      ["https://www.helpdeskondemand.com/", "Unlimited IT Support For Small Business"],
+      ["https://makosso.pages.dev/", "Makosso — Consulting"],
+      ["https://vpnreviews.ai/", "Best VPN reviews"],
+    ] as const) {
+      const v = classifyCapturePage(input({ finalUrl, title, bodyText: "Get in touch. Subscribe with your email for updates.", identityInputs: 1, identityNearForm: true }));
+      expect(v).toEqual({ state: "other", reason: "identity_field" });
+      expect(endsRecaptureChain(v.state, v.reason)).toBe(false);
+      expect(isNonEvidence(v.state, v.reason)).toBe(false);
+      expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: v.state, reason: v.reason, baseAt: at(0), now: at(0.1) })).toEqual(at(6));
+    }
+  });
+
+  it("self-hosted logins with a username box only (Vaultwarden, Palm ID) → other / identity_field", () => {
+    expect(classifyCapturePage(input({ finalUrl: "https://sso.crypto.ba/#/login", title: "Vaultwarden Web", bodyText: "Log in or create a new account to access your secure vault. Email address Continue", identityInputs: 1, identityNearForm: true })))
+      .toEqual({ state: "other", reason: "identity_field" });
+    expect(classifyCapturePage(input({ finalUrl: "https://sso.palm-ad.cn/", title: "登录 Palm ID", bodyText: "账号 下一步", identityInputs: 1, identityNearForm: true })))
+      .toEqual({ state: "other", reason: "identity_field" });
+  });
+
+  it("a lookalike redirecting to an Okta TENANT (diligent.okta.com) is classified normally — a password field is live_login", () => {
+    // Acceptable by design: it IS an Okta login reached from a lookalike, and
+    // free IdP tenants carry custom attacker login pages.
+    expect(classifyCapturePage(input({
+      targetUrl: "https://diligent.cloudflaresso.com/",
+      finalUrl: "https://diligent.okta.com/oauth2/v1/authorize?client_id=0oa1b2c3d4&response_type=code",
+      title: "Diligent Corporation - Sign In", bodyText: "Sign In Username Password Remember me",
+      passwordFields: 1, identityInputs: 1, identityNearForm: true, formActions: [""],
+    }))).toEqual({ state: "live_login", reason: "password_field" });
+  });
+
+  it("attacker IdP tenants never count as official: password → live, kit match → live", () => {
+    expect(classifyCapturePage(input({
+      targetUrl: "https://acme-login-portal.com/", finalUrl: "https://acme-sso.us.auth0.com/u/login",
+      title: "Log in | Acme", passwordFields: 1, identityInputs: 1, identityNearForm: true,
+    }))).toEqual({ state: "live_login", reason: "password_field" });
+    expect(classifyCapturePage(input({
+      targetUrl: "https://acme-login-portal.com/", finalUrl: "https://acme-sso.okta.com/",
+      title: "Acme", bodyText: "Loading your sign-in experience…", kitMatched: true,
+    }))).toEqual({ state: "live_login", reason: "kit_match" });
+  });
+
+  it("the vendor's OWN sign-in reached from a lookalike → other / redirected_to_official_idp: NOT evidence, chain continues", () => {
+    const google = input({
+      targetUrl: "https://acme-drive-share.com/doc", finalUrl: "https://accounts.google.com/v3/signin/identifier?continue=https%3A%2F%2Fdrive.google.com",
+      title: "Sign in - Google Accounts", bodyText: "Sign in Use your Google Account Email or phone Next",
+      identityInputs: 1, identityNearForm: true, formActions: [""],
+    });
+    const v = classifyCapturePage(google);
+    expect(v).toEqual({ state: "other", reason: "redirected_to_official_idp" });
+    expect(isNonEvidence(v.state, v.reason)).toBe(true);
+    expect(endsRecaptureChain(v.state, v.reason)).toBe(false);
+    // A kit-rule match on the vendor's own page does not upgrade it.
+    expect(classifyCapturePage({ ...google, kitMatched: true }).state).toBe("other");
+    // login.okta.com (vendor, not a tenant) with a password box.
+    expect(classifyCapturePage(input({ targetUrl: "https://okta-verify-acme.com/", finalUrl: "https://login.okta.com/", passwordFields: 1, formActions: ["/api/v1/authn"] })).reason)
+      .toBe("redirected_to_official_idp");
+    // A form on the vendor page posting to ANOTHER host → the rule does not apply.
+    expect(classifyCapturePage({ ...google, passwordFields: 1, formActions: ["https://collect.acme-drive-share.com/p"] }))
+      .toEqual({ state: "live_login", reason: "password_field" });
+    // Without a target (old callers) the rule never fires.
+    expect(classifyCapturePage({ ...google, targetUrl: undefined }).reason).toBe("identity_field");
+  });
+
+  it("an attacker page on its own host with a password field stays live_login (Blockify)", () => {
+    expect(classifyCapturePage(input({
+      targetUrl: "https://login-blockify-sso.pages.dev/", finalUrl: "https://login-blockify-sso.pages.dev/",
+      title: "Blockify Login | Secure Blockchain Access", passwordFields: 1, identityInputs: 1, identityNearForm: true,
+    }))).toEqual({ state: "live_login", reason: "password_field" });
+  });
+
+  it("oauth_consent_phishing (email-first Microsoft sign-in with client_id): evidence, never redirected_to_official_idp", () => {
+    const consent = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=4765445b-32c6-49b0-83e6-1d93765276ca&response_type=code&scope=Mail.Read";
+    const page = { title: "Sign in to your account", bodyText: "Microsoft Sign in Email, phone, or Skype No account? Create one! Next",
+      identityInputs: 1, identityNearForm: true, passwordFields: 0, formActions: [""] };
+    for (const targetUrl of [consent, "https://docs-share-view.com/x"]) {
+      const v = classifyCapturePage(input({ ...page, targetUrl, finalUrl: consent }));
+      expect(v).toEqual({ state: "other", reason: "identity_field" });
+      expect(isNonEvidence(v.state, v.reason)).toBe(false);
+    }
+    for (const fin of [consent, consent.replace("login.microsoftonline.com", "login.microsoft.com"),
+      "https://accounts.google.com/o/oauth2/v2/auth?client_id=123.apps.googleusercontent.com"]) {
+      expect(isOfficialIdpRedirect("https://docs-share-view.com/x", fin)).toBe(false);
+    }
+    // Microsoft login WITHOUT client_id stays the decoy rule (blocked offsite_redirect).
+    const target = "https://docs-share-view.com/x";
+    const fin = "https://login.microsoftonline.com/";
+    expect(detectAntiBotWall({ title: "Sign in", bodyText: "Sign in", formActions: [""], targetUrl: target, finalUrl: fin })).toBe(OFFSITE_REDIRECT_WALL);
+    expect(classifyCapturePage(input({ targetUrl: target, finalUrl: fin, antiBotWall: OFFSITE_REDIRECT_WALL, passwordFields: 1 }))).toEqual({ state: "blocked", reason: OFFSITE_REDIRECT_WALL });
+  });
+
+  it("every Microsoft sign-in host (sovereign clouds included): a lookalike redirect without client_id is redirected_to_official_idp; with client_id it stays consent evidence", () => {
+    for (const h of ["login.microsoftonline.us", "login.windows.net", "login.chinacloudapi.cn", "login.usgovcloudapi.net",
+      "login.partner.microsoftonline.cn", "login.microsoftonline.de", ...MICROSOFT_SIGNIN_HOSTS]) {
+      const base = input({ targetUrl: "https://acme-office-verify.com/", title: "Sign in to your account", passwordFields: 1, formActions: [""] });
+      if (h !== "login.microsoftonline.com") {
+        // (login.microsoftonline.com without client_id is the offsite decoy, decided before classification.)
+        expect(classifyCapturePage({ ...base, finalUrl: `https://${h}/common/login` }), h).toEqual({ state: "other", reason: "redirected_to_official_idp" });
+      }
+      expect(classifyCapturePage({ ...base, finalUrl: `https://${h}/common/oauth2/authorize?client_id=abc` }), `${h} consent`)
+        .toEqual({ state: "live_login", reason: "password_field" });
+    }
+  });
+
+  it("official IdP sign-in hosts: the vendors' own infrastructure only — never tenants, never all of *.microsoft.com", () => {
+    for (const h of ["login.okta.com", "okta.com", "accounts.google.com", "auth.pingone.com", "api-123.duosecurity.com", ...MICROSOFT_SIGNIN_HOSTS]) {
+      expect(isOfficialIdpSignInHost(h), h).toBe(true);
+    }
+    // Every consent-plane host is an official sign-in host.
+    for (const h of CONSENT_PLANE_HOSTS) expect(isOfficialIdpSignInHost(h), h).toBe(true);
+    for (const h of ["diligent.okta.com", "acme.oktapreview.com", "acme.auth0.com", "acme.us.auth0.com", "acme.onelogin.com",
+      "openam-acme.forgeblocks.com", "learn.microsoft.com", "forms.microsoft.com", "www.microsoft.com", "diligent.cloudflaresso.com",
+      "okta-login-verify.top", "google.com.evil.net", "acme.pages.dev", ""]) {
+      expect(isOfficialIdpSignInHost(h), h).toBe(false);
+    }
+    expect(isOfficialIdpRedirect("https://acme-sso.okta.com/", "https://login.okta.com/")).toBe(false); // same registrable domain
+  });
+
+  it("legacy live_login / identity_field rows read as other; only password_field / kit_match are strong", () => {
+    expect(effectivePageState("live_login", "identity_field")).toBe("other");
+    expect(effectivePageState("live_login", "password_field")).toBe("live_login");
+    expect(effectivePageState("takedown", "identity_field")).toBe("takedown");
+    expect(effectivePageState(null, null)).toBeNull();
+    expect(isStrongLive("live_login", "kit_match")).toBe(true);
+    expect(isStrongLive("live_login", "identity_field")).toBe(false);
+    expect(isStrongLive("live_login", null)).toBe(false);
+    expect(isStrongLive("other", "password_field")).toBe(false);
+  });
+
+  it("primaryRank and its SQL twin agree", () => {
+    const cases: Array<[string, string | null, string | null, number]> = [
+      ["captured", "live_login", "password_field", 0], ["blocked", "live_login", "kit_match", 0],
+      ["captured", null, null, 1], ["captured", "other", "iframe_content", 1], ["captured", "live_login", null, 1],
+      ["captured", "other", "identity_field", 2], ["captured", "live_login", "identity_field", 2],
+      ["captured", "other", "rendered", 3], ["captured", "other", "redirected_to_official_idp", 4],
+      ["captured", "takedown", "suspension_notice", 5], ["captured", "parked_or_empty", "empty_page", 5],
+      ["captured", "blocked", "cf_challenge", 5], ["blocked", null, null, 5], ["captured", "unreachable", "dead_target", 5],
+    ];
+    for (const [st, ps, r, rank] of cases) expect(primaryRank(st, ps, r), `${st}/${ps}/${r}`).toBe(rank);
+    if (!hasSqlite()) return;
+    const db = openDerivedDb([]);
+    for (const [st, ps, r, rank] of cases) {
+      const row = db.prepare(`SELECT ${primaryRankSql("pc.")} AS rk FROM (SELECT ? AS status, ? AS page_state, ? AS page_state_reason) pc`)
+        .get(st, ps, r) as { rk: number };
+      expect(row.rk, `sql ${st}/${ps}/${r}`).toBe(rank);
+    }
   });
 });

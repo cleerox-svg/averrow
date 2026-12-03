@@ -1,6 +1,11 @@
 import { describe, it, expect, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   pageFetchHostStaticBlockReason,
+  validateOutboundWebhookUrl,
+  OWN_WORKERS_DEV_ACCOUNT_HOST,
+  PLATFORM_HOSTS,
   resolvedIpBlockReason,
 } from "../src/lib/url-guard";
 import {
@@ -81,8 +86,36 @@ describe("url-guard page-fetch block helpers", () => {
     expect(pageFetchHostStaticBlockReason("localhost")).not.toBeNull();
     expect(pageFetchHostStaticBlockReason("foo.local")).not.toBeNull();
     expect(pageFetchHostStaticBlockReason("svc.internal")).not.toBeNull();
-    expect(pageFetchHostStaticBlockReason("x.workers.dev")).not.toBeNull();
     expect(pageFetchHostStaticBlockReason("averrow.com")).not.toBeNull();
+    expect(pageFetchHostStaticBlockReason("app.averrow.ca")).not.toBeNull();
+  });
+  it("workers.dev: only OUR account subdomain is refused; attackers' Workers are capturable", () => {
+    expect(OWN_WORKERS_DEV_ACCOUNT_HOST).toBe("cleerox.workers.dev");
+    expect(pageFetchHostStaticBlockReason("cleerox.workers.dev")).not.toBeNull();
+    expect(pageFetchHostStaticBlockReason("averrow-mcp.cleerox.workers.dev")).not.toBeNull();
+    expect(pageFetchHostStaticBlockReason("AVERROW.CLEEROX.WORKERS.DEV.")).not.toBeNull();
+    for (const h of ["x.y.workers.dev", "gcash-login-web.workers.dev", "cloudflare-account-d41.workers.dev",
+      "office365onedrivedev.workers.dev", "notcleerox.workers.dev", "cleerox.workers.dev.evil.com"]) {
+      expect(pageFetchHostStaticBlockReason(h)).toBeNull();
+    }
+  });
+  it("every custom domain the Worker serves (wrangler.toml routes, prod + staging) is refused by both guards", () => {
+    const toml = readFileSync(resolve(__dirname, "..", "wrangler.toml"), "utf8");
+    const routeHosts = [...toml.matchAll(/pattern\s*=\s*"([^"]+)"/g)].map((m) => m[1]!.replace(/\/.*$/, "").replace(/^\*\./, ""));
+    expect(routeHosts).toEqual(expect.arrayContaining(["trustradar.ca", "lrxradar.com", "staging.trustradar.ca"]));
+    for (const h of routeHosts) {
+      expect(pageFetchHostStaticBlockReason(h), h).toBe("Cannot fetch the platform's own hosts");
+      expect(validateOutboundWebhookUrl(`https://${h}/x`), h).toEqual({ ok: false, reason: "Webhook URL cannot point at the platform's own hosts" });
+    }
+    expect(PLATFORM_HOSTS).toEqual(["averrow.com", "averrow.ca", "trustradar.ca", "lrxradar.com"]);
+    expect(pageFetchHostStaticBlockReason("trustradar.ca.evil.com")).toBeNull();
+    expect(pageFetchHostStaticBlockReason("nottrustradar.ca")).toBeNull();
+  });
+  it("the webhook guard is unchanged: every *.workers.dev stays refused", () => {
+    for (const h of ["x.y.workers.dev", "gcash-login-web.workers.dev", "averrow-mcp.cleerox.workers.dev", "cleerox.workers.dev"]) {
+      expect(validateOutboundWebhookUrl(`https://${h}/hook`)).toEqual({ ok: false, reason: "Hostnames ending in .workers.dev are not allowed" });
+    }
+    expect(validateOutboundWebhookUrl("https://hooks.example.com/x")).toEqual({ ok: true });
   });
   it("pageFetchHostStaticBlockReason allows a normal public hostname", () => {
     expect(pageFetchHostStaticBlockReason("acme-secure-login.com")).toBeNull();

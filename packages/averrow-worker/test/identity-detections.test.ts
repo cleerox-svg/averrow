@@ -369,8 +369,9 @@ describe.skipIf(!hasSqlite())("IdP detections drill-down (real SQLite)", () => {
 
   it("detail: the EARLIEST live_login capture is the primary and comes first, even when older than the newest 5", async () => {
     const ins = raw.prepare(
-      `INSERT INTO page_captures (id, threat_id, target_url, target_key, status, queued_at, created_at, desktop_key, page_state, recapture_seq)
-       VALUES (?, 't01', 'https://acme-sso.okta.com/', 'acme-sso.okta.com/', ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO page_captures (id, threat_id, target_url, target_key, status, queued_at, created_at, desktop_key, page_state, recapture_seq, page_state_reason)
+       VALUES (?, 't01', 'https://acme-sso.okta.com/', 'acme-sso.okta.com/', ?, ?, ?, ?, ?, ?,
+               CASE WHEN ?6 = 'live_login' THEN 'password_field' END)`,
     );
     const shot = (id: string): string => `captures/2026/10/${id}/desktop.png`;
     // The initial fake login screen, then a second live one, then a takedown
@@ -393,7 +394,7 @@ describe.skipIf(!hasSqlite())("IdP detections drill-down (real SQLite)", () => {
     expect(log.every((l) => !l.error)).toBe(true);
   });
 
-  it("detail: a STRONG live capture (password field) beats an earlier identity-only one; identity-only is primary when nothing better exists", async () => {
+  it("detail: a STRONG live capture (password field) beats an earlier identity-only one; identity-only (legacy live_login row) reads as `other` and beats plain rendered and vendor-IdP pages", async () => {
     const ins = raw.prepare(
       `INSERT INTO page_captures (id, threat_id, target_url, status, queued_at, created_at, desktop_key, page_state, page_state_reason)
        VALUES (?, 't01', 'https://acme-sso.okta.com/', 'captured', ?, ?, 'k', ?, ?)`,
@@ -402,6 +403,18 @@ describe.skipIf(!hasSqlite())("IdP detections drill-down (real SQLite)", () => {
     ins.run("pc_other", "2026-10-02 00:00:00", "2026-10-02 00:00:00", "other", "rendered");
     let d = await getIdentityDetection(env, req(), "t01", NOW);
     expect(d!.primary_capture_id).toBe("pc_ident");
+    // Legacy identity-only rows are normalised on read and are NOT put first.
+    expect(d!.captures.map((c) => [c.id, c.page_state, c.page_state_reason])).toEqual([
+      ["pc_other", "other", "rendered"], ["pc_ident", "other", "identity_field"],
+    ]);
+    // A newer redirected_to_official_idp capture ranks LAST among rendered pages…
+    ins.run("pc_idp", "2026-10-02 06:00:00", "2026-10-02 06:00:00", "other", "redirected_to_official_idp");
+    d = await getIdentityDetection(env, req(), "t01", NOW);
+    expect(d!.primary_capture_id).toBe("pc_ident");
+    // …while a usable `other` page with any other reason outranks identity-only.
+    ins.run("pc_frame", "2026-10-02 07:00:00", "2026-10-02 07:00:00", "other", "iframe_content");
+    d = await getIdentityDetection(env, req(), "t01", NOW);
+    expect(d!.primary_capture_id).toBe("pc_frame");
     ins.run("pc_pw", "2026-10-03 00:00:00", "2026-10-03 00:00:00", "live_login", "password_field");
     d = await getIdentityDetection(env, req(), "t01", NOW);
     expect(d!.primary_capture_id).toBe("pc_pw");
@@ -410,11 +423,11 @@ describe.skipIf(!hasSqlite())("IdP detections drill-down (real SQLite)", () => {
   });
 
   it("detail: a live_login reached only via a target alias is the primary too", async () => {
-    raw.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, queued_at, created_at, desktop_key, page_state)
+    raw.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, queued_at, created_at, desktop_key, page_state, page_state_reason)
       VALUES ('pc_alias_live', 't09', 'https://globex-okta.com/login', 'globex-okta.com/login', 'captured',
-              '2026-10-09 09:00:00', '2026-10-09 09:00:00', 'k', 'live_login'),
+              '2026-10-09 09:00:00', '2026-10-09 09:00:00', 'k', 'live_login', 'password_field'),
              ('pc_own_takedown', 't02', 'https://globex-okta.com/login', 'globex-okta.com/login', 'captured',
-              '2026-10-10 09:00:00', '2026-10-10 09:00:00', 'k2', 'takedown')`);
+              '2026-10-10 09:00:00', '2026-10-10 09:00:00', 'k2', 'takedown', 'suspension_notice')`);
     raw.exec(`INSERT INTO page_capture_targets (target_key, threat_id, created_at)
       VALUES ('globex-okta.com/login', 't02', '2026-10-09 09:30:00')`);
     const d = await getIdentityDetection(env, req(), "t02", NOW);

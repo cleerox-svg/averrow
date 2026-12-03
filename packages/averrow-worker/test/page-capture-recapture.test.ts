@@ -20,7 +20,9 @@ import {
   enqueueManualCapture,
   promoteDueRecaptures,
   runPageCapture,
+  selectPrimaryCapture,
   type CaptureDriver,
+  type CaptureRow,
   type RawCapture,
 } from "../src/lib/page-capture";
 import type { Env } from "../src/types";
@@ -220,12 +222,12 @@ describe.skipIf(!hasSqlite())("page state + scheduled re-captures (real SQLite)"
     expect(rows(`SELECT COUNT(*) AS n FROM page_captures WHERE next_recapture_at IS NOT NULL`)[0]!["n"]).toBe(0);
   });
 
-  it("H2: an identity-only page (newsletter footer) is live_login for display but keeps the re-capture chain", async () => {
+  it("H2: an identity-only page (newsletter footer) is other / identity_field and keeps the re-capture chain", async () => {
     const NEWSLETTER = raw({ title: "Acme blog", bodyText: "Latest posts from Acme. Subscribe to our newsletter for updates.",
       formActions: ["/subscribe"], identityInputs: 1, identityNearForm: true });
     const s = await run(T0, [NEWSLETTER]);
-    expect(s).toMatchObject({ recaptures_scheduled: 1, page_states: { live_login: 1 } });
-    expect(caps()[0]).toMatchObject({ page_state: "live_login", page_state_reason: "identity_field", next_recapture_at: d1Ts(hours(6)) });
+    expect(s).toMatchObject({ recaptures_scheduled: 1, page_states: { other: 1 } });
+    expect(caps()[0]).toMatchObject({ page_state: "other", page_state_reason: "identity_field", next_recapture_at: d1Ts(hours(6)) });
     // A later password-field capture ends it.
     await run(hours(6.1), [LIVE]);
     expect(caps().every((c) => c["next_recapture_at"] === null)).toBe(true);
@@ -234,10 +236,33 @@ describe.skipIf(!hasSqlite())("page state + scheduled re-captures (real SQLite)"
   it("H2: a sale lander with an email 'make an offer' box is parked and never takedown evidence", async () => {
     rawDb.exec(`INSERT INTO takedown_requests (id, brand_id, target_type, target_value, evidence_summary, source_type, source_id, status, created_at)
       VALUES ('td1', 'b1', 'domain', 'x', 'x', 'threat', 't1', 'draft', '${d1Ts(T0)}')`);
-    await run(T0, [raw({ title: "acme-sso-login.com is for sale", bodyText: "This domain may be for sale! Make an offer with your email.",
+    await run(T0, [raw({ finalUrl: "https://dan.com/buy-domain/acme-sso-login.com", title: "acme-sso-login.com is for sale",
+      bodyText: "This domain may be for sale! Make an offer with your email.",
       formActions: ["/offer"], identityInputs: 1, identityNearForm: true })]);
-    expect(caps()[0]).toMatchObject({ page_state: "parked_or_empty", page_state_reason: "parking_page", next_recapture_at: d1Ts(hours(6)) });
+    expect(caps()[0]).toMatchObject({ page_state: "parked_or_empty", page_state_reason: "domain_for_sale", next_recapture_at: d1Ts(hours(6)) });
     expect(rows(`SELECT COUNT(*) AS n FROM takedown_evidence`)[0]!["n"]).toBe(0);
+  });
+
+  it("a redirect to the vendor's OWN sign-in is other / redirected_to_official_idp: never linked, chain continues, a later strong live capture is linked", async () => {
+    rawDb.exec(`INSERT INTO takedown_requests (id, brand_id, target_type, target_value, evidence_summary, source_type, source_id, status, created_at)
+      VALUES ('td1', 'b1', 'domain', 'x', 'x', 'threat', 't1', 'draft', '${d1Ts(T0)}')`);
+    const s = await run(T0, [raw({
+      finalUrl: "https://accounts.google.com/v3/signin/identifier?continue=https%3A%2F%2Fdrive.google.com",
+      title: "Sign in - Google Accounts", formActions: [""], bodyText: "Sign in Use your Google Account Email or phone Next",
+      identityInputs: 1, identityNearForm: true,
+    })]);
+    expect(s).toMatchObject({ evidence_linked: 0, recaptures_scheduled: 1, page_states: { other: 1 } });
+    expect(caps()[0]).toMatchObject({ page_state: "other", page_state_reason: "redirected_to_official_idp", next_recapture_at: d1Ts(hours(6)) });
+    expect(rows(`SELECT screenshot_url FROM takedown_requests WHERE id = 'td1'`)[0]!["screenshot_url"]).toBeNull();
+    expect(rows(`SELECT COUNT(*) AS n FROM takedown_evidence`)[0]!["n"]).toBe(0);
+    // Catch-up skips it too.
+    expect((await catchUpCaptureEvidence(env, hours(1))).linked).toBe(0);
+    // A later identity-only capture IS evidence (fills the empty slot); a strong live one then replaces it.
+    await run(hours(6.1), [raw({ title: "Acme", bodyText: "Subscribe with your email for news and updates.", formActions: ["/s"], identityInputs: 1, identityNearForm: true })]);
+    const linked = rows(`SELECT screenshot_url FROM takedown_requests WHERE id = 'td1'`)[0]!["screenshot_url"];
+    expect(linked).toMatch(/^\/api\/intel\/captures\//);
+    await run(hours(24.1), [LIVE]);
+    expect(rows(`SELECT screenshot_url FROM takedown_requests WHERE id = 'td1'`)[0]!["screenshot_url"]).not.toBe(linked);
   });
 
   it("M1: a near-empty page whose login lives in a large iframe is linked as evidence (not blank, not empty)", async () => {
@@ -402,6 +427,22 @@ describe.skipIf(!hasSqlite())("page state + scheduled re-captures (real SQLite)"
       .toBe("/api/intel/captures/pc_live/screenshot?variant=desktop");
     expect(rows(`SELECT id FROM takedown_evidence`)).toEqual([{ id: "tde_pc_live_td1" }]);
     expect(CATCHUP_SQL).toMatch(/page_state/);
+  });
+
+  it("evidence catch-up ranks like the detail primary: identity_field beats a newer plain rendered page; redirected_to_official_idp is never linked", async () => {
+    rawDb.exec(`DELETE FROM page_captures`);
+    rawDb.exec(`INSERT INTO takedown_requests (id, brand_id, target_type, target_value, evidence_summary, source_type, source_id, status, created_at)
+      VALUES ('td1', 'b1', 'domain', 'x', 'x', 'threat', 't1', 'draft', '${d1Ts(hours(80))}')`);
+    const ins = rawDb.prepare(`INSERT INTO page_captures (id, threat_id, target_url, status, page_state, page_state_reason, desktop_key, created_at, queued_at)
+      VALUES (?, 't1', '${TARGET}', 'captured', ?, ?, ?, ?, ?)`);
+    ins.run("pc_ident", "other", "identity_field", "k1", d1Ts(T0), d1Ts(T0));
+    ins.run("pc_rendered", "other", "rendered", "k2", d1Ts(hours(6)), d1Ts(hours(6)));
+    ins.run("pc_vendor", "other", "redirected_to_official_idp", "k3", d1Ts(hours(72)), d1Ts(hours(72)));
+    expect((await catchUpCaptureEvidence(env, hours(81))).linked).toBe(1);
+    expect(rows(`SELECT screenshot_url FROM takedown_requests WHERE id = 'td1'`)[0]!["screenshot_url"])
+      .toBe("/api/intel/captures/pc_ident/screenshot?variant=desktop");
+    const capRows = rows(`SELECT * FROM page_captures`) as unknown as CaptureRow[];
+    expect(selectPrimaryCapture(capRows)?.id).toBe("pc_ident");
   });
 
   it("M2: evidence catch-up picks the earliest live_login capture over a newer eligible one", async () => {

@@ -15,6 +15,11 @@ Identity Threats detection detail (and attach it to takedowns).
   (`IDP_FAMILY_TECHNIQUES`, `lib/idp-impersonation.ts`) that have a
   `malicious_url` or `malicious_domain`, newest first; plus manual
   "Capture now" from the detail panel. Lookalike-domain rows are a later slice.
+  Since 2026-12-03 CertStream also enqueues its NON-IdP threats (brand
+  typosquats on shared hosting or with a credential lure, then the rest)
+  within per-tier daily quotas (IdP 250, tenant 100, lure 40, other 10) (`lib/ct-capture-priority.ts`,
+  docs/THREAT_FEEDS.md). Those captures reach takedowns through evidence
+  linking; the Identity Threats detail shows only IdP-family threats.
 - **Never:** submit forms, type into inputs, click, download files, or follow
   `javascript:`/`data:` navigations. Navigation only, then capture.
 
@@ -39,13 +44,28 @@ Identity Threats detection detail (and attach it to takedowns).
 3. **Worker** — dedicated cron **`*/10 * * * *`** (own Worker budget; early-return
    on an exact `event.cron` match like `executive_monitor`). Runs as an
    `executeAgent` AgentModule `page_capture` so it writes `agent_runs` +
-   `agent_events` (CLAUDE.md §6). Per run: claim up to `CAPTURE_BATCH` (5) rows
+   `agent_events` (CLAUDE.md §6). Per run: claim up to `CAPTURE_BATCH` (8 since
+   2026-12-03; was 5) rows
    (`queued` → `capturing`, attempts+1), capture sequentially with ONE browser
    session, per-page hard timeout 20 s, total run budget ~4 min. Reaper: rows
    stuck `capturing` > 15 min go back to `queued` (max 3 attempts → `failed`).
 4. **Capture** (`@cloudflare/puppeteer`, binding `env.BROWSER`):
    - Pre-flight: reuse `assertResolvedHostSafe` (`lib/page-fetch.ts`) — refuse
-     private/loopback targets.
+     private/loopback targets. Static host rule
+     (`url-guard.pageFetchHostStaticBlockReason`, 2026-12-03): IP literals in
+     non-public ranges, localhost, `*.local`, `*.internal`, the platform's
+     own custom domains (`PLATFORM_HOSTS`: averrow.com, averrow.ca,
+     trustradar.ca, lrxradar.com and their subdomains — every wrangler.toml
+     route incl. staging; also refused by the webhook guard) and our OWN
+     Workers account subdomain only —
+     `cleerox.workers.dev` and `*.cleerox.workers.dev`
+     (`OWN_WORKERS_DEV_ACCOUNT_HOST`). Every other `*.workers.dev` host is
+     allowed: attackers host phishing Workers there (CertStream finds many),
+     and the blanket block refused every one of them
+     (`refused target: static: Hostnames ending in .workers.dev …`). The same
+     static rule serves the lookalike page fetcher, the BIMI logo and AASA
+     fetches (all external hosts). The webhook / integration guard
+     (`validateOutboundWebhookUrl`) still refuses all of `*.workers.dev`.
    - Request interception: abort downloads/media/fonts > limits; block
      non-http(s) schemes; record the redirect chain.
    - Desktop viewport 1366×900 screenshot (PNG, full viewport, not full page),
@@ -106,6 +126,100 @@ Identity Threats detection detail (and attach it to takedowns).
 - Internal (AVERROW_INTERNAL_SECRET): `POST /api/internal/captures/backfill?days=7&limit=200`
   and `POST /api/internal/agents/page_capture/run`.
 
+## Precision fixes (2026-12-03, no migration; revised after review the same day)
+The first 24 h after PR #2007 showed 10 of 13 identity-only `live_login`
+captures were false (GoDaddy for-sale pages, an IT-support site, a
+consultant portfolio, a newsletter box; the true-ish ones were legitimate
+self-hosted logins — Vaultwarden, Palm ID). Live captures become primary
+evidence and end the re-capture chain, so false positives there are costly.
+Changes (`lib/page-capture-state.ts`; `page_state_reason` is free text):
+- **Identity-only is not live:** an email / username box in a form, with no
+  password field and no kit match, is `other` / `identity_field`. It never
+  ends the chain and never upgrades a linked takedown screenshot. Rows stored
+  before the change (`live_login` / `identity_field`) are read as `other`
+  (`effectivePageState`, in the detail API and the primary selection); every
+  "live" SQL predicate (detail live branch, evidence upgrade, catch-up order,
+  chain end) is `strongLiveSql` = `live_login` AND reason `password_field` /
+  `kit_match`.
+- **Domain for sale is parked** (`domain_for_sale`, never takedown evidence),
+  two paths:
+  - **Marketplace host** (`isDomainMarketplaceUrl`, checked right after the
+    off-site decoy rule, BEFORE the password-field rule — a marketplace's own
+    login page is never the kit): the final host is on
+    `DOMAIN_MARKETPLACE_HOSTS` (afternic.com, sedo.com, dan.com,
+    hugedomains.com, atom.com, squadhelp.com, undeveloped.com, bodis.com,
+    parkingcrew.net, sav.com, forsale.godaddy.com, or a subdomain of one), or
+    godaddy.com / www.godaddy.com on a `/domainsearch`, `/domain-search` or
+    `/forsale` path. Inputs on the page do not matter.
+  - **Text** (after the wall rule), ONLY on a page with no password field (a
+    kit match already won earlier):
+    - with an identity input on the page (on-domain sale pages carry an
+      email field in their offer form): only "<target or final host> is for
+      sale" (host `www.`-stripped and word-bounded — `ample.com` does not
+      match inside "example.com"). Generic phrases do not count there, so an
+      email-first kit with a one-line "This domain may be for sale" stays
+      `identity_field`;
+    - with no input: also the domain-anchored phrases (`FOR_SALE_PHRASES`:
+      "domain is for sale", "domain may be for sale", "buy this domain",
+      "get a price in 24 hours"), and "make an offer" when "domain" or the
+      word-bounded host appears within 80 characters of it
+      (`OFFER_PROXIMITY_CHARS`), e.g. "make an offer on example.com".
+    A shop clone's "Make an offer" with its host only in the footer is not
+    parked; a short "example.com is for sale!" page is `domain_for_sale`, not
+    `empty_page`. Phrase scans are bounded `indexOf` loops, no regex.
+    Known limitation: an attacker can still write "<own host> is for sale" on
+    an email-first kit page to make it non-evidence; re-captures continue
+    (a `parked_or_empty` capture never ends the chain), so a later password
+    step or kit match is still caught.
+- **The vendor's own sign-in is not a fake** (`isOfficialIdpRedirect`, after
+  the marketplace rule, before the password-field and kit rules) →
+  `other` / `redirected_to_official_idp`, when ALL hold:
+  - the final host is the vendor's OWN sign-in infrastructure
+    (`isOfficialIdpSignInHost`): `isIdpVendorOfficialHost` (okta.com and its
+    corp subdomains such as login.okta.com, pingone.*, duosecurity.com …)
+    except that a Microsoft host counts only if it is in
+    `MICROSOFT_SIGNIN_HOSTS` (login.microsoftonline.com / .us / .de,
+    login.partner.microsoftonline.cn, login.chinacloudapi.cn,
+    login.usgovcloudapi.net, login.windows.net, login.microsoft.com,
+    login.live.com, account.live.com, account.microsoft.com); plus
+    accounts.google.com. NEVER
+    a tenant on an IdP platform (`*.okta.com`, `*.oktapreview.com`,
+    `*.auth0.com` incl. regional, `*.onelogin.com`, `*.forgeblocks.com`) —
+    free tenants carry custom attacker login pages — and never the rest of
+    `*.microsoft.com`;
+  - its registrable domain differs from the target's;
+  - every http(s) form action on the page (resolved against the final URL;
+    empty = the page itself; non-http(s) actions ignored) posts to the final
+    host or the same vendor (same registrable domain, or both Microsoft);
+  - the final URL is not an OAuth request (`client_id`) on a multi-tenant
+    consent plane (`CONSENT_PLANE_HOSTS` = every `MICROSOFT_SIGNIN_HOSTS`
+    entry + accounts.google.com, exact host match — always a subset of the
+    official sign-in hosts).
+  Such a capture is NOT evidence (like the off-site decoy: never linked,
+  never fills or upgrades `takedown_requests.screenshot_url`, skipped by
+  catch-up) and ranks last among rendered pages as primary; it does not end
+  the chain and a kit match does not upgrade it. Consequence, accepted: a
+  lookalike that redirects to a genuine customer TENANT
+  (`diligent.cloudflaresso.com` → `diligent.okta.com` "Diligent Corporation -
+  Sign In") is classified normally — with its password field it is
+  `live_login` (it IS an Okta login reached from a lookalike). Known
+  limitation: PingOne serves customer environments on shared vendor hosts
+  with the environment in the PATH (auth.pingone.com/<env-id>/…), so a
+  PingOne tenant reached from a lookalike reads `redirected_to_official_idp`
+  (path tenants are not distinguished). An
+  oauth_consent_phishing landing (Microsoft / Google + `client_id`) is never
+  `redirected_to_official_idp`: an email-first consent page is `other` /
+  `identity_field` and stays evidence-eligible; Microsoft login WITHOUT
+  `client_id` reached from elsewhere stays the `offsite_redirect` decoy.
+- **Main-capture rank** (`primaryRank` / SQL twin `primaryRankSql`, shared by
+  the detail's `selectPrimaryCapture` and the takedown catch-up order so both
+  pick the same capture): 0 strong `live_login` (earliest wins); 1 other usable
+  `captured` page (unclassified, `iframe_content`, …); 2 `identity_field`; 3
+  `other` / `rendered`; 4 `redirected_to_official_idp`; 5 anything else
+  (blocked, parked incl. `empty_page`, takedown, unreachable, `blocked`
+  status). Newest wins within ranks 1-5. Catch-up only considers
+  evidence-eligible rows, so rank 4 never reaches it.
+
 ## Page state and re-captures (2026-12-01, migration 0342)
 Owner goal: the **initial fake login screen** is the primary evidence; a
 takedown screen is fine as secondary proof but never displaces the live page.
@@ -144,7 +258,10 @@ that one-shot kits answered with a decoy.
      (a sale lander's "make an offer" email field);
   9. rendered OK AND a visible email / username input whose OWN `<form>` has
      a submit control, or that sits beside a visible password field →
-     `live_login` (`identity_field`);
+     `other` (`identity_field`) since 2026-12-03 (was `live_login`; see
+     "Precision fixes" above, which also adds the marketplace-host and
+     `redirected_to_official_idp` rules after rule 1 and the for-sale text
+     rule before rule 8);
   10. near-empty text with no form, no input and no large iframe →
      `parked_or_empty` (`empty_page`);
   11. anything else → `other` (`iframe_content` when a large iframe is
@@ -169,8 +286,8 @@ that one-shot kits answered with a decoy.
   matching runs before evidence linking so a match can upgrade the capture
   to `live_login` (`page_state_reason = kit_match`).
 - **Scheduled re-captures (automatic captures only):** a capture that does
-  not end the chain — `blocked`, `parked_or_empty`, `other`, `unreachable`,
-  an identity-only `live_login`, an `http_<status>` takedown, or a final
+  not end the chain — `blocked`, `parked_or_empty`, `other` (incl.
+  `identity_field`), `unreachable`, an `http_<status>` takedown, or a final
   non-refusal failure (incl. rows the reaper fails: attempt cap after a
   killed worker, or the 7-day stale queue) — gets `next_recapture_at` = the
   first capture's `created_at` + 6 h, + 24 h, then + 72 h (`recapture_seq`
@@ -207,17 +324,17 @@ that one-shot kits answered with a decoy.
   error, the capture is stored desktop-only. Its requests are not evidence
   (the collector is frozen).
 - **Evidence selection:** the detail returns the earliest STRONG `live_login`
-  capture with a screenshot first (else the earliest identity-only one),
-  always included even when older than the newest five, and a top-level
-  `primary_capture_id` (that live capture, else the newest neutral
-  screenshot, else the newest screenshot). Never linked as takedown evidence
+  capture with a screenshot first, always included even when older than the
+  newest five, and a top-level `primary_capture_id` (the best
+  `primaryRank`, see "Precision fixes"). Never linked as takedown evidence
   (`isNonEvidence` / `evidenceEligibleSql`): `takedown` (any reason),
-  `unreachable`, and `parked_or_empty` with a parking / lander reason. An
+  `unreachable`, `parked_or_empty` with a parking / lander / for-sale reason,
+  and `other` / `redirected_to_official_idp`. An
   `empty_page` capture is evidence-neutral (a kit whose login is in an iframe
   or renders late can read near-empty). When a `live_login` capture is
   stored, `takedown_requests.screenshot_url` is set when NULL OR when it
   points at another capture (its staff API path; PK lookup by the id in the
-  path) that is not `live_login` — a wall / other screenshot linked first is
+  path) that is not a STRONG `live_login` — a wall / other screenshot linked first is
   upgraded; a live screenshot is never displaced, and a non-capture URL is
   never touched. The catch-up probe picks the earliest `live_login` capture
   first, then the newest eligible one.
@@ -419,7 +536,12 @@ Merge only after (1) exists — deploy fails on a missing bucket binding.
 
 ## Risks
 - Browser Rendering cost/limits (concurrent sessions, browser-hours) — batch
-  of 5 every 10 min ≈ 720/day max; tune `CAPTURE_BATCH` down if spend rises.
+  of 8 every 10 min ≈ 1,150/day max (5 ≈ 720/day until 2026-12-03); one
+  session per run, pages sequential; a run starts a page only while ≥ 20 s
+  of its 240 s budget is left (8 × 20 s = 160 s worst case), so it ends well
+  before Site Script Watch's ≥ 50 s slot in the tick's 7-min window; tune
+  `CAPTURE_BATCH` down if spend rises. CertStream's share is capped at 400
+  enqueues/day (docs/THREAT_FEEDS.md).
 - Captured pages contain brand logos and possibly victim emails pre-filled in
   URLs — staff-only, private bucket, 180-day expiry.
 - Cloaked kits will often render a decoy/blank page — recorded as `blocked`.

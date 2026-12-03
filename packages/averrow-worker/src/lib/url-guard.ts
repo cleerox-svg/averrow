@@ -9,7 +9,8 @@
  *     unspecified ranges (10/8, 172.16/12, 192.168/16, 127/8, 169.254/16,
  *     100.64/10, 0.0.0.0/8, ::1, ::, fc00::/7, fe80::/10, IPv4-mapped IPv6)
  *   - localhost and *.local / *.internal names
- *   - the platform's own hosts (averrow.com, averrow.ca, *.workers.dev)
+ *   - the platform's own hosts (averrow.com, averrow.ca, trustradar.ca,
+ *     lrxradar.com and subdomains) and *.workers.dev
  *
  * NOTE: this is a static check. DNS rebinding (public name resolving to a
  * private IP) is not covered here — callers must also set
@@ -22,8 +23,30 @@
 
 export type UrlGuardResult = { ok: true } | { ok: false; reason: string };
 
-const PLATFORM_HOSTS = ["averrow.com", "averrow.ca"];
+/** The platform's own hostnames: every custom domain the Worker serves
+ *  (wrangler.toml `routes`, prod + staging — averrow.com, averrow.ca,
+ *  trustradar.ca incl. staging.trustradar.ca, lrxradar.com, and their www. /
+ *  staging. subdomains via the suffix match). Refused by both the webhook and
+ *  the page-fetch guards. */
+export const PLATFORM_HOSTS: readonly string[] = ["averrow.com", "averrow.ca", "trustradar.ca", "lrxradar.com"];
+/** Webhook / integration destinations: ALL of workers.dev stays blocked (an
+ *  org-configured webhook has no reason to target a Workers subdomain, and
+ *  ours live there). Do not narrow — see PAGE_FETCH_BLOCKED_SUFFIXES. */
 const BLOCKED_SUFFIXES = [".local", ".internal", ".workers.dev"];
+
+/**
+ * Our Cloudflare account's workers.dev subdomain: every Worker we deploy
+ * without a custom route is `<name>.cleerox.workers.dev` (e.g.
+ * averrow-mcp.cleerox.workers.dev). The page fetcher / page capture refuse
+ * this account subdomain and everything under it — but NOT the rest of
+ * workers.dev, where attackers host phishing Workers we must capture.
+ */
+export const OWN_WORKERS_DEV_ACCOUNT_HOST = "cleerox.workers.dev";
+
+/** Static suffix block for fetching attacker / brand pages
+ *  (pageFetchHostStaticBlockReason). workers.dev is handled by
+ *  OWN_WORKERS_DEV_ACCOUNT_HOST instead of a blanket suffix. */
+const PAGE_FETCH_BLOCKED_SUFFIXES = [".local", ".internal"];
 
 /** Returns a rejection reason if the IPv4 address is non-public, else null. */
 export function ipv4BlockReason(host: string): string | null {
@@ -168,8 +191,12 @@ export function resolvedIpBlockReason(ip: string): string | null {
  * page-fetcher allows both http and https (phishing pages are
  * frequently plain http). Everything else is identical: reject IP
  * literals in non-public ranges (so a hostname that IS an IP literal
- * can't slip past), localhost, *.local / *.internal / *.workers.dev,
- * and the platform's own hosts.
+ * can't slip past), localhost, *.local / *.internal, our own Workers
+ * account subdomain (`cleerox.workers.dev` and `*.cleerox.workers.dev` —
+ * OWN_WORKERS_DEV_ACCOUNT_HOST) and the platform's own hosts. Other
+ * workers.dev hosts are ALLOWED here: attackers host phishing pages on
+ * their own Workers and page capture must reach them. The webhook guard
+ * (validateOutboundWebhookUrl) still blocks every *.workers.dev.
  *
  * This is only the FIRST gate. The fetcher MUST still resolve the host
  * via DoH and run every resolved IP through `resolvedIpBlockReason`
@@ -197,10 +224,10 @@ export function pageFetchHostStaticBlockReason(rawHost: string): string | null {
   if (host === 'localhost' || host.endsWith('.localhost')) {
     return 'localhost is not allowed';
   }
-  for (const suffix of BLOCKED_SUFFIXES) {
+  for (const suffix of PAGE_FETCH_BLOCKED_SUFFIXES) {
     if (host.endsWith(suffix)) return `Hostnames ending in ${suffix} are not allowed`;
   }
-  for (const platformHost of PLATFORM_HOSTS) {
+  for (const platformHost of [...PLATFORM_HOSTS, OWN_WORKERS_DEV_ACCOUNT_HOST]) {
     if (host === platformHost || host.endsWith(`.${platformHost}`)) {
       return "Cannot fetch the platform's own hosts";
     }
