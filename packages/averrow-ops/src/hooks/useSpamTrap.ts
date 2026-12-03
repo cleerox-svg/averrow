@@ -362,3 +362,67 @@ export function useRetireSeedAddress() {
     },
   });
 }
+
+/* ── Re-parse sender data (admin) ───────────── */
+
+export interface ReparseProgress {
+  pages: number;
+  scanned: number;
+  updated: number;
+}
+
+interface ReparsePage {
+  dry_run: boolean;
+  scanned: number;
+  updated: number;
+  cursor: number;
+  next_cursor: number | null;
+  done: boolean;
+}
+
+export const REPARSE_PAGE_LIMIT = 200;
+
+/**
+ * Walks POST /api/spam-trap/reparse-auth one keyset page at a time until the
+ * worker reports `done`. A failed page rejects and stops the loop. The
+ * spam-trap queries are invalidated once the walk ends, even a partial one,
+ * because earlier pages have already written.
+ */
+export function useReparseSpamTrapSenders() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (onProgress?: (p: ReparseProgress) => void): Promise<ReparseProgress> => {
+      const total: ReparseProgress = { pages: 0, scanned: 0, updated: 0 };
+      let cursor = 0;
+      for (;;) {
+        // The worker answers `{ success: true, ...page }`: the page fields are
+        // TOP-LEVEL, not under `data`. Accept a `data` envelope too.
+        const res = (await api.post<ReparsePage>(
+          `/api/spam-trap/reparse-auth?cursor=${cursor}&limit=${REPARSE_PAGE_LIMIT}`,
+        )) as { success: boolean; error?: string; data?: ReparsePage } & Partial<ReparsePage>;
+        if (!res.success) throw new Error(res.error || 'Re-parse failed');
+        const page: Partial<ReparsePage> = res.data ?? res;
+        if (typeof page.scanned !== 'number' || typeof page.updated !== 'number') {
+          throw new Error('Re-parse failed');
+        }
+        total.pages += 1;
+        total.scanned += page.scanned;
+        total.updated += page.updated;
+        onProgress?.({ ...total });
+        const next = page.next_cursor ?? null;
+        if (page.done || next === null) return total;
+        if (next <= cursor) throw new Error('Re-parse made no progress');
+        cursor = next;
+      }
+    },
+    onSettled: () => {
+      for (const key of [
+        'spam-trap-stats', 'spam-trap-daily', 'spam-trap-health', 'spam-trap-captures',
+        'spam-trap-capture', 'spam-trap-addresses', 'spam-trap-campaigns',
+        'spam-trap-seeding-sources', 'spam-trap-insights',
+      ]) {
+        qc.invalidateQueries({ queryKey: [key] });
+      }
+    },
+  });
+}

@@ -1,7 +1,7 @@
 /**
  * Spam Trap API Endpoints
  *
- * GET  /api/spam-trap/stats                    — Overall stats + daily chart
+ * GET  /api/spam-trap/stats                    — Overall stats + daily chart + routing_rejections
  * GET  /api/spam-trap/captures                 — Recent captures (admin)
  * GET  /api/spam-trap/captures/brand/:brandId  — Captures for a specific brand
  * GET  /api/spam-trap/sources                  — Top source IPs
@@ -21,6 +21,7 @@ import { byDesc, byId, historyParts, preferFinalizedRun, unionFirst, unionRows }
 import { store } from "../lib/db-registry";
 import { audit } from "../lib/audit";
 import { DEFAULT_TRAP_MAIL_DOMAIN, WORKER_ROUTED_MAIL_DOMAINS } from "../honeypot";
+import { loadRoutingRejections } from "../lib/email-routing-stats";
 import {
   deriveSpamTrapFanoutKey, extractReceivedHeaders, extractSendingIp, extractHeloHostname,
   geolocateSendingIp, isPublicSendingIp,
@@ -64,7 +65,15 @@ export const handleSpamTrapStats = handler(async (_request, env, ctx) => {
     GROUP BY channel
   `).all();
 
-  return success({ stats, daily: daily.results, health: health.results }, ctx.origin);
+  // Trap mail Cloudflare Email Routing refused before the Worker ran
+  // (cf_email_routing feed). Additive; a failed read never fails the endpoint.
+  const routing = await loadRoutingRejections(env);
+
+  return success({
+    stats, daily: daily.results, health: health.results,
+    routing_rejections: routing.block,
+    ...(routing.error ? { routing_rejections_error: routing.error } : {}),
+  }, ctx.origin);
 });
 
 // ── GET /api/spam-trap/captures ───────────────────────────────────

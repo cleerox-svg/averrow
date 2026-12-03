@@ -43,6 +43,7 @@ import {
   type NrdRetentionResult,
 } from '../lib/nrd-retention';
 import { purgeExpiredBrandScans, type BrandScanPurgeResult } from '../lib/brand-scan-retention';
+import { purgeExpiredEmailRoutingEvents, type EmailRoutingPurgeResult } from '../lib/email-routing-retention';
 import { purgeExpiredContactRate, type ContactRatePurgeResult } from '../lib/contact-rate';
 import { runDmarcRollupCatchUp, type DmarcRollupCatchUpResult } from '../lib/dmarc-source-rollup';
 import { purgeExpiredDmarcData, type DmarcPurgeResult } from '../lib/dmarc-retention';
@@ -789,6 +790,8 @@ interface NavigatorImplResult {
   nrdRetentionResult: NrdRetentionResult | null;
   /** brand_scans 90-day retention outcome — hour-0 ticks only. */
   brandScanPurgeResult: BrandScanPurgeResult | null;
+  /** email_routing_events 90-day retention outcome — hour-0 ticks only. */
+  emailRoutingPurgeResult: EmailRoutingPurgeResult | null;
   contactRatePurgeResult: ContactRatePurgeResult | null;
   /** DMARC rollup catch-up — every tick; null when skipped (soft cap). */
   dmarcRollupCatchUpResult: DmarcRollupCatchUpResult | null;
@@ -818,6 +821,7 @@ async function runNavigatorImpl(
   let reaperResult: ReaperResult | null = null;
   let nrdRetentionResult: NrdRetentionResult | null = null;
   let brandScanPurgeResult: BrandScanPurgeResult | null = null;
+  let emailRoutingPurgeResult: EmailRoutingPurgeResult | null = null;
   let contactRatePurgeResult: ContactRatePurgeResult | null = null;
   let dmarcRollupCatchUpResult: DmarcRollupCatchUpResult | null = null;
   let dmarcPurgeResult: DmarcPurgeResult | null = null;
@@ -1001,6 +1005,16 @@ async function runNavigatorImpl(
     // one run's batch cap drains on the next tick. Never throws.
     if (scheduledTime.getUTCHours() === 0 && !isOverCap()) {
       brandScanPurgeResult = await purgeExpiredBrandScans(env, {
+        softCapMs: Math.max(0, NAVIGATOR_SOFT_CAP_MS - (Date.now() - start)),
+      });
+    }
+
+    // ── 2e2. email_routing_events retention (cf_email_routing feed, 90 days) ──
+    // Hour-only gate (cron-audit rule). One indexed read on
+    // idx_email_routing_events_event_at when nothing is due; bounded batched
+    // DELETEs otherwise, a backlog continues next hour-0 tick. Never throws.
+    if (scheduledTime.getUTCHours() === 0 && !isOverCap()) {
+      emailRoutingPurgeResult = await purgeExpiredEmailRoutingEvents(env, {
         softCapMs: Math.max(0, NAVIGATOR_SOFT_CAP_MS - (Date.now() - start)),
       });
     }
@@ -1533,6 +1547,7 @@ async function runNavigatorImpl(
     reaperResult,
     nrdRetentionResult,
     brandScanPurgeResult,
+    emailRoutingPurgeResult,
     contactRatePurgeResult,
     dmarcRollupCatchUpResult,
     dmarcPurgeResult,
@@ -1776,6 +1791,17 @@ export const navigatorAgent: AgentModule = {
         summary: `brand-scan-retention: deleted=${bp.deleted} reports=${bp.reports_deleted} batches=${bp.batches} more=${bp.more_remaining ? 'yes' : 'no'}${bp.error ? ` err="${bp.error.slice(0, 120)}"` : ''}`,
         severity: bp.error ? 'medium' : 'info',
         details: { ...bp },
+      });
+    }
+
+    // email_routing_events retention — only when it deleted something or failed.
+    if (result.emailRoutingPurgeResult && (result.emailRoutingPurgeResult.deleted > 0 || result.emailRoutingPurgeResult.error)) {
+      const ep = result.emailRoutingPurgeResult;
+      agentOutputs.push({
+        type: 'diagnostic',
+        summary: `email-routing-retention: deleted=${ep.deleted} batches=${ep.batches} more=${ep.more_remaining ? 'yes' : 'no'}${ep.error ? ` err="${ep.error.slice(0, 120)}"` : ''}`,
+        severity: ep.error ? 'medium' : 'info',
+        details: { ...ep },
       });
     }
 

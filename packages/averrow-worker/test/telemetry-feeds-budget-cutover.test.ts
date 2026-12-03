@@ -75,6 +75,10 @@ function openTelemetryDb(): SqliteDb {
   for (const file of readdirSync(dir).filter((f) => f.endsWith(".sql")).sort()) {
     for (const stmt of splitStatements(readFileSync(resolve(dir, file), "utf8"))) db.exec(stmt);
   }
+  // Mirrored feed seeds (e.g. 0005_cf_email_routing_feed.sql) are real
+  // feeds; these cut-over cases start from an empty feeds family.
+  db.exec("DELETE FROM feed_status");
+  db.exec("DELETE FROM feed_configs");
   return db;
 }
 

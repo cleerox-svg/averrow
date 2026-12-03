@@ -143,6 +143,20 @@ Ranked by leverage for a small team on Cloudflare.
 | 7 | **External feeds**: OpenPhish community, abuse.ch; apply to APWG eCX (brand-tagged) and Spamhaus's trap-data exchange | S–M | Volume doesn't depend on self-capture at all. Check `feeds/` for overlap first. |
 | 8 | **Seed where crawlers actually go**: plain-text `mailto:` on linked, crawled pages; per-page unique seeds; a GitHub commit-email seed | S | Only the static, human-looking addresses on lrxradar and the trustradar spider block ever caught anything. Project Honey Pot measured ~2.5 weeks from harvest to first spam. |
 
+**Status (2026-12-03):** #1 is built, with the rejected-recipient half of #5:
+the `cf_email_routing` feed (`packages/averrow-worker/src/feeds/cf_email_routing.ts`,
+migration 0346) reads `emailRoutingAdaptive` hourly for the three trap zones and
+stores every event that did not reach the Worker (rejected / dropped / error /
+deliveryFailed) in `email_routing_events`, with each recipient labelled
+`planted_seed` / `static` / `guessed`. Correction to the row above: the dataset
+has **no sender IP**, so these rows carry envelope-from, recipient,
+SPF/DKIM/DMARC/ARC, spam score and Cloudflare's error detail only. Surfaced as
+`routing_rejections` on `GET /api/spam-trap/stats`. Needs a token with Zone ›
+Analytics › Read (+ Zone › Zone › Read) on the three zones
+(`CF_EMAIL_ANALYTICS_API_TOKEN`, else `CF_API_TOKEN`); see `docs/THREAT_FEEDS.md`.
+Labelling the recipients of mail that DID reach the Worker (the rest of #5) is
+not done.
+
 Sources: Cloudflare Email Service docs (email-lifecycle, postmaster,
 email-routing-addresses, limits); Spamhaus spamtrap resource centre; Abusix
 Guardian Intel overview; Godai Group *Doppelganger Domains* (2011); Szurdi et

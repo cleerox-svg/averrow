@@ -507,6 +507,10 @@ describe.skipIf(!hasSqlite())("runAllFeeds — config row with no registered mod
     resetTelemetryRouteCache();
     expect(feedModules["urlscanio"]).toBeUndefined();
     const db = telemetryDb();
+    // Only the row under test: real feeds the migrations seed (e.g.
+    // cf_email_routing) would make real pulls here.
+    db.exec("DELETE FROM feed_status");
+    db.exec("DELETE FROM feed_configs");
     seedFeed(db, "urlscanio", 1, null);
     const env = { DB: d1FromSqlite(db), CACHE: fakeKv() } as unknown as Env;
     const result = await runAllFeeds(env, feedModules);

@@ -73,7 +73,10 @@ const RADAR_TABLES = /\b(bot_traffic_snapshots|radar_country_snapshots)\b/;
 // SPIKE_RADAR_SQL and computeOverindex, so without them a new file could
 // read Radar data through those exports without naming a handler.
 const RADAR_HANDLERS = /\b(handleBotTraffic|handleObservatoryOverindex|handleObservatoryEvents|SPIKE_RADAR_SQL|computeOverindex|buildSpikeEvents)\b/;
-const CF_EMAIL = /cf_email_/;
+// The cloudflare_email feed's `cf_email_<date>` keys. `cf_email_routing` (the
+// Email Routing trap-rejection feed, feeds/cf_email_routing.ts) is a different
+// feed that shares the prefix and touches no Radar data.
+const CF_EMAIL = /cf_email_(?!routing\b)/;
 
 describe("Radar-derived data: source graph stays staff-only", () => {
   it("only allowlisted files reference the Radar snapshot tables", () => {

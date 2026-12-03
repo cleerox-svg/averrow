@@ -6,7 +6,7 @@ import { handleOptions } from "./lib/cors";
 import { applySecurityHeaders } from "./middleware/security";
 import { handleDmarcEmail } from "./dmarc-receiver";
 import type { EmailMessage } from "./dmarc-receiver";
-import { isDmarcRuaRecipient } from "./lib/dmarc-rua";
+import { inboundMailRoute } from "./lib/inbound-mail-route";
 import { handleSpamTrapEmail } from "./spam-trap";
 import { serveHoneypotPage, serveHoneypotDomain, honeypotHtmlResponse, trapMailDomain } from "./honeypot";
 import { serveLrxRadarPage } from "./templates/honeypot-lrx";
@@ -124,7 +124,11 @@ export default {
     // Routing zones reach this handler. Before this, the averrow.ca address
     // fell through to the spam trap. Every other local part routes exactly
     // as before.
-    if (isDmarcRuaRecipient(to)) {
+    // Routing predicates live in lib/inbound-mail-route.ts (shared with the
+    // cf_email_routing feed, which must not store rejected mail for the
+    // non-trap recipients).
+    const route = inboundMailRoute(to);
+    if (route === "dmarc_rua") {
       ctx.waitUntil(handleDmarcEmail(message, env, ctx));
       return;
     }
@@ -142,11 +146,7 @@ export default {
     //     The handler's alias lookup is exact-string against
     //     org_abuse_aliases, so no special-case code is needed beyond
     //     getting the message into the handler.
-    const localPart = (to.split("@")[0] ?? "").toLowerCase();
-    const PLATFORM_ALIASES = new Set(["abuse", "phishing", "report", "security"]);
-    if (localPart.startsWith("verify-") || localPart.startsWith("verify_") ||
-        localPart.startsWith("report-") || localPart.startsWith("abuse-") ||
-        PLATFORM_ALIASES.has(localPart)) {
+    if (route === "abuse_mailbox") {
       const { handleAbuseMailboxEmail } = await import("./handlers/abuseMailboxEmail");
       ctx.waitUntil(handleAbuseMailboxEmail(message, env));
       return;

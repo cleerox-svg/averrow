@@ -36,6 +36,7 @@ import { HoneypotNetworkPanel } from './components/HoneypotNetworkPanel';
 import { CaptureForensicsPanel } from './components/CaptureForensicsPanel';
 import { CampaignPanel } from './components/CampaignPanel';
 import { ThreatActorPanel } from './components/ThreatActorPanel';
+import { ReparseSenderData } from './components/ReparseSenderData';
 import { TrendsTab, CorrelationsTab, StrategyTab } from './components/InsightsTabs';
 import { relativeTime } from '@/lib/time';
 import { Sparkline, StatTile, PageState } from '@/design-system/components';
@@ -89,16 +90,19 @@ export function SpamTrap() {
   return (
     <div className="p-6 space-y-6 animate-fade-in">
       {/* Header */}
-      <div className="flex items-center justify-between">
-        <div>
+      <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-3">
+        <div className="min-w-0">
           <h1 className="text-2xl font-bold text-[var(--text-primary)]">Spam Trap</h1>
           <p className="text-white/55 text-sm font-mono mt-1">
             THREAT ACTOR INTELLIGENCE · HONEYPOT NETWORK
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          <span className="dot-pulse dot-pulse-green" />
-          <span className="text-xs font-mono text-white/55">HONEYPOT ACTIVE</span>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <ReparseSenderData />
+          <div className="flex items-center gap-2">
+            <span className="dot-pulse dot-pulse-green" />
+            <span className="text-xs font-mono text-white/55">HONEYPOT ACTIVE</span>
+          </div>
         </div>
       </div>
 
