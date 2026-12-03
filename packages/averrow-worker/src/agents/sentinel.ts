@@ -36,11 +36,12 @@ import { withOverloadRetry, isTransientD1Failure, isD1RetryDeadlineGiveUp } from
  */
 export const SENTINEL_READ_DEADLINE_MS = 60_000;
 /** Unclassified threats (confidence_score IS NULL, newest first) per run.
- *  Raised 50 → 300 on 2026-12-03 (owner decision): at 50 the hourly run fell
- *  behind ingest and the NULL-confidence backlog grew (~5.7K). Normal runs
- *  finish in well under a minute; under overload the read / write deadlines
- *  above cap the run and the rest waits for the next tick. */
-export const SENTINEL_BATCH_SIZE = 300;
+ *  Raised 50 → 300 → 1000 on 2026-12-03 (owner decision): at 50 the hourly
+ *  run fell behind ingest (~280 unclassified/h arrive) and the NULL-confidence
+ *  backlog grew to ~6.2K; 300-row runs took 6–18 s but drained only ~55/h.
+ *  Under overload the read / write deadlines above cap the run and the rest
+ *  waits for the next tick. */
+export const SENTINEL_BATCH_SIZE = 1000;
 
 /** Sentinel's hard stop inside the :07 tick: the enrichment loop's tick
  *  deadline (scheduledTime + 12 min) plus this grace, passed by the
