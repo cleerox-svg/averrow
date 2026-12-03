@@ -1036,9 +1036,9 @@ _Retired in PR-D (2026-10), no client after the Home views were removed in #1756
 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
-| GET | `/api/spam-trap/stats` | Admin | Spam trap statistics |
-| GET | `/api/spam-trap/captures` | Admin | Captured phishing emails |
-| GET | `/api/spam-trap/captures/brand/:brandId` | User | Brand-specific captures |
+| GET | `/api/spam-trap/stats` | Admin | Spam trap statistics. `stats` also carries `distinct_campaigns` (`COUNT(DISTINCT spam_trap_captures.fanout_key)` — one spam run fans out across many trap addresses, so this is the number of distinct runs; migration 0345) and `unkeyed_captures` (captures with no key yet — run `POST /api/spam-trap/reparse-auth` to key pre-0345 rows) |
+| GET | `/api/spam-trap/captures` | Admin | Captured phishing emails. Rows also carry `asn`, `org`, `fanout_key` (`stk_<16 hex>`, `lib/spam-trap-intel.ts` `deriveSpamTrapFanoutKey` — groups one spam run's copies across trap addresses; not `phishing_pattern_signals.campaign_key`) and `actor_iocs` (JSON string `{reply_to, emails[], phones[], wallets:{btc,eth,tron}}` or null — staff-only actor contact points; never creates threats) |
+| GET | `/api/spam-trap/captures/brand/:brandId` | User | Brand-specific captures. Response also carries `distinct_campaigns` |
 | GET | `/api/spam-trap/captures/:id` | Admin | Single capture detail |
 | GET | `/api/spam-trap/sources` | Admin | Spam sources |
 | GET | `/api/spam-trap/campaigns` | Admin | Seed campaigns |
@@ -1049,7 +1049,7 @@ _Retired in PR-D (2026-10), no client after the Home views were removed in #1756
 | GET | `/api/spam-trap/addresses` | Admin | Trap addresses |
 | POST | `/api/spam-trap/seed/initial` | Admin | Initial trap seeding |
 | POST | `/api/spam-trap/strategist/run` | Admin | Run seed strategist |
-| POST | `/api/spam-trap/reparse-auth` | Admin | Re-parse DMARC / DKIM / SPF fields on existing captures |
+| POST | `/api/spam-trap/reparse-auth` | Admin | Re-parse existing captures from `raw_headers`: DMARC / DKIM / SPF fields; the sending IP + HELO from the hop Cloudflare's MX added (a changed IP clears the stored geo; a stored public IP is never replaced by "not found"); sending-IP geo / ASN for rows without a country (≤50 lookups per call, local GeoIP DB then ipinfo, KV-cached); and `fanout_key` where NULL. Returns `{success, updated, ip_fixed, fanout_keyed, geolocated}`. Safe to re-run (a further call continues past the 50-lookup cap; unresolvable IPs are KV-cached misses, not re-queried for 7 days) |
 | POST | `/api/spam-trap/seeds/:id/retire` | Admin | Soft-retire a dead seed address (Wave-1 PR-AB) |
 | GET | `/api/spam-trap/insights` | Admin | Bundled trends / correlations / strategy datasets (Wave-4 PR-AE) |
 | GET | `/api/admin/seed-domains` | Admin | List seed-domain config (Wave-2.1 PR-AF) |

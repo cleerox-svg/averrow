@@ -28,6 +28,18 @@
 
 import type { Env } from "../types";
 import { logger } from "./logger";
+import { WORKER_ROUTED_MAIL_DOMAINS } from "../honeypot";
+
+/**
+ * True when mail to `domain` reaches the Worker's spam trap
+ * (WORKER_ROUTED_MAIL_DOMAINS, src/honeypot.ts — MX is Cloudflare Email
+ * Routing with a catch-all). averrow.com is NOT: its MX is Google
+ * Workspace, which bounces unknown users, and bounced seeds teach list
+ * validators to drop them (seed_domains row paused by migration 0345).
+ */
+export function isTrapMailDomain(domain: string): boolean {
+  return WORKER_ROUTED_MAIL_DOMAINS.has(domain.toLowerCase().trim().replace(/^www\./, ""));
+}
 
 // ─── Role / function word pool ───────────────────────────────────
 //
@@ -117,6 +129,12 @@ export async function plantBatch(
   },
 ): Promise<RosterEntry[]> {
   const planted: RosterEntry[] = [];
+  // Never plant where mail can't reach the trap (see isTrapMailDomain),
+  // even if a seed_domains row for it is still 'active'.
+  if (!isTrapMailDomain(opts.domain)) {
+    logger.warn('auto_seeder_plant_refused_unrouted_domain', { domain: opts.domain });
+    return planted;
+  }
   // `>>> 0` coerces to UNSIGNED 32-bit. The old `& 0xffffffff` produced a
   // SIGNED int (negative when bit 31 is set) and crashed the name lookup on
   // a ~50-day cycle, silently zeroing out all planting from ~2026-06-01.

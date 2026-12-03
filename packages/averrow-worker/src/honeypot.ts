@@ -48,7 +48,13 @@ import type { Env } from "./types";
 /** Header value for every honeypot page: keep it out of search and AI indexes. */
 export const HONEYPOT_X_ROBOTS_TAG = "noindex, nofollow";
 
-/** Domains whose MX is Cloudflare Email Routing with a catch-all to the Worker. */
+/**
+ * Domains whose MX is Cloudflare Email Routing with a catch-all to the Worker.
+ * Also the planting allowlist: plantBatch / the auto-seeder
+ * (lib/auto-seeder-planter.ts isTrapMailDomain) refuse any other domain even
+ * if its seed_domains row is 'active'. averrow.com is deliberately absent
+ * (Google Workspace MX — its seeds bounce; paused by migration 0345).
+ */
 export const WORKER_ROUTED_MAIL_DOMAINS: ReadonlySet<string> = new Set([
   "averrow.ca",
   "trustradar.ca",

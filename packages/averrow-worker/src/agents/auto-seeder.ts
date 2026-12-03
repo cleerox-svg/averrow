@@ -19,17 +19,19 @@
  */
 
 import type { AgentModule, AgentResult, AgentContext, AgentOutputEntry } from "../lib/agentRunner";
-import { plantBatch, cohortTag } from "../lib/auto-seeder-planter";
+import { plantBatch, cohortTag, isTrapMailDomain } from "../lib/auto-seeder-planter";
 
 // Default per-page seed count, used when seed_domains.seeds_per_page is NULL.
 const DEFAULT_SEEDS_PER_PAGE = 6;
 
-// Fallback used only when seed_domains is empty or unreachable (migration 0181
-// not applied, transient D1 error). Keeps the agent from no-oping silently on
-// a fresh deploy. After migration 0181 these targets come from D1.
+// Fallback used only when seed_domains is unreachable (migration 0181 not
+// applied, transient D1 error) or has no row at all. Keeps the agent from
+// no-oping silently on a fresh deploy. After migration 0181 these targets
+// come from D1. averrow.ca, never averrow.com: averrow.com's MX is Google
+// Workspace, so its seeds bounce (migration 0345 paused it).
 const FALLBACK_TARGETS: Array<{ domain: string; page: string; seedsPerPage: number }> = [
-  { domain: "averrow.com", page: "/admin-portal",   seedsPerPage: DEFAULT_SEEDS_PER_PAGE },
-  { domain: "averrow.com", page: "/internal-staff", seedsPerPage: DEFAULT_SEEDS_PER_PAGE },
+  { domain: "averrow.ca", page: "/admin-portal",   seedsPerPage: DEFAULT_SEEDS_PER_PAGE },
+  { domain: "averrow.ca", page: "/internal-staff", seedsPerPage: DEFAULT_SEEDS_PER_PAGE },
 ];
 
 interface SeedDomainRow {
@@ -38,9 +40,13 @@ interface SeedDomainRow {
   seeds_per_page: number;
 }
 
-async function loadActiveTargets(
-  env: AgentContext['env'],
-): Promise<Array<{ domain: string; page: string; seedsPerPage: number }>> {
+interface SeedTargets {
+  targets: Array<{ domain: string; page: string; seedsPerPage: number }>;
+  /** Active seed_domains rows skipped because their mail never reaches the trap. */
+  skippedUnrouted: string[];
+}
+
+async function loadActiveTargets(env: AgentContext['env']): Promise<SeedTargets> {
   try {
     const rows = await env.DB.prepare(
       `SELECT domain, pages, seeds_per_page
@@ -48,19 +54,26 @@ async function loadActiveTargets(
        WHERE status = 'active'
        ORDER BY domain ASC`,
     ).all<SeedDomainRow>();
-    const out: Array<{ domain: string; page: string; seedsPerPage: number }> = [];
+    const targets: SeedTargets["targets"] = [];
+    const skippedUnrouted: string[] = [];
     for (const r of rows.results) {
+      if (!isTrapMailDomain(r.domain)) {
+        skippedUnrouted.push(r.domain);
+        continue;
+      }
       const pages = (r.pages ?? "").split(",").map((p) => p.trim()).filter(Boolean);
       const spp = r.seeds_per_page > 0 ? r.seeds_per_page : DEFAULT_SEEDS_PER_PAGE;
       for (const page of pages) {
-        out.push({ domain: r.domain, page, seedsPerPage: spp });
+        targets.push({ domain: r.domain, page, seedsPerPage: spp });
       }
     }
-    if (out.length > 0) return out;
+    // Active rows that were all skipped as unrouted plant nothing (no fallback);
+    // no active row at all keeps the legacy fallback below.
+    if (targets.length > 0 || rows.results.length > 0) return { targets, skippedUnrouted };
   } catch {
     // migration 0181 not applied or D1 transient — fall through to fallback.
   }
-  return FALLBACK_TARGETS;
+  return { targets: FALLBACK_TARGETS, skippedUnrouted: [] };
 }
 
 export const autoSeederAgent: AgentModule = {
@@ -97,7 +110,15 @@ export const autoSeederAgent: AgentModule = {
     // Wave-2.1 PR-AF: targets now come from seed_domains (operator-
     // editable). Falls back to the legacy hardcoded list when the
     // table is empty or unreachable.
-    const targets = await loadActiveTargets(env);
+    const { targets, skippedUnrouted } = await loadActiveTargets(env);
+    if (skippedUnrouted.length > 0) {
+      outputs.push({
+        type: "diagnostic",
+        summary: `Recon: skipped active seed domain(s) whose mail does not reach the trap: ${skippedUnrouted.join(", ")} — pause them in seed_domains`,
+        severity: "medium",
+        details: { skipped_unrouted_domains: skippedUnrouted },
+      });
+    }
 
     for (const target of targets) {
       const seedLocationKey = `auto-seeder:${target.domain}:${target.page}`;
