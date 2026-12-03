@@ -35,6 +35,13 @@ import { withOverloadRetry, isTransientD1Failure, isD1RetryDeadlineGiveUp } from
  * inline in the hourly :07 tick and must not hold it for long.
  */
 export const SENTINEL_READ_DEADLINE_MS = 60_000;
+/** Unclassified threats (confidence_score IS NULL, newest first) per run.
+ *  Raised 50 → 300 on 2026-12-03 (owner decision): at 50 the hourly run fell
+ *  behind ingest and the NULL-confidence backlog grew (~5.7K). Normal runs
+ *  finish in well under a minute; under overload the read / write deadlines
+ *  above cap the run and the rest waits for the next tick. */
+export const SENTINEL_BATCH_SIZE = 300;
+
 /** Sentinel's hard stop inside the :07 tick: the enrichment loop's tick
  *  deadline (scheduledTime + 12 min) plus this grace, passed by the
  *  orchestrator as `input.tickDeadlineMs`. */
@@ -241,8 +248,8 @@ export const sentinelAgent: AgentModule = {
           `SELECT id, malicious_url, malicious_domain, ip_address, asn, country_code, source_feed, ioc_value, threat_type, target_brand_id
            FROM threats
            WHERE confidence_score IS NULL
-           ORDER BY created_at DESC LIMIT 50`,
-        ).all<{
+           ORDER BY created_at DESC LIMIT ?`,
+        ).bind(SENTINEL_BATCH_SIZE).all<{
           id: string; malicious_url: string | null; malicious_domain: string | null;
           ip_address: string | null; asn: string | null; country_code: string | null;
           source_feed: string; ioc_value: string | null;
