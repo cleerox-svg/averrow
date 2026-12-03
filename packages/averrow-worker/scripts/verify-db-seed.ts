@@ -59,10 +59,14 @@ export const ASSERTIONS: Assertion[] = [
     source: "0180_averrow_self_abuse_mailbox.sql + 0182_averrow_ca_abuse_aliases.sql",
   },
   {
-    label: "seed_domains has the four production domains",
-    query: "SELECT COUNT(*) AS n FROM seed_domains WHERE status = 'active'",
-    min: 4,
-    source: "0181_seed_domains_config.sql",
+    // Only the Worker-routed mail domains (WORKER_ROUTED_MAIL_DOMAINS) stay
+    // active: 0345 paused averrow.com, whose MX is Google and bounces seeds.
+    label: "seed_domains has the three Worker-routed mail domains active",
+    query:
+      "SELECT COUNT(*) AS n FROM seed_domains WHERE status = 'active' " +
+      "AND domain IN ('averrow.ca', 'trustradar.ca', 'lrxradar.com')",
+    min: 3,
+    source: "0181_seed_domains_config.sql + 0345_spam_trap_fanout_key.sql",
   },
   {
     label: "threat_cube_arcs has rows (cube actively populated by Navigator + cube-healer)",
