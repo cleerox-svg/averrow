@@ -432,8 +432,10 @@ const DETAIL_LABELS: Record<string, string> = {
   movement_detected_at: 'Detected',
 };
 
-// Internal ids that must never reach a customer (cluster ids can embed an
-// IP, e.g. cluster_ip_1.2.3.4).
+// Display-only, defensive: internal ids not worth rendering as evidence.
+// This is NOT the confidentiality control — the worker's per-alert details
+// allowlist is (operation_movement no longer sends cluster_id at all); this
+// just keeps a stray or legacy cluster_id out of the panel.
 const HIDDEN_DETAIL_KEYS = new Set(['cluster_id']);
 
 // Detail keys holding an ISO timestamp, shown in the viewer's locale.

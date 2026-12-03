@@ -12,6 +12,7 @@ import { hasSqlite, openMigratedDb, d1FromSqlite, fakeKv, type SqliteDb } from "
 import { insertThreats, many } from "./nexus-fixtures";
 import type { Env } from "../src/types";
 import type { EmittedMovement } from "../src/lib/cluster-infra-movement";
+import type { BrandMovementScope } from "../src/lib/operation-movement-alerts";
 
 const emitOrgEvent = vi.fn(async (..._args: unknown[]) => {});
 vi.mock("../src/lib/org-events", () => ({
@@ -23,6 +24,7 @@ const {
   decideOperationMovementAlert,
   buildOperationMovementAlertContent,
   customerAsnList,
+  scopeMovementToBrand,
   createOperationMovementAlerts,
   CUSTOMER_MOVEMENT_MAX_BRAND_FANOUT,
   CUSTOMER_MOVEMENT_MIN_BRAND_THREATS,
@@ -47,7 +49,7 @@ function clusterIn(over: Partial<Parameters<typeof decideOperationMovementCluste
   };
 }
 function alertIn(over: Partial<Parameters<typeof decideOperationMovementAlert>[0]> = {}) {
-  return { ...clusterIn(), entitled: true, brandActiveThreats: 5, ...over };
+  return { ...clusterIn(), entitled: true, brandActiveThreats: 5, brandThreatsOnNewInfra: 2, ...over };
 }
 
 describe("operation-movement gate constants", () => {
@@ -131,6 +133,15 @@ describe("decideOperationMovementAlert", () => {
     expect(decideOperationMovementAlert(alertIn({ entitled: false, brandActiveThreats: 0, brandFanout: 26 }))).toEqual({ skip: "fanout" });
     expect(decideOperationMovementAlert(alertIn({ entitled: false, brandActiveThreats: 0, asns: [MULTI] }))).toEqual({ skip: "multi_tenant_asn" });
   });
+  it("not_on_new_infra: none of the brand's threats on a new IP/ASN skips; 1 passes", () => {
+    expect(decideOperationMovementAlert(alertIn({ brandThreatsOnNewInfra: 0 }))).toEqual({ skip: "not_on_new_infra" });
+    expect(decideOperationMovementAlert(alertIn({ brandThreatsOnNewInfra: 1 }))).toEqual({ alert: true });
+  });
+  it("not_on_new_infra is checked after below_min_threats and not_entitled, before nothing else", () => {
+    expect(decideOperationMovementAlert(alertIn({ brandActiveThreats: 2, brandThreatsOnNewInfra: 0 }))).toEqual({ skip: "below_min_threats" });
+    expect(decideOperationMovementAlert(alertIn({ entitled: false, brandThreatsOnNewInfra: 0 }))).toEqual({ skip: "not_entitled" });
+    expect(decideOperationMovementAlert(alertIn({ brandFanout: 26, brandThreatsOnNewInfra: 0 }))).toEqual({ skip: "fanout" });
+  });
   it("not_entitled takes precedence over below_min_threats", () => {
     expect(decideOperationMovementAlert(alertIn({ entitled: false, brandActiveThreats: 1 }))).toEqual({ skip: "not_entitled" });
   });
@@ -139,7 +150,7 @@ describe("decideOperationMovementAlert", () => {
 // ─── Content builder / leak guard ─────────────────────────────────────────
 
 const ALLOWED_DETAIL_KEYS = [
-  "cluster_id", "new_ip_count", "new_asn_count", "new_asns", "prev_asns",
+  "new_ip_count", "new_asn_count", "new_asns", "prev_asns",
   "your_active_threats", "movement_detected_at",
 ];
 
@@ -156,16 +167,80 @@ function movement(over: Partial<EmittedMovement> = {}): EmittedMovement {
     current_asns: ["AS64500", "AS64502"],
     prior_asns: ["AS64500"],
     movement_at: "2026-12-03T10:00:00.000Z",
+    // Internal-only lists; match the threats seeded by seedCluster().
+    new_ip_list: ["203.0.113.12", "203.0.113.13"],
+    new_asn_keys: ["AS64502"],
     ...over,
   };
 }
 
+function scopeIn(over: Partial<BrandMovementScope> = {}): BrandMovementScope {
+  return { activeThreats: 4, onNewInfra: 2, newIpCount: 2, newAsns: ["AS64502"], prevAsns: ["AS64500"], ...over };
+}
+
+describe("scopeMovementToBrand", () => {
+  const rows = [
+    { ip: "203.0.113.10", asn: "AS64500", n: 1 },
+    { ip: "203.0.113.11", asn: "AS64500", n: 1 },
+    { ip: "203.0.113.12", asn: "AS64502 Org, Inc.", n: 1 },
+    { ip: "203.0.113.13", asn: "64502", n: 1 },
+  ];
+
+  it("counts brand threats on new IPs / new ASNs; ASN matches across raw forms", () => {
+    expect(scopeMovementToBrand(rows, ["203.0.113.12", "203.0.113.13"], ["AS64502"])).toEqual({
+      activeThreats: 4, onNewInfra: 2, newIpCount: 2, newAsns: ["AS64502"], prevAsns: ["AS64500"],
+    });
+  });
+
+  it("matches a trimmed IP against padded input on either side", () => {
+    const r = scopeMovementToBrand([{ ip: "  203.0.113.10 ", asn: null, n: 2 }], [" 203.0.113.10"], []);
+    expect(r).toMatchObject({ activeThreats: 2, onNewInfra: 2, newIpCount: 1 });
+  });
+
+  it("a threat on a new ASN only (old IP) counts as on new infra but adds no new IP", () => {
+    const r = scopeMovementToBrand([{ ip: "198.51.100.1", asn: "AS64502 Org, Inc.", n: 3 }], ["203.0.113.12"], ["AS64502"]);
+    expect(r).toMatchObject({ activeThreats: 3, onNewInfra: 3, newIpCount: 0, newAsns: ["AS64502"], prevAsns: [] });
+  });
+
+  it("a threat on both a new IP and a new ASN is counted once; threat counts (n) are summed", () => {
+    const r = scopeMovementToBrand([{ ip: "203.0.113.12", asn: "AS64502", n: 5 }], ["203.0.113.12"], ["AS64502"]);
+    expect(r).toMatchObject({ activeThreats: 5, onNewInfra: 5, newIpCount: 1 });
+  });
+
+  it("only other brands' infra is new: the brand's scope has onNewInfra 0", () => {
+    const r = scopeMovementToBrand(rows.slice(0, 2), ["203.0.113.99"], ["AS64999"]);
+    expect(r).toMatchObject({ activeThreats: 2, onNewInfra: 0, newIpCount: 0, newAsns: [] });
+  });
+
+  it("both lists absent (cached pre-deploy movement) fails closed: onNewInfra 0", () => {
+    expect(scopeMovementToBrand(rows, undefined, undefined)).toMatchObject({ activeThreats: 4, onNewInfra: 0, newIpCount: 0, newAsns: [] });
+    expect(scopeMovementToBrand(rows, [], [])).toMatchObject({ onNewInfra: 0 });
+  });
+
+  it("prevAsns excludes new ASNs, dedupes, drops unparseable, sorts, and caps at 10", () => {
+    const many = Array.from({ length: 14 }, (_, i) => ({ ip: null, asn: `AS${64600 + i}`, n: 1 }));
+    const r = scopeMovementToBrand(
+      [...many, { ip: null, asn: "AS64600 dup", n: 1 }, { ip: null, asn: "not an asn", n: 1 }, { ip: null, asn: "AS64502", n: 1 }],
+      [], ["AS64502"],
+    );
+    expect(r.prevAsns).toHaveLength(10);
+    expect(r.prevAsns).toEqual(Array.from({ length: 10 }, (_, i) => `AS${64600 + i}`));
+    expect(r.prevAsns).not.toContain("AS64502");
+    expect(r.newAsns).toEqual(["AS64502"]);
+  });
+
+  it("ignores zero/negative-count rows and null ip/asn", () => {
+    const r = scopeMovementToBrand([{ ip: "203.0.113.12", asn: "AS64502", n: 0 }, { ip: null, asn: null, n: 2 }], ["203.0.113.12"], ["AS64502"]);
+    expect(r).toEqual({ activeThreats: 2, onNewInfra: 0, newIpCount: 0, newAsns: [], prevAsns: [] });
+  });
+});
+
 describe("buildOperationMovementAlertContent", () => {
-  it("details has exactly the seven allowlisted keys", () => {
-    const c = buildOperationMovementAlertContent(movement(), "Acme Corp", 4);
+  it("details has exactly the six allowlisted keys, all brand-scoped, no cluster_id", () => {
+    const c = buildOperationMovementAlertContent(movement(), "Acme Corp", scopeIn());
     expect(Object.keys(c.details).sort()).toEqual([...ALLOWED_DETAIL_KEYS].sort());
+    expect(ALLOWED_DETAIL_KEYS).toHaveLength(6);
     expect(c.details).toEqual({
-      cluster_id: CLUSTER_ID,
       new_ip_count: 2,
       new_asn_count: 1,
       new_asns: "AS64502",
@@ -173,36 +248,52 @@ describe("buildOperationMovementAlertContent", () => {
       your_active_threats: 4,
       movement_detected_at: "2026-12-03T10:00:00.000Z",
     });
+    expect(c.details).not.toHaveProperty("cluster_id");
   });
 
-  it("title/summary name the customer's brand and threat count, not infrastructure detail", () => {
-    const c = buildOperationMovementAlertContent(movement(), "Acme Corp", 4);
+  it("uses the scope, not the cluster-wide movement counts", () => {
+    const c = buildOperationMovementAlertContent(
+      movement({ new_ips: 40, new_asns: 9 }), "Acme", scopeIn({ newIpCount: 1, newAsns: [], onNewInfra: 1 }),
+    );
+    expect(c.details.new_ip_count).toBe(1);
+    expect(c.details.new_asn_count).toBe(0);
+    expect(c.summary).toContain("1 of your 4 active threats against Acme is now on 1 new IP address.");
+  });
+
+  it("title/summary name the brand, scoped counts and new ASNs", () => {
+    const c = buildOperationMovementAlertContent(movement(), "Acme Corp", scopeIn());
     expect(c.title).toContain("Acme Corp");
-    expect(c.summary).toContain("4 of your active threats");
-    expect(c.summary).toContain("2 new IP addresses");
-    expect(c.summary).toContain("1 new hosting network (AS64502)");
+    expect(c.summary).toContain("2 of your 4 active threats against Acme Corp are now on");
+    expect(c.summary).toContain("a new hosting network (AS64502) and 2 new IP addresses");
   });
 
-  it("falls back to 'your brand' for a null / blank brand name; singular IP wording", () => {
-    expect(buildOperationMovementAlertContent(movement(), null, 3).title).toContain("your brand");
-    expect(buildOperationMovementAlertContent(movement(), "   ", 3).title).toContain("your brand");
+  it("plural networks wording", () => {
+    const c = buildOperationMovementAlertContent(movement(), "Acme", scopeIn({ newAsns: ["AS64502", "AS64503"], newIpCount: 0 }));
+    expect(c.summary).toContain("new hosting networks (AS64502, AS64503)");
+    expect(c.summary).not.toContain("IP address");
   });
 
-  it("singular wording and no ASN clause when only one new IP", () => {
-    const c = buildOperationMovementAlertContent(movement({ new_ips: 1, new_asns: 0, new_asn_list: [] }), "Acme", 3);
-    expect(c.summary).toContain("gained 1 new IP address.");
-    expect(c.summary).not.toContain("hosting network");
+  it("falls back to 'your brand' for a null / blank brand name", () => {
+    expect(buildOperationMovementAlertContent(movement(), null, scopeIn()).title).toContain("your brand");
+    expect(buildOperationMovementAlertContent(movement(), "   ", scopeIn()).title).toContain("your brand");
   });
 
-  it("raw fingerprint ASN strings are normalised; unparseable values (org names) are dropped", () => {
+  it("raw ASN strings in the scope are normalised; unparseable values (org names) are dropped", () => {
     expect(customerAsnList(["64502", "AS64500 Evil Hosting LLC", "as64500", "not an asn", ""])).toEqual(["AS64500", "AS64502"]);
     const c = buildOperationMovementAlertContent(
-      movement({ new_asn_list: ["AS64502 Secret Org Name"], prior_asns: ["Totally Unparseable"] }), "Acme", 3,
+      movement(), "Acme", scopeIn({ newAsns: ["AS64502 Secret Org Name"], prevAsns: ["Totally Unparseable"] }),
     );
     expect(c.details.new_asns).toBe("AS64502");
     expect(c.details.prev_asns).toBe("");
     expect(JSON.stringify(c)).not.toContain("Secret Org Name");
     expect(JSON.stringify(c)).not.toContain("Unparseable");
+  });
+
+  it("never emits the movement's internal IP / ASN lists", () => {
+    const c = buildOperationMovementAlertContent(
+      movement({ new_ip_list: ["203.0.113.12"], new_asn_keys: ["AS64502"] }), "Acme", scopeIn({ newIpCount: 1 }),
+    );
+    expect(JSON.stringify(c)).not.toMatch(/\d+\.\d+\.\d+\.\d+/);
   });
 });
 
@@ -235,7 +326,7 @@ describe.skipIf(!hasSqlite())("createOperationMovementAlerts (real SQLite)", () 
        VALUES (?, 'Operation SECRETNAME', ?, 'active', 10, ?)`,
     ).run(id, JSON.stringify(opts.brandIds ?? ["b_acme", "b_other"]), opts.retired ? "shared_infra" : null);
     insertThreats(raw, [
-      ...many(opts.threats ?? 4, (i) => ({ id: `${id}_acme_${i}`, brand: "b_acme", ip: `203.0.113.${10 + i}`, cluster_id: id })),
+      ...many(opts.threats ?? 4, (i) => ({ id: `${id}_acme_${i}`, brand: "b_acme", ip: `203.0.113.${10 + i}`, asn: i < 2 ? "AS64500" : "AS64502 Org, Inc.", cluster_id: id })),
       // Another brand's threats in the same cluster — must never leak.
       ...many(5, (i) => ({ id: `${id}_other_${i}`, brand: "b_other", ip: `198.51.100.${i + 1}`, cluster_id: id })),
     ]);
@@ -425,6 +516,41 @@ describe.skipIf(!hasSqlite())("createOperationMovementAlerts (real SQLite)", () 
     expect(s.errors).toBe(1);
   });
 
+  it("only ANOTHER brand's threats sit on the new IPs/ASN: skipped not_on_new_infra, no row", async () => {
+    addOrg(101);
+    seedCluster(); // b_acme on .10-.13; b_other on 198.51.100.1-5 (asn null)
+    const s = await createOperationMovementAlerts(env, [movement({
+      new_ip_list: ["198.51.100.1", "198.51.100.2"],
+      new_asn_keys: ["AS64999"],
+    })]);
+    expect(s.created).toBe(0);
+    expect(s.skipped).toEqual({ not_on_new_infra: 1 });
+    expect(alerts()).toHaveLength(0);
+  });
+
+  it("a cached pre-deploy movement without new_ip_list / new_asn_keys fails closed (no alert, no throw)", async () => {
+    addOrg(101);
+    seedCluster();
+    const m = movement();
+    delete (m as Partial<EmittedMovement>).new_ip_list;
+    delete (m as Partial<EmittedMovement>).new_asn_keys;
+    const s = await createOperationMovementAlerts(env, [m]);
+    expect(s.created).toBe(0);
+    expect(s.errors).toBe(0);
+    expect(s.skipped).toEqual({ not_on_new_infra: 1 });
+  });
+
+  it("counts are brand-scoped: a second org brand with fewer new-infra threats gets its own numbers", async () => {
+    addOrg(101);
+    seedCluster();
+    // New IPs only match two of Acme's four threats.
+    const s = await createOperationMovementAlerts(env, [movement({ new_ip_list: ["203.0.113.10"], new_asn_keys: [] })]);
+    expect(s.created).toBe(1);
+    const d = JSON.parse(alerts()[0]!.details as string) as Record<string, unknown>;
+    expect(d).toMatchObject({ new_ip_count: 1, new_asn_count: 0, new_asns: "", your_active_threats: 4, prev_asns: "AS64500, AS64502" });
+    expect(alerts()[0]!.summary).toContain("1 of your 4 active threats against Acme Corp is now on 1 new IP address");
+  });
+
   // ── Leak test ──────────────────────────────────────────────────────────
   it("leak: details keys are the allowlist; no other brand, IP, cluster name or org appears in the row", async () => {
     addOrg(101);
@@ -450,7 +576,12 @@ describe.skipIf(!hasSqlite())("createOperationMovementAlerts (real SQLite)", () 
       expect(visible).not.toContain("SECRETNAME");
       expect(visible).not.toContain("Bulletproof");
       expect(visible).not.toContain("Prior Org Name");
-      expect(visible).not.toMatch(/\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/); // no IP address
+      expect(visible).not.toMatch(/\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/); // no IP address (incl. inside a cluster id)
+      expect(visible).not.toContain("cluster_ip");
+      expect(visible).not.toContain("cluster_id");
+      expect(details.new_ip_count).toBe(2);
+      expect(details.new_asns).toBe("AS64502");
+      expect(details.prev_asns).toBe("AS64500");
       expect(visible).not.toMatch(/Org 10[12]\b/); // no org names
       // Org-private: the OTHER org's id must not be stamped.
       expect([101, 102]).toContain(row.org_id);
@@ -471,7 +602,7 @@ describe.skipIf(!hasSqlite())("createAlert dedupeBySource.withinHours / matchOrg
     severity: "medium" as const,
     title: "t",
     summary: "s",
-    details: { cluster_id: "c1" },
+    details: { k: "c1" },
     sourceType: "infrastructure_cluster",
     sourceId: "c1",
     orgId: 1,

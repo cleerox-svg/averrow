@@ -25,15 +25,26 @@
 //     NOT skip);
 //   - the org holds the `threat_actor` module;
 //   - the brand has ≥ CUSTOMER_MOVEMENT_MIN_BRAND_THREATS active threats in
-//     the cluster.
+//     the cluster;
+//   - at least one of THAT BRAND's active threats sits on a new IP or a new
+//     ASN (`not_on_new_infra` otherwise). The movement is cluster-wide, but
+//     the new infrastructure may serve only OTHER brands' threats — telling
+//     this customer about it would disclose infrastructure behind someone
+//     else's threats, and would not be true of their own.
 //
 // ── What the customer sees ───────────────────────────────────────────────
-// The tenant alert panel renders every scalar in `details` verbatim, so
-// details carries ONLY: cluster_id, new_ip_count, new_asn_count, new_asns,
-// prev_asns, your_active_threats, movement_detected_at. Never the cluster
-// name (staff naming), IP lists, cert serials, or any other brand / org.
-// The alert is org-private (org_id stamped, like executive_impersonation),
-// because entitlement and the active-threat count are per org.
+// Everything is BRAND-SCOPED: computed from the brand's own active threats
+// in the cluster, never from the cluster-wide movement. `details` carries
+// ONLY: new_ip_count (distinct new IPs among the brand's threats),
+// new_asn_count / new_asns (new ASNs among the brand's threats, asnKey-
+// normalised + deduped), prev_asns (ASNs of the brand's other active
+// threats in the cluster, capped), your_active_threats,
+// movement_detected_at. Never the cluster id or name (staff naming; the id
+// is already source_id, a column tenant reads don't render as evidence), IP
+// lists, cert serials, or any other brand / org. The tenant panel's hide
+// list for cluster_id is defensive display-only cleanup, not the control —
+// this allowlist is. The alert is org-private (org_id stamped, like
+// executive_impersonation), because entitlement and the counts are per org.
 //
 // ── Idempotent ───────────────────────────────────────────────────────────
 // createAlert's source dedupe (source_type 'infrastructure_cluster',
@@ -53,7 +64,7 @@ import { storeBinding } from './db-registry';
 import { isModuleEnabled } from './entitlements';
 import { asnKey, isMultiTenantAsn } from './shared-infra-asns';
 import type { EmittedMovement } from './cluster-infra-movement';
-import { resolveAlertUserForOrg } from '../scanners/executive-monitor-batch';
+import { resolveAlertUserForOrg } from './alert-recipient';
 
 // ─── Tunables ─────────────────────────────────────────────────────────────
 
@@ -62,6 +73,8 @@ import { resolveAlertUserForOrg } from '../scanners/executive-monitor-batch';
 export const CUSTOMER_MOVEMENT_MAX_BRAND_FANOUT = 25;
 /** Minimum ACTIVE threats against the brand inside the moving cluster. */
 export const CUSTOMER_MOVEMENT_MIN_BRAND_THREATS = 3;
+/** Cap on prev_asns shown to the customer. */
+export const CUSTOMER_MOVEMENT_PREV_ASN_CAP = 10;
 /** Per (org, brand, cluster) re-alert window — matches the registry's
  *  `operation_movement` dedupWindow ('-168 hours'). */
 export const CUSTOMER_MOVEMENT_COOLDOWN_HOURS = 168;
@@ -81,6 +94,7 @@ export type OperationMovementSkipReason =
   | 'multi_tenant_asn'
   | 'retired'
   | 'below_min_threats'
+  | 'not_on_new_infra'
   | 'not_entitled';
 
 export type OperationMovementDecision =
@@ -103,6 +117,8 @@ export interface OperationMovementInput extends OperationMovementClusterInput {
   entitled: boolean;
   /** Active threats against this brand inside the cluster. */
   brandActiveThreats: number;
+  /** Of those, how many sit on a new IP or a new ASN of this movement. */
+  brandThreatsOnNewInfra: number;
 }
 
 /** Cluster-level half of the gate (no per-org inputs). Checked first so a
@@ -125,7 +141,83 @@ export function decideOperationMovementAlert(input: OperationMovementInput): Ope
   if (input.brandActiveThreats < CUSTOMER_MOVEMENT_MIN_BRAND_THREATS) {
     return { skip: 'below_min_threats' };
   }
+  if (input.brandThreatsOnNewInfra <= 0) return { skip: 'not_on_new_infra' };
   return { alert: true };
+}
+
+// ─── Brand scoping (pure) ─────────────────────────────────────────────────
+
+/** One grouped row: active threats of one (org, brand) on one (ip, asn). */
+export interface BrandInfraRow {
+  ip: string | null;
+  asn: string | null;
+  n: number;
+}
+
+/** Brand-scoped view of a movement — the ONLY values an alert may carry. */
+export interface BrandMovementScope {
+  /** Active threats against the brand in the cluster. */
+  activeThreats: number;
+  /** Of those, threats on a new IP or a new ASN. */
+  onNewInfra: number;
+  /** Distinct new IPs among the brand's threats. */
+  newIpCount: number;
+  /** New ASNs among the brand's threats (`AS<digits>`, deduped, sorted). */
+  newAsns: string[];
+  /** ASNs of the brand's other active threats in the cluster — the ones not
+   *  on a new ASN (`AS<digits>`, deduped, sorted, capped). */
+  prevAsns: string[];
+}
+
+/**
+ * Pure: scope a cluster-wide movement to ONE brand's active threats.
+ * `rows` are that brand's (ip, asn, count) groups; `newIps` / `newAsnKeys`
+ * are the movement's internal lists (IPs compared trimmed, ASNs through
+ * asnKey). Absent lists (a pre-deploy cached step result) mean nothing is
+ * new for the brand, so the gate skips it.
+ */
+export function scopeMovementToBrand(
+  rows: readonly BrandInfraRow[],
+  newIps: readonly string[] | undefined,
+  newAsnKeys: readonly string[] | undefined,
+): BrandMovementScope {
+  const ipSet = new Set<string>();
+  for (const ip of newIps ?? []) {
+    const t = typeof ip === 'string' ? ip.trim() : '';
+    if (t) ipSet.add(t);
+  }
+  const asnSet = new Set<string>();
+  for (const a of newAsnKeys ?? []) {
+    const k = asnKey(a);
+    if (k) asnSet.add(k);
+  }
+
+  let activeThreats = 0;
+  let onNewInfra = 0;
+  const brandNewIps = new Set<string>();
+  const brandNewAsns = new Set<string>();
+  const brandPrevAsns = new Set<string>();
+  for (const r of rows) {
+    const n = Number(r.n) || 0;
+    if (n <= 0) continue;
+    activeThreats += n;
+    const ip = typeof r.ip === 'string' ? r.ip.trim() : '';
+    const k = asnKey(r.asn);
+    const onNewIp = ip.length > 0 && ipSet.has(ip);
+    const onNewAsn = k !== null && asnSet.has(k);
+    if (onNewIp) brandNewIps.add(ip);
+    if (onNewAsn) brandNewAsns.add(k);
+    else if (k !== null) brandPrevAsns.add(k);
+    if (onNewIp || onNewAsn) onNewInfra += n;
+  }
+
+  return {
+    activeThreats,
+    onNewInfra,
+    newIpCount: brandNewIps.size,
+    newAsns: [...brandNewAsns].sort(),
+    prevAsns: [...brandPrevAsns].sort().slice(0, CUSTOMER_MOVEMENT_PREV_ASN_CAP),
+  };
 }
 
 // ─── Customer-safe content ────────────────────────────────────────────────
@@ -145,7 +237,6 @@ export interface OperationMovementAlertContent {
   title: string;
   summary: string;
   details: {
-    cluster_id: string;
     new_ip_count: number;
     new_asn_count: number;
     new_asns: string;
@@ -159,38 +250,40 @@ function plural(n: number, one: string, many: string): string {
   return `${n} ${n === 1 ? one : many}`;
 }
 
-/** Pure builder for the alert text + details. `details` carries exactly the
- *  seven customer-safe keys — nothing else (the tenant panel renders every
- *  scalar). */
+/** Pure builder for the alert text + details. Every value is brand-scoped
+ *  (`scope`); only the timestamp comes from the movement. `details` carries
+ *  exactly the six customer-safe keys — nothing else (the tenant panel
+ *  renders every scalar). */
 export function buildOperationMovementAlertContent(
-  movement: EmittedMovement,
+  movement: Pick<EmittedMovement, 'movement_at'>,
   brandName: string | null,
-  yourActiveThreats: number,
+  scope: BrandMovementScope,
 ): OperationMovementAlertContent {
   const brand = brandName && brandName.trim().length > 0 ? brandName.trim() : 'your brand';
-  const newAsns = customerAsnList(movement.new_asn_list);
-  const prevAsns = customerAsnList(movement.prior_asns);
+  const newAsns = customerAsnList(scope.newAsns);
+  const prevAsns = customerAsnList(scope.prevAsns).slice(0, CUSTOMER_MOVEMENT_PREV_ASN_CAP);
 
   const parts: string[] = [];
-  if (movement.new_ips > 0) parts.push(plural(movement.new_ips, 'new IP address', 'new IP addresses'));
-  if (movement.new_asns > 0) {
-    const nets = plural(movement.new_asns, 'new hosting network', 'new hosting networks');
-    parts.push(newAsns.length > 0 ? `${nets} (${newAsns.join(', ')})` : nets);
+  if (newAsns.length > 0) {
+    parts.push(`${newAsns.length === 1 ? 'a new hosting network' : 'new hosting networks'} (${newAsns.join(', ')})`);
   }
-  const growth = parts.length > 0 ? parts.join(' and ') : 'new infrastructure';
+  if (scope.newIpCount > 0) {
+    parts.push(plural(scope.newIpCount, 'new IP address', 'new IP addresses'));
+  }
+  const where = parts.length > 0 ? parts.join(' and ') : 'new hosting infrastructure';
+  const verb = scope.onNewInfra === 1 ? 'is' : 'are';
 
   return {
     title: `Infrastructure behind threats to ${brand} has moved`,
     summary:
-      `The infrastructure behind ${yourActiveThreats} of your active threats against ${brand} ` +
-      `gained ${growth}. The operation behind them appears to be moving or expanding its hosting.`,
+      `${scope.onNewInfra} of your ${scope.activeThreats} active threats against ${brand} ${verb} now on ` +
+      `${where}. The operation behind them appears to be moving or expanding its hosting.`,
     details: {
-      cluster_id: movement.cluster_id,
-      new_ip_count: movement.new_ips,
-      new_asn_count: movement.new_asns,
+      new_ip_count: scope.newIpCount,
+      new_asn_count: newAsns.length,
       new_asns: newAsns.join(', '),
       prev_asns: prevAsns.join(', '),
-      your_active_threats: yourActiveThreats,
+      your_active_threats: scope.activeThreats,
       movement_detected_at: movement.movement_at,
     },
   };
@@ -222,11 +315,20 @@ interface ClusterRereadRow {
   brand_fanout: number | null;
 }
 
-interface RecipientRow {
+interface RecipientInfraRow {
   org_id: number;
   brand_id: string;
   brand_name: string | null;
-  active_threats: number;
+  ip: string | null;
+  asn: string | null;
+  n: number;
+}
+
+interface RecipientGroup {
+  orgId: number;
+  brandId: string;
+  brandName: string | null;
+  rows: BrandInfraRow[];
 }
 
 function bump(summary: OperationMovementAlertsSummary, reason: OperationMovementSummaryReason, by = 1): void {
@@ -299,39 +401,61 @@ export async function createOperationMovementAlerts(
         continue;
       }
 
-      // 2. One grouped read: active threats in this cluster per (org, brand).
-      //    CROSS JOIN pins threats as the outer loop so the cluster_id
-      //    equality seeks idx_threats_cluster_recent (cluster_id, created_at)
-      //    instead of walking every threat of each org brand; `+t.status`
-      //    keeps the planner off the status indexes.
-      const recipients = (await withOverloadRetry(
+      // 2. One grouped read: active threats in this cluster per (org, brand,
+      //    ip, asn). CROSS JOIN pins threats as the outer loop so the
+      //    cluster_id equality seeks idx_threats_cluster_recent (cluster_id,
+      //    created_at) instead of walking every threat of each org brand;
+      //    `+t.status` keeps the planner off the status indexes. One bind
+      //    (no IN list → no 100-bind cap). Rows are bounded by org brands ×
+      //    distinct (ip, asn) — a non-over-cap bridge cluster holds ≤ the
+      //    fingerprint cap of each. Membership in the movement's new IP /
+      //    ASN sets is computed in JS (scopeMovementToBrand), so the brand-
+      //    scoped counts never depend on the cluster-wide lists reaching
+      //    the customer.
+      const infraRows = (await withOverloadRetry(
         () => coreDb.prepare(
-          `SELECT ob.org_id          AS org_id,
-                  t.target_brand_id  AS brand_id,
-                  MAX(b.name)        AS brand_name,
-                  COUNT(*)           AS active_threats
+          `SELECT ob.org_id           AS org_id,
+                  t.target_brand_id   AS brand_id,
+                  MAX(b.name)         AS brand_name,
+                  trim(t.ip_address)  AS ip,
+                  t.asn               AS asn,
+                  COUNT(*)            AS n
              FROM threats t
              CROSS JOIN org_brands ob
              LEFT JOIN brands b ON b.id = t.target_brand_id
             WHERE t.cluster_id = ?
               AND +t.status = 'active'
               AND ob.brand_id = t.target_brand_id
-            GROUP BY ob.org_id, t.target_brand_id
+            GROUP BY ob.org_id, t.target_brand_id, trim(t.ip_address), t.asn
             ORDER BY ob.org_id, t.target_brand_id`,
-        ).bind(movement.cluster_id).all<RecipientRow>(),
+        ).bind(movement.cluster_id).all<RecipientInfraRow>(),
         deadline,
         'operation_movement:recipients',
       )).results ?? [];
 
-      if (recipients.length === 0) {
+      const groups = new Map<string, RecipientGroup>();
+      for (const row of infraRows) {
+        const orgId = Number(row.org_id);
+        const key = `${orgId}\u0000${row.brand_id}`;
+        let g = groups.get(key);
+        if (!g) {
+          g = { orgId, brandId: row.brand_id, brandName: row.brand_name ?? null, rows: [] };
+          groups.set(key, g);
+        }
+        if (!g.brandName && row.brand_name) g.brandName = row.brand_name;
+        g.rows.push({ ip: row.ip, asn: row.asn, n: Number(row.n) || 0 });
+      }
+
+      if (groups.size === 0) {
         bump(summary, 'no_customer_brands');
         continue;
       }
 
-      // 3. Per (org, brand): entitlement, threshold, routing, create.
-      for (const r of recipients) {
+      // 3. Per (org, brand): entitlement, threshold, brand scoping, routing,
+      //    create.
+      for (const r of groups.values()) {
         try {
-          const orgId = Number(r.org_id);
+          const orgId = r.orgId;
           let entitled = entitlementByOrg.get(orgId);
           if (entitled === undefined) {
             entitled = await withOverloadRetry(
@@ -342,11 +466,12 @@ export async function createOperationMovementAlerts(
             entitlementByOrg.set(orgId, entitled);
           }
 
-          const activeThreats = Number(r.active_threats) || 0;
+          const scope = scopeMovementToBrand(r.rows, movement.new_ip_list, movement.new_asn_keys);
           const decision = decideOperationMovementAlert({
             ...clusterInput,
             entitled,
-            brandActiveThreats: activeThreats,
+            brandActiveThreats: scope.activeThreats,
+            brandThreatsOnNewInfra: scope.onNewInfra,
           });
           if ('skip' in decision) {
             bump(summary, decision.skip);
@@ -367,12 +492,18 @@ export async function createOperationMovementAlerts(
             continue;
           }
 
-          const content = buildOperationMovementAlertContent(movement, r.brand_name, activeThreats);
+          const content = buildOperationMovementAlertContent(movement, r.brandName, scope);
           // Retry-safe: the insert is NOT EXISTS-guarded on (source, org,
           // brand, 168h), so a retry after a lost response inserts nothing.
+          // Known trade-off: if the first attempt's INSERT committed but its
+          // response was lost, the retry finds that row, returns null and we
+          // count it as 'deduped' — the alert exists, but its alert.created
+          // org-event (webhook) was never queued. Accepted: no duplicate
+          // alert is worse than a missed webhook, and the alert is still
+          // visible in the tenant app.
           const alertId = await withOverloadRetry(
             () => createAlert(coreDb, {
-              brandId: r.brand_id,
+              brandId: r.brandId,
               userId: userId as string,
               orgId,
               alertType: 'operation_movement',
@@ -394,10 +525,15 @@ export async function createOperationMovementAlerts(
           if (alertId) summary.created++;
           else bump(summary, 'deduped');
         } catch {
+          // Deliberate under-emit: this (org, brand) is NOT retried later.
+          // detectClusterInfraMovement already advanced the cluster's
+          // last_movement_pivot_at (cooldown) and fingerprint, so the same
+          // movement is never re-emitted — a lost alert here stays lost.
           summary.errors++;
         }
       }
     } catch {
+      // Same deliberate under-emit as above, for the whole movement.
       summary.errors++;
     }
   }

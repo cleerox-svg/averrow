@@ -11,6 +11,7 @@ import {
   serializeFingerprint,
   buildFingerprint,
 } from "../src/lib/cluster-infra-movement";
+import { buildOperationMovementAlertContent } from "../src/lib/operation-movement-alerts";
 
 const NOW = Date.parse("2026-12-03T12:00:00.000Z");
 
@@ -88,16 +89,26 @@ describe("detectClusterInfraMovement — emittedMovements", () => {
       current_asns: ["AS64500", "AS64502", "AS64503"],
       prior_asns: ["AS64500"],
       movement_at: new Date(NOW).toISOString(),
+      new_ip_list: ["203.0.113.2", "203.0.113.3"],
+      new_asn_keys: ["AS64502", "AS64503"],
     }]);
     expect(events).toHaveLength(1);
   });
 
-  it("never carries the cluster name (staff naming) or any IP address", async () => {
+  it("never carries the cluster name; the IP / ASN lists are internal-only and never reach alert output", async () => {
     const { db } = fakeDb([mk("cluster_ip_203.0.113.1")]);
     const r = await detectClusterInfraMovement(db, NOW);
-    const json = JSON.stringify(r.emittedMovements);
-    expect(json).not.toContain("Secret");
-    expect(json).not.toMatch(/203\.0\.113\.[23]/); // the new IPs (the cluster id itself is a key, not an IP list)
+    expect(JSON.stringify(r.emittedMovements)).not.toContain("Secret");
+    const m = r.emittedMovements[0]!;
+    // Internal lists are present (trimmed IPs, asnKey-normalised sorted ASNs)...
+    expect(m.new_ip_list).toEqual(["203.0.113.2", "203.0.113.3"]);
+    expect(m.new_asn_keys).toEqual(["AS64502", "AS64503"]);
+    // ...and the alert builder never echoes them.
+    const out = buildOperationMovementAlertContent(
+      m, "Acme", { activeThreats: 3, onNewInfra: 3, newIpCount: 2, newAsns: ["AS64502"], prevAsns: ["AS64500"] },
+    );
+    expect(JSON.stringify(out)).not.toMatch(/\d+\.\d+\.\d+\.\d+/);
+    expect(JSON.stringify(out)).not.toContain("AS64503");
   });
 
   it("a failed event insert leaves that cluster out; the others are still emitted", async () => {

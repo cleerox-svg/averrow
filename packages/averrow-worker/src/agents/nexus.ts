@@ -481,7 +481,7 @@ export async function runNexus(db: D1Database, env: Env): Promise<{
   try {
     const mv = await detectClusterInfraMovement(db, Date.now(), {}, eventsDb);
     infraMovementPivots = mv.emitted;
-    emittedMovements = mv.emittedMovements;
+    emittedMovements = mv.emittedMovements ?? [];
     outputs.push({
       type: "diagnostic",
       summary: `NEXUS infra-movement: ${mv.emitted} pivot(s) emitted from ${mv.candidates} candidate(s) over ${mv.bridgeClustersConsidered} bridge cluster(s) (${mv.suppressedNoBaseline} no-baseline, ${mv.suppressedCooldown} cooldown, ${mv.overCapSkipped} over-cap, ${mv.cappedOut} capped, ${mv.fingerprintsWritten} fingerprints written)`,

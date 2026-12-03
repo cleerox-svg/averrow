@@ -70,6 +70,7 @@ import {
   DEFAULT_HUB_FANOUT_THRESHOLD,
 } from './cluster-components';
 import { notRetiredClusterSql } from './cluster-status';
+import { asnKey } from './shared-infra-asns';
 
 // ─── Tunable thresholds (all flagged for operator confirm — S2.4 report) ─
 
@@ -451,6 +452,30 @@ export interface EmittedMovement {
   prior_asns: string[];
   /** ISO time of this run's emit (= last_movement_pivot_at stamp). */
   movement_at: string;
+  /**
+   * INTERNAL ONLY — never copied into alert output. Every NEW IP (trimmed,
+   * as stored in the fingerprint; ≤ fingerprint cap). Used to scope a
+   * customer alert to the brand's OWN threats on the new infrastructure.
+   * Optional: a Workflow step result cached before this field existed
+   * lacks it (readers treat absent as empty).
+   */
+  new_ip_list?: string[];
+  /**
+   * INTERNAL ONLY — every NEW ASN normalised through asnKey (`AS<digits>`),
+   * deduped + sorted, uncapped (≤ fingerprint cap); unparseable raw values
+   * dropped. Optional for the same cached-step reason as new_ip_list.
+   */
+  new_asn_keys?: string[];
+}
+
+/** Normalise raw fingerprint ASNs to deduped, sorted `AS<digits>` keys. */
+export function asnKeyList(raw: readonly string[]): string[] {
+  const out = new Set<string>();
+  for (const v of raw) {
+    const k = asnKey(v);
+    if (k) out.add(k);
+  }
+  return [...out].sort();
 }
 
 export interface InfraMovementResult {
@@ -673,6 +698,8 @@ export async function detectClusterInfraMovement(
         current_asns: [...current.a],
         prior_asns: capAsnList(prior?.a ?? []),
         movement_at: nowIso,
+        new_ip_list: [...decision.newElements.newIps],
+        new_asn_keys: asnKeyList(decision.newElements.newAsns),
       });
     } catch {
       // Non-fatal: skip this cluster's emit, keep processing the rest.

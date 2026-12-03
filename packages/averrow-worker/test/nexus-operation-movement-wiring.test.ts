@@ -68,7 +68,7 @@ describe("operation-movement wiring — structural parity", () => {
       const a = text.indexOf("createOperationMovementAlerts(");
       expect(d).toBeGreaterThan(-1);
       expect(a).toBeGreaterThan(d);
-      expect(text).toMatch(/createOperationMovementAlerts\(\s*(this\.)?env,\s*(movement\.)?(emittedMovements)/);
+      expect(text).toMatch(/createOperationMovementAlerts\(\s*(this\.)?env,\s*emittedMovements/);
     });
 
     it(`${file} only calls it when something moved`, () => {
@@ -142,6 +142,15 @@ describe.skipIf(!hasSqlite())("operation-movement wiring — behavioural", () =>
       expect(d!.details).toMatchObject({ movements: 1, created: 1, skipped: { fanout: 2 }, errors: 0 });
     });
 
+    it("a detector result lacking emittedMovements does not throw", async () => {
+      const legacy = detectResult([]) as Partial<ReturnType<typeof detectResult>>;
+      delete legacy.emittedMovements;
+      detect.mockResolvedValue(legacy);
+      const { env, db } = seeded();
+      await expect(runNexus(db, env)).resolves.toBeDefined();
+      expect(createAlerts).not.toHaveBeenCalled();
+    });
+
     it("does not call it when nothing moved", async () => {
       detect.mockResolvedValue(detectResult([]));
       const { env, db } = seeded();
@@ -180,6 +189,17 @@ describe.skipIf(!hasSqlite())("operation-movement wiring — behavioural", () =>
       expect(createAlerts).not.toHaveBeenCalled();
       expect(JSON.stringify(out)).toContain('"operation_movement_alerts_created":0');
       expect(JSON.stringify(out)).toContain('"operation_movement_alerts_errors":0');
+    });
+
+    it("a cached infra-movement step result lacking emittedMovements does not throw and skips alerts", async () => {
+      const legacy = detectResult([]) as Partial<ReturnType<typeof detectResult>>;
+      delete legacy.emittedMovements;
+      detect.mockResolvedValue(legacy);
+      const { env } = seeded();
+      const { out, names } = await runWorkflow(env);
+      expect(names).not.toContain("operation-movement-alerts");
+      expect(createAlerts).not.toHaveBeenCalled();
+      expect(JSON.stringify(out)).toContain('"operation_movement_alerts_created":0');
     });
 
     it("a throw inside createOperationMovementAlerts does not fail the workflow; the error is counted", async () => {

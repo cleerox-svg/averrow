@@ -282,13 +282,16 @@ export class NexusWorkflow extends WorkflowEntrypoint<Env, NexusWorkflowParams> 
     // step's catch is belt-and-braces so alerting can never fail NEXUS.
     // Same helper as agents/nexus.ts. Skipped (no step, no pace) when
     // nothing moved — the common case.
+    // `?? []`: on a resumed instance the 'infra-movement' step result can be
+    // a cached pre-deploy value without `emittedMovements`.
     let movementAlerts: Awaited<ReturnType<typeof createOperationMovementAlerts>> | null = null;
-    if (movement.emittedMovements.length > 0) {
+    const emittedMovements = movement.emittedMovements ?? [];
+    if (emittedMovements.length > 0) {
       movementAlerts = await step.do('operation-movement-alerts', NEXUS_STEP_CONFIG, async () => {
         try {
-          return await createOperationMovementAlerts(this.env, movement.emittedMovements);
+          return await createOperationMovementAlerts(this.env, emittedMovements);
         } catch {
-          return { movements: movement.emittedMovements.length, created: 0, skipped: {}, errors: 1 };
+          return { movements: emittedMovements.length, created: 0, skipped: {}, errors: 1 };
         }
       });
       await pace('operation-movement-alerts');
