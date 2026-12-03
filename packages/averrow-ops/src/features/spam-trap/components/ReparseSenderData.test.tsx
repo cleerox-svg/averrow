@@ -38,7 +38,7 @@ describe('ReparseSenderData', () => {
     mocks.role = 'super_admin';
   });
 
-  it.each(['analyst', 'support', 'client'])('is hidden for %s', (role) => {
+  it.each(['admin', 'analyst', 'support', 'client'])('is hidden for %s', (role) => {
     mocks.role = role;
     renderWithProviders(<ReparseSenderData />);
     expect(screen.queryByRole('button', { name: 'Re-parse sender data' })).not.toBeInTheDocument();
@@ -50,7 +50,7 @@ describe('ReparseSenderData', () => {
       .mockResolvedValueOnce(page({ scanned: 40, updated: 2, cursor: 200, next_cursor: null, done: true }));
     renderWithProviders(<ReparseSenderData />);
     await start();
-    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Done: 2 pages · 240 scanned · 7 updated'));
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Done: 240 captures checked, 7 updated'));
     expect(post).toHaveBeenCalledTimes(2);
     expect(post.mock.calls[0]![0]).toBe('/api/spam-trap/reparse-auth?cursor=0&limit=200');
     expect(post.mock.calls[1]![0]).toBe('/api/spam-trap/reparse-auth?cursor=200&limit=200');
@@ -64,7 +64,7 @@ describe('ReparseSenderData', () => {
     await start();
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('D1 overloaded'));
     expect(post).toHaveBeenCalledTimes(2);
-    expect(screen.getByRole('status')).toHaveTextContent('Stopped: 1 page');
-    expect(screen.getByRole('button', { name: 'Re-parse sender data' })).toBeEnabled();
+    expect(screen.getByRole('status')).toHaveTextContent('Stopped after 1 page. Earlier pages were saved');
+    expect(screen.getByRole('button', { name: 'Re-parse sender data' })).not.toHaveAttribute('aria-disabled', 'true');
   });
 });

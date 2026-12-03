@@ -1,12 +1,13 @@
 import { useState } from 'react';
 import { ConfirmDialog } from '@averrow/shared/ui';
+import { Button } from '@/design-system/components';
 import { useAuth } from '@/lib/auth';
 import { useReparseSpamTrapSenders } from '@/hooks/useSpamTrap';
 import type { ReparseProgress } from '@/hooks/useSpamTrap';
 
 /**
- * Admin-only action: re-derives sender IP / HELO and location for every stored
- * capture. Matches the worker gate (requireAdmin: admin + super_admin).
+ * Super-admin action: re-derives sender IP / HELO and location for every stored
+ * capture. Super-admin only, matching the Spam Trap page gate (the worker also admits admin).
  */
 export function ReparseSenderData() {
   const { user } = useAuth();
@@ -16,7 +17,7 @@ export function ReparseSenderData() {
   const [error, setError] = useState<string | null>(null);
   const [finished, setFinished] = useState(false);
 
-  if (user?.role !== 'super_admin' && user?.role !== 'admin') return null;
+  if (user?.role !== 'super_admin') return null;
 
   const run = async () => {
     setError(null);
@@ -31,31 +32,48 @@ export function ReparseSenderData() {
     }
   };
 
+  const pending = reparse.isPending;
+  const statusText = pending || finished || error
+    ? progress
+      ? finished
+        ? `Done: ${progress.scanned} ${progress.scanned === 1 ? 'capture' : 'captures'} checked, ${progress.updated} updated`
+        : pending
+          ? `Running: ${progress.scanned} checked · ${progress.updated} updated so far`
+          : `Stopped after ${progress.pages} ${progress.pages === 1 ? 'page' : 'pages'}. Earlier pages were saved — run again to continue.`
+      : ''
+    : '';
+
   return (
-    <div className="flex flex-col items-end gap-1">
-      <button
+    <div className="flex flex-col items-start gap-1 sm:items-end">
+      {/* aria-disabled (not disabled) keeps focus on the trigger while a run is pending. */}
+      <Button
         type="button"
-        onClick={() => setOpen(true)}
-        disabled={reparse.isPending}
-        className="px-3 py-1.5 rounded-lg bg-primary-tint border border-primary/30 text-[var(--primary-text)] text-[11px] font-mono hover:bg-primary-tint disabled:opacity-40 transition-colors"
+        variant="secondary"
+        size="sm"
+        aria-disabled={pending}
+        onClick={() => { if (!pending) setOpen(true); }}
+        className="whitespace-nowrap"
+        style={{ cursor: pending ? 'not-allowed' : 'pointer', opacity: pending ? 0.6 : 1 }}
       >
-        {reparse.isPending ? 'Re-parsing…' : 'Re-parse sender data'}
-      </button>
-      {progress && (reparse.isPending || finished || error) && (
-        <div role="status" className="text-[10px] font-mono text-[var(--text-secondary)]">
-          {finished ? 'Done: ' : reparse.isPending ? 'Running: ' : 'Stopped: '}
-          {progress.pages} {progress.pages === 1 ? 'page' : 'pages'} · {progress.scanned} scanned · {progress.updated} updated
-        </div>
-      )}
+        {pending ? 'Re-parsing…' : 'Re-parse sender data'}
+      </Button>
+      <div
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        className="text-xs font-mono text-[var(--text-secondary)] empty:hidden sm:text-right"
+      >
+        {statusText}
+      </div>
       {error && (
-        <div role="alert" className="text-[10px] font-mono text-[var(--sev-critical)]">{error}</div>
+        <div role="alert" className="text-xs font-mono text-[var(--sev-critical-text)] sm:text-right">{error}</div>
       )}
       <ConfirmDialog
         open={open}
         onOpenChange={setOpen}
-        title="Re-parse sender data?"
-        description="Re-derives the sender IP and location for all stored spam trap captures. It processes them in pages of 200 and writes an audit log entry."
-        consequence="Captures whose sender changes are geolocated again. You can run it again at any time."
+        title="Re-derive sender details for all captures?"
+        description="Re-reads the stored headers of every spam trap capture and rewrites its sender IP, HELO hostname, location (country, city, ASN) and SPF/DKIM/DMARC results where they differ. It can take a few minutes — keep this tab open until it finishes."
+        consequence="Re-running is safe. Captures whose sender IP changes are geolocated again, and each run is written to the audit log."
         confirmLabel="Re-parse sender data"
         tone="primary"
         onConfirm={() => { void run(); }}
