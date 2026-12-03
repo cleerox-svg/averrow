@@ -906,9 +906,22 @@ runs write `agent_id='navigator'`. Not an AI agent — pure SQL. Responsibilitie
 4. Drain stale pending `agent_events` (housekeeping)
 5. Rebuild current + previous hour for all 5 cube tables (10 cube builds)
 6. Pre-warm KV caches for Observatory (globe + side panel), Dashboard, Agents,
-   Campaigns/Operations, Feeds, admin dashboard, Brands and Threat Actors — 21
+   Campaigns/Operations, Feeds, admin dashboard, Brands and Threat Actors — 31
    requests, each the exact query string a live client sends
-   (`NAVIGATOR_WARM_TARGETS`, pinned by `test/navigator-warm-targets.test.ts`)
+   (`NAVIGATOR_WARM_TARGETS`, pinned by `test/navigator-warm-targets.test.ts`),
+   in five minute-gated phases (`navigatorWarmPhases`; minute mod 30:
+   :00 A+A2, :05 B, :10 A+C, :15 A2, :20 A+B, :25 D, then repeating — no tick
+   runs more than one of A2/B/C/D). B and D walk their targets one at a time
+   under per-phase limits (`NAVIGATOR_SEQUENTIAL_PHASE_LIMITS`: B 45 s, D 20 s,
+   12 s per call, first timeout ends the phase); B walks its four refresh-ahead
+   keys first in alternating order, so one hanging target can't make the same
+   one miss two consecutive warms. The grid removes the old four-phase :00
+   pile-up; Phase A and page_capture still share some B/C ticks, so B relies
+   on being sequential. Each target's D1 reads are
+   metered under its own label, `agent:navigator:warm_<phase>:<slug>`
+   (+ `:bg` for a timed-out call's late reads); diagnostics adds a
+   `agent:navigator:warm (roll-up)` row in `rollups`, and the Databases edge
+   graph folds them into one `navigator:warm` source.
 
 Navigator finds the path (IP addresses); Cartographer maps the terrain (lat/lng,
 country, provider).

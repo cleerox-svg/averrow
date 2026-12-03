@@ -9,6 +9,7 @@ import { json, corsHeaders } from "../lib/cors";
 import { PRIVATE_IP_SQL_FILTER } from "../lib/geoip";
 import { GEO_UNMAPPED_POPULATION_SQL, GEO_UNMAPPED_THREATS_FROM, GEO_TERMINAL_SQL } from "../lib/geo-exhaustion";
 import { withIndexHintFallback } from "../lib/indexed-by-fallback";
+import { NAVIGATOR_WARM_METER_PREFIX } from "../lib/d1-meter";
 import { getBudgetDiagnostics, fetchD1TopQueries, fetchBillingCycleMetrics, fetchRecentWindowMetrics, fetchD1HourlyMetrics, clampHourlyWindow, hourlyWindowStart, toHourLabel, D1_TOP_QUERIES_SAMPLING_NOTE } from "../lib/d1-budget";
 import { cachedCount, getCachedCountStats, peekCountEntry } from "../lib/cached-count";
 import { cachedValue, type SingleFlightOptions } from "../lib/cached-value";
@@ -371,6 +372,11 @@ interface D1EndpointAttribution {
 
 export async function fetchD1EndpointAttribution(env: Env): Promise<{
   by_endpoint: D1EndpointAttribution[];
+  /**
+   * Navigator warm roll-up over ALL endpoints (before the top-N cut); overlaps
+   * `by_endpoint`, never sum the two. Absent when there are no warm rows.
+   */
+  rollups?: Array<D1EndpointAttribution & { rollup: true; targets: number }>;
   setup_required: boolean;
   setup_instructions?: string;
   error?: string;
@@ -436,17 +442,33 @@ export async function fetchD1EndpointAttribution(env: Env): Promise<{
       e.reqs += foldAeRecordCount(r);
       byEndpoint.set(r.endpoint, e);
     }
+    const all = Array.from(byEndpoint.entries()).map(([endpoint, e]) => ({
+      endpoint,
+      total_rows_read: e.read,
+      total_queries: e.queries,
+      request_count: e.reqs,
+      avg_rows_per_request: e.reqs > 0 ? Math.round(e.read / e.reqs) : 0,
+    }));
+    const rollups = navigatorWarmRollup(all.map((r) => ({
+      endpoint: r.endpoint,
+      rows_read: r.total_rows_read,
+      rows_written: 0,
+      queries: r.total_queries,
+      points: r.request_count,
+    }))).map((r) => ({
+      endpoint: r.endpoint,
+      total_rows_read: r.rows_read,
+      total_queries: r.queries,
+      request_count: r.points,
+      avg_rows_per_request: r.points > 0 ? Math.round(r.rows_read / r.points) : 0,
+      rollup: true as const,
+      targets: r.targets,
+    }));
     return {
-      by_endpoint: Array.from(byEndpoint.entries())
-        .map(([endpoint, e]) => ({
-          endpoint,
-          total_rows_read: e.read,
-          total_queries: e.queries,
-          request_count: e.reqs,
-          avg_rows_per_request: e.reqs > 0 ? Math.round(e.read / e.reqs) : 0,
-        }))
+      by_endpoint: all
         .sort((a, b) => b.total_rows_read - a.total_rows_read)
         .slice(0, D1_ENDPOINT_ATTRIBUTION_TOP),
+      ...(rollups.length > 0 ? { rollups } : {}),
       setup_required: false,
     };
   } catch (err) {
@@ -473,9 +495,52 @@ export async function fetchD1EndpointAttribution(env: Env): Promise<{
 
 export const D1_ATTRIBUTION_HOURLY_TOP = 10;
 
+/**
+ * Endpoint name of the Navigator warm roll-up row: the sum of every
+ * `agent:navigator:warm_<phase>:<slug>[:bg]` row (31 per-target labels since
+ * 2026-12-03, which can each fall below a top-N cut). It is NOT one of the
+ * disjoint per-job rows — it lives in a separate `rollups` array and must
+ * never be added to `endpoints` / `by_endpoint` totals.
+ */
+export const NAVIGATOR_WARM_ROLLUP_ENDPOINT = "agent:navigator:warm (roll-up)";
+
+interface AttributionLike {
+  endpoint: string;
+  rows_read: number;
+  rows_written: number;
+  queries: number;
+  points: number;
+}
+
+/**
+ * Roll-up of Navigator's per-target warm rows in `rows` (computed BEFORE any
+ * top-N cut), or [] when there are none. `targets` = distinct labels folded,
+ * `:bg` tails counted with their target. Pure; exported for tests.
+ */
+export function navigatorWarmRollup(rows: readonly AttributionLike[]): Array<AttributionLike & { rollup: true; targets: number }> {
+  const warm = rows.filter((r) => r.endpoint.startsWith(NAVIGATOR_WARM_METER_PREFIX));
+  if (warm.length === 0) return [];
+  const targets = new Set(warm.map((r) => r.endpoint.replace(/:bg$/, "")));
+  return [{
+    endpoint: NAVIGATOR_WARM_ROLLUP_ENDPOINT,
+    rows_read: warm.reduce((a, r) => a + r.rows_read, 0),
+    rows_written: warm.reduce((a, r) => a + r.rows_written, 0),
+    queries: warm.reduce((a, r) => a + r.queries, 0),
+    points: warm.reduce((a, r) => a + r.points, 0),
+    rollup: true,
+    targets: targets.size,
+  }];
+}
+
 export interface D1HourlyAttributionRow {
   hour: string;
   endpoints: Array<{ endpoint: string; rows_read: number; rows_written: number; queries: number; points: number }>;
+  /**
+   * Prefix roll-ups over the hour's FULL endpoint list (before the top-N cut):
+   * today only NAVIGATOR_WARM_ROLLUP_ENDPOINT. Overlaps `endpoints` — never sum
+   * the two together. Absent when the hour has no warm rows.
+   */
+  rollups?: ReturnType<typeof navigatorWarmRollup>;
 }
 
 export async function fetchD1HourlyAttribution(
@@ -537,6 +602,8 @@ export async function fetchD1HourlyAttribution(
     }
     const out = Array.from(byHour.values()).sort((a, b) => a.hour.localeCompare(b.hour));
     for (const h of out) {
+      const rollups = navigatorWarmRollup(h.endpoints);
+      if (rollups.length > 0) h.rollups = rollups;
       h.endpoints.sort((a, b) => b.rows_read - a.rows_read);
       h.endpoints = h.endpoints.slice(0, D1_ATTRIBUTION_HOURLY_TOP);
     }
@@ -2844,7 +2911,14 @@ export async function handlePlatformDiagnostics(request: Request, env: Env): Pro
           // lib/db-health.ts, 24h window) + the AE readers count records
           // (double6-weighted) now that a run writes one point per store;
           // d1_attribution_hourly also lists `feed:` rows. No field removed.
-          endpoint_version: 19,
+          // 20: Navigator warms are metered per target
+          // (`agent:navigator:warm_<phase>:<slug>`), so additive `rollups`
+          // on each `d1_attribution_hourly.hours[]` row and on
+          // `d1_attribution_24h` hold one NAVIGATOR_WARM_ROLLUP_ENDPOINT row
+          // summed over ALL warm labels before the top-N cut (`rollup: true`,
+          // `targets`). It overlaps endpoints / by_endpoint: never sum both.
+          // No field removed.
+          endpoint_version: 20,
         },
 
         brand_count_drift: brandCountDrift,

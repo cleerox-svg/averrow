@@ -30,7 +30,7 @@ import {
   VELOCITY_DIAG_CLAIM_KEY,
   VELOCITY_DIAG_TTL_S,
 } from "../src/lib/velocity-diag";
-import { diagOverloadRetrier, DIAG_OVERLOAD_RETRIES } from "../src/handlers/diagnostics";
+import { diagOverloadRetrier, DIAG_OVERLOAD_RETRIES, navigatorWarmRollup, NAVIGATOR_WARM_ROLLUP_ENDPOINT } from "../src/handlers/diagnostics";
 import { navigatorWarmMeterLabel, runMeteredWarmPhase } from "../src/cron/navigator";
 import { withD1Meter } from "../src/lib/d1-meter";
 import { peekValue, seedValue } from "../src/lib/cached-value";
@@ -146,12 +146,12 @@ describe("brand aggregate / counter TTLs", () => {
 });
 
 // ─── 3. Navigator warm metering ──────────────────────────────────────
-describe("Navigator meters each warm phase separately", () => {
+describe("Navigator meters each warm target separately (per phase since 2026-11-23, per target since 2026-12-03)", () => {
   it("labels", () => {
-    expect(navigatorWarmMeterLabel("A")).toBe("agent:navigator:warm_A");
-    expect(navigatorWarmMeterLabel("D")).toBe("agent:navigator:warm_D");
+    expect(navigatorWarmMeterLabel("A", "/api/observatory/nodes?period=7d")).toBe("agent:navigator:warm_A:observatory_nodes_7d");
+    expect(navigatorWarmMeterLabel("D", "/api/brands/stats")).toBe("agent:navigator:warm_D:brands_stats");
   });
-  it("an abandoned Phase D call's late reads land once, in warm_D:bg", async () => {
+  it("an abandoned Phase D call's late reads land once, in that target's :bg row", async () => {
     // AE stub: rows_read per endpoint label.
     const rowsByLabel = new Map<string, number>();
     const AE = {
@@ -202,10 +202,134 @@ describe("Navigator meters each warm phase separately", () => {
       await Promise.allSettled(batch);
     }
     expect(lateReadDone).toBe(true);
-    expect(rowsByLabel.get("agent:navigator:warm_D:bg")).toBe(7);
+    expect(rowsByLabel.get("agent:navigator:warm_D:brands_stats:bg")).toBe(7);
+    expect(rowsByLabel.get("agent:navigator:warm_D:brands_stats") ?? 0).toBe(0);
     expect(rowsByLabel.get("agent:navigator:warm_D") ?? 0).toBe(0);
     expect(rowsByLabel.get("agent:navigator") ?? 0).toBe(0);
     expect(rowsByLabel.get("agent:navigator:bg") ?? 0).toBe(0);
+  });
+
+  // Shared fixture: an AE stub summing rows_read per label, and a DB whose
+  // every statement reads `rowsPerQuery` rows.
+  const meteredFixture = (rowsPerQuery: number) => {
+    const rowsByLabel = new Map<string, number>();
+    const AE = {
+      writeDataPoint: (p: { blobs?: string[]; doubles?: number[] }) => {
+        const label = String(p.blobs?.[0]);
+        rowsByLabel.set(label, (rowsByLabel.get(label) ?? 0) + (p.doubles?.[0] ?? 0));
+      },
+    };
+    const stmt = {
+      bind: () => stmt,
+      all: async () => ({ results: [], meta: { rows_read: rowsPerQuery, rows_written: 0 } }),
+    };
+    const DB = { prepare: () => stmt, batch: async () => [] };
+    const env = { DB, AE, CACHE: fakeKv() } as unknown as Env;
+    const pending: Promise<unknown>[] = [];
+    const rootCtx = { waitUntil: (p: Promise<unknown>) => { pending.push(p); }, passThroughOnException: () => {} } as unknown as ExecutionContext;
+    const drain = async () => {
+      for (let seen = 0; seen < pending.length;) {
+        const batch = pending.slice(seen);
+        seen = pending.length;
+        await Promise.allSettled(batch);
+      }
+    };
+    return { rowsByLabel, env, rootCtx, drain };
+  };
+  const reader = (phase: "A" | "B", path: string, queries: number) => ({
+    phase,
+    path,
+    consumer: "test",
+    handler: async (_req: Request, e: Env) => {
+      for (let i = 0; i < queries; i++) await e.DB.prepare("SELECT 1").all();
+      return new Response("{}");
+    },
+  });
+
+  it("parallel phase: each target's reads are counted once, in its own row, none in the phase or navigator rows", async () => {
+    const { rowsByLabel, env, rootCtx, drain } = meteredFixture(5);
+    const result = await withD1Meter(env, "agent:navigator", (navEnv, navCtx) =>
+      runMeteredWarmPhase(navEnv, "A", [
+        reader("A", "/api/observatory/nodes?period=7d", 1),
+        reader("A", "/api/observatory/stats?period=7d", 3),
+      ], false, {}, navCtx!), rootCtx);
+    await drain();
+    expect(result.ok).toBe(2);
+    expect(rowsByLabel.get("agent:navigator:warm_A:observatory_nodes_7d")).toBe(5);
+    expect(rowsByLabel.get("agent:navigator:warm_A:observatory_stats_7d")).toBe(15);
+    expect(rowsByLabel.get("agent:navigator:warm_A") ?? 0).toBe(0);
+    expect(rowsByLabel.get("agent:navigator") ?? 0).toBe(0);
+    const total = [...rowsByLabel.values()].reduce((a, b) => a + b, 0);
+    expect(total).toBe(20);
+  });
+
+  it("Phase B is sequential under its own budget and meters per target (a timeout's late reads → that target's :bg)", async () => {
+    const { rowsByLabel, env, rootCtx, drain } = meteredFixture(4);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const tracked = (path: string, slow: boolean) => ({
+      phase: "B" as const,
+      path,
+      consumer: "test",
+      handler: async (_req: Request, e: Env) => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        if (slow) await gate;
+        await e.DB.prepare("SELECT 1").all();
+        inFlight--;
+        return new Response("{}");
+      },
+    });
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const result = await withD1Meter(env, "agent:navigator", (navEnv, navCtx) =>
+        runMeteredWarmPhase(navEnv, "B", [
+          tracked("/api/agents", false),
+          tracked("/api/admin/dashboard", true),
+          tracked("/api/intel/critical-banner", false),
+        ], false, { callTimeoutMs: 20 }, navCtx!), rootCtx);
+      expect(maxInFlight).toBe(1);
+      expect(result).toEqual({ ok: 1, failed: 1, timedOut: ["/api/admin/dashboard"], skipped: ["/api/intel/critical-banner"] });
+      const warn = logSpy.mock.calls
+        .map((c) => JSON.parse(String(c[0])) as Record<string, unknown>)
+        .find((e) => e.event === "navigator_warm_phase_budget_exhausted");
+      // Phase B's own budget (45s), not Phase D's 20s default.
+      expect(warn).toMatchObject({ phase: "B", reason: "call_timeout", budget_ms: 45_000 });
+    } finally {
+      logSpy.mockRestore();
+    }
+    release();
+    await drain();
+    expect(rowsByLabel.get("agent:navigator:warm_B:agents")).toBe(4);
+    expect(rowsByLabel.get("agent:navigator:warm_B:admin_dashboard:bg")).toBe(4);
+    expect(rowsByLabel.get("agent:navigator:warm_B:admin_dashboard") ?? 0).toBe(0);
+    expect(rowsByLabel.has("agent:navigator:warm_B:intel_critical_banner")).toBe(false);
+    expect(rowsByLabel.get("agent:navigator") ?? 0).toBe(0);
+  });
+});
+
+describe("diagnostics roll-up of the per-target warm rows (review L4)", () => {
+  const row = (endpoint: string, rows_read: number) => ({ endpoint, rows_read, rows_written: 1, queries: 2, points: 3 });
+  it("sums every warm label (incl. :bg) into one marked roll-up row and ignores other labels", () => {
+    const rows = [
+      row("agent:navigator:warm_B:admin_dashboard", 100),
+      row("agent:navigator:warm_B:admin_dashboard:bg", 10),
+      row("agent:navigator:warm_A:observatory_nodes_7d", 5),
+      row("agent:navigator", 1_000),
+      row("cron:7 * * * *", 50),
+    ];
+    expect(navigatorWarmRollup(rows)).toEqual([{
+      endpoint: NAVIGATOR_WARM_ROLLUP_ENDPOINT,
+      rows_read: 115, rows_written: 3, queries: 6, points: 9,
+      rollup: true, targets: 2,
+    }]);
+    // The roll-up endpoint itself is not a warm label (no self-counting on re-fold).
+    expect(NAVIGATOR_WARM_ROLLUP_ENDPOINT.startsWith("agent:navigator:warm_")).toBe(false);
+  });
+  it("no warm rows → no roll-up", () => {
+    expect(navigatorWarmRollup([row("agent:navigator", 1)])).toEqual([]);
   });
 });
 

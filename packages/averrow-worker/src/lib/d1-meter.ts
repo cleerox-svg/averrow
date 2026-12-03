@@ -79,6 +79,14 @@ const INNER = Symbol("d1-meter.inner");
 // meterD1 uses it to keep layers exclusive (never proxy-on-proxy).
 const RAW_DB = Symbol("d1-meter.raw-db");
 
+/**
+ * Label prefix of Navigator's per-target warm meters
+ * (`agent:navigator:warm_<phase>:<slug>`, cron/navigator.ts
+ * navigatorWarmMeterLabel). Shared with the readers that fold them back
+ * together (diagnostics roll-up, db-health edge graph).
+ */
+export const NAVIGATOR_WARM_METER_PREFIX = "agent:navigator:warm_";
+
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null;
 }

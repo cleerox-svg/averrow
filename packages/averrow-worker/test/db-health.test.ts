@@ -101,6 +101,10 @@ describe("labels / window", () => {
     expect(parseEndpointLabel("feed:nrd_hagezi")).toEqual({ kind: "feed", source: "nrd_hagezi" });
     expect(parseEndpointLabel("workflow:nexus_run")).toEqual({ kind: "workflow", source: "nexus_run" });
     expect(parseEndpointLabel("observatory_nodes")).toEqual({ kind: "http", source: "observatory_nodes" });
+    // Navigator's 31 per-target warm labels (2026-12-03) fold into ONE edge source.
+    expect(parseEndpointLabel("agent:navigator:warm_B:threats_inflow_7d")).toEqual({ kind: "agent", source: "navigator:warm" });
+    expect(parseEndpointLabel("agent:navigator:warm_D:brands_stats:bg")).toEqual({ kind: "agent", source: "navigator:warm" });
+    expect(parseEndpointLabel("agent:navigator:warm_A2:observatory_nodes_30d")).toEqual({ kind: "agent", source: "navigator:warm" });
   });
   it("window defaults to 24h and rejects unknown values", () => {
     expect(parseDbWindow(null)).toBe("24h");
