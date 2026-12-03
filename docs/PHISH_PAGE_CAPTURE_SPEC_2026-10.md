@@ -151,16 +151,26 @@ Changes (`lib/page-capture-state.ts`; `page_state_reason` is free text):
     parkingcrew.net, sav.com, forsale.godaddy.com, or a subdomain of one), or
     godaddy.com / www.godaddy.com on a `/domainsearch`, `/domain-search` or
     `/forsale` path. Inputs on the page do not matter.
-  - **Text** (after the wall rule): ONLY on a page with no password field (a
-    kit match already won earlier; an identity box is allowed — on-domain sale
-    pages carry an email field in their offer form), a domain-anchored phrase
-    in title / text (`FOR_SALE_PHRASES`: "domain is for sale", "domain may be
-    for sale", "buy this domain", "get a price in 24 hours"), or
-    "<host> is for sale" for the target / final hostname (`www.` stripped),
-    or "make an offer" on a page that also says "domain" or names that host.
-    A shop listing's bare "Make an offer" with a card form is not parked; a
-    short "example.com is for sale!" page is `domain_for_sale`, not
-    `empty_page`.
+  - **Text** (after the wall rule), ONLY on a page with no password field (a
+    kit match already won earlier):
+    - with an identity input on the page (on-domain sale pages carry an
+      email field in their offer form): only "<target or final host> is for
+      sale" (host `www.`-stripped and word-bounded — `ample.com` does not
+      match inside "example.com"). Generic phrases do not count there, so an
+      email-first kit with a one-line "This domain may be for sale" stays
+      `identity_field`;
+    - with no input: also the domain-anchored phrases (`FOR_SALE_PHRASES`:
+      "domain is for sale", "domain may be for sale", "buy this domain",
+      "get a price in 24 hours"), and "make an offer" when "domain" or the
+      word-bounded host appears within 80 characters of it
+      (`OFFER_PROXIMITY_CHARS`), e.g. "make an offer on example.com".
+    A shop clone's "Make an offer" with its host only in the footer is not
+    parked; a short "example.com is for sale!" page is `domain_for_sale`, not
+    `empty_page`. Phrase scans are bounded `indexOf` loops, no regex.
+    Known limitation: an attacker can still write "<own host> is for sale" on
+    an email-first kit page to make it non-evidence; re-captures continue
+    (a `parked_or_empty` capture never ends the chain), so a later password
+    step or kit match is still caught.
 - **The vendor's own sign-in is not a fake** (`isOfficialIdpRedirect`, after
   the marketplace rule, before the password-field and kit rules) →
   `other` / `redirected_to_official_idp`, when ALL hold:

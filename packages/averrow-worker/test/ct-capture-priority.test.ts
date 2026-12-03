@@ -56,6 +56,11 @@ describe("CertStream capture tiers", () => {
       expect(hasCredentialLure(h, h, null, b), h).toBe(false);
     }
     expect(ctCaptureTier({ host: "paypallogin.com", key: "paypallogin.com", sharedSuffix: null, idpFamily: false, brandKeyword: "paypal" })).toBe("lure");
+    // A short brand keyword is never glued (accounting / verifying with brand "ing").
+    expect(hasCredentialLure("accounting.com", "accounting.com", null, "ing")).toBe(false);
+    expect(hasCredentialLure("verifying-acme.com", "verifying-acme.com", null, "ing")).toBe(false);
+    expect(hasCredentialLure("gcashlogin.com", "gcashlogin.com", null, "gcash")).toBe(true);
+    expect(hasCredentialLure("ubslogin.com", "ubslogin.com", null, "ubs")).toBe(false);
     // The hosting suffix never counts.
     expect(hasCredentialLure("acme.secure.workers.dev", "secure.workers.dev", "workers.dev")).toBe(true);
     expect(hasCredentialLure("acme-promo.pages.dev", "acme-promo.pages.dev", "pages.dev")).toBe(false);

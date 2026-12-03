@@ -317,12 +317,48 @@ describe("2026-12-03 precision fixes — real fixtures", () => {
     // Short page, no inputs: domain_for_sale, not empty_page.
     expect(classifyCapturePage(input({ targetUrl: "https://example.com/", finalUrl: "https://example.com/", title: "", bodyText: "example.com is for sale!", formActions: [] })))
       .toEqual({ state: "parked_or_empty", reason: "domain_for_sale" });
-    // "Make an offer" naming the host counts; a password field never yields to for-sale text.
-    expect(classifyCapturePage(input({ targetUrl: "https://example.com/", finalUrl: "https://example.com/", title: "example.com", bodyText: "Make an offer", formActions: [] })).reason)
+    // "Make an offer" with the host within ~80 chars counts (no inputs); a password field never yields to for-sale text.
+    expect(classifyCapturePage(input({ targetUrl: "https://example.com/", finalUrl: "https://example.com/", title: "Welcome", bodyText: "Make an offer on example.com today", formActions: [] })).reason)
+      .toBe("domain_for_sale");
+    expect(classifyCapturePage(input({ targetUrl: "https://example.com/", finalUrl: "https://example.com/", title: "Welcome", bodyText: "Like example.com? Make an offer", formActions: [] })).reason)
       .toBe("domain_for_sale");
     expect(classifyCapturePage(input({ targetUrl: "https://example.com/", finalUrl: "https://example.com/", title: "example.com is for sale", passwordFields: 1 })).state).toBe("live_login");
     // "is for sale" alone (a car listing) is not a domain sale.
     expect(classifyCapturePage(input({ title: "This car is for sale", bodyText: "Low mileage. Call us.", formActions: [] })).reason).not.toBe("domain_for_sale");
+  });
+
+  it("re-verify fixes: proximity, kits with inputs, word-bounded hosts", () => {
+    // Shop clone: "Make an offer" + card form, its own host only in the footer → not parked.
+    const filler = " Item specifics Condition New Brand Apple Model iPhone 15 Pro Storage 256 GB Colour Natural Titanium Seller ships within 1 day.";
+    const ebay = classifyCapturePage(input({
+      targetUrl: "https://ebay-deals-checkout.shop/item/123", finalUrl: "https://ebay-deals-checkout.shop/item/123",
+      title: "Apple iPhone 15 Pro | eBay", bodyText: `Buy It Now or Make an offer.${filler} Card number Expiry CVV Pay now © 2026 ebay-deals-checkout.shop`,
+      formActions: ["/pay"], identityInputs: 1, identityNearForm: true,
+    }));
+    expect(ebay).toEqual({ state: "other", reason: "identity_field" });
+    // …and the same page with NO inputs is not parked either (host is > 80 chars from the phrase).
+    expect(classifyCapturePage(input({
+      targetUrl: "https://ebay-deals-checkout.shop/item/123", finalUrl: "https://ebay-deals-checkout.shop/item/123",
+      title: "Apple iPhone 15 Pro | eBay", bodyText: `Buy It Now or Make an offer.${filler} © 2026 ebay-deals-checkout.shop`, formActions: [],
+    })).reason).not.toBe("domain_for_sale");
+    // Host-anchored sale page with an offer form's email box → parked.
+    expect(classifyCapturePage(input({
+      targetUrl: "https://example.com/", finalUrl: "https://example.com/", title: "example.com is for sale — make an offer",
+      bodyText: "Your email Offer Submit", identityInputs: 1, identityNearForm: true, formActions: ["/offer"],
+    }))).toEqual({ state: "parked_or_empty", reason: "domain_for_sale" });
+    // Email-first kit with one generic line → still identity_field (generic phrases need a page with no input).
+    expect(classifyCapturePage(input({
+      targetUrl: "https://acme-sso-login.com/", finalUrl: "https://acme-sso-login.com/signin", title: "Sign in",
+      bodyText: "Sign in with your Acme account. Email Next. This domain may be for sale.", identityInputs: 1, identityNearForm: true,
+    }))).toEqual({ state: "other", reason: "identity_field" });
+    // Word-bounded host: "ample.com" is not in "example.com is for sale".
+    expect(classifyCapturePage(input({
+      targetUrl: "https://ample.com/", finalUrl: "https://ample.com/", title: "Sign in", bodyText: "Note: example.com is for sale.",
+      identityInputs: 1, identityNearForm: true,
+    }))).toEqual({ state: "other", reason: "identity_field" });
+    expect(classifyCapturePage(input({
+      targetUrl: "https://ample.com/", finalUrl: "https://ample.com/", title: "Welcome", bodyText: "Make an offer on example.com today", formActions: [],
+    })).reason).not.toBe("domain_for_sale");
   });
 
   it("marketplace host list: aftermarket hosts and GoDaddy sale paths only", () => {

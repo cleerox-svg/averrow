@@ -218,12 +218,11 @@ export const TAKEDOWN_HTTP_STATUSES: readonly number[] = [404, 410, 451];
 
 /**
  * Domain-for-sale wording (title or visible text) → `parked_or_empty` /
- * `domain_for_sale`, ONLY on a page with no password field (a kit match
- * already won earlier; an identity box is fine — on-domain sale pages carry
- * an email field in their offer form). Domain-anchored: also
- * "<target or final host> is for sale" (isForSaleText); a shop listing's
- * "Make an offer" counts only when the page also says "domain" or names the
- * host (FOR_SALE_WITH_DOMAIN_PHRASES).
+ * `domain_for_sale`, ONLY on a page with no password field and — when the
+ * page has an identity input — only for "<host> is for sale"
+ * (isForSaleText). A shop listing's "Make an offer" counts only with
+ * "domain" or the host within OFFER_PROXIMITY_CHARS
+ * (FOR_SALE_WITH_DOMAIN_PHRASES).
  */
 export const FOR_SALE_PHRASES: readonly string[] = [
   "domain is for sale",
@@ -463,22 +462,79 @@ function pageHostNames(targetUrl: string | null | undefined, finalUrl: string | 
   return out;
 }
 
+/** Characters that can continue a hostname (lowercased text). */
+function isHostChar(c: string | undefined): boolean {
+  return c !== undefined && ((c >= "a" && c <= "z") || (c >= "0" && c <= "9") || c === "-" || c === ".");
+}
+
+/** Max occurrences inspected per needle (bounded scan over attacker text). */
+const MAX_OCCURRENCES = 50;
+/** "make an offer" counts only with "domain" or the host within this many
+ *  characters on either side. */
+export const OFFER_PROXIMITY_CHARS = 80;
+
 /**
- * Domain-anchored for-sale wording: FOR_SALE_PHRASES; "<host> is for sale"
- * for the target / final hostname; or "make an offer" on a page that also
- * says "domain" or names the host. A shop listing's bare "Make an offer" or a
- * car "is for sale" never counts.
+ * Index of `host` in `text` as a whole hostname (not inside a longer one:
+ * `ample.com` is not in "example.com"), at or after `from`; -1 if none.
+ * Before it: start or a non-hostname character. After it: end, a
+ * non-hostname character, or a `.` that ends the hostname (sentence end).
+ * Plain indexOf — no regex over attacker text.
  */
-function isForSaleText(title: string, body: string, hosts: readonly string[]): boolean {
-  if (includesAny(title, FOR_SALE_PHRASES) || includesAny(body, FOR_SALE_PHRASES)) return true;
-  for (const h of hosts) {
-    const p = `${h} is for sale`;
-    if (title.includes(p) || body.includes(p)) return true;
+function indexOfHost(text: string, host: string, from = 0): number {
+  let i = text.indexOf(host, from);
+  for (let n = 0; i !== -1 && n < MAX_OCCURRENCES; n++) {
+    const before = i === 0 ? undefined : text[i - 1];
+    const a = text[i + host.length];
+    const afterOk = a === undefined || !isHostChar(a) || (a === "." && !isHostChar(text[i + host.length + 1]) && text[i + host.length + 1] !== ".");
+    if (!isHostChar(before) && afterOk) return i;
+    i = text.indexOf(host, i + 1);
   }
-  const offer = includesAny(title, FOR_SALE_WITH_DOMAIN_PHRASES) || includesAny(body, FOR_SALE_WITH_DOMAIN_PHRASES);
-  if (!offer) return false;
-  if (title.includes("domain") || body.includes("domain")) return true;
-  return hosts.some((h) => title.includes(h) || body.includes(h));
+  return -1;
+}
+
+/** "<host> is for sale" with the host word-bounded. */
+function hasHostForSale(text: string, hosts: readonly string[]): boolean {
+  for (const h of hosts) {
+    const needle = `${h} is for sale`;
+    let i = text.indexOf(needle);
+    for (let n = 0; i !== -1 && n < MAX_OCCURRENCES; n++) {
+      if (i === 0 || !isHostChar(text[i - 1])) return true;
+      i = text.indexOf(needle, i + 1);
+    }
+  }
+  return false;
+}
+
+/** "make an offer" with "domain" or a word-bounded host within
+ *  OFFER_PROXIMITY_CHARS on either side. */
+function hasOfferNearDomain(text: string, hosts: readonly string[]): boolean {
+  for (const phrase of FOR_SALE_WITH_DOMAIN_PHRASES) {
+    let i = text.indexOf(phrase);
+    for (let n = 0; i !== -1 && n < MAX_OCCURRENCES; n++) {
+      const w = text.slice(Math.max(0, i - OFFER_PROXIMITY_CHARS), i + phrase.length + OFFER_PROXIMITY_CHARS);
+      if (w.includes("domain") || hosts.some((h) => indexOfHost(w, h) !== -1)) return true;
+      i = text.indexOf(phrase, i + 1);
+    }
+  }
+  return false;
+}
+
+/**
+ * Domain-anchored for-sale wording, by how much the page could be a kit:
+ *   - page with an identity / credential input (`hasInputs`; the caller has
+ *     already excluded a password field): ONLY "<target or final host> is for
+ *     sale" (word-bounded) — a kit can carry a one-line "This domain may be
+ *     for sale" to dodge evidence, so generic phrases do not count there;
+ *   - page with no input: also FOR_SALE_PHRASES, and "make an offer" with
+ *     "domain" or the host within OFFER_PROXIMITY_CHARS.
+ * A shop clone's "Make an offer" (host only in its footer) or a car "is for
+ * sale" never counts.
+ */
+function isForSaleText(title: string, body: string, hosts: readonly string[], hasInputs: boolean): boolean {
+  if (hasHostForSale(title, hosts) || hasHostForSale(body, hosts)) return true;
+  if (hasInputs) return false;
+  if (includesAny(title, FOR_SALE_PHRASES) || includesAny(body, FOR_SALE_PHRASES)) return true;
+  return hasOfferNearDomain(title, hosts) || hasOfferNearDomain(body, hosts);
 }
 
 /** 2xx / 3xx final response, or no status at all (the page committed but the
@@ -510,8 +566,9 @@ function isCfInterstitial(title: string, body: string, status: number | null): b
  *   7. suspension / removal notice                            → takedown
  *   8. HTTP 404/410/451 with no credential field              → takedown (http_<status>, not definitive)
  *   9. anti-bot wall (cf_challenge / blank_page)              → blocked
- *  10. no password field + domain-anchored for-sale phrase
- *      (incl. "<host> is for sale")                           → parked_or_empty (domain_for_sale)
+ *  10. no password field + for-sale text (isForSaleText): with
+ *      an identity input only "<host> is for sale"; with no
+ *      input also the generic domain-anchored phrases         → parked_or_empty (domain_for_sale)
  *  11. parking phrase / lander path                           → parked_or_empty
  *  12. no wall + rendered OK + email/username input in a form
  *      with its own submit (or beside a password step)        → other (identity_field)
@@ -554,7 +611,7 @@ export function classifyCapturePage(input: PageStateInput): PageStateVerdict {
 
   if (wall) return { state: "blocked", reason: wall };
 
-  if (pw === 0 && isForSaleText(title, body, pageHostNames(input.targetUrl, input.finalUrl))) {
+  if (pw === 0 && isForSaleText(title, body, pageHostNames(input.targetUrl, input.finalUrl), ident > 0)) {
     return { state: "parked_or_empty", reason: DOMAIN_FOR_SALE_REASON };
   }
   if (includesAny(title, PARKED_PHRASES) || includesAny(body, PARKED_PHRASES)) {

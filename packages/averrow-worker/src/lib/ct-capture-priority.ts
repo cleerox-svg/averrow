@@ -23,8 +23,8 @@
  * quota is reachable by 24:00. From 18:00 UTC (CT_IDP_ROLLOVER_HOUR) the
  * tenant tier may also borrow IdP quota the IdP tier is not on pace to need
  * (unused IdP quota minus what the rest of the day would earn at the IdP
- * daily rate), the borrow itself paced linearly from 0 at 18:00 to all of it
- * at 24:00. The total never exceeds
+ * daily rate), the borrow itself scaled linearly from 0 at 18:00 towards the
+ * full surplus at 24:00. The total never exceeds
  * CT_CAPTURES_PER_DAY. Items are taken in tier order within a flush (stable
  * within a tier).
  */
@@ -64,8 +64,10 @@ export function tierAllowance(tier: CtCaptureTier, now: Date): number {
 /**
  * IdP quota the tenant tier may borrow at `now` given IdP's spend so far:
  * the unused IdP quota minus what IdP would still earn at its daily rate for
- * the rest of the day, itself paced linearly from 0 at 18:00 UTC to all of it
- * at 24:00 — so one flush just after 18:00 cannot enqueue the whole surplus.
+ * the rest of the day, itself scaled linearly from 0 at 18:00 UTC towards
+ * the full surplus at 24:00 (rounded down — just before midnight it is the
+ * surplus minus at most one) — so one flush just after 18:00 cannot enqueue
+ * the whole surplus.
  */
 export function idpRollover(idpUsed: number, now: Date): number {
   if (now.getUTCHours() < CT_IDP_ROLLOVER_HOUR) return 0;
@@ -115,10 +117,14 @@ export function ctChosenLabels(host: string, key: string, sharedSuffix: string |
   return suffix && h.endsWith(suffix) ? h.slice(0, h.length - suffix.length) : h;
 }
 
+/** Shortest brand keyword that may be glued to a lure word (a short keyword
+ *  such as "ing" would make accounting / verifying lure names). */
+export const CT_MIN_GLUED_BRAND_LENGTH = 5;
+
 /** `token` = brand + lure words, or lure words + brand (digits stripped). */
 function isBrandGluedLure(token: string, brand: string): boolean {
   const t = token.replace(/\d+$/, "");
-  if (brand.length < 3 || t.length <= brand.length) return false;
+  if (brand.length < CT_MIN_GLUED_BRAND_LENGTH || t.length <= brand.length) return false;
   if (t.startsWith(brand) && isLureCompound(t.slice(brand.length))) return true;
   return t.endsWith(brand) && isLureCompound(t.slice(0, t.length - brand.length));
 }
