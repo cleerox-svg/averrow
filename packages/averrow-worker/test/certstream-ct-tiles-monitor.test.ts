@@ -10,7 +10,7 @@
 //     with a reason (never healthy) until tiles are processed.
 
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { CertStreamMonitor, CERTSTREAM_BRAND_SETS_CACHE_KEY, CT_CAPTURES_PER_DAY } from "../src/durableObjects/CertStreamMonitor";
+import { CertStreamMonitor, CERTSTREAM_BRAND_SETS_CACHE_KEY, CT_CAPTURES_PER_DAY, CT_CAPTURE_PRIORITY_RESERVE } from "../src/durableObjects/CertStreamMonitor";
 import { CtBrandMatcher } from "../src/lib/ct-brand-matcher";
 import { seedValue } from "../src/lib/cached-value";
 import { CT_TILE_WIDTH, extractCertFields, parseDataTile } from "../src/lib/ct-tiles";
@@ -396,6 +396,39 @@ describe.skipIf(!hasSqlite())("CertStreamMonitor page-capture cap", () => {
     mon.handleCert(rec(["okta-account-verify.top"]));
     await flush(mon);
     expect(capStats(mon)).toMatchObject({ certsWritten: 3, capturesQueued: 1, capturesCapped: 2 });
+  });
+
+  it("every inserted CT threat is a candidate, best-first; the last 100 of the day go to IdP / tenant names only", async () => {
+    const raw = openDerivedDb(["threats"]);
+    const fc = fakeCtx();
+    const today = new Date().toISOString().slice(0, 10);
+    fc.store.set("ct:captures", { day: today, count: CT_CAPTURES_PER_DAY - CT_CAPTURE_PRIORITY_RESERVE - 1 });
+    const mon = withBrand(new CertStreamMonitor(fc.ctx, { DB: d1FromSqlite(raw), CACHE: fakeKv() } as unknown as Env), false);
+    // Brand typosquats with a lure word (tier 3), queued FIRST in the flush…
+    mon.handleCert(rec(["poltronieri-login.top"]));
+    mon.handleCert(rec(["poltronieri-secure.top"]));
+    // …and an IdP-family name (tier 1) after them.
+    mon.handleCert(rec(["okta-secure-login-verify.top"]));
+    await flush(mon);
+    const st = (mon as unknown as { stats: { certsWritten: number; capturesQueued: number; capturesCapped: number;
+      capturesQueuedByTier: Record<string, number>; capturesCappedByTier: Record<string, number> } }).stats;
+    // One open slot (299 → 300): the IdP name takes it first, then the reserve
+    // admits no lure-tier name.
+    expect(st).toMatchObject({ certsWritten: 3, capturesQueued: 1, capturesCapped: 2 });
+    expect(st.capturesQueuedByTier).toEqual({ idp: 1, tenant: 0, lure: 0, other: 0 });
+    expect(st.capturesCappedByTier).toEqual({ idp: 0, tenant: 0, lure: 2, other: 0 });
+    expect(fc.store.get("ct:captures")).toEqual({ day: today, count: CT_CAPTURES_PER_DAY - CT_CAPTURE_PRIORITY_RESERVE });
+  });
+
+  it("a non-IdP brand typosquat is captured while the open budget lasts", async () => {
+    const raw = openDerivedDb(["threats"]);
+    const fc = fakeCtx();
+    const mon = withBrand(new CertStreamMonitor(fc.ctx, { DB: d1FromSqlite(raw), CACHE: fakeKv() } as unknown as Env), false);
+    mon.handleCert(rec(["poltronieri-login.top"]));
+    await flush(mon);
+    const st = (mon as unknown as { stats: { capturesQueued: number; capturesQueuedByTier: Record<string, number> } }).stats;
+    expect(st.capturesQueued).toBe(1);
+    expect(st.capturesQueuedByTier).toEqual({ idp: 0, tenant: 0, lure: 1, other: 0 });
   });
 
   it("a new UTC day resets the budget", async () => {
