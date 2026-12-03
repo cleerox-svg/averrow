@@ -896,7 +896,7 @@ page_capture: */10 * * * *  (every 10 min — phishing page evidence capture, sp
                              fire as separate events at :00/:10/…, so neither double-runs.
                              Calls `executeAgent` on the `page_capture` AgentModule
                              (`agent_runs` + telemetry `agent_events` `pages_captured`).
-                             Batch of 5 captures/tick (`CAPTURE_BATCH`). Hour-only gate (UTC
+                             Batch of 8 captures/tick (`CAPTURE_BATCH`, ~1,150/day). Hour-only gate (UTC
                              hour 0) runs the daily 180-day expiry sweep, deduped by a KV
                              day stamp (`page_capture:sweep:<date>`) — no minute gate. No AI.
                              Needs R2 `PHISH_CAPTURES` + `[browser]` `BROWSER` (prod only;
@@ -1844,7 +1844,13 @@ page_captures             ← Phishing-page capture queue + evidence index (migr
                             scanners); partial idx_page_captures_recapture_due, promoted ≤5/run at run start).
                             takedown / unreachable / parking-lander captures are never takedown evidence (empty_page
                             is neutral); a live_login capture upgrades a non-live takedown_requests.screenshot_url.
-                            page_state is not in the hashed meta.json
+                            page_state is not in the hashed meta.json.
+                            "Live" means password_field / kit_match only: an identity-only page is
+                            `other` / `identity_field` (legacy `live_login` / `identity_field` rows are read as
+                            `other`); for-sale / marketplace pages are `parked_or_empty` / `domain_for_sale`; a
+                            redirect to a genuine vendor IdP sign-in (not an OAuth `client_id` consent URL) is
+                            `other` / `redirected_to_official_idp`. The capture fetch guard blocks only our own
+                            `cleerox.workers.dev` account, not all of workers.dev (webhook guard still does)
 page_capture_kit_matches  ← IOK phishing-kit rule matches per capture (migration 0333; PK capture_id + rule_id),
                             replaced on re-evaluation, deleted when the capture expires. Staff-only context:
                             read only by `GET /api/intel/identity-threats/detections/:threatId`, never a
