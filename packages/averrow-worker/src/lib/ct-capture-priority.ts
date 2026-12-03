@@ -17,12 +17,14 @@
  *   `other`   10 — the rest (brand typosquats with no lure in the name).
  *
  * tenant / lure / other are PACED: by a given moment of the UTC day a tier may
- * have spent at most max(floor, quota × elapsed fraction of the day), with a
- * floor of CT_PACED_FLOOR_FRACTION (10%) of the quota available from 00:00 —
- * so a burst in the first hour cannot spend the day. From 18:00 UTC
- * (CT_IDP_ROLLOVER_HOUR) the tenant tier may also borrow IdP quota the IdP
- * tier is not on pace to need: unused IdP quota minus what the rest of the
- * day would earn at the IdP daily rate. The total never exceeds
+ * have spent at most max(floor, ceil(quota × elapsed fraction of the day)),
+ * with a floor of CT_PACED_FLOOR_FRACTION (10%) of the quota available from
+ * 00:00 — so a burst in the first hour cannot spend the day, and the full
+ * quota is reachable by 24:00. From 18:00 UTC (CT_IDP_ROLLOVER_HOUR) the
+ * tenant tier may also borrow IdP quota the IdP tier is not on pace to need
+ * (unused IdP quota minus what the rest of the day would earn at the IdP
+ * daily rate), the borrow itself paced linearly from 0 at 18:00 to all of it
+ * at 24:00. The total never exceeds
  * CT_CAPTURES_PER_DAY. Items are taken in tier order within a flush (stable
  * within a tier).
  */
@@ -49,27 +51,40 @@ export function utcDayFraction(now: Date): number {
   return Math.min(1, Math.max(0, ms / 86_400_000));
 }
 
-/** How many captures a tier may have spent by `now` (before any rollover). */
+/** How many captures a tier may have spent by `now` (before any rollover).
+ *  Rounded UP so a paced tier reaches its full quota by the end of the day
+ *  (the total stays ≤ CT_CAPTURES_PER_DAY — allocateCtCaptures enforces it). */
 export function tierAllowance(tier: CtCaptureTier, now: Date): number {
   const quota = CT_TIER_QUOTAS[tier];
   if (!PACED_TIERS.has(tier)) return quota;
   const floor = Math.ceil(quota * CT_PACED_FLOOR_FRACTION);
-  return Math.min(quota, Math.max(floor, Math.floor(quota * utcDayFraction(now))));
+  return Math.min(quota, Math.max(floor, Math.ceil(quota * utcDayFraction(now))));
 }
 
-/** IdP quota the tenant tier may borrow at `now` given IdP's spend so far. */
+/**
+ * IdP quota the tenant tier may borrow at `now` given IdP's spend so far:
+ * the unused IdP quota minus what IdP would still earn at its daily rate for
+ * the rest of the day, itself paced linearly from 0 at 18:00 UTC to all of it
+ * at 24:00 — so one flush just after 18:00 cannot enqueue the whole surplus.
+ */
 export function idpRollover(idpUsed: number, now: Date): number {
   if (now.getUTCHours() < CT_IDP_ROLLOVER_HOUR) return 0;
-  const stillNeeded = Math.ceil(CT_TIER_QUOTAS.idp * (1 - utcDayFraction(now)));
-  return Math.max(0, CT_TIER_QUOTAS.idp - Math.max(0, idpUsed) - stillNeeded);
+  const f = utcDayFraction(now);
+  const stillNeeded = Math.ceil(CT_TIER_QUOTAS.idp * (1 - f));
+  const surplus = Math.max(0, CT_TIER_QUOTAS.idp - Math.max(0, idpUsed) - stillNeeded);
+  const start = CT_IDP_ROLLOVER_HOUR / 24;
+  const pace = Math.min(1, Math.max(0, (f - start) / (1 - start)));
+  return Math.floor(surplus * pace);
 }
 
 /**
  * Credential-lure words, matched as whole tokens of the attacker-chosen part
  * of the name (split on `.`, `-`, `_`), with trailing digits ignored
  * (`login2`), or a token made only of lure words (`securelogin`,
- * `loginverify`), or two adjacent tokens that join into one (`sign-in`).
- * Never a substring: accountant, insecure, association, author do not match.
+ * `loginverify`), or two adjacent tokens that join into one (`sign-in`), or
+ * the matched BRAND keyword glued to lure words (`paypallogin`,
+ * `metamaskwallet`, `loginpaypal`). Never a substring: accountant, insecure,
+ * association, author do not match.
  */
 export const CT_LURE_WORDS: readonly string[] = [
   "login", "signin", "verify", "secure", "account", "password", "wallet", "sso", "auth",
@@ -100,12 +115,23 @@ export function ctChosenLabels(host: string, key: string, sharedSuffix: string |
   return suffix && h.endsWith(suffix) ? h.slice(0, h.length - suffix.length) : h;
 }
 
-/** True when the attacker-chosen part of the name carries a credential lure. */
-export function hasCredentialLure(host: string, key: string, sharedSuffix: string | null): boolean {
+/** `token` = brand + lure words, or lure words + brand (digits stripped). */
+function isBrandGluedLure(token: string, brand: string): boolean {
+  const t = token.replace(/\d+$/, "");
+  if (brand.length < 3 || t.length <= brand.length) return false;
+  if (t.startsWith(brand) && isLureCompound(t.slice(brand.length))) return true;
+  return t.endsWith(brand) && isLureCompound(t.slice(0, t.length - brand.length));
+}
+
+/** True when the attacker-chosen part of the name carries a credential lure.
+ *  `brandKeyword` = the matcher's brand keyword for this name, if any. */
+export function hasCredentialLure(host: string, key: string, sharedSuffix: string | null, brandKeyword?: string | null): boolean {
   const tokens = ctChosenLabels(host, key, sharedSuffix).split(/[.\-_]+/).filter((t) => t.length > 0);
+  const brand = (brandKeyword ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
   for (let i = 0; i < tokens.length; i++) {
     if (isLureCompound(tokens[i]!)) return true;
     if (i + 1 < tokens.length && isLureCompound(tokens[i]! + tokens[i + 1]!)) return true;
+    if (brand && isBrandGluedLure(tokens[i]!, brand)) return true;
   }
   return false;
 }
@@ -118,12 +144,14 @@ export interface CtCaptureCandidate {
   sharedSuffix: string | null;
   /** tagThreat said IdP-family. */
   idpFamily: boolean;
+  /** The brand keyword the matcher credited (PendingMatch.brandMatch), if any. */
+  brandKeyword?: string | null;
 }
 
 export function ctCaptureTier(c: CtCaptureCandidate): CtCaptureTier {
   if (c.idpFamily) return "idp";
   if (c.sharedSuffix) return "tenant";
-  return hasCredentialLure(c.host, c.key, c.sharedSuffix) ? "lure" : "other";
+  return hasCredentialLure(c.host, c.key, c.sharedSuffix, c.brandKeyword) ? "lure" : "other";
 }
 
 export interface CtCaptureAllocation {
@@ -149,17 +177,15 @@ export function allocateCtCaptures(
   const order = tiers.map((t, i) => ({ t, i, rank: CT_CAPTURE_TIERS.indexOf(t) }))
     .sort((a, b) => a.rank - b.rank || a.i - b.i);
   const n: CtTierCounts = { idp: Math.max(0, used.idp), tenant: Math.max(0, used.tenant), lure: Math.max(0, used.lure), other: Math.max(0, used.other) };
-  const allowance: CtTierCounts = {
-    idp: tierAllowance("idp", now),
-    tenant: tierAllowance("tenant", now) + idpRollover(n.idp, now),
-    lure: tierAllowance("lure", now),
-    other: tierAllowance("other", now),
-  };
+  // The tenant borrow reads IdP's spend AFTER this flush's IdP items (tier
+  // order puts them first), so IdP enqueued in the same flush is not lent out.
+  const allowance = (t: CtCaptureTier): number =>
+    tierAllowance(t, now) + (t === "tenant" ? idpRollover(n.idp, now) : 0);
   const allowed: number[] = [];
   const queuedByTier = zeroTierCounts();
   const cappedByTier = zeroTierCounts();
   for (const { t, i } of order) {
-    if (n[t] < allowance[t] && total(n) < CT_CAPTURES_PER_DAY) {
+    if (n[t] < allowance(t) && total(n) < CT_CAPTURES_PER_DAY) {
       allowed.push(i);
       queuedByTier[t]++;
       n[t]++;

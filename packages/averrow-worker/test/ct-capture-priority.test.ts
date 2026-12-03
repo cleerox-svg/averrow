@@ -46,6 +46,16 @@ describe("CertStream capture tiers", () => {
       "acmeverify.net", "ssoportal-acme.com", "authorize-acme.com", "acme-promo.com"]) {
       expect(hasCredentialLure(h, h, null), h).toBe(false);
     }
+    // The matched brand glued to lure words.
+    expect(hasCredentialLure("paypallogin.com", "paypallogin.com", null, "paypal")).toBe(true);
+    expect(hasCredentialLure("metamaskwallet.com", "metamaskwallet.com", null, "metamask")).toBe(true);
+    expect(hasCredentialLure("gcashlogin-web.pages.dev", "gcashlogin-web.pages.dev", "pages.dev", "gcash")).toBe(true);
+    expect(hasCredentialLure("secureloginpaypal.net", "secureloginpaypal.net", null, "paypal")).toBe(true);
+    expect(hasCredentialLure("paypallogin.com", "paypallogin.com", null)).toBe(false); // no brand → no glued match
+    for (const [h, b] of [["acmeaccountant.com", "acme"], ["insecureacme.com", "acme"], ["acmeauthor.com", "acme"], ["acmepromo.com", "acme"]] as const) {
+      expect(hasCredentialLure(h, h, null, b), h).toBe(false);
+    }
+    expect(ctCaptureTier({ host: "paypallogin.com", key: "paypallogin.com", sharedSuffix: null, idpFamily: false, brandKeyword: "paypal" })).toBe("lure");
     // The hosting suffix never counts.
     expect(hasCredentialLure("acme.secure.workers.dev", "secure.workers.dev", "workers.dev")).toBe(true);
     expect(hasCredentialLure("acme-promo.pages.dev", "acme-promo.pages.dev", "pages.dev")).toBe(false);
@@ -56,9 +66,13 @@ describe("pacing", () => {
   it("IdP is not paced; tenant / lure / other accrue linearly with a 10% floor from 00:00", () => {
     expect(tierAllowance("idp", at(0))).toBe(250);
     expect([tierAllowance("tenant", at(0)), tierAllowance("lure", at(0)), tierAllowance("other", at(0))]).toEqual([10, 4, 1]);
-    expect([tierAllowance("tenant", at(6)), tierAllowance("lure", at(6)), tierAllowance("other", at(6))]).toEqual([25, 10, 2]);
+    expect([tierAllowance("tenant", at(6)), tierAllowance("lure", at(6)), tierAllowance("other", at(6))]).toEqual([25, 10, 3]);
     expect([tierAllowance("tenant", at(12)), tierAllowance("lure", at(12)), tierAllowance("other", at(12))]).toEqual([50, 20, 5]);
-    expect(tierAllowance("tenant", at(23, 59))).toBe(99);
+    // The full quota is reachable by the end of the day.
+    const lastSecond = new Date(Date.UTC(2026, 11, 3, 23, 59, 59));
+    expect([tierAllowance("tenant", lastSecond), tierAllowance("lure", lastSecond), tierAllowance("other", lastSecond)]).toEqual([100, 40, 10]);
+    const day = allocateCtCaptures([...many("idp", 300), ...many("tenant", 300), ...many("lure", 300), ...many("other", 300)], used(), lastSecond);
+    expect(day.usedAfter).toEqual({ idp: 250, tenant: 100, lure: 40, other: 10 });
   });
 
   it("a burst in the first hours cannot spend the tenant tier for the day", () => {
@@ -75,13 +89,17 @@ describe("pacing", () => {
     expect(idp.cappedByTier.idp).toBe(50);
   });
 
-  it("from 18:00 UTC the tenant tier may borrow IdP quota IdP is not on pace to need", () => {
+  it("from 18:00 UTC the tenant tier may borrow IdP quota IdP is not on pace to need — paced 18:00 → 24:00", () => {
     expect(idpRollover(0, at(17, 59))).toBe(0);
-    // At 18:00 a quarter of the day remains → IdP keeps ceil(250 × 0.25) = 63.
-    expect(idpRollover(100, at(18))).toBe(250 - 100 - 63);
-    expect(idpRollover(240, at(18))).toBe(0);
-    const late = allocateCtCaptures(many("tenant", 500), used({ idp: 100, tenant: 75 }), at(18));
-    expect(late.usedAfter.tenant).toBe(75 + 87);
+    expect(idpRollover(100, at(18))).toBe(0); // the borrow itself starts at 0
+    // 21:00: surplus = 250 - 100 - ceil(250 × 0.125) = 118, half of it available.
+    expect(idpRollover(100, at(21))).toBe(59);
+    expect(idpRollover(240, at(21))).toBe(0);
+    // One flush just after 18:00 cannot enqueue the whole surplus.
+    const early = allocateCtCaptures(many("tenant", 500), used({ idp: 0, tenant: 75 }), at(18, 5));
+    expect(early.usedAfter.tenant).toBeLessThan(75 + 20);
+    const late = allocateCtCaptures(many("tenant", 500), used({ idp: 100, tenant: 75 }), at(21));
+    expect(late.usedAfter.tenant).toBe(tierAllowance("tenant", at(21)) + 59);
     // Never past the 400 total.
     const full = allocateCtCaptures(many("tenant", 500), used({ idp: 0, tenant: 0, lure: 40, other: 10 }), at(23, 59));
     expect(full.usedAfter.tenant + 50).toBeLessThanOrEqual(400);

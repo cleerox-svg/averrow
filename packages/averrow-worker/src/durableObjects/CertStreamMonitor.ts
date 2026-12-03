@@ -1046,7 +1046,7 @@ export class CertStreamMonitor {
         const idpFamily = !!idpTags[i] && isIdpFamilyTag(idpTags[i]);
         return [{
           threatId: threatIds[i]!, maliciousDomain: m.key, maliciousUrl: `https://${m.domain}`, idpFamily,
-          tier: ctCaptureTier({ host: m.domain, key: m.key, sharedSuffix: m.sharedSuffix ?? null, idpFamily }),
+          tier: ctCaptureTier({ host: m.domain, key: m.key, sharedSuffix: m.sharedSuffix ?? null, idpFamily, brandKeyword: m.brandMatch }),
         }];
       });
       if (captureItems.length > 0) {
@@ -1084,13 +1084,6 @@ export class CertStreamMonitor {
     }
   }
 
-  /**
-   * Reserve page captures from today's per-tier quotas (UTC day, DO storage
-   * record {day, count, tiers}; a new UTC day starts at zero) for candidates
-   * of the given tiers (allocateCtCaptures). Returns the allowed candidate
-   * indexes in enqueue order. A storage failure allows none (fail closed:
-   * the queue is shared). `count` keeps the day total for older readers.
-   */
   /** Today's per-tier capture spend vs. quota and current paced allowance (/stats). */
   private async captureBudgetView(): Promise<{
     day: string; used: CtTierCounts; quotas: CtTierCounts; allowanceNow: CtTierCounts;
@@ -1115,6 +1108,13 @@ export class CertStreamMonitor {
     }
   }
 
+  /**
+   * Reserve page captures from today's per-tier quotas (UTC day, DO storage
+   * record {day, count, tiers}; a new UTC day starts at zero) for candidates
+   * of the given tiers (allocateCtCaptures). Returns the allowed candidate
+   * indexes in enqueue order. A storage failure allows none (fail closed:
+   * the queue is shared). `count` keeps the day total for older readers.
+   */
   private async takeCaptureBudget(tiers: CtCaptureTier[]): Promise<number[]> {
     const now = new Date();
     const day = now.toISOString().slice(0, 10);
