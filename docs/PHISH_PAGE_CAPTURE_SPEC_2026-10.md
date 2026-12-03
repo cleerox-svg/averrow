@@ -151,22 +151,28 @@ Changes (`lib/page-capture-state.ts`; `page_state_reason` is free text):
     parkingcrew.net, sav.com, forsale.godaddy.com, or a subdomain of one), or
     godaddy.com / www.godaddy.com on a `/domainsearch`, `/domain-search` or
     `/forsale` path. Inputs on the page do not matter.
-  - **Text** (after the wall rule): ONLY on a page with no password and no
-    identity input, a domain-anchored phrase in title / text
-    (`FOR_SALE_PHRASES`: "domain is for sale", "domain may be for sale",
-    "buy this domain", "get a price in 24 hours"; "make an offer" counts only
-    when the page also says "domain"). A shop listing's "Make an offer" with a
-    card form is not parked; a sale lander with an email box on its OWN host
-    is `identity_field`.
+  - **Text** (after the wall rule): ONLY on a page with no password field (a
+    kit match already won earlier; an identity box is allowed — on-domain sale
+    pages carry an email field in their offer form), a domain-anchored phrase
+    in title / text (`FOR_SALE_PHRASES`: "domain is for sale", "domain may be
+    for sale", "buy this domain", "get a price in 24 hours"), or
+    "<host> is for sale" for the target / final hostname (`www.` stripped),
+    or "make an offer" on a page that also says "domain" or names that host.
+    A shop listing's bare "Make an offer" with a card form is not parked; a
+    short "example.com is for sale!" page is `domain_for_sale`, not
+    `empty_page`.
 - **The vendor's own sign-in is not a fake** (`isOfficialIdpRedirect`, after
   the marketplace rule, before the password-field and kit rules) →
   `other` / `redirected_to_official_idp`, when ALL hold:
   - the final host is the vendor's OWN sign-in infrastructure
     (`isOfficialIdpSignInHost`): `isIdpVendorOfficialHost` (okta.com and its
     corp subdomains such as login.okta.com, pingone.*, duosecurity.com …)
-    except that a Microsoft host counts only if it is one of
-    login.microsoftonline.com, login.microsoft.com, login.live.com,
-    account.live.com, account.microsoft.com; plus accounts.google.com. NEVER
+    except that a Microsoft host counts only if it is in
+    `MICROSOFT_SIGNIN_HOSTS` (login.microsoftonline.com / .us / .de,
+    login.partner.microsoftonline.cn, login.chinacloudapi.cn,
+    login.usgovcloudapi.net, login.windows.net, login.microsoft.com,
+    login.live.com, account.live.com, account.microsoft.com); plus
+    accounts.google.com. NEVER
     a tenant on an IdP platform (`*.okta.com`, `*.oktapreview.com`,
     `*.auth0.com` incl. regional, `*.onelogin.com`, `*.forgeblocks.com`) —
     free tenants carry custom attacker login pages — and never the rest of
@@ -176,8 +182,9 @@ Changes (`lib/page-capture-state.ts`; `page_state_reason` is free text):
     empty = the page itself; non-http(s) actions ignored) posts to the final
     host or the same vendor (same registrable domain, or both Microsoft);
   - the final URL is not an OAuth request (`client_id`) on a multi-tenant
-    consent plane (Microsoft login hosts incl. login.microsoft.com,
-    accounts.google.com).
+    consent plane (`CONSENT_PLANE_HOSTS` = every `MICROSOFT_SIGNIN_HOSTS`
+    entry + accounts.google.com, exact host match — always a subset of the
+    official sign-in hosts).
   Such a capture is NOT evidence (like the off-site decoy: never linked,
   never fills or upgrades `takedown_requests.screenshot_url`, skipped by
   catch-up) and ranks last among rendered pages as primary; it does not end
@@ -185,7 +192,11 @@ Changes (`lib/page-capture-state.ts`; `page_state_reason` is free text):
   lookalike that redirects to a genuine customer TENANT
   (`diligent.cloudflaresso.com` → `diligent.okta.com` "Diligent Corporation -
   Sign In") is classified normally — with its password field it is
-  `live_login` (it IS an Okta login reached from a lookalike). An
+  `live_login` (it IS an Okta login reached from a lookalike). Known
+  limitation: PingOne serves customer environments on shared vendor hosts
+  with the environment in the PATH (auth.pingone.com/<env-id>/…), so a
+  PingOne tenant reached from a lookalike reads `redirected_to_official_idp`
+  (path tenants are not distinguished). An
   oauth_consent_phishing landing (Microsoft / Google + `client_id`) is never
   `redirected_to_official_idp`: an email-first consent page is `other` /
   `identity_field` and stays evidence-eligible; Microsoft login WITHOUT
