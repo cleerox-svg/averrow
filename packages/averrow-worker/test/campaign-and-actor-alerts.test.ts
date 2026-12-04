@@ -921,6 +921,14 @@ describe("actor alert sweep diagnostic output", () => {
   });
 
   it("flags a forced cursor skip", () => {
-    expect(actorAlertSweepOutput({ ...base, cursor_forced: true }).severity).toBe("medium");
+    const o = actorAlertSweepOutput({ ...base, cursor_forced: true });
+    expect(o.severity).toBe("medium");
+    expect(o.summary).toContain("; failing head row skipped");
+  });
+
+  it("keeps a budget stop without errors at info", () => {
+    const o = actorAlertSweepOutput({ ...base, budget_stop: true });
+    expect(o.severity).toBe("info");
+    expect(o.summary).toContain("stopped on budget, resumes next run");
   });
 });
