@@ -33,12 +33,13 @@ export function contactEmail(key: ContactRoute["key"]): string {
   return CONTACT_ROUTES.find((r) => r.key === key)?.email ?? "";
 }
 
-/** Press boilerplate. Approved phrasing: DISCLOSURE_REGISTER L42/L43 and section 3.11. */
+/** Press boilerplate. Approved phrasing: DISCLOSURE_REGISTER L53 and section 3.12. */
 export const BOILERPLATE =
-  "Averrow is a digital risk protection platform operated by LRX Enterprises Inc., a Canadian company. " +
-  "It finds look-alike domains, impersonation accounts, copycat apps and phishing aimed at a brand, and files " +
-  "takedowns for look-alike domains and phishing URLs under the customer's authorization. Hosting providers and " +
-  "registrars decide whether to remove content. A free domain scan needs no signup.";
+  "Averrow provides brand protection that traces the operation. It finds look-alike domains, impersonation " +
+  "accounts, copycat apps and phishing aimed at a brand, and files takedowns for look-alike domains and " +
+  "phishing URLs under the customer's authorization; on the Enterprise plan it groups phishing domains that " +
+  "share hosting or certificates into operations. Hosting providers and registrars decide whether to remove " +
+  "content. Averrow is operated by LRX Enterprises Inc., a Canadian company. A free domain scan needs no signup.";
 
 /**
  * R3 brand assets (facelift 2026-11, BRAND_BRIEF §9 G1). Shipped from

@@ -4,9 +4,11 @@
  * the product-page kit in src/components/product/.
  *
  * Disclosure (docs/DISCLOSURE_REGISTER.md rows L25, L33, §3.5, §3.9):
- *  - Claims only what customers get: an alert when a significant campaign or a
- *    known actor targets their brand; each threat shows the campaign it belongs
- *    to; actor links come from public reporting.
+ *  - Claims only what customers get: an alert when a significant campaign
+ *    targets their brand (Enterprise), or when threat intelligence links
+ *    activity against it to a threat actor (an intelligence link, not a confirmed
+ *    attribution); each threat shows the campaign it belongs to; actor links
+ *    come from public reporting.
  *  - Clustering signals are named no further than "shared certificates and
  *    hosting". No "registrar" or "registration pattern", no lane names, no
  *    thresholds, no cadence.
@@ -31,7 +33,7 @@ import type { SampleRow, ScopeRow, Step } from "../../components/product/types";
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, "");
 
-/** Illustrative graph: four lookalike domains, two shared things, one operation. */
+/** Illustrative graph: four phishing domains, two shared things, one operation. */
 const domains = [
   { label: "acme-login.example", y: 30 },
   { label: "acme-pay.example", y: 100 },
@@ -82,21 +84,21 @@ const steps: Step[] = [
 ];
 
 const facts = [
-  { lead: "Alerts that matter.", text: "You're alerted when a significant campaign or a known threat actor targets your brand." },
+  { lead: "Alerts that matter.", text: "You're alerted when a significant campaign targets your brand, or when threat intelligence links activity against it to a threat actor." },
   { lead: "The campaign on each threat.", text: "Every linked threat shows the campaign it belongs to." },
   { lead: "Actors from public reporting.", text: "Where reporting names the actor, we show it. We don't guess." },
 ];
 
 const youGetRows: SampleRow[] = [
   { text: "A significant campaign is targeting Acme", status: "Alert, with the campaign it belongs to", pill: "Campaign alert", tone: "high" },
-  { text: "A known threat actor is targeting Acme", status: "Alert, with the actor from public reporting", pill: "Actor alert", tone: "high" },
+  { text: "Activity against Acme linked to a threat actor", status: "Alert, naming the actor where reporting does", pill: "Actor alert", tone: "high" },
   { text: "acme-login.example", mono: true, status: "Shows the campaign this threat belongs to", pill: "Campaign 4821", tone: "low" },
 ];
 
 const scope: ScopeRow[] = [
   {
     area: "Which threats",
-    covered: "Lookalike domains and other domain and IP threats against your brand.",
+    covered: "Phishing domains and other domain and IP threats against your brand.",
     notCovered: "Social accounts, apps, leak-site mentions and executive findings are not linked into operations.",
   },
   {
@@ -106,8 +108,8 @@ const scope: ScopeRow[] = [
   },
   {
     area: "Alerts",
-    covered: "You are alerted when a significant campaign or a known threat actor targets your brand.",
-    notCovered: "An alert for every campaign. Only significant ones, or ones tied to a known actor, reach you.",
+    covered: "You are alerted when a significant campaign targets your brand, or activity against it is linked to a threat actor.",
+    notCovered: "An alert for every campaign or every actor sighting. Only significant campaigns, and actor links to your own active threats, reach you. An actor link is an intelligence link, not a confirmed attribution.",
   },
   {
     area: "On each threat",
@@ -129,14 +131,14 @@ const scope: ScopeRow[] = [
 
 <ProductPage
   title="Campaign Intelligence — Averrow"
-  description="Averrow links lookalike domains that share certificates and hosting into one operation, so you see the campaign behind each alert."
+  description="Averrow groups phishing domains that share certificates and hosting into one operation, so you see the campaign behind each alert."
   crumb="Campaign intelligence"
 >
   <ProductHero
     eyebrow="Campaign intelligence"
     plan="enterprise"
     title="See the operation, not just the symptom."
-    sub="Attackers reuse certificates and hosting. We link the lookalike domains that share them into one operation, so you see the campaign behind each alert."
+    sub="Attackers reuse certificates and hosting. We group the phishing domains that share them into one operation, so you see the campaign behind each alert."
   >
     <SampleFrame slot="sample" label="Sample operation graph">
       <figure class="cmp-fig">
@@ -146,7 +148,7 @@ const scope: ScopeRow[] = [
           role="img"
           aria-labelledby="cmp-g-title cmp-g-desc"
         >
-          <title id="cmp-g-title">Four lookalike domains linked into one operation</title>
+          <title id="cmp-g-title">Four phishing domains linked into one operation</title>
           <desc id="cmp-g-desc">
             Illustrative graph. Acme-login, acme-pay and acmw share one certificate. Acmw and acme-help share hosting. Because the two shared items overlap on acmw, all four domains are linked into one operation.
           </desc>
@@ -187,7 +189,7 @@ const scope: ScopeRow[] = [
           </g>
         </svg>
         <figcaption>
-          Four lookalike domains, linked through a shared certificate and shared hosting, resolve to one operation.
+          Four phishing domains, linked through a shared certificate and shared hosting, resolve to one operation.
         </figcaption>
       </figure>
     </SampleFrame>
