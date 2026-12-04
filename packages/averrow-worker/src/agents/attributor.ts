@@ -28,6 +28,10 @@
  *      wall-clock budget — see lib/cluster-attribution-inherit.ts). A
  *      larger backlog drains over successive runs; `otx_inheritance
  *      .stopped_reason` in the run output says when one remains.
+ *   3. Sweeps NEW threat_attributions rows (KV keyset cursor) into
+ *      org-private `threat_actor_targeting_brand` customer alerts
+ *      (lib/threat-actor-alerts.ts; budget-bounded, never throws). Output
+ *      key `actor_alerts`.
  *
  * Dispatch: the hourly orchestrator tick (inline await at hour % 4 === 1,
  * cron/orchestrator.ts) and Flight Control stall recovery (ctx.waitUntil).
@@ -43,6 +47,7 @@
 
 import type { AgentModule, AgentResult, AgentContext } from "../lib/agentRunner";
 import { inheritOtxActorsToClusters } from "../lib/cluster-attribution-inherit";
+import { runThreatActorAlertSweep } from "../lib/threat-actor-alerts";
 import { notRetiredClusterSql } from "../lib/cluster-status";
 
 const CLUSTER_BATCH = 25;
@@ -182,6 +187,12 @@ export const attributorAgent: AgentModule = {
     // path that names an actor onto a cluster.
     const inherited = await inheritOtxActorsToClusters(env.DB);
 
+    // Customer actor alerts: sweep NEW threat_attributions rows (every
+    // writer — OTX feed, news, staff, the inheritance above on the next
+    // run) into org-private `threat_actor_targeting_brand` alerts. Bounded
+    // (ACTOR_ALERT_BUDGET_MS) and never throws; lib/threat-actor-alerts.ts.
+    const actorAlerts = await runThreatActorAlertSweep(env);
+
     return {
       itemsProcessed: clusters.length,
       itemsCreated: inherited.members_attributed,
@@ -190,6 +201,7 @@ export const attributorAgent: AgentModule = {
         pending_clusters: clusters.length,
         attempted_stamped: clusters.length,
         otx_inheritance: inherited,
+        actor_alerts: actorAlerts,
       },
     };
   },

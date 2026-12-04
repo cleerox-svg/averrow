@@ -17,7 +17,7 @@ import type { AuthContext } from "../src/middleware/auth";
 import { hasSqlite, openDerivedDb, d1FromSqlite, fakeKv, type SqliteDb } from "./sqlite-d1-harness";
 import type { Env } from "../src/types";
 
-const TABLES = ["users", "brands", "alerts", "org_brands", "org_members"];
+const TABLES = ["users", "organizations", "brands", "alerts", "org_brands", "org_members"];
 const D1_MAX_BINDS = 100;
 
 /** Wrap a D1 so any statement bound with >100 params throws (prod D1 behaviour). */

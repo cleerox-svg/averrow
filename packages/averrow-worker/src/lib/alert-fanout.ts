@@ -1,71 +1,65 @@
 /**
- * Brand-alert fan-out helpers — when a campaign passes the significance
- * threshold or a threat actor's target list grows, create per-brand alert
- * rows so tenants whose brands are affected see them in their /alerts feed.
+ * Campaign alert fan-out — when a campaign passes the significance threshold
+ * (lib/campaign-significance.ts), raise one ORG-PRIVATE
+ * `campaign_impacts_brand` alert per (org, brand) for every org that claims a
+ * brand in the campaign and is entitled to campaign alerts.
  *
- * NX4 (RESTRUCTURE_SPEC.md § NOTIFICATIONS RESTRUCTURE). Pairs with
- * `lib/campaign-significance.ts` for the gating decision. Tier-gate
- * inheritance: both helpers go through `createAlert` (lib/alerts.ts)
- * which already skips inserts when `brands.tier='tracked'`, so we don't
- * spam alerts for unclaimed brands here either.
+ * NX4 (RESTRUCTURE_SPEC.md § NOTIFICATIONS RESTRUCTURE), reworked 2026-12-04:
+ * campaign alerts are an Enterprise feature with a super_admin per-org
+ * override (lib/campaign-alert-entitlement.ts, migration 0348). Before that
+ * this wrote ONE brand-wide alert per brand (org_id NULL, routed to the first
+ * owner/admin/analyst of ANY org claiming it), visible to every co-monitoring
+ * org. Those legacy rows stay; tenant reads hide them from orgs that are not
+ * entitled (`campaignAlertsHiddenSql`).
  *
- * Idempotency: each helper checks
- * `(brand_id, source_type, source_id, alert_type)` before insert —
- * same pattern as `lib/alert-backfill.ts`. Safe to re-run when the
- * strategist re-evaluates a campaign whose significance has already
- * been alerted.
+ * Gate per (org, brand) pair:
+ *   - org STATUS is not a gate: a suspended org still gets the row (CLAUDE.md
+ *     §7 — suspension keeps monitoring and alert creation; only outbound
+ *     delivery stops). Its `alert.created` event is filtered by
+ *     emitAlertCreatedEvent (ACTIVE_ORG_SQL) / emitOrgEvent, and digests /
+ *     notifications by their own delivery gates. Same as
+ *     lib/operation-movement-alerts.ts;
+ *   - the org is entitled (`campaignAlertsEntitledSql`) — `not_entitled`;
+ *   - the org has an active member to route to (resolveAlertUserForOrg) —
+ *     `no_recipient`;
+ *   - createAlert's tier gate (tracked brands) — `tier_gated`.
+ *
+ * Idempotent: createAlert's atomic dedupe-by-source (source 'campaign' /
+ * campaign id, same org + brand, any status, no time window — one alert per
+ * (org, brand, campaign) forever) with `alsoMatchBrandWide`, so a legacy
+ * brand-wide alert for the same brand + campaign also counts as
+ * already-alerted. A strategist re-evaluation or retry never duplicates.
+ *
+ * Reads and writes go to the PRIMARY core DB; every statement rides out D1's
+ * overload window (withOverloadRetry) inside CAMPAIGN_FANOUT_BUDGET_MS. A
+ * failure is counted in `errors`; nothing here throws past the initial read.
  */
 
 import type { Env } from "../types";
+import type { AlertSeverity } from "@averrow/shared";
 import { createAlert } from "./alerts";
-import type { AlertTypeKey, AlertSeverity } from "@averrow/shared";
+import { resolveAlertUserForOrg } from "./alert-recipient";
+import { campaignAlertsEntitledSql } from "./campaign-alert-entitlement";
+import { withOverloadRetry } from "./d1-retry";
+import { storeBinding } from "./db-registry";
 import type { CampaignSignificanceReason } from "./campaign-significance";
 
+/** Wall-clock budget for one fan-out call; no new pair starts past it. */
+export const CAMPAIGN_FANOUT_BUDGET_MS = 60_000;
+
+export const CAMPAIGN_ALERT_SOURCE_TYPE = "campaign";
+
 export interface FanoutSummary {
-  source_id: string;       // campaign_id or threat_actor_id
-  brands_resolved: number; // distinct brands in target set
+  source_id: string;        // campaign_id
+  brands_resolved: number;  // distinct ORG-CLAIMED brands in the campaign
   created: number;
-  skipped_duplicate: number;
-  tier_gated: number;      // brands where createAlert returned null
+  skipped_duplicate: number; // an alert for (org, brand, campaign) — or a legacy brand-wide one — exists
+  tier_gated: number;        // createAlert's tracked-tier gate
+  not_entitled: number;      // org not on Enterprise and no override
+  no_recipient: number;      // org has no active member
+  budget: number;            // pairs not started: the call's budget ran out
   errors: number;
 }
-
-/**
- * Resolve a userId to "own" the alert. Alerts have user_id NOT NULL —
- * we use the first owner/admin/analyst of any org that has claimed the
- * brand. Same heuristic as `lib/alert-backfill.ts`. Returns null when
- * no org has claimed the brand yet; the caller must skip those brands.
- */
-async function resolveOwnerUserId(env: Env, brandId: string): Promise<string | null> {
-  const row = await env.DB.prepare(`
-    SELECT om.user_id
-      FROM org_brands ob
-      JOIN org_members om ON om.org_id = ob.org_id
-     WHERE ob.brand_id = ?
-       AND om.role IN ('owner', 'admin', 'analyst')
-     ORDER BY om.role = 'owner' DESC, om.role = 'admin' DESC, om.created_at ASC
-     LIMIT 1
-  `).bind(brandId).first<{ user_id: string }>();
-  return row?.user_id ?? null;
-}
-
-async function alreadyExists(
-  env: Env,
-  brandId: string,
-  alertType: AlertTypeKey,
-  sourceType: string,
-  sourceId: string,
-): Promise<boolean> {
-  const row = await env.DB.prepare(
-    `SELECT 1 FROM alerts
-      WHERE brand_id = ? AND alert_type = ?
-        AND source_type = ? AND source_id = ?
-      LIMIT 1`
-  ).bind(brandId, alertType, sourceType, sourceId).first<{ '1': number }>();
-  return !!row;
-}
-
-// ─── Campaign fan-out ────────────────────────────────────────────────
 
 export interface CampaignFanoutInput {
   campaign_id: string;
@@ -73,14 +67,37 @@ export interface CampaignFanoutInput {
   threat_count: number;
   reasons: CampaignSignificanceReason[];
   /** Optional explicit severity override; defaults to 'high' from the
-   *  alert-types.ts registry. Strategist passes 'critical' when the
-   *  campaign is geopolitical or includes >=50 threats. */
+   *  alert-types.ts registry. */
   severityOverride?: AlertSeverity;
 }
+
+interface CampaignOrgBrandRow {
+  org_id: number;
+  brand_id: string;
+  entitled: number;
+}
+
+/**
+ * (org, brand) pairs for a campaign: the campaign's distinct target brands
+ * (one walk of idx_threats_campaign, materialised by DISTINCT — the same read
+ * the pre-2026-12 fan-out did) joined to org_brands and the org's entitlement. One bind, no IN list. Exported for tests.
+ */
+export const CAMPAIGN_ORG_BRANDS_SQL = `
+  SELECT ob.org_id AS org_id,
+         ob.brand_id AS brand_id,
+         CASE WHEN ${campaignAlertsEntitledSql("o")} THEN 1 ELSE 0 END AS entitled
+    FROM (SELECT DISTINCT target_brand_id AS brand_id
+            FROM threats
+           WHERE campaign_id = ?
+             AND target_brand_id IS NOT NULL) cb
+    JOIN org_brands ob ON ob.brand_id = cb.brand_id
+    JOIN organizations o ON o.id = ob.org_id
+   ORDER BY ob.org_id, ob.brand_id`;
 
 export async function createBrandAlertsForCampaign(
   env: Env,
   input: CampaignFanoutInput,
+  nowMs: number = Date.now(),
 ): Promise<FanoutSummary> {
   const summary: FanoutSummary = {
     source_id: input.campaign_id,
@@ -88,128 +105,104 @@ export async function createBrandAlertsForCampaign(
     created: 0,
     skipped_duplicate: 0,
     tier_gated: 0,
+    not_entitled: 0,
+    no_recipient: 0,
+    budget: 0,
     errors: 0,
   };
 
-  const brands = await env.DB.prepare(`
-    SELECT DISTINCT target_brand_id AS brand_id
-      FROM threats
-     WHERE campaign_id = ?
-       AND target_brand_id IS NOT NULL
-  `).bind(input.campaign_id).all<{ brand_id: string }>();
+  const coreDb = storeBinding(env, "core");
+  if (!coreDb) {
+    summary.errors++;
+    return summary;
+  }
+  const deadline = nowMs + CAMPAIGN_FANOUT_BUDGET_MS;
 
-  summary.brands_resolved = brands.results.length;
-
-  const severity = input.severityOverride ?? 'high';
-  const reasonLabel = input.reasons.join(', ');
-
-  for (const { brand_id } of brands.results) {
-    try {
-      if (await alreadyExists(env, brand_id, 'campaign_impacts_brand', 'campaign', input.campaign_id)) {
-        summary.skipped_duplicate++;
-        continue;
-      }
-      const userId = await resolveOwnerUserId(env, brand_id);
-      if (!userId) {
-        // Brand isn't claimed; tier gate would skip the createAlert
-        // anyway but this short-circuits before the lookup query.
-        summary.tier_gated++;
-        continue;
-      }
-      const id = await createAlert(env.DB, {
-        brandId: brand_id,
-        userId,
-        alertType: 'campaign_impacts_brand',
-        severity,
-        title: `Campaign targeting your brand: ${input.campaign_name}`,
-        summary: `Campaign "${input.campaign_name}" has ${input.threat_count} active threats and now includes your brand. Significance: ${reasonLabel}.`,
-        sourceType: 'campaign',
-        sourceId: input.campaign_id,
-        details: {
-          campaign_id: input.campaign_id,
-          campaign_name: input.campaign_name,
-          threat_count: input.threat_count,
-          significance_reasons: input.reasons,
-        },
-      }, { env });
-      if (id === null) summary.tier_gated++;
-      else summary.created++;
-    } catch (err) {
-      summary.errors++;
-      console.error('[alert-fanout/campaign] error for brand', brand_id, err);
-    }
+  let pairs: CampaignOrgBrandRow[];
+  try {
+    pairs = (await withOverloadRetry(
+      () => coreDb.prepare(CAMPAIGN_ORG_BRANDS_SQL).bind(input.campaign_id).all<CampaignOrgBrandRow>(),
+      deadline,
+      "campaign_fanout:pairs",
+    )).results ?? [];
+  } catch {
+    summary.errors++;
+    return summary;
   }
 
-  return summary;
-}
+  summary.brands_resolved = new Set(pairs.map((p) => p.brand_id)).size;
 
-// ─── Threat actor fan-out ────────────────────────────────────────────
+  const severity = input.severityOverride ?? "high";
+  const reasonLabel = input.reasons.join(", ");
+  const recipientByOrg = new Map<number, string | null>();
 
-export interface ThreatActorFanoutInput {
-  threat_actor_id: string;
-  threat_actor_name: string;
-  /** Optional context — e.g. "Iranian APT", "ransomware crew". Surfaced
-   *  in the alert summary so the tenant has a label to recognize. */
-  context?: string;
-  severityOverride?: AlertSeverity;
-}
-
-export async function createBrandAlertsForThreatActor(
-  env: Env,
-  input: ThreatActorFanoutInput,
-): Promise<FanoutSummary> {
-  const summary: FanoutSummary = {
-    source_id: input.threat_actor_id,
-    brands_resolved: 0,
-    created: 0,
-    skipped_duplicate: 0,
-    tier_gated: 0,
-    errors: 0,
-  };
-
-  const brands = await env.DB.prepare(`
-    SELECT DISTINCT brand_id
-      FROM threat_actor_targets
-     WHERE threat_actor_id = ?
-       AND brand_id IS NOT NULL
-  `).bind(input.threat_actor_id).all<{ brand_id: string }>();
-
-  summary.brands_resolved = brands.results.length;
-
-  const severity = input.severityOverride ?? 'high';
-  const ctxStr = input.context ? ` (${input.context})` : '';
-
-  for (const { brand_id } of brands.results) {
+  for (const pair of pairs) {
+    if (Date.now() >= deadline) {
+      summary.budget++;
+      continue;
+    }
+    const orgId = Number(pair.org_id);
+    if (Number(pair.entitled) !== 1) {
+      summary.not_entitled++;
+      continue;
+    }
     try {
-      if (await alreadyExists(env, brand_id, 'threat_actor_targeting_brand', 'threat_actor', input.threat_actor_id)) {
-        summary.skipped_duplicate++;
-        continue;
+      let userId = recipientByOrg.get(orgId);
+      if (userId === undefined) {
+        userId = await withOverloadRetry(
+          () => resolveAlertUserForOrg(env, orgId),
+          deadline,
+          "campaign_fanout:recipient",
+        );
+        recipientByOrg.set(orgId, userId);
       }
-      const userId = await resolveOwnerUserId(env, brand_id);
       if (!userId) {
-        summary.tier_gated++;
+        summary.no_recipient++;
         continue;
       }
-      const id = await createAlert(env.DB, {
-        brandId: brand_id,
-        userId,
-        alertType: 'threat_actor_targeting_brand',
-        severity,
-        title: `Threat actor targeting your brand: ${input.threat_actor_name}`,
-        summary: `Threat actor "${input.threat_actor_name}"${ctxStr} target list now includes your brand.`,
-        sourceType: 'threat_actor',
-        sourceId: input.threat_actor_id,
-        details: {
-          threat_actor_id: input.threat_actor_id,
-          threat_actor_name: input.threat_actor_name,
-          context: input.context ?? null,
-        },
-      }, { env });
-      if (id === null) summary.tier_gated++;
-      else summary.created++;
-    } catch (err) {
+      const recipient = userId;
+      // Retry-safe: the insert is NOT EXISTS-guarded on (source, org-or-
+      // brand-wide, brand), so a retry after a lost response inserts nothing
+      // (counted as skipped_duplicate; its alert.created event may be lost —
+      // same accepted trade-off as lib/operation-movement-alerts.ts).
+      const id = await withOverloadRetry(
+        () => createAlert(coreDb, {
+          brandId: pair.brand_id,
+          userId: recipient,
+          orgId,
+          alertType: "campaign_impacts_brand",
+          severity,
+          title: `Campaign targeting your brand: ${input.campaign_name}`,
+          summary: `Campaign "${input.campaign_name}" has ${input.threat_count} active threats and now includes your brand. Significance: ${reasonLabel}.`,
+          sourceType: CAMPAIGN_ALERT_SOURCE_TYPE,
+          sourceId: input.campaign_id,
+          details: {
+            campaign_id: input.campaign_id,
+            campaign_name: input.campaign_name,
+            threat_count: input.threat_count,
+            significance_reasons: input.reasons,
+          },
+          dedupeBySource: {
+            excludeStatuses: [],
+            matchOrgAndBrand: true,
+            alsoMatchBrandWide: true,
+          },
+        }, { env }),
+        deadline,
+        "campaign_fanout:create",
+      );
+      if (id !== null) {
+        summary.created++;
+      } else {
+        // createAlert returns null for the tier gate AND for a dedupe hit.
+        // One PK read (only on a null) tells them apart.
+        const tier = await coreDb.prepare("SELECT tier FROM brands WHERE id = ?")
+          .bind(pair.brand_id).first<{ tier: string | null }>().catch(() => null);
+        if (tier?.tier === "tracked") summary.tier_gated++;
+        else summary.skipped_duplicate++;
+      }
+    } catch {
       summary.errors++;
-      console.error('[alert-fanout/threat-actor] error for brand', brand_id, err);
     }
   }
 

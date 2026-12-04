@@ -25,6 +25,8 @@
 // that may carry the full `webhook_url` is the org-admin-gated
 // handleGetWebhookConfig, which the customer uses to edit it.
 
+import { campaignAlertsReason } from "./campaign-alert-entitlement";
+
 /** Columns safe to return to any role that can read customer data. */
 export const ORG_PUBLIC_FIELDS = [
   "id",
@@ -38,6 +40,7 @@ export const ORG_PUBLIC_FIELDS = [
   "max_brands",
   "max_members",
   "sso_provider",
+  "campaign_alerts_override",
   "created_at",
   "updated_at",
 ] as const;
@@ -118,6 +121,18 @@ export function toPublicOrg(
   for (const key of extraKeys) {
     if (ORG_SECRET_FIELDS.has(key)) continue;
     if (key in row) out[key] = row[key];
+  }
+  // Derived campaign-alert entitlement (lib/campaign-alert-entitlement.ts):
+  // only when the row carries the override column (every ORG_PUBLIC_SELECT_SQL
+  // read does).
+  if ("campaign_alerts_override" in row) {
+    const reason = campaignAlertsReason({
+      campaign_alerts_override: row.campaign_alerts_override as number | null,
+      plan_id: typeof row.plan_id === "string" ? row.plan_id : null,
+      plan: typeof row.plan === "string" ? row.plan : null,
+    });
+    out.campaign_alerts_enabled = reason !== "none";
+    out.campaign_alerts_reason = reason;
   }
   const webhookUrl = typeof row.webhook_url === "string" ? row.webhook_url : null;
   out.has_webhook = !!webhookUrl;

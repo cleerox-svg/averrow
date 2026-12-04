@@ -13,6 +13,7 @@
 // created_by / assigned_to / author_id (maskTenantUserRefs); a case can
 // only be assigned to a customer member (validateTenantAssignee).
 
+import { campaignAlertVisibleForOrgSql } from "../lib/campaign-alert-entitlement";
 import { json } from "../lib/cors";
 import { audit } from "../lib/audit";
 import type { Env } from "../types";
@@ -212,8 +213,8 @@ async function resolveItemSummaries(env: Env, orgId: string, rows: Array<Record<
   // Defense-in-depth: org-private alerts (exec-impersonation) only resolve
   // for their owning org, so a cross-org item id can't leak a label.
   await fetchInto(byType.alert, (ph) =>
-    `SELECT id, title AS label, severity, status FROM alerts WHERE id IN (${ph}) AND (org_id IS NULL OR org_id = ?)`,
-    [Number(orgId)]);
+    `SELECT id, title AS label, severity, status FROM alerts WHERE id IN (${ph}) AND (org_id IS NULL OR org_id = ?) AND ${campaignAlertVisibleForOrgSql("alert_type", "?")}`,
+    [Number(orgId), Number(orgId)]);
   await fetchInto(byType.threat, (ph) =>
     `SELECT id, COALESCE(malicious_domain, malicious_url, ip_address, threat_type) AS label, severity, status FROM threats WHERE id IN (${ph})`);
   await fetchInto(byType.takedown, (ph) =>
@@ -349,7 +350,8 @@ async function verifyItemOwnership(env: Env, orgId: string, type: string, itemId
   if (type === "alert") {
     const r = await env.DB.prepare(`
       SELECT 1 FROM alerts a JOIN org_brands ob ON ob.brand_id = a.brand_id AND ob.org_id = ?
-      WHERE a.id = ? AND (a.org_id IS NULL OR a.org_id = ?) LIMIT 1`).bind(orgId, itemId, Number(orgId)).first();
+      WHERE a.id = ? AND (a.org_id IS NULL OR a.org_id = ?)
+        AND ${campaignAlertVisibleForOrgSql("a.alert_type", "ob.org_id")} LIMIT 1`).bind(orgId, itemId, Number(orgId)).first();
     return !!r;
   }
   if (type === "threat") {

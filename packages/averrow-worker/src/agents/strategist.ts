@@ -10,7 +10,7 @@ import type { AgentModule, AgentResult, AgentContext, AgentOutputEntry } from ".
 import { generateCampaignName, checkCostGuard } from "../lib/haiku";
 import { createNotification } from "../lib/notifications";
 import { evaluateCampaignSignificance } from "../lib/campaign-significance";
-import { createBrandAlertsForCampaign } from "../lib/alert-fanout";
+import { createBrandAlertsForCampaign, type CampaignFanoutInput } from "../lib/alert-fanout";
 import { withIndexHintFallback } from "../lib/indexed-by-fallback";
 import { withOverloadRetry, isTransientD1Failure, isD1RetryDeadlineGiveUp } from "../lib/d1-retry";
 
@@ -629,6 +629,10 @@ export const strategistAgent: AgentModule = {
         const existingId = ipCampaignIds.get(asciiLower(cluster.ip_address));
 
         let campaignId: string;
+        // New-campaign tenant fan-out is deferred until the threats are
+        // linked below: the fan-out resolves brands through
+        // threats.campaign_id, so running it before the UPDATE finds none.
+        let pendingFanout: CampaignFanoutInput | null = null;
 
         if (existingId) {
           campaignId = existingId;
@@ -786,24 +790,20 @@ export const strategistAgent: AgentModule = {
           // first detection via the "wide net" branch (>=10 brands) or
           // the volume branch (>=20 threats). Spike branch is moot here
           // (no 24h-ago baseline at creation). Fanout helper is itself
-          // tier-gated + idempotent — safe to call unconditionally past
-          // the significance check.
+          // entitlement-gated + idempotent — safe to call unconditionally
+          // past the significance check. Runs after the threat link below.
           const sigNew = evaluateCampaignSignificance({
             threat_count: cluster.threat_count,
             threat_count_24h_ago: 0,
             brand_count_at_first_detection: brandCountAtFirst,
           });
           if (sigNew.significant) {
-            try {
-              await createBrandAlertsForCampaign(env, {
-                campaign_id: campaignId,
-                campaign_name: name,
-                threat_count: cluster.threat_count,
-                reasons: sigNew.reasons,
-              });
-            } catch (e) {
-              console.error('[strategist] campaign fanout error:', e);
-            }
+            pendingFanout = {
+              campaign_id: campaignId,
+              campaign_name: name,
+              threat_count: cluster.threat_count,
+              reasons: sigNew.reasons,
+            };
           }
         }
 
@@ -813,6 +813,14 @@ export const strategistAgent: AgentModule = {
            WHERE ip_address = ? AND campaign_id IS NULL AND status = 'active'`
         ).bind(campaignId, cluster.ip_address).run();
         touchedCampaignIds.add(campaignId);
+
+        if (pendingFanout) {
+          try {
+            await createBrandAlertsForCampaign(env, pendingFanout);
+          } catch (e) {
+            console.error('[strategist] campaign fanout error:', e);
+          }
+        }
         clustersOk++;
       } catch (e) {
         clusterErrors.push({ key: `ip:${cluster.ip_address}`, error: e instanceof Error ? e.message : String(e) });
@@ -904,6 +912,9 @@ export const strategistAgent: AgentModule = {
         const existingId = regCampaignIds.get(asciiLower(cluster.registrar));
 
         let campaignId: string;
+        // Deferred until after the threat link below (same reason as the
+        // IP path: the fan-out resolves brands through threats.campaign_id).
+        let pendingFanout: CampaignFanoutInput | null = null;
 
         if (existingId) {
           campaignId = existingId;
@@ -962,23 +973,19 @@ export const strategistAgent: AgentModule = {
           });
 
           // NX4: tenant fan-out for new registrar-cluster campaigns —
-          // same gating as the IP-cluster path above.
+          // same gating as the IP-cluster path above; runs after the link.
           const regSig = evaluateCampaignSignificance({
             threat_count: cluster.threat_count,
             threat_count_24h_ago: 0,
             brand_count_at_first_detection: regBrandCountAtFirst,
           });
           if (regSig.significant) {
-            try {
-              await createBrandAlertsForCampaign(env, {
-                campaign_id: campaignId,
-                campaign_name: name,
-                threat_count: cluster.threat_count,
-                reasons: regSig.reasons,
-              });
-            } catch (e) {
-              console.error('[strategist] registrar-campaign fanout error:', e);
-            }
+            pendingFanout = {
+              campaign_id: campaignId,
+              campaign_name: name,
+              threat_count: cluster.threat_count,
+              reasons: regSig.reasons,
+            };
           }
         }
 
@@ -997,6 +1004,14 @@ export const strategistAgent: AgentModule = {
           (q) => env.DB.prepare(q).bind(cid, cluster.registrar).run(),
         );
         touchedCampaignIds.add(campaignId);
+
+        if (pendingFanout) {
+          try {
+            await createBrandAlertsForCampaign(env, pendingFanout);
+          } catch (e) {
+            console.error('[strategist] registrar-campaign fanout error:', e);
+          }
+        }
         clustersOk++;
       } catch (e) {
         clusterErrors.push({ key: `registrar:${cluster.registrar}`, error: e instanceof Error ? e.message : String(e) });

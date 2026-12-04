@@ -44,7 +44,7 @@ import type { AuthContext } from "../src/middleware/auth";
 import { hasSqlite, openDerivedDb, d1FromSqlite, fakeKv, type SqliteDb } from "./sqlite-d1-harness";
 import type { Env, UserRole } from "../src/types";
 
-const TABLES = ["users", "brands", "alerts", "org_brands", "org_members", "takedown_requests", "takedown_submissions"];
+const TABLES = ["users", "organizations", "brands", "alerts", "org_brands", "org_members", "takedown_requests", "takedown_submissions"];
 
 const STAFF_NAME = "Sam Staffer";
 const STAFF_EMAIL = "sam@averrow.local";

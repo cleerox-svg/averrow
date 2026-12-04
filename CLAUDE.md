@@ -1203,7 +1203,7 @@ platform data on the ops surface; there are no tenant-affiliated staff.
   (admin/super_admin, super_admin, or `hasGlobalReadScope` respectively).
 - **Ops alerts are platform-wide for staff (PR-C).** `/api/alerts*`
   (`handlers/alerts.ts`) no longer filters on `a.user_id` (alerts carry the
-  tenant org member's user_id from `lib/alert-fanout.ts`); the only filter
+  tenant org member's user_id from the alert writers); the only filter
   is the org-scope brand filter, null for every staff role, so every staff
   role sees every alert in list/get/stats/triage-summary (reads stay
   `requireStaff`). Mutations — `PATCH /api/alerts/:id`, `bulk-acknowledge`,
@@ -1915,6 +1915,29 @@ alerts                    ← Platform alerts. `operation_movement` (migration 0
                             insert (`dedupeBySource.withinHours` + `matchOrgAndBrand`, `lib/alerts.ts`).
                             `details` = brand-scoped counts/ASNs only (never cluster id/name, IPs, serials).
                             Non-fatal; a failure deliberately under-emits (the movement is not re-emitted).
+                            `campaign_impacts_brand` (Strategist, `lib/alert-fanout.ts`): ORG-PRIVATE since
+                            2026-12-04, one per (org, brand, campaign) forever — dedupeBySource with
+                            `matchOrgAndBrand` + `alsoMatchBrandWide`, so a legacy brand-wide (org_id NULL)
+                            row for the brand + campaign blocks it too. Only for orgs entitled to
+                            campaign alerts (suspended orgs still get rows — outbound delivery is gated): Enterprise (`COALESCE(NULLIF(plan_id,''), plan) = 'enterprise'`)
+                            or `organizations.campaign_alerts_override = 1` (migration 0348, set by the
+                            super_admin `PATCH /api/admin/organizations/:orgId`); the single definition is
+                            `lib/campaign-alert-entitlement.ts`. Every tenant alert read (tenantData list /
+                            count / detail / PATCH / bulk / dashboard / brand detail, investigations,
+                            takedown source, brand-admin dashboard, tenant-open-alerts, tenant digest)
+                            appends `campaignAlertVisibleForOrgSql`, hiding legacy and left-over campaign
+                            alerts from a non-entitled org; ops `/api/alerts*` is unchanged. New campaigns fan
+                            out after their threats are linked (the fan-out resolves brands via campaign_id).
+                            `threat_actor_targeting_brand` (`lib/threat-actor-alerts.ts`, run at the end of
+                            the attributor, hour % 4 === 1): a KV keyset sweep (`threat_actor_alerts:cursor`,
+                            (observed_at, id), one seek per source on idx_attribution_source, rows < 2 min old
+                            left for the next run, first run looks back 7 days) over NEW `threat_attributions`
+                            rows from every writer (OTX feed, news, staff, OTX inheritance). Org-private, orgs
+                            holding `threat_actor` (suspended included — delivery is gated), the actor must exist, ≥ 1 ACTIVE threat of the brand
+                            linked to the actor; 720h dedupe per (org, brand, actor); severity high only for
+                            confirmed/high confidence. `details` = actor_id, actor_name, attribution_source,
+                            confidence, threat_count, first_observed_at — never pulse ids / names / tags.
+                            The old `threat_actor_targets` writer (never called) was deleted.
 agent_runs                ← Agent execution log
 agent_events              ← Inter-agent event queue
 agent_outputs             ← AI-generated insights

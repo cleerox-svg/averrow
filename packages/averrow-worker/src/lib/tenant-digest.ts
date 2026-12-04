@@ -20,6 +20,7 @@
 import type { Env } from "../types";
 import { logger } from "./logger";
 import { ACTIVE_ORG_SQL } from "./active-org-sql";
+import { campaignAlertVisibleForOrgSql } from "./campaign-alert-entitlement";
 import {
   buildTenantDigestEmail,
   sendDigestEmail,
@@ -116,8 +117,9 @@ async function collectBrandDigest(env: Env, row: DigestBrandRow): Promise<BrandD
          SUM(CASE WHEN created_at >= datetime('now', '-7 days') THEN 1 ELSE 0 END) AS opened,
          SUM(CASE WHEN status = 'resolved' AND updated_at >= datetime('now', '-7 days') THEN 1 ELSE 0 END) AS resolved
        FROM alerts
-       WHERE brand_id = ? AND (org_id IS NULL OR org_id = ?)`,
-    ).bind(row.brand_id, row.org_id).first<{ opened: number | null; resolved: number | null }>(),
+       WHERE brand_id = ? AND (org_id IS NULL OR org_id = ?)
+         AND ${campaignAlertVisibleForOrgSql("alert_type", "?")}`,
+    ).bind(row.brand_id, row.org_id, row.org_id).first<{ opened: number | null; resolved: number | null }>(),
   ]);
 
   const bySeverity: BrandDigestData["threatsBySeverity"] = {};

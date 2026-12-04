@@ -432,12 +432,27 @@ export async function handleUpdateOrg(
     status?: string;
     webhook_url?: string;
     name?: string;
+    campaign_alerts_override?: unknown;
   } | null;
 
   if (!body) return json({ success: false, error: "No update data provided" }, 400, origin);
 
   const sets: string[] = [];
   const vals: unknown[] = [];
+
+  // Campaign-alert override (migration 0348, lib/campaign-alert-entitlement.ts):
+  // true → 1 (enabled regardless of plan); false / null → NULL (follow plan).
+  const hasCampaignOverride = Object.prototype.hasOwnProperty.call(body, "campaign_alerts_override");
+  let campaignOverrideValue: 1 | null = null;
+  if (hasCampaignOverride) {
+    const v = body.campaign_alerts_override;
+    if (v !== true && v !== false && v !== null) {
+      return json({ success: false, error: "campaign_alerts_override must be true, false or null" }, 400, origin);
+    }
+    campaignOverrideValue = v === true ? 1 : null;
+    sets.push("campaign_alerts_override = ?");
+    vals.push(campaignOverrideValue);
+  }
 
   if (body.name !== undefined) { sets.push("name = ?"); vals.push(body.name); }
   if (body.max_brands !== undefined) { sets.push("max_brands = ?"); vals.push(body.max_brands); }
@@ -483,8 +498,8 @@ export async function handleUpdateOrg(
   if (sets.length === 0) return json({ success: false, error: "No valid fields to update" }, 400, origin);
 
   // Previous status, for the suspend / reactivate side effects below.
-  const before = await store(env, "core").prepare("SELECT status FROM organizations WHERE id = ?")
-    .bind(orgId).first<{ status: string | null }>();
+  const before = await store(env, "core").prepare("SELECT status, campaign_alerts_override FROM organizations WHERE id = ?")
+    .bind(orgId).first<{ status: string | null; campaign_alerts_override: number | null }>();
   if (!before) return json({ success: false, error: "Organization not found" }, 404, origin);
 
   sets.push("updated_at = datetime('now')");
@@ -505,6 +520,21 @@ export async function handleUpdateOrg(
     if (statusChanged || body.status === "suspended") {
       revocationPending = await applyOrgStatusChange(request, env, orgId, ctx, before.status, body.status, statusChanged);
     }
+  }
+
+  if (hasCampaignOverride) {
+    await audit(env, {
+      action: campaignOverrideValue === 1 ? "org_campaign_alerts_override_set" : "org_campaign_alerts_override_cleared",
+      userId: ctx.userId,
+      resourceType: "organization",
+      resourceId: String(orgId),
+      details: {
+        org_id: orgId,
+        previous_value: before.campaign_alerts_override ?? null,
+        new_value: campaignOverrideValue,
+      },
+      request,
+    });
   }
 
   // Auto-sync module entitlements when the plan changed. This is a

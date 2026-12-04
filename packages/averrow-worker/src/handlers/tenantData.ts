@@ -7,6 +7,7 @@ import { emitOrgEvent } from "../lib/org-events";
 import { cachedValue } from "../lib/cached-value";
 import { scopeCacheSegment } from "../lib/scope-cache-key";
 import { countTenantOpenAlerts, invalidateTenantOpenAlertsCount } from "../lib/tenant-open-alerts";
+import { campaignAlertVisibleForOrgSql } from "../lib/campaign-alert-entitlement";
 import type { Env, MonitoringConfigBody } from "../types";
 import { verifyOrgAccess, canPerformHITL, isPlatformStaff, ORG_ROLE_HIERARCHY } from "../middleware/auth";
 import type { AuthContext } from "../middleware/auth";
@@ -108,9 +109,9 @@ export async function resolveTenantUserLabels(
  *     a staff user so no staff identifier reaches the customer. Also nulled
  *     (name FORMER_USER_LABEL) when it no longer resolves to a users row —
  *     an unresolvable id is never echoed raw.
- *   - user_id is dropped: it is the fan-out "owner" (lib/alert-fanout.ts
- *     resolveOwnerUserId — can be the lead-conversion placeholder super_admin
- *     or another org's member) or the staff user who ran a social scan
+ *   - user_id is dropped: it is the routed recipient (legacy brand-wide
+ *     campaign alerts were routed to another org's member or the
+ *     lead-conversion placeholder super_admin) or the staff user who ran a social scan
  *     (handlers/socialMonitor.ts), never a customer-meaningful field.
  */
 export function toTenantAlertView(
@@ -261,6 +262,7 @@ async function computeTenantDashboard(env: Env, orgId: string) {
       JOIN brands b ON b.id = a.brand_id
       WHERE a.status IN ('new', 'acknowledged', 'investigating')
         AND (a.org_id IS NULL OR a.org_id = ?)
+        AND ${campaignAlertVisibleForOrgSql("a.alert_type", "ob.org_id")}
     )
     SELECT id, title, severity, alert_type, status, created_at, brand_name
     FROM ranked
@@ -320,7 +322,14 @@ export async function handleTenantAlerts(
     // severity breakdown) that share this clause: brand-wide alerts
     // (org_id NULL) stay visible to every co-monitoring org, but
     // org-private ones (exec-impersonation) only to their owning org.
-    const conditions: string[] = ["1=1", "(a.org_id IS NULL OR a.org_id = ?)"];
+    // Campaign alerts (`campaign_impacts_brand`) only for an org entitled to
+    // them (Enterprise or the super_admin override — lib/campaign-alert-
+    // entitlement.ts); correlated on ob.org_id, so no extra bind.
+    const conditions: string[] = [
+      "1=1",
+      "(a.org_id IS NULL OR a.org_id = ?)",
+      campaignAlertVisibleForOrgSql("a.alert_type", "ob.org_id"),
+    ];
     const bindings: unknown[] = [orgId, Number(orgId)];
 
     if (status) { conditions.push("a.status = ?"); bindings.push(status); }
@@ -407,6 +416,7 @@ export async function handleTenantAlertDetail(
       JOIN brands b ON b.id = a.brand_id
       WHERE a.id = ?
         AND (a.org_id IS NULL OR a.org_id = ?)
+        AND ${campaignAlertVisibleForOrgSql("a.alert_type", "ob.org_id")}
     `).bind(orgId, alertId, Number(orgId)).first<Record<string, unknown>>();
 
     if (!alert) {
@@ -825,6 +835,7 @@ export async function handleTenantUpdateAlert(
       JOIN org_brands ob ON ob.brand_id = a.brand_id AND ob.org_id = ?
       WHERE a.id = ?
         AND (a.org_id IS NULL OR a.org_id = ?)
+        AND ${campaignAlertVisibleForOrgSql("a.alert_type", "ob.org_id")}
     `).bind(orgId, alertId, Number(orgId)).first<{ id: string; current_status: string }>();
 
     if (!alert) {
@@ -970,6 +981,7 @@ export async function handleTenantBulkUpdateAlerts(
       JOIN org_brands ob ON ob.brand_id = a.brand_id AND ob.org_id = ?
       WHERE a.id IN (${ph})
         AND (a.org_id IS NULL OR a.org_id = ?)
+        AND ${campaignAlertVisibleForOrgSql("a.alert_type", "ob.org_id")}
     `).bind(orgId, ...ids, Number(orgId)).all<{ id: string }>();
     const ownedIds = (owned.results ?? []).map((r) => r.id);
     if (ownedIds.length === 0) {
@@ -1085,9 +1097,10 @@ export async function handleTenantBrandDetail(
       FROM alerts
       WHERE brand_id = ?
         AND (org_id IS NULL OR org_id = ?)
+        AND ${campaignAlertVisibleForOrgSql("alert_type", "?")}
       ORDER BY created_at DESC
       LIMIT 10
-    `).bind(brandId, Number(orgId)).all();
+    `).bind(brandId, Number(orgId), Number(orgId)).all();
 
     return json({
       success: true,

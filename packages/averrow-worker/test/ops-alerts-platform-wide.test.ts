@@ -27,7 +27,7 @@ import type { Env, JWTPayload, UserRole } from "../src/types";
 
 const SECRET = "test-secret-ops-alerts-platform-wide";
 
-const TABLES = ["users", "brands", "alerts", "threats", "saas_techniques", "takedown_requests", "org_brands"];
+const TABLES = ["users", "organizations", "brands", "alerts", "threats", "saas_techniques", "takedown_requests", "org_brands"];
 
 const STAFF_ROLES: UserRole[] = ["super_admin", "admin", "analyst", "sales", "support", "billing", "auditor"];
 const EDITORS: UserRole[] = ["super_admin", "admin", "analyst", "support"];
