@@ -7,8 +7,8 @@
  *  - Claims only what customers get: an alert when a significant campaign
  *    targets their brand (Enterprise), or when threat intelligence links
  *    activity against it to a threat actor (an intelligence link, not a confirmed
- *    attribution); each threat shows the campaign it belongs to; actor links
- *    come from public reporting.
+ *    attribution); each threat shows the campaign it belongs to; the actor is
+ *    named only when it is a known one.
  *  - Clustering signals are named no further than "shared certificates and
  *    hosting". No "registrar" or "registration pattern", no lane names, no
  *    thresholds, no cadence.
@@ -86,12 +86,12 @@ const steps: Step[] = [
 const facts = [
   { lead: "Alerts that matter.", text: "You're alerted when a significant campaign targets your brand, or when threat intelligence links activity against it to a threat actor." },
   { lead: "The campaign on each threat.", text: "Every linked threat shows the campaign it belongs to." },
-  { lead: "Actors from public reporting.", text: "Where reporting names the actor, we show it. We don't guess." },
+  { lead: "Known actors, named.", text: "We name the actor only when it is a known one. We don't guess." },
 ];
 
 const youGetRows: SampleRow[] = [
   { text: "A significant campaign is targeting Acme", status: "Alert, with the campaign it belongs to", pill: "Campaign alert", tone: "high" },
-  { text: "Activity against Acme linked to a threat actor", status: "Alert, naming the actor where reporting does", pill: "Actor alert", tone: "high" },
+  { text: "Activity against Acme linked to a threat actor", status: "Alert, with where the link came from, naming the actor when it is a known one", pill: "Actor alert", tone: "high" },
   { text: "acme-login.example", mono: true, status: "Shows the campaign this threat belongs to", pill: "Campaign 4821", tone: "low" },
 ];
 
