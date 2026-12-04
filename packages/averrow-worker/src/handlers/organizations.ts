@@ -12,7 +12,11 @@ import { syncOrgModulesToPlan } from "../lib/entitlements";
 import { store } from "../lib/db-registry";
 import { scheduleBrandAlertBackfill } from "../lib/alert-backfill";
 import { scheduleOwnedLookalikeDrafts } from "../lib/lookalike-ownership-drafts";
-import { ORG_PUBLIC_SELECT_SQL, orgPublicSelectSql, toPublicOrg, redactWebhookUrl } from "../lib/org-public";
+import { ORG_PUBLIC_SELECT_SQL, orgReadSelectSql, toPublicOrg, redactWebhookUrl } from "../lib/org-public";
+import { orgHasCampaignAlerts } from "../lib/campaign-alert-entitlement";
+import { cachedValueKvKey } from "../lib/cached-value";
+import { invalidateTenantOpenAlertsCount } from "../lib/tenant-open-alerts";
+import { tenantDashboardCacheKey } from "./tenantData";
 import type { Env } from "../types";
 import type { AuthContext } from "../middleware/auth";
 import { LEAD_CONVERSION_PROVISIONED_BY, deactivateOrgPlaceholdersStmt } from "../lib/lead-conversion-placeholder";
@@ -369,7 +373,7 @@ export async function handleListOrgs(
   // carries webhook_secret / webhook_url (see lib/org-public.ts) and this
   // route is readable by every `read_customers` role.
   const { results } = await env.DB.prepare(`
-    SELECT ${orgPublicSelectSql("o")},
+    SELECT ${orgReadSelectSql("o")},
       (SELECT COUNT(*) FROM org_members om WHERE om.org_id = o.id AND om.status = 'active') AS member_count,
       (SELECT COUNT(*) FROM org_brands ob WHERE ob.org_id = o.id) AS brand_count
     FROM organizations o
@@ -432,12 +436,27 @@ export async function handleUpdateOrg(
     status?: string;
     webhook_url?: string;
     name?: string;
+    campaign_alerts_override?: unknown;
   } | null;
 
   if (!body) return json({ success: false, error: "No update data provided" }, 400, origin);
 
   const sets: string[] = [];
   const vals: unknown[] = [];
+
+  // Campaign-alert override (migration 0348, lib/campaign-alert-entitlement.ts):
+  // true → 1 (enabled regardless of plan); false / null → NULL (follow plan).
+  const hasCampaignOverride = Object.prototype.hasOwnProperty.call(body, "campaign_alerts_override");
+  let campaignOverrideValue: 1 | null = null;
+  if (hasCampaignOverride) {
+    const v = body.campaign_alerts_override;
+    if (v !== true && v !== false && v !== null) {
+      return json({ success: false, error: "campaign_alerts_override must be true, false or null" }, 400, origin);
+    }
+    campaignOverrideValue = v === true ? 1 : null;
+    sets.push("campaign_alerts_override = ?");
+    vals.push(campaignOverrideValue);
+  }
 
   if (body.name !== undefined) { sets.push("name = ?"); vals.push(body.name); }
   if (body.max_brands !== undefined) { sets.push("max_brands = ?"); vals.push(body.max_brands); }
@@ -482,9 +501,18 @@ export async function handleUpdateOrg(
 
   if (sets.length === 0) return json({ success: false, error: "No valid fields to update" }, 400, origin);
 
-  // Previous status, for the suspend / reactivate side effects below.
-  const before = await store(env, "core").prepare("SELECT status FROM organizations WHERE id = ?")
-    .bind(orgId).first<{ status: string | null }>();
+  // Previous state, for the suspend / reactivate side effects, the audit
+  // rows and the campaign-alert entitlement change below.
+  const before = await store(env, "core").prepare(
+    "SELECT status, campaign_alerts_override, plan, plan_id, billing_status, stripe_subscription_id FROM organizations WHERE id = ?",
+  ).bind(orgId).first<{
+    status: string | null;
+    campaign_alerts_override: number | null;
+    plan: string | null;
+    plan_id: string | null;
+    billing_status: string | null;
+    stripe_subscription_id: string | null; // entitlement check only — never returned
+  }>();
   if (!before) return json({ success: false, error: "Organization not found" }, 404, origin);
 
   sets.push("updated_at = datetime('now')");
@@ -506,6 +534,46 @@ export async function handleUpdateOrg(
       revocationPending = await applyOrgStatusChange(request, env, orgId, ctx, before.status, body.status, statusChanged);
     }
   }
+
+  // Audited only when the stored value actually changes (re-sending the
+  // current value writes no row).
+  const previousOverride = before.campaign_alerts_override ?? null;
+  if (hasCampaignOverride && previousOverride !== campaignOverrideValue) {
+    await audit(env, {
+      action: campaignOverrideValue === 1 ? "org_campaign_alerts_override_set" : "org_campaign_alerts_override_cleared",
+      userId: ctx.userId,
+      resourceType: "organization",
+      resourceId: String(orgId),
+      details: {
+        org_id: orgId,
+        previous_value: previousOverride,
+        new_value: campaignOverrideValue,
+      },
+      request,
+    });
+  }
+
+  // A plan change flips plan-bound entitlements (campaign alerts are
+  // Enterprise-only), so it is audited too — only on an actual change.
+  const planActuallyChanged = planChanged
+    && ((before.plan ?? null) !== (body.plan ?? null) || (before.plan_id ?? null) !== resolvedPlanId);
+  if (planActuallyChanged) {
+    await audit(env, {
+      action: "org_plan_changed",
+      userId: ctx.userId,
+      resourceType: "organization",
+      resourceId: String(orgId),
+      details: {
+        org_id: orgId,
+        previous_plan: before.plan ?? null,
+        previous_plan_id: before.plan_id ?? null,
+        new_plan: body.plan ?? null,
+        new_plan_id: resolvedPlanId,
+      },
+      request,
+    });
+  }
+
 
   // Auto-sync module entitlements when the plan changed. This is a
   // super-admin action that explicitly says "this org gets this
@@ -537,6 +605,27 @@ export async function handleUpdateOrg(
   const org = await env.DB.prepare(`SELECT ${ORG_PUBLIC_SELECT_SQL} FROM organizations WHERE id = ?`)
     .bind(orgId).first<Record<string, unknown>>();
 
+  // Campaign-alert visibility is evaluated inside the tenant reads, but two
+  // of them are KV-cached per org: drop both when the entitlement flipped so
+  // a toggle shows at once (best-effort; KV propagation can still lag ~60 s,
+  // and both TTLs are ≤ 120 s anyway). "After" is the row as it stands now —
+  // after the UPDATE and the plan-module sync — so whatever wrote plan,
+  // override or billing_status in this request is reflected. With no row
+  // to compare, flush whenever plan or override was written.
+  const entitlementInputsWritten = hasCampaignOverride || planChanged;
+  if (entitlementInputsWritten) {
+    const flipped = org
+      ? orgHasCampaignAlerts(before) !== orgHasCampaignAlerts({
+        campaign_alerts_override: org.campaign_alerts_override as number | null,
+        plan: typeof org.plan === "string" ? org.plan : null,
+        plan_id: typeof org.plan_id === "string" ? org.plan_id : null,
+        billing_status: typeof org.billing_status === "string" ? org.billing_status : null,
+        hand_provisioned: typeof org.hand_provisioned === "number" ? org.hand_provisioned : null,
+      })
+      : true;
+    if (flipped) await invalidateTenantCampaignAlertCaches(env, orgId);
+  }
+
   if (revocationPending) {
     return json({
       success: true,
@@ -546,6 +635,24 @@ export async function handleUpdateOrg(
     }, 200, origin);
   }
   return json({ success: true, data: org ? toPublicOrg(org) : null }, 200, origin);
+}
+
+/**
+ * Drop the per-org KV caches that hold campaign alerts: the tenant dashboard
+ * (`tenantDashboardCacheKey`, its recent_alerts / counts) and the picker's
+ * open-alert count (`tenantOpenAlertsCountKey`). Both keys are deterministic
+ * per org. Best-effort: never throws.
+ */
+async function invalidateTenantCampaignAlertCaches(env: Env, orgId: number): Promise<void> {
+  try {
+    const brands = await env.DB.prepare("SELECT brand_id FROM org_brands WHERE org_id = ?")
+      .bind(orgId).all<{ brand_id: string }>();
+    const key = await tenantDashboardCacheKey(String(orgId), (brands.results ?? []).map((r) => r.brand_id));
+    await env.CACHE.delete(cachedValueKvKey(key));
+  } catch {
+    // Expires on its 60 s TTL.
+  }
+  await invalidateTenantOpenAlertsCount(env, orgId);
 }
 
 /**

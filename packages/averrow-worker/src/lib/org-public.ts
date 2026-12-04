@@ -25,6 +25,9 @@
 // that may carry the full `webhook_url` is the org-admin-gated
 // handleGetWebhookConfig, which the customer uses to edit it.
 
+import { campaignAlertsBillingOk, campaignAlertsReason } from "./campaign-alert-entitlement";
+import { handProvisionedOrgSql } from "./entitlements";
+
 /** Columns safe to return to any role that can read customer data. */
 export const ORG_PUBLIC_FIELDS = [
   "id",
@@ -38,6 +41,7 @@ export const ORG_PUBLIC_FIELDS = [
   "max_brands",
   "max_members",
   "sso_provider",
+  "campaign_alerts_override",
   "created_at",
   "updated_at",
 ] as const;
@@ -57,17 +61,29 @@ export const ORG_SECRET_FIELDS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * SELECT list for org reads that feed `toPublicOrg`: the public fields
- * plus `webhook_url`, which `toPublicOrg` reduces to `has_webhook` +
- * `webhook_url_redacted`. Built from compile-time constants only — no
- * caller input is ever interpolated.
+ * SELECT list of the public fields plus `webhook_url`, which `toPublicOrg`
+ * reduces to `has_webhook` + `webhook_url_redacted`. Never names a secret
+ * column (pinned by test/org-webhook-secret-exposure.test.ts). Built from
+ * compile-time constants only — no caller input is ever interpolated.
  */
 export function orgPublicSelectSql(alias?: string): string {
   const prefix = alias ? `${alias}.` : "";
   return [...ORG_PUBLIC_FIELDS, "webhook_url"].map((c) => `${prefix}${c}`).join(", ");
 }
 
-export const ORG_PUBLIC_SELECT_SQL = orgPublicSelectSql();
+/**
+ * The SELECT list the org READ handlers use: `orgPublicSelectSql` plus one
+ * derived, non-secret flag `hand_provisioned` (lib/entitlements.ts
+ * handProvisionedOrgSql). It is computed in SQL so the secret
+ * stripe_subscription_id itself never leaves the database; toPublicOrg reads
+ * it for the campaign-alert billing check and never echoes it. Without an
+ * alias the statement must read `FROM organizations` unaliased.
+ */
+export function orgReadSelectSql(alias?: string): string {
+  return `${orgPublicSelectSql(alias)}, CASE WHEN ${handProvisionedOrgSql(alias ?? "organizations")} THEN 1 ELSE 0 END AS hand_provisioned`;
+}
+
+export const ORG_PUBLIC_SELECT_SQL = orgReadSelectSql();
 
 /**
  * Reduce a webhook URL to scheme + registrable domain so it identifies
@@ -118,6 +134,25 @@ export function toPublicOrg(
   for (const key of extraKeys) {
     if (ORG_SECRET_FIELDS.has(key)) continue;
     if (key in row) out[key] = row[key];
+  }
+  // Derived campaign-alert entitlement (lib/campaign-alert-entitlement.ts):
+  // only when the row carries the override column (every ORG_PUBLIC_SELECT_SQL
+  // read does). `campaign_alerts_billing_ok` = false explains a 'none' reason
+  // caused by billing (past_due / cancelled / incomplete checkout — read
+  // `billing_status`) rather than by plan.
+  if ("campaign_alerts_override" in row) {
+    const fields = {
+      campaign_alerts_override: row.campaign_alerts_override as number | null,
+      plan_id: typeof row.plan_id === "string" ? row.plan_id : null,
+      plan: typeof row.plan === "string" ? row.plan : null,
+      billing_status: typeof row.billing_status === "string" ? row.billing_status : null,
+      hand_provisioned: typeof row.hand_provisioned === "number" ? row.hand_provisioned : null,
+      stripe_subscription_id: typeof row.stripe_subscription_id === "string" ? row.stripe_subscription_id : null,
+    };
+    const reason = campaignAlertsReason(fields);
+    out.campaign_alerts_enabled = reason !== "none";
+    out.campaign_alerts_reason = reason;
+    out.campaign_alerts_billing_ok = campaignAlertsBillingOk(fields);
   }
   const webhookUrl = typeof row.webhook_url === "string" ? row.webhook_url : null;
   out.has_webhook = !!webhookUrl;

@@ -1,5 +1,6 @@
 // Averrow — Takedown Request Handlers (org-scoped + admin queue)
 
+import { campaignAlertVisibleForOrgSql } from "../lib/campaign-alert-entitlement";
 import { json } from "../lib/cors";
 import { audit } from "../lib/audit";
 import { emitOrgEvent } from "../lib/org-events";
@@ -156,8 +157,8 @@ export const handleCreateTakedown = orgHandler(async (request, env, orgId, ctx) 
     // own alerts, identical to the eight tenant read/write paths. Empty
     // result is handled gracefully by the `if (alert)` guard below.
     const alert = await env.DB.prepare(
-      "SELECT severity, summary, ai_assessment FROM alerts WHERE id = ? AND brand_id = ? AND (org_id IS NULL OR org_id = ?)"
-    ).bind(body.source_id, brandId, Number(orgId)).first<{ severity: string; summary: string; ai_assessment: string | null }>();
+      `SELECT severity, summary, ai_assessment FROM alerts WHERE id = ? AND brand_id = ? AND (org_id IS NULL OR org_id = ?) AND ${campaignAlertVisibleForOrgSql("alert_type", "?")}`
+    ).bind(body.source_id, brandId, Number(orgId), Number(orgId)).first<{ severity: string; summary: string; ai_assessment: string | null }>();
     if (alert) {
       severity = alert.severity || severity;
       if (!evidenceDetail) evidenceDetail = [alert.summary, alert.ai_assessment].filter(Boolean).join("\n\n");

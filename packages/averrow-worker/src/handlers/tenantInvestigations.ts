@@ -13,6 +13,7 @@
 // created_by / assigned_to / author_id (maskTenantUserRefs); a case can
 // only be assigned to a customer member (validateTenantAssignee).
 
+import { campaignAlertVisibleForOrgSql } from "../lib/campaign-alert-entitlement";
 import { json } from "../lib/cors";
 import { audit } from "../lib/audit";
 import type { Env } from "../types";
@@ -193,8 +194,11 @@ export async function handleGetInvestigation(
   }
 }
 
+/** Item ids per summary statement (D1 binds ≤ 100 incl. the extra binds). */
+export const ITEM_SUMMARY_CHUNK = 90;
+
 // Resolve a friendly title/severity/status per linked item, batched by type.
-async function resolveItemSummaries(env: Env, orgId: string, rows: Array<Record<string, unknown>>) {
+export async function resolveItemSummaries(env: Env, orgId: string, rows: Array<Record<string, unknown>>) {
   const byType = { alert: [] as string[], threat: [] as string[], takedown: [] as string[] };
   for (const r of rows) {
     const t = r.item_type as keyof typeof byType;
@@ -202,18 +206,22 @@ async function resolveItemSummaries(env: Env, orgId: string, rows: Array<Record<
   }
 
   const summary: Record<string, { label: string; severity: string | null; status: string | null }> = {};
+  // Chunked so ids + extra binds stay under D1's 100-bind cap
+  // (ITEM_SUMMARY_CHUNK ids + at most 2 extra binds per statement).
   const fetchInto = async (ids: string[], sql: (ph: string) => string, extra: unknown[] = []) => {
-    if (ids.length === 0) return;
-    const ph = ids.map(() => "?").join(",");
-    const res = await env.DB.prepare(sql(ph)).bind(...ids, ...extra).all<{ id: string; label: string; severity: string | null; status: string | null }>();
-    for (const row of res.results ?? []) summary[`${row.id}`] = { label: row.label, severity: row.severity, status: row.status };
+    for (let i = 0; i < ids.length; i += ITEM_SUMMARY_CHUNK) {
+      const chunk = ids.slice(i, i + ITEM_SUMMARY_CHUNK);
+      const ph = chunk.map(() => "?").join(",");
+      const res = await env.DB.prepare(sql(ph)).bind(...chunk, ...extra).all<{ id: string; label: string; severity: string | null; status: string | null }>();
+      for (const row of res.results ?? []) summary[`${row.id}`] = { label: row.label, severity: row.severity, status: row.status };
+    }
   };
 
   // Defense-in-depth: org-private alerts (exec-impersonation) only resolve
   // for their owning org, so a cross-org item id can't leak a label.
   await fetchInto(byType.alert, (ph) =>
-    `SELECT id, title AS label, severity, status FROM alerts WHERE id IN (${ph}) AND (org_id IS NULL OR org_id = ?)`,
-    [Number(orgId)]);
+    `SELECT id, title AS label, severity, status FROM alerts WHERE id IN (${ph}) AND (org_id IS NULL OR org_id = ?) AND ${campaignAlertVisibleForOrgSql("alert_type", "?")}`,
+    [Number(orgId), Number(orgId)]);
   await fetchInto(byType.threat, (ph) =>
     `SELECT id, COALESCE(malicious_domain, malicious_url, ip_address, threat_type) AS label, severity, status FROM threats WHERE id IN (${ph})`);
   await fetchInto(byType.takedown, (ph) =>
@@ -349,7 +357,8 @@ async function verifyItemOwnership(env: Env, orgId: string, type: string, itemId
   if (type === "alert") {
     const r = await env.DB.prepare(`
       SELECT 1 FROM alerts a JOIN org_brands ob ON ob.brand_id = a.brand_id AND ob.org_id = ?
-      WHERE a.id = ? AND (a.org_id IS NULL OR a.org_id = ?) LIMIT 1`).bind(orgId, itemId, Number(orgId)).first();
+      WHERE a.id = ? AND (a.org_id IS NULL OR a.org_id = ?)
+        AND ${campaignAlertVisibleForOrgSql("a.alert_type", "ob.org_id")} LIMIT 1`).bind(orgId, itemId, Number(orgId)).first();
     return !!r;
   }
   if (type === "threat") {

@@ -9,10 +9,12 @@
 // the TTL.
 //
 // An alert is open for an org when its brand is one of the org's brands, its
-// status is new / acknowledged / investigating, and it is either brand-wide
-// (org_id NULL) or that org's own.
+// status is new / acknowledged / investigating, it is either brand-wide
+// (org_id NULL) or that org's own, and — for `campaign_impacts_brand` — the
+// org is entitled to campaign alerts (lib/campaign-alert-entitlement.ts).
 
 import { invalidateCount } from "./cached-count";
+import { campaignAlertVisibleForOrgSql } from "./campaign-alert-entitlement";
 import type { Env } from "../types";
 
 /** Alert statuses that count as open (still awaiting a decision). */
@@ -27,6 +29,7 @@ export const TENANT_OPEN_ALERTS_COUNT_SQL = `
     JOIN org_brands ob ON ob.brand_id = a.brand_id AND ob.org_id = ?
     WHERE a.status IN ${OPEN_ALERT_STATUSES_SQL}
       AND (a.org_id IS NULL OR a.org_id = ?)
+      AND ${campaignAlertVisibleForOrgSql("a.alert_type", "ob.org_id")}
   `;
 
 /** cachedCount TTL for the picker's per-org open-alert count. */

@@ -225,6 +225,40 @@ export function isHandProvisionedOrg(row: {
 }
 
 /**
+ * SQL twin of `isHandProvisionedOrg` over an `organizations` alias (a code
+ * constant, never request input). TRIM strips spaces only; Stripe ids never
+ * carry other whitespace.
+ */
+export function handProvisionedOrgSql(alias: string): string {
+  return `(${alias}.billing_status = 'unbilled' AND TRIM(COALESCE(${alias}.stripe_subscription_id, '')) = '')`;
+}
+
+/** billing_status values whose plan modules are live (syncOrgModulesToPlan). */
+export const LIVE_BILLING_STATUSES: readonly string[] = ["trialing", "active"];
+
+/**
+ * Is the org's billing in a state that keeps plan entitlements on? Live
+ * (trialing / active), or a hand-provisioned 'unbilled' org (no Stripe
+ * subscription — its plan is the operator's word). past_due, cancelled and an
+ * 'unbilled' org WITH a subscription id (a checkout that never completed) are
+ * not. Same policy as syncOrgModulesToPlan's module status. Used by the
+ * campaign-alert entitlement (lib/campaign-alert-entitlement.ts).
+ */
+export function isBillingEntitled(row: {
+  billing_status: string | null;
+  stripe_subscription_id: string | null;
+}): boolean {
+  return (row.billing_status !== null && LIVE_BILLING_STATUSES.includes(row.billing_status))
+    || isHandProvisionedOrg(row);
+}
+
+/** SQL twin of `isBillingEntitled` over an `organizations` alias (code constant). */
+export function billingEntitledSql(alias: string): string {
+  const live = LIVE_BILLING_STATUSES.map((v) => `'${v}'`).join(", ");
+  return `(${alias}.billing_status IN (${live}) OR ${handProvisionedOrgSql(alias)})`;
+}
+
+/**
  * Idempotently align an org's `org_modules` rows with its current
  * `plan_id`. Reads the plan's `included_modules` JSON from
  * `pricing_plans`, then:
@@ -311,7 +345,7 @@ export async function syncOrgModulesToPlan(
   // Decide the per-module status from billing_status. Mirror of the
   // Stripe handler's logic, kept in one place so the policy doesn't
   // drift across call sites.
-  const isLive = billingStatus === "trialing" || billingStatus === "active";
+  const isLive = LIVE_BILLING_STATUSES.includes(billingStatus);
   const moduleStatus: ModuleStatus =
     billingStatus === "trialing" ? "trial" : isLive ? "active" : "suspended";
 

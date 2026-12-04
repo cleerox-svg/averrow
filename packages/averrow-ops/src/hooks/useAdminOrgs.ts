@@ -15,6 +15,13 @@ export interface AdminOrg {
   updated_at: string | null;
   member_count: number;
   brand_count: number;
+  /** Customer campaign alerts: 1 = forced on, 0/null = follow plan. Optional until the backend ships. */
+  campaign_alerts_override?: 0 | 1 | null;
+  campaign_alerts_enabled?: boolean;
+  campaign_alerts_reason?: 'plan' | 'override' | 'none';
+  /** false = billing cancelled / past due / incomplete checkout: alerts are off regardless of plan or override. Missing = true. */
+  campaign_alerts_billing_ok?: boolean;
+  billing_status?: string | null;
 }
 
 export interface AdminOrgDetail extends AdminOrg {
@@ -113,7 +120,7 @@ export function useCreateOrg() {
 export function useAdminUpdateOrg() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({ orgId, ...payload }: { orgId: string; name?: string; plan?: string; max_brands?: number; max_members?: number; status?: string }) => {
+    mutationFn: async ({ orgId, ...payload }: { orgId: string; name?: string; plan?: string; max_brands?: number; max_members?: number; status?: string; campaign_alerts_override?: boolean | null }) => {
       const res = await api.patch(`/api/admin/organizations/${orgId}`, payload);
       return { res, orgId, planChanged: payload.plan !== undefined };
     },

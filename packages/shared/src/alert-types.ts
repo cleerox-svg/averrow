@@ -188,20 +188,27 @@ export const ALERT_TYPES: readonly AlertTypeDef[] = [
     label: 'Campaign Impacts Brand',
     description: 'A threat campaign passed the significance threshold and your brand is in its target set',
     defaultSeverity: 'high',
-    // Match the campaign_escalation notification dedup so a single
-    // campaign that grows over a day doesn't flood the brand inbox.
+    // Org-private, Enterprise (or super_admin override) only. The writer
+    // (lib/alert-fanout.ts) dedupes one alert per (org, brand, campaign)
+    // with no window; this value is informational.
     dedupWindow: '-24 hours',
     writers: ['strategist'],
   },
   {
     key: 'threat_actor_targeting_brand',
     label: 'Threat Actor Targeting Brand',
-    description: 'A known threat actor target list now includes your brand',
+    description: 'Threat intelligence links a known threat actor to active threats against your brand',
+    // The writer sets 'high' for confirmed/high-confidence links, 'low' for
+    // low and 'medium' otherwise (lib/threat-actor-alerts.ts actorAlertSeverity).
+    // An actor is named only when it is a known / curated one; otherwise the
+    // alert reads "an actor reported in community threat intelligence".
     defaultSeverity: 'high',
-    // Actor target lists are slow-moving; a longer window prevents
-    // re-firing on every observer/nexus refresh of the same actor.
-    dedupWindow: '-7 days',
-    writers: ['observer', 'nexus'],
+    // One alert per (org, brand, actor) per 30 days — new attributions of
+    // the same actor to the same brand don't re-fire inside the window.
+    dedupWindow: '-720 hours',
+    // Org-private. Swept from new threat_attributions rows at the end of the
+    // attributor run (lib/threat-actor-alerts.ts).
+    writers: ['attributor'],
   },
   {
     key: 'executive_impersonation',

@@ -1,6 +1,7 @@
 // Averrow — Brand Admin Scoped Dashboard Handler
 // Returns stats and data scoped to the user's org brands only.
 
+import { campaignAlertVisibleForOrgSql } from "../lib/campaign-alert-entitlement";
 import { json } from "../lib/cors";
 import type { Env } from "../types";
 import type { OrgScope } from "../middleware/auth";
@@ -89,9 +90,10 @@ export async function handleBrandAdminDashboard(
          LEFT JOIN brands b ON b.id = a.brand_id
          WHERE a.brand_id IN (${placeholders})
            AND (a.org_id IS NULL OR a.org_id = ?)
+           AND ${campaignAlertVisibleForOrgSql("a.alert_type", "?")}
          ORDER BY a.created_at DESC
          LIMIT 20`
-      ).bind(...brand_ids, Number(org_id)).all(),
+      ).bind(...brand_ids, Number(org_id), Number(org_id)).all(),
 
       // Takedown summary
       env.DB.prepare(

@@ -41,11 +41,13 @@ export interface CreateAlertParams {
    * Owning org for ORG-PRIVATE alerts. When set, the brand-scoped tenant
    * read/write paths restrict this alert to the owning org (via the
    * `a.org_id IS NULL OR a.org_id = ?` predicate). MUST be left undefined
-   * for brand-wide alert types (phishing / threat-feed / campaign / …) so
+   * for brand-wide alert types (phishing / threat-feed / lookalike / …) so
    * they stay visible to every co-monitoring org — undefined → NULL column.
    * Set by `executive_impersonation` (the alert embeds a named executive's
-   * PII belonging to one org) and `operation_movement` (per-org entitlement
-   * + per-org active-threat counts). See migration 0247.
+   * PII belonging to one org), `operation_movement` (per-org entitlement
+   * + per-org active-threat counts), and `campaign_impacts_brand` /
+   * `threat_actor_targeting_brand` (per-org entitlement — lib/alert-fanout.ts).
+   * See migration 0247.
    */
   orgId?: number;
   sourceType?: string;
@@ -76,8 +78,8 @@ export interface CreateAlertParams {
    * inserted and createAlert returns null (no triage, no `alert.created`).
    * One statement, so two concurrent producers cannot both insert. The
    * NOT EXISTS seeks idx_alerts_source (source_type, source_id). Used by the
-   * app-store scanner and lib/operation-movement-alerts.ts; every other
-   * caller leaves it unset.
+   * app-store scanner, lib/operation-movement-alerts.ts and lib/alert-fanout.ts
+   * (campaign + threat-actor alerts); every other caller leaves it unset.
    *
    * Optional narrowing (additive — callers that omit them are unchanged):
    *   - `withinHours`: only an alert created in the last N hours blocks the
@@ -87,11 +89,17 @@ export interface CreateAlertParams {
    *     params.brandId and this params.orgId (`a.org_id IS NULL` when orgId
    *     is unset), so one source raising per-(org, brand) alerts dedupes each
    *     pair independently.
+   *   - `alsoMatchBrandWide` (only with `matchOrgAndBrand` and an orgId): a
+   *     brand-wide (org_id NULL) alert for the same brand + source ALSO
+   *     blocks the insert (`+a.org_id = ? OR +a.org_id IS NULL`). Used by the
+   *     campaign fan-out so the legacy brand-wide `campaign_impacts_brand`
+   *     rows count as already-alerted for every org on that brand.
    */
   dedupeBySource?: {
     excludeStatuses: readonly string[];
     withinHours?: number;
     matchOrgAndBrand?: boolean;
+    alsoMatchBrandWide?: boolean;
   };
 }
 
@@ -260,7 +268,9 @@ export async function createAlert(
       extraClauses.push(' AND +a.brand_id = ?');
       extraBinds.push(params.brandId);
       if (params.orgId != null) {
-        extraClauses.push(' AND +a.org_id = ?');
+        extraClauses.push(dedupe.alsoMatchBrandWide
+          ? ' AND (+a.org_id = ? OR +a.org_id IS NULL)'
+          : ' AND +a.org_id = ?');
         extraBinds.push(params.orgId);
       } else {
         extraClauses.push(' AND +a.org_id IS NULL');

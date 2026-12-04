@@ -31,6 +31,7 @@ import {
   MODULE_LABELS,
   type CustomerModule, type ModuleStatus,
 } from '@/hooks/useAdminCustomerModules';
+import { CampaignAlertsControl } from './components/CampaignAlertsControl';
 import { CreateOrgSheet } from './components/CreateOrgSheet';
 
 // ─── Plan config ────────────────────────────────────────────
@@ -718,6 +719,7 @@ function DetailSettingsTab({ orgId, org }: { orgId: string; org: AdminOrg }) {
   const [maxBrands, setMaxBrands] = useState(String(org.max_brands));
   const [maxMembers, setMaxMembers] = useState(String(org.max_members));
   const updateOrg = useAdminUpdateOrg();
+  const { isSuperAdmin } = useAuth();
 
   const handleSave = () => {
     updateOrg.mutate({
@@ -799,6 +801,8 @@ function DetailSettingsTab({ orgId, org }: { orgId: string; org: AdminOrg }) {
           </Button>
         </div>
       </Card>
+
+      <CampaignAlertsControl orgId={orgId} org={org} canEdit={isSuperAdmin} />
 
       {/* Danger Zone while active; plain status card once suspended */}
       <Card className={suspended ? undefined : 'border-[color:var(--sev-critical-border)]'}>
