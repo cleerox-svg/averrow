@@ -12,7 +12,7 @@ import { syncOrgModulesToPlan } from "../lib/entitlements";
 import { store } from "../lib/db-registry";
 import { scheduleBrandAlertBackfill } from "../lib/alert-backfill";
 import { scheduleOwnedLookalikeDrafts } from "../lib/lookalike-ownership-drafts";
-import { ORG_PUBLIC_SELECT_SQL, orgPublicSelectSql, toPublicOrg, redactWebhookUrl } from "../lib/org-public";
+import { ORG_PUBLIC_SELECT_SQL, orgReadSelectSql, toPublicOrg, redactWebhookUrl } from "../lib/org-public";
 import { orgHasCampaignAlerts } from "../lib/campaign-alert-entitlement";
 import { cachedValueKvKey } from "../lib/cached-value";
 import { invalidateTenantOpenAlertsCount } from "../lib/tenant-open-alerts";
@@ -373,7 +373,7 @@ export async function handleListOrgs(
   // carries webhook_secret / webhook_url (see lib/org-public.ts) and this
   // route is readable by every `read_customers` role.
   const { results } = await env.DB.prepare(`
-    SELECT ${orgPublicSelectSql("o")},
+    SELECT ${orgReadSelectSql("o")},
       (SELECT COUNT(*) FROM org_members om WHERE om.org_id = o.id AND om.status = 'active') AS member_count,
       (SELECT COUNT(*) FROM org_brands ob WHERE ob.org_id = o.id) AS brand_count
     FROM organizations o
@@ -504,13 +504,14 @@ export async function handleUpdateOrg(
   // Previous state, for the suspend / reactivate side effects, the audit
   // rows and the campaign-alert entitlement change below.
   const before = await store(env, "core").prepare(
-    "SELECT status, campaign_alerts_override, plan, plan_id, billing_status FROM organizations WHERE id = ?",
+    "SELECT status, campaign_alerts_override, plan, plan_id, billing_status, stripe_subscription_id FROM organizations WHERE id = ?",
   ).bind(orgId).first<{
     status: string | null;
     campaign_alerts_override: number | null;
     plan: string | null;
     plan_id: string | null;
     billing_status: string | null;
+    stripe_subscription_id: string | null; // entitlement check only — never returned
   }>();
   if (!before) return json({ success: false, error: "Organization not found" }, 404, origin);
 
@@ -573,19 +574,6 @@ export async function handleUpdateOrg(
     });
   }
 
-  // Campaign-alert visibility is evaluated inside the tenant reads, but two
-  // of them are KV-cached per org: drop both so a toggle shows at once
-  // (best-effort; KV propagation can still lag ~60 s, and both TTLs are
-  // ≤ 120 s anyway).
-  const after = {
-    campaign_alerts_override: hasCampaignOverride ? campaignOverrideValue : before.campaign_alerts_override,
-    plan: planChanged ? (body.plan ?? null) : before.plan,
-    plan_id: planChanged ? resolvedPlanId : before.plan_id,
-    billing_status: before.billing_status,
-  };
-  if (orgHasCampaignAlerts(before) !== orgHasCampaignAlerts(after)) {
-    await invalidateTenantCampaignAlertCaches(env, orgId);
-  }
 
   // Auto-sync module entitlements when the plan changed. This is a
   // super-admin action that explicitly says "this org gets this
@@ -616,6 +604,27 @@ export async function handleUpdateOrg(
 
   const org = await env.DB.prepare(`SELECT ${ORG_PUBLIC_SELECT_SQL} FROM organizations WHERE id = ?`)
     .bind(orgId).first<Record<string, unknown>>();
+
+  // Campaign-alert visibility is evaluated inside the tenant reads, but two
+  // of them are KV-cached per org: drop both when the entitlement flipped so
+  // a toggle shows at once (best-effort; KV propagation can still lag ~60 s,
+  // and both TTLs are ≤ 120 s anyway). "After" is the row as it stands now —
+  // after the UPDATE and the plan-module sync — so whatever wrote plan,
+  // override or billing_status in this request is reflected. With no row
+  // to compare, flush whenever plan or override was written.
+  const entitlementInputsWritten = hasCampaignOverride || planChanged;
+  if (entitlementInputsWritten) {
+    const flipped = org
+      ? orgHasCampaignAlerts(before) !== orgHasCampaignAlerts({
+        campaign_alerts_override: org.campaign_alerts_override as number | null,
+        plan: typeof org.plan === "string" ? org.plan : null,
+        plan_id: typeof org.plan_id === "string" ? org.plan_id : null,
+        billing_status: typeof org.billing_status === "string" ? org.billing_status : null,
+        hand_provisioned: typeof org.hand_provisioned === "number" ? org.hand_provisioned : null,
+      })
+      : true;
+    if (flipped) await invalidateTenantCampaignAlertCaches(env, orgId);
+  }
 
   if (revocationPending) {
     return json({

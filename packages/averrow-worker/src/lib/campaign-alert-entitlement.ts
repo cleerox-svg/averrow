@@ -5,21 +5,18 @@
 // for an org on any other plan with `organizations.campaign_alerts_override`
 // (migration 0348): NULL = follow the plan, 1 = enabled regardless of plan.
 //
-//   entitled = billing_status <> 'cancelled'
+//   entitled = billing entitled (lib/entitlements.ts isBillingEntitled)
 //              AND (campaign_alerts_override = 1
 //                   OR COALESCE(NULLIF(plan_id, ''), plan) = 'enterprise')
 //
-// Billing: the real billing_status values (lib/stripe-events.ts
-// mapSubscriptionStatus, handlers/tenantModules.ts BILLING_STATUSES) are
-// trialing | active | past_due | cancelled | unbilled. Only 'cancelled'
-// ends the entitlement (a cancelled subscription suspends every module,
-// lib/entitlements.ts). 'past_due' stays entitled: the platform keeps
-// modules live through Stripe's dunning window (markOrgPastDue does not
-// suspend) and so do campaign alerts. 'unbilled' is a hand-provisioned or
-// not-yet-paid org and follows its plan / override. There is no
-// 'suspended' billing value — org suspension is organizations.status,
-// which is deliberately not part of this predicate (below). The override
-// does NOT outlive a cancellation.
+// Billing follows the module policy of syncOrgModulesToPlan
+// (lib/entitlements.ts — the single definition, reused here, not copied):
+// billing_status 'trialing' | 'active', or a hand-provisioned 'unbilled' org
+// (isHandProvisionedOrg: no stripe_subscription_id). NOT entitled, override
+// included: 'past_due', 'cancelled', and 'unbilled' WITH a subscription id
+// (Stripe 'incomplete' — a checkout that never completed). Org suspension is
+// organizations.status and is deliberately not part of this predicate
+// (below).
 //
 // `plan_id` is the FK-soft to pricing_plans and is the authoritative plan;
 // legacy orgs created before 0164 can still carry only the `plan` column
@@ -47,6 +44,8 @@
 //     the admin org reads
 // Don't add a second definition.
 
+import { billingEntitledSql, isBillingEntitled } from "./entitlements";
+
 export const CAMPAIGN_ALERT_TYPE = "campaign_impacts_brand" as const;
 
 /** The plan that includes campaign alerts. */
@@ -58,15 +57,24 @@ export interface CampaignAlertsOrgFields {
   campaign_alerts_override?: number | boolean | null;
   plan_id?: string | null;
   plan?: string | null;
-  /** Absent / null = not cancelled. */
+  /** Absent / null reads as the column default, 'unbilled'. */
   billing_status?: string | null;
+  /** Needed to tell a hand-provisioned 'unbilled' org from an incomplete
+   *  Stripe checkout. Absent = none. Secret column: never echoed. */
+  stripe_subscription_id?: string | null;
+  /** Pre-computed `handProvisionedOrgSql` flag (org-public reads select it
+   *  instead of the secret subscription id). Wins when present. */
+  hand_provisioned?: number | boolean | null;
 }
 
-/** billing_status values that end the campaign-alert entitlement. */
-export const CAMPAIGN_ALERTS_BLOCKED_BILLING_STATUSES: readonly string[] = ["cancelled"];
-
-function billingBlocks(org: CampaignAlertsOrgFields): boolean {
-  return typeof org.billing_status === "string" && CAMPAIGN_ALERTS_BLOCKED_BILLING_STATUSES.includes(org.billing_status);
+/** Pure: does the org's billing state allow campaign alerts at all? */
+export function campaignAlertsBillingOk(org: CampaignAlertsOrgFields): boolean {
+  const billing = typeof org.billing_status === "string" ? org.billing_status : "unbilled";
+  if (org.hand_provisioned !== undefined && org.hand_provisioned !== null) {
+    const hand = org.hand_provisioned === 1 || org.hand_provisioned === true;
+    return isBillingEntitled({ billing_status: billing, stripe_subscription_id: hand ? null : "sub" });
+  }
+  return isBillingEntitled({ billing_status: billing, stripe_subscription_id: org.stripe_subscription_id ?? null });
 }
 
 /** The plan an org is on: plan_id when set (non-empty), else the legacy column. */
@@ -86,7 +94,7 @@ function overrideOn(v: CampaignAlertsOrgFields["campaign_alerts_override"]): boo
  * set reads 'plan' — clearing the override would change nothing).
  */
 export function campaignAlertsReason(org: CampaignAlertsOrgFields): CampaignAlertsReason {
-  if (billingBlocks(org)) return "none";
+  if (!campaignAlertsBillingOk(org)) return "none";
   if (effectiveOrgPlan(org) === CAMPAIGN_ALERTS_PLAN) return "plan";
   if (overrideOn(org.campaign_alerts_override)) return "override";
   return "none";
@@ -102,8 +110,7 @@ export function orgHasCampaignAlerts(org: CampaignAlertsOrgFields): boolean {
  * is a code constant, never request input.
  */
 export function campaignAlertsEntitledSql(alias: string): string {
-  const blocked = CAMPAIGN_ALERTS_BLOCKED_BILLING_STATUSES.map((v) => `'${v}'`).join(", ");
-  return `(COALESCE(${alias}.billing_status, '') NOT IN (${blocked}) AND (${alias}.campaign_alerts_override = 1 OR COALESCE(NULLIF(${alias}.plan_id, ''), ${alias}.plan) = '${CAMPAIGN_ALERTS_PLAN}'))`;
+  return `(${billingEntitledSql(alias)} AND (${alias}.campaign_alerts_override = 1 OR COALESCE(NULLIF(${alias}.plan_id, ''), ${alias}.plan) = '${CAMPAIGN_ALERTS_PLAN}'))`;
 }
 
 /**

@@ -67,7 +67,7 @@
 // Candidates are processed in page-row order and the cursor advances to the
 // last row whose candidates all completed — a budget stop (wall clock, or a
 // withOverloadRetry deadline give-up) keeps the finished prefix and is not an
-// error. A page whose HEAD keeps failing is skipped after
+// error. A HEAD row that keeps failing is skipped (that row only) after
 // CURSOR_MAX_FAILED_RUNS runs (reported as cursor_forced).
 
 import type { Env } from "../types";
@@ -96,7 +96,7 @@ export const ACTOR_ALERT_SETTLE_SECONDS = 120;
 export const ACTOR_ALERT_INITIAL_LOOKBACK_DAYS = 7;
 /** threat_count is exact up to this many threats; above it reads "N+". */
 export const ACTOR_ALERT_COUNT_CAP = 1000;
-/** A page whose head failed this many runs in a row is skipped. */
+/** A head row that failed this many runs in a row is skipped (that row only). */
 export const ACTOR_ALERT_CURSOR_MAX_FAILED_RUNS = 3;
 /** Cap on the customer-visible actor name. */
 export const ACTOR_NAME_MAX_LENGTH = 80;
@@ -390,7 +390,7 @@ export interface ThreatActorAlertsSummary {
   created: number;
   skipped: Partial<Record<ActorAlertSkipReason, number>>;
   errors: number;
-  /** A failing page was skipped after ACTOR_ALERT_CURSOR_MAX_FAILED_RUNS runs. */
+  /** A failing head row was skipped after ACTOR_ALERT_CURSOR_MAX_FAILED_RUNS runs. */
   cursor_forced: boolean;
   /** The run stopped on its budget (wall clock or a retry deadline give-up). */
   budget_stop: boolean;
@@ -738,8 +738,10 @@ export async function runThreatActorAlertSweep(
       if (done === 0 && firstPage) {
         // No progress: the head row keeps failing.
         if (cursor.failed_runs + 1 >= ACTOR_ALERT_CURSOR_MAX_FAILED_RUNS) {
-          const last = rows[rows.length - 1]!;
-          cursor = { observed_at: last.observed_at, id: last.id, failed_runs: 0 };
+          // Skip only the failing head row; the rest of the page is re-read
+          // next run (a later row of the same key forms its own candidate).
+          const head = rows[firstErrorIndex]!;
+          cursor = { observed_at: head.observed_at, id: head.id, failed_runs: 0 };
           summary.cursor_forced = true;
         } else {
           cursor = { ...cursor, failed_runs: cursor.failed_runs + 1 };

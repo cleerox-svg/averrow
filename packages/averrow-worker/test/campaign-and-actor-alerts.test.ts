@@ -25,7 +25,7 @@ const {
 } = await import("../src/lib/campaign-alert-entitlement");
 const { createBrandAlertsForCampaign } = await import("../src/lib/alert-fanout");
 const { countTenantOpenAlerts } = await import("../src/lib/tenant-open-alerts");
-const { toPublicOrg } = await import("../src/lib/org-public");
+const { toPublicOrg, orgReadSelectSql } = await import("../src/lib/org-public");
 const {
   runThreatActorAlertSweep,
   buildThreatActorAlertContent,
@@ -65,13 +65,22 @@ describe("campaign-alert entitlement", () => {
     [{ plan_id: "enterprise", plan: "enterprise", campaign_alerts_override: 1 }, "plan"],
     [{ plan_id: "professional", plan: "professional", campaign_alerts_override: null }, "none"],
     [{ plan_id: null, plan: "starter", campaign_alerts_override: 0 }, "none"],
-    // billing: only 'cancelled' ends it; past_due keeps it (dunning grace)
+    // billing follows syncOrgModulesToPlan: trialing / active, or hand-provisioned unbilled
     [{ plan_id: "enterprise", plan: "enterprise", campaign_alerts_override: null, billing_status: "cancelled" }, "none"],
     [{ plan_id: "business", plan: "business", campaign_alerts_override: 1, billing_status: "cancelled" }, "none"],
-    [{ plan_id: "enterprise", plan: "enterprise", campaign_alerts_override: null, billing_status: "past_due" }, "plan"],
-    [{ plan_id: "business", plan: "business", campaign_alerts_override: 1, billing_status: "past_due" }, "override"],
-    [{ plan_id: "enterprise", plan: "enterprise", campaign_alerts_override: null, billing_status: "unbilled" }, "plan"],
+    [{ plan_id: "enterprise", plan: "enterprise", campaign_alerts_override: null, billing_status: "past_due" }, "none"],
+    [{ plan_id: "business", plan: "business", campaign_alerts_override: 1, billing_status: "past_due" }, "none"],
     [{ plan_id: "enterprise", plan: "enterprise", campaign_alerts_override: null, billing_status: "trialing" }, "plan"],
+    [{ plan_id: "enterprise", plan: "enterprise", campaign_alerts_override: null, billing_status: "active", stripe_subscription_id: "sub_1" }, "plan"],
+    // prod today: every org is 'unbilled' with no subscription → hand-provisioned → entitled
+    [{ plan_id: "enterprise", plan: "enterprise", campaign_alerts_override: null, billing_status: "unbilled", stripe_subscription_id: null }, "plan"],
+    [{ plan_id: "business", plan: "business", campaign_alerts_override: 1, billing_status: "unbilled", stripe_subscription_id: "" }, "override"],
+    // Stripe 'incomplete' → 'unbilled' WITH a subscription id: not entitled, override included
+    [{ plan_id: "enterprise", plan: "enterprise", campaign_alerts_override: null, billing_status: "unbilled", stripe_subscription_id: "sub_1" }, "none"],
+    [{ plan_id: "business", plan: "business", campaign_alerts_override: 1, billing_status: "unbilled", stripe_subscription_id: "sub_1" }, "none"],
+    // the org-public flag wins over the (absent) secret column
+    [{ plan_id: "enterprise", plan: "enterprise", campaign_alerts_override: null, billing_status: "unbilled", hand_provisioned: 0 }, "none"],
+    [{ plan_id: "enterprise", plan: "enterprise", campaign_alerts_override: null, billing_status: "unbilled", hand_provisioned: 1 }, "plan"],
   ] as const)("%j → %s", (org, reason) => {
     expect(campaignAlertsReason(org)).toBe(reason);
     expect(orgHasCampaignAlerts(org)).toBe(reason !== "none");
@@ -79,7 +88,9 @@ describe("campaign-alert entitlement", () => {
 
   it("toPublicOrg derives campaign_alerts_enabled / _reason and keeps the override", () => {
     const out = toPublicOrg({ id: 1, plan: "business", plan_id: "business", campaign_alerts_override: 1, webhook_url: null });
-    expect(out).toMatchObject({ campaign_alerts_override: 1, campaign_alerts_enabled: true, campaign_alerts_reason: "override" });
+    expect(out).toMatchObject({ campaign_alerts_override: 1, campaign_alerts_enabled: true, campaign_alerts_reason: "override", campaign_alerts_billing_ok: true });
+    const pastDue = toPublicOrg({ id: 3, plan: "enterprise", plan_id: "enterprise", billing_status: "past_due", campaign_alerts_override: null });
+    expect(pastDue).toMatchObject({ billing_status: "past_due", campaign_alerts_enabled: false, campaign_alerts_reason: "none", campaign_alerts_billing_ok: false });
     const none = toPublicOrg({ id: 2, plan: "business", plan_id: "business", campaign_alerts_override: null });
     expect(none).toMatchObject({ campaign_alerts_override: null, campaign_alerts_enabled: false, campaign_alerts_reason: "none" });
   });
@@ -116,24 +127,29 @@ describe.skipIf(!hasSqlite())("entitlement SQL twin agrees with the pure predica
   it("every combination", () => {
     const raw = openMigratedDb();
     let id = 1000;
-    const cases: Array<{ plan: string; planId: string | null; override: number | null; billing: string }> = [];
+    const cases: Array<{ plan: string; planId: string | null; override: number | null; billing: string; sub: string | null }> = [];
     for (const plan of ["enterprise", "business", "starter"]) {
       for (const planId of [null, "", "enterprise", "business"]) {
         for (const override of [null, 0, 1]) {
           for (const billing of ["unbilled", "trialing", "active", "past_due", "cancelled"]) {
-            cases.push({ plan, planId, override, billing });
+            for (const sub of [null, "", " ", "sub_1"]) cases.push({ plan, planId, override, billing, sub });
           }
         }
       }
     }
     for (const c of cases) {
-      raw.prepare("INSERT INTO organizations (id, name, slug, plan, plan_id, campaign_alerts_override, billing_status) VALUES (?, ?, ?, ?, ?, ?, ?)")
-        .run(id, `o${id}`, `o${id}`, c.plan, c.planId, c.override, c.billing);
+      raw.prepare("INSERT INTO organizations (id, name, slug, plan, plan_id, campaign_alerts_override, billing_status, stripe_subscription_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(id, `o${id}`, `o${id}`, c.plan, c.planId, c.override, c.billing, c.sub);
       const sqlRow = raw.prepare(`SELECT CASE WHEN ${campaignAlertsEntitledSql("o")} THEN 1 ELSE 0 END AS e FROM organizations o WHERE o.id = ?`)
         .get(id) as { e: number };
-      expect(sqlRow.e === 1, JSON.stringify(c)).toBe(orgHasCampaignAlerts({
-        plan: c.plan, plan_id: c.planId, campaign_alerts_override: c.override, billing_status: c.billing,
-      }));
+      const expected = orgHasCampaignAlerts({
+        plan: c.plan, plan_id: c.planId, campaign_alerts_override: c.override, billing_status: c.billing, stripe_subscription_id: c.sub,
+      });
+      expect(sqlRow.e === 1, JSON.stringify(c)).toBe(expected);
+      // org-public path (hand_provisioned selected in SQL) agrees too.
+      const pub = raw.prepare(`SELECT ${orgReadSelectSql("o")} FROM organizations o WHERE o.id = ?`).get(id) as Record<string, unknown>;
+      expect(toPublicOrg(pub).campaign_alerts_enabled, JSON.stringify(c)).toBe(expected);
+      expect(pub).not.toHaveProperty("stripe_subscription_id");
       id++;
     }
   });
@@ -611,6 +627,25 @@ describe.skipIf(!hasSqlite())("runThreatActorAlertSweep (real SQLite)", () => {
     expect(cursor?.id).toBe("");
   });
 
+  it("a head row failing 3 runs in a row is skipped alone; the rest of the page is processed next run", async () => {
+    addOrg(raw, 101, { brands: ["b_acme", "b_other"] });
+    attribute("r0", "t_acme_0", { minutesAgo: 60 });
+    attribute("r1", "t_other_0", { minutesAgo: 50 });
+    const broken = failingFirst(env.DB, (sql, args) =>
+      sql.includes("SELECT name, tier") && args[0] === "b_acme" ? new Error("boom") : null);
+    for (let run = 1; run <= 3; run++) {
+      const s = await runThreatActorAlertSweep({ ...env, DB: broken } as Env, NOW);
+      expect(s.cursor_forced).toBe(run === 3);
+    }
+    // r1 (b_other) was created on each failing run already (processing continues
+    // past an error); the cursor stopped at r0 and now moves past r0 only.
+    expect(parseActorAlertCursor(await env.CACHE.get(ACTOR_ALERT_CURSOR_KEY))).toMatchObject({ id: "r0", failed_runs: 0 });
+    const next = await runThreatActorAlertSweep(env, NOW);
+    expect(next.rows_scanned).toBe(1); // r1 re-read, not skipped
+    expect(next.skipped.deduped).toBe(1);
+    expect(actorAlerts().map((r) => r.brand_id)).toEqual(["b_other"]);
+  });
+
   it("query plans: the page is one range seek on idx_attribution_source; the count probes idx_attribution_threat", () => {
     const plan = (sql: string) => {
       const n = (sql.match(/\?/g) ?? []).length;
@@ -800,11 +835,24 @@ describe.skipIf(!hasSqlite())("PATCH /api/admin/organizations/:orgId — plan / 
     expect(body.data).toMatchObject({ campaign_alerts_override: null, campaign_alerts_enabled: false, campaign_alerts_reason: "none" });
   });
 
-  it("a cancelled subscription reads as not entitled even with the override", async () => {
+  it.each([
+    ["cancelled", null, false],
+    ["past_due", "sub_1", false],
+    ["unbilled", "sub_1", false],  // incomplete Stripe checkout
+    ["unbilled", null, true],      // hand-provisioned (every prod org today)
+    ["active", "sub_1", true],
+  ])("billing %s / subscription %s → entitled %s, even with the override; the GET explains it", async (billing, sub, entitled) => {
     const { raw, env } = rig();
-    raw.prepare("UPDATE organizations SET billing_status = 'cancelled', campaign_alerts_override = 1 WHERE id = 101").run();
+    raw.prepare("UPDATE organizations SET billing_status = ?, stripe_subscription_id = ?, campaign_alerts_override = 1 WHERE id = 101").run(billing, sub);
     const body = await (await patch(env, { name: "x" })).json() as { data: Record<string, unknown> };
-    expect(body.data).toMatchObject({ campaign_alerts_enabled: false, campaign_alerts_reason: "none" });
+    expect(body.data).toMatchObject({
+      billing_status: billing,
+      campaign_alerts_enabled: entitled,
+      campaign_alerts_reason: entitled ? "override" : "none",
+      campaign_alerts_billing_ok: entitled,
+    });
+    expect(body.data).not.toHaveProperty("stripe_subscription_id");
+    expect(body.data).not.toHaveProperty("hand_provisioned");
   });
 });
 

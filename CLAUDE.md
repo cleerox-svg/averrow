@@ -1921,8 +1921,12 @@ alerts                    ← Platform alerts. `operation_movement` (migration 0
                             row for the brand + campaign blocks it too. Only for orgs entitled to
                             campaign alerts (suspended orgs still get rows — outbound delivery is gated): Enterprise (`COALESCE(NULLIF(plan_id,''), plan) = 'enterprise'`)
                             or `organizations.campaign_alerts_override = 1` (migration 0348, set by the
-                            super_admin `PATCH /api/admin/organizations/:orgId`), and never while
-                            `billing_status = 'cancelled'` (past_due keeps it); the single definition is
+                            super_admin `PATCH /api/admin/organizations/:orgId`), AND billing entitled —
+                            the syncOrgModulesToPlan policy, `isBillingEntitled` / `billingEntitledSql`
+                            (`lib/entitlements.ts`): trialing / active, or hand-provisioned 'unbilled' (no
+                            stripe_subscription_id); past_due, cancelled and an incomplete checkout are not,
+                            override included. The org reads add `campaign_alerts_billing_ok` (false = the
+                            billing state, see `billing_status`, is why). The single definition is
                             `lib/campaign-alert-entitlement.ts`. Every tenant alert read (tenantData list /
                             count / detail / PATCH / bulk / dashboard / brand detail, investigations,
                             takedown source, brand-admin dashboard, tenant-open-alerts, tenant digest)
