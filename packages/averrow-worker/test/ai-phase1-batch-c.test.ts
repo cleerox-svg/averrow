@@ -180,6 +180,11 @@ describe.skipIf(!hasSqlite())("attributor run (real SQLite)", () => {
     expect(otxCluster[0]!.actor_id).toBe("act_laz");
 
     expect((result.output as { otx_inheritance: { members_attributed: number } }).otx_inheritance.members_attributed).toBe(1);
+
+    // The actor alert sweep's summary is persisted as one diagnostic output.
+    const diag = (result.agentOutputs ?? []).filter((o) => o.type === "diagnostic");
+    expect(diag).toHaveLength(1);
+    expect(diag[0]!.details).toMatchObject({ kind: "actor_alert_sweep" });
   });
 
   it("an actor-name hint in cluster text never results in an attribution", async () => {

@@ -71,6 +71,7 @@
 // CURSOR_MAX_FAILED_RUNS runs (reported as cursor_forced).
 
 import type { Env } from "../types";
+import type { AgentOutputEntry } from "./agentRunner";
 import type { AlertSeverity } from "@averrow/shared";
 import { createAlert } from "./alerts";
 import { resolveAlertUserForOrg } from "./alert-recipient";
@@ -395,6 +396,36 @@ export interface ThreatActorAlertsSummary {
   /** The run stopped on its budget (wall clock or a retry deadline give-up). */
   budget_stop: boolean;
   cursor: { observed_at: string; id: string } | null;
+}
+
+/**
+ * The `diagnostic` agent_outputs row the attributor writes for each sweep:
+ * one line operators can read plus the full summary in `details`.
+ * Severity is `medium` when the sweep hit an error or force-skipped a
+ * failing head row (someone should look), `info` otherwise — a budget
+ * stop is expected and resumes on the next run.
+ */
+export function actorAlertSweepOutput(s: ThreatActorAlertsSummary): AgentOutputEntry {
+  const skipped = Object.entries(s.skipped)
+    .filter(([, n]) => (n ?? 0) > 0)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, n]) => `${k} ${n}`)
+    .join(", ");
+  const parts = [
+    `Actor alert sweep: ${s.rows_scanned} new attribution row${s.rows_scanned === 1 ? "" : "s"} read`,
+    `${s.candidates} candidate${s.candidates === 1 ? "" : "s"}`,
+    `${s.created} alert${s.created === 1 ? "" : "s"} created`,
+  ];
+  if (skipped) parts.push(`skipped: ${skipped}`);
+  if (s.errors > 0) parts.push(`${s.errors} error${s.errors === 1 ? "" : "s"}`);
+  if (s.cursor_forced) parts.push("failing head row skipped");
+  if (s.budget_stop) parts.push("stopped on budget, resumes next run");
+  return {
+    type: "diagnostic",
+    summary: parts.join("; "),
+    severity: s.errors > 0 || s.cursor_forced ? "medium" : "info",
+    details: { kind: "actor_alert_sweep", ...s },
+  };
 }
 
 /**

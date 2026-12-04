@@ -47,7 +47,7 @@
 
 import type { AgentModule, AgentResult, AgentContext } from "../lib/agentRunner";
 import { inheritOtxActorsToClusters } from "../lib/cluster-attribution-inherit";
-import { runThreatActorAlertSweep } from "../lib/threat-actor-alerts";
+import { runThreatActorAlertSweep, actorAlertSweepOutput } from "../lib/threat-actor-alerts";
 import { notRetiredClusterSql } from "../lib/cluster-status";
 
 const CLUSTER_BATCH = 25;
@@ -148,7 +148,7 @@ export const attributorAgent: AgentModule = {
   writes: [
     { kind: "d1_table", name: "infrastructure_clusters" },
   ],
-  outputs: [{ type: "classification" }],
+  outputs: [{ type: "classification" }, { type: "diagnostic" }],
   status: "active",
   category: "intelligence",
   pipelinePosition: 11,
@@ -203,6 +203,10 @@ export const attributorAgent: AgentModule = {
         otx_inheritance: inherited,
         actor_alerts: actorAlerts,
       },
+      // The sweep summary is the only record of what the customer actor
+      // alert sweep read, created and skipped (the run's `output` is not
+      // persisted), so it goes to agent_outputs every run.
+      agentOutputs: [actorAlertSweepOutput(actorAlerts)],
     };
   },
 };
