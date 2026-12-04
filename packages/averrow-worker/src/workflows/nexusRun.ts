@@ -3,6 +3,7 @@ import type { Env } from '../types';
 import { updateProviderTrends } from '../lib/provider-trends';
 import { groupClusterComponents } from '../lib/cluster-components';
 import { detectClusterInfraMovement } from '../lib/cluster-infra-movement';
+import { createOperationMovementAlerts } from '../lib/operation-movement-alerts';
 import { notRetiredClusterSql } from '../lib/cluster-status';
 // Shared with agents/nexus.ts — both paths upsert the same
 // `infrastructure_clusters` rows, so the lanes are ONE implementation.
@@ -274,6 +275,28 @@ export class NexusWorkflow extends WorkflowEntrypoint<Env, NexusWorkflowParams> 
       return await detectClusterInfraMovement(this.env.DB, Date.now(), {}, await telemetryStore(this.env));
     });
 
+    // Step 2d: customer `operation_movement` alerts (G27) for the movements
+    // just emitted — strict gate, org-private, deduped per (org, brand,
+    // cluster) over 168h inside createAlert's atomic insert, so a step retry
+    // never duplicates. createOperationMovementAlerts never throws; the
+    // step's catch is belt-and-braces so alerting can never fail NEXUS.
+    // Same helper as agents/nexus.ts. Skipped (no step, no pace) when
+    // nothing moved — the common case.
+    // `?? []`: on a resumed instance the 'infra-movement' step result can be
+    // a cached pre-deploy value without `emittedMovements`.
+    let movementAlerts: Awaited<ReturnType<typeof createOperationMovementAlerts>> | null = null;
+    const emittedMovements = movement.emittedMovements ?? [];
+    if (emittedMovements.length > 0) {
+      movementAlerts = await step.do('operation-movement-alerts', NEXUS_STEP_CONFIG, async () => {
+        try {
+          return await createOperationMovementAlerts(this.env, emittedMovements);
+        } catch {
+          return { movements: emittedMovements.length, created: 0, skipped: {}, errors: 1 };
+        }
+      });
+      await pace('operation-movement-alerts');
+    }
+
     // Step 3: Update hosting provider trends
     const providers = await step.do('update-provider-trends', async () => {
       // Phase 2 D1 migration: read aggregates from threat_cube_provider
@@ -355,6 +378,11 @@ export class NexusWorkflow extends WorkflowEntrypoint<Env, NexusWorkflowParams> 
       infra_movement_over_cap_skipped: movement.overCapSkipped,
       infra_movement_capped_out: movement.cappedOut,
       infra_movement_fingerprints_written: movement.fingerprintsWritten,
+      // G27 customer alerts — zeros when nothing moved. skipped is a
+      // reason → count map (serial_only, fanout, multi_tenant_asn, …).
+      operation_movement_alerts_created: movementAlerts?.created ?? 0,
+      operation_movement_alerts_skipped: movementAlerts?.skipped ?? {},
+      operation_movement_alerts_errors: movementAlerts?.errors ?? 0,
       write_errors: writeErrors,
       write_errors_total: writeErrorsTotal,
       write_retries: writeRetries,

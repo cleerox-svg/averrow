@@ -43,8 +43,9 @@ export interface CreateAlertParams {
    * `a.org_id IS NULL OR a.org_id = ?` predicate). MUST be left undefined
    * for brand-wide alert types (phishing / threat-feed / campaign / …) so
    * they stay visible to every co-monitoring org — undefined → NULL column.
-   * Currently only `executive_impersonation` sets it (the alert embeds a
-   * named executive's PII belonging to one org). See migration 0247.
+   * Set by `executive_impersonation` (the alert embeds a named executive's
+   * PII belonging to one org) and `operation_movement` (per-org entitlement
+   * + per-org active-threat counts). See migration 0247.
    */
   orgId?: number;
   sourceType?: string;
@@ -75,9 +76,23 @@ export interface CreateAlertParams {
    * inserted and createAlert returns null (no triage, no `alert.created`).
    * One statement, so two concurrent producers cannot both insert. The
    * NOT EXISTS seeks idx_alerts_source (source_type, source_id). Used by the
-   * app-store scanner only; every other caller leaves it unset.
+   * app-store scanner and lib/operation-movement-alerts.ts; every other
+   * caller leaves it unset.
+   *
+   * Optional narrowing (additive — callers that omit them are unchanged):
+   *   - `withinHours`: only an alert created in the last N hours blocks the
+   *     insert (`a.created_at >= datetime('now', '-N hours')`). Must be a
+   *     positive integer; anything else is ignored (no window).
+   *   - `matchOrgAndBrand`: the blocking alert must also carry this
+   *     params.brandId and this params.orgId (`a.org_id IS NULL` when orgId
+   *     is unset), so one source raising per-(org, brand) alerts dedupes each
+   *     pair independently.
    */
-  dedupeBySource?: { excludeStatuses: readonly string[] };
+  dedupeBySource?: {
+    excludeStatuses: readonly string[];
+    withinHours?: number;
+    matchOrgAndBrand?: boolean;
+  };
 }
 
 /**
@@ -236,12 +251,32 @@ export async function createAlert(
     const statusFilter = excluded.length > 0
       ? ` AND COALESCE(a.status, '') NOT IN (${excluded.map(() => '?').join(', ')})`
       : '';
+    // Optional narrowing clauses — constant SQL text, values bound. Unary
+    // `+` keeps them off idx_alerts_brand / idx_alerts_org /
+    // idx_alerts_created so the probe stays a seek on idx_alerts_source.
+    const extraClauses: string[] = [];
+    const extraBinds: unknown[] = [];
+    if (dedupe.matchOrgAndBrand) {
+      extraClauses.push(' AND +a.brand_id = ?');
+      extraBinds.push(params.brandId);
+      if (params.orgId != null) {
+        extraClauses.push(' AND +a.org_id = ?');
+        extraBinds.push(params.orgId);
+      } else {
+        extraClauses.push(' AND +a.org_id IS NULL');
+      }
+    }
+    const withinHours = dedupe.withinHours;
+    if (typeof withinHours === 'number' && Number.isInteger(withinHours) && withinHours > 0) {
+      extraClauses.push(" AND +a.created_at >= datetime('now', ?)");
+      extraBinds.push(`-${withinHours} hours`);
+    }
     const res = await db.prepare(
       `${insertColumns}
        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
        WHERE NOT EXISTS (
          SELECT 1 FROM alerts a
-         WHERE a.source_type = ? AND a.source_id = ? AND a.alert_type = ?${statusFilter}
+         WHERE a.source_type = ? AND a.source_id = ? AND a.alert_type = ?${statusFilter}${extraClauses.join('')}
        )`
     ).bind(
       ...insertValues,
@@ -249,6 +284,7 @@ export async function createAlert(
       params.sourceId,
       params.alertType,
       ...excluded,
+      ...extraBinds,
     ).run();
     if ((res.meta?.changes ?? 0) === 0) return null;
   } else {

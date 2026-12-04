@@ -48,6 +48,7 @@ export type AlertTypeKey =
   | 'campaign_impacts_brand'
   | 'threat_actor_targeting_brand'
   | 'executive_impersonation'
+  | 'operation_movement'
   | 'unknown';
 
 export interface AlertTypeDef {
@@ -213,6 +214,18 @@ export const ALERT_TYPES: readonly AlertTypeDef[] = [
     dedupWindow: '-6 hours',
     // Written by the executive-impersonation scanner (stages 3-5).
     writers: ['social_monitor'],
+  },
+  {
+    key: 'operation_movement',
+    label: 'Operation Movement',
+    description: 'Infrastructure behind your active threats moved to new hosting',
+    defaultSeverity: 'medium',
+    // One alert per (org, brand, operation) per week: NEXUS re-detects a
+    // moving operation every 4h, and createAlert's source dedupe
+    // (lib/operation-movement-alerts.ts) uses this same 168h window.
+    dedupWindow: '-168 hours',
+    // Raised from NEXUS's infra-movement post-pass (both dispatch paths).
+    writers: ['nexus'],
   },
 
   // ─── Legacy ──────────────────────────────────────────────────

@@ -890,10 +890,16 @@ describe.skipIf(!hasSqlite())("migration 0275 alert staff fields", () => {
   it("applies cleanly to the pre-0275 schema; the index statement is re-runnable", () => {
     const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as { DatabaseSync: new (p: string) => SqliteDb };
     const db = new DatabaseSync(":memory:");
-    const altersSet = new Set(alters.map((a) => `${a};`));
-    for (const stmt of deriveSchema(["alerts", "takedown_requests"]).ddl) {
-      if (!altersSet.has(stmt)) db.exec(stmt);
-    }
+    // The derived `alerts` shape is post-0347 (a rebuild that carries the
+    // staff columns), so the pre-0275 alerts table is rebuilt from the last
+    // recreate before it (0245) plus 0247's org_id; takedown_requests still
+    // comes from the derived schema.
+    for (const stmt of deriveSchema(["takedown_requests"]).ddl) db.exec(stmt);
+    const create0245 = splitStatements(
+      readFileSync(new URL("../migrations/0245_alerts_executive_impersonation.sql", import.meta.url), "utf8"),
+    ).find((st) => /^CREATE TABLE alerts_new\b/.test(st))!;
+    db.exec(create0245.replace(/^CREATE TABLE alerts_new\b/, "CREATE TABLE alerts"));
+    db.exec("ALTER TABLE alerts ADD COLUMN org_id INTEGER");
     const colsBefore = (db.prepare("PRAGMA table_info(alerts)").all() as Array<{ name: string }>).map((c) => c.name);
     expect(colsBefore).not.toContain("staff_assigned_to");
     for (const s of statements) db.exec(s);

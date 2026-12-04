@@ -30,13 +30,16 @@ const walk = (dir: string): string[] =>
     return statSync(p).isDirectory() ? walk(p) : p.endsWith(".ts") ? [p] : [];
   });
 
-describe("dedupeBySource is opt-in and used by the app-store scanner only", () => {
-  it("only scanners/app-store-monitor.ts passes dedupeBySource", () => {
+describe("dedupeBySource is opt-in and used by the app-store scanner + operation-movement alerts only", () => {
+  it("only scanners/app-store-monitor.ts and lib/operation-movement-alerts.ts pass dedupeBySource", () => {
     const users = walk(srcRoot)
       .filter((p) => !p.endsWith(join("lib", "alerts.ts")))
       .filter((p) => readFileSync(p, "utf8").includes("dedupeBySource"))
       .map((p) => p.slice(srcRoot.length + 1));
-    expect(users).toEqual([join("scanners", "app-store-monitor.ts")]);
+    expect(users.sort()).toEqual([
+      join("lib", "operation-movement-alerts.ts"),
+      join("scanners", "app-store-monitor.ts"),
+    ]);
   });
 
   it("the app-store scanner re-alerts only after `resolved` (same rule as its pre-read)", () => {
