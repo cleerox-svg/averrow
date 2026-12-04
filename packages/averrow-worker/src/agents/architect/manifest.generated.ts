@@ -95,8 +95,8 @@ export const REPO_MANIFEST: RepoInventory = {
         "infrastructure_clusters"
       ],
       "ai_models_referenced": [],
-      "loc": 197,
-      "last_modified": "2026-12-03T22:05:17.140Z"
+      "loc": 209,
+      "last_modified": "2026-12-04T00:29:47.282Z"
     },
     {
       "name": "auto-seeder",
@@ -801,11 +801,12 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "writes": [
         "campaigns",
+        "finds",
         "threats"
       ],
       "ai_models_referenced": [],
-      "loc": 1283,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "loc": 1298,
+      "last_modified": "2026-12-04T00:41:10.995Z"
     },
     {
       "name": "trademarkMonitor",
