@@ -41,8 +41,8 @@ describe('CampaignAlertsControl', () => {
   it('shows Off and sends override true when switched on', async () => {
     patch.mockResolvedValue({ success: true, data: {} });
     renderControl(org({ campaign_alerts_enabled: false, campaign_alerts_reason: 'none' }));
-    expect(screen.getByText('Off — Enterprise feature')).toBeTruthy();
-    const sw = screen.getByRole('switch', { name: /campaign alerts/i });
+    expect(screen.getByText('Off')).toBeTruthy();
+    const sw = screen.getByRole('switch', { name: /alert on campaigns/i });
     expect(sw.getAttribute('aria-checked')).toBe('false');
     await userEvent.click(sw);
     await waitFor(() => expect(patch).toHaveBeenCalledWith('/api/admin/organizations/org1', { campaign_alerts_override: true }));
@@ -52,7 +52,7 @@ describe('CampaignAlertsControl', () => {
   it('shows override state and sends null when switched off', async () => {
     patch.mockResolvedValue({ success: true, data: {} });
     renderControl(org({ campaign_alerts_override: 1, campaign_alerts_enabled: true, campaign_alerts_reason: 'override' }));
-    expect(screen.getByText('On — enabled by override')).toBeTruthy();
+    expect(screen.getByText('On via override')).toBeTruthy();
     const sw = screen.getByRole('switch');
     expect(sw.getAttribute('aria-checked')).toBe('true');
     await userEvent.click(sw);
@@ -61,7 +61,7 @@ describe('CampaignAlertsControl', () => {
 
   it('is checked and disabled on the Enterprise plan', async () => {
     renderControl(org({ plan: 'enterprise', campaign_alerts_enabled: true, campaign_alerts_reason: 'plan' }));
-    expect(screen.getByText('On — included in Enterprise plan')).toBeTruthy();
+    expect(screen.getByText('On via plan')).toBeTruthy();
     const sw = screen.getByRole('switch') as HTMLButtonElement;
     expect(sw.disabled).toBe(true);
     expect(sw.getAttribute('aria-checked')).toBe('true');
@@ -76,7 +76,7 @@ describe('CampaignAlertsControl', () => {
 
   it('falls back to plan when backend fields are absent', () => {
     renderControl(org({ plan: 'enterprise' }));
-    expect(screen.getByText('On — included in Enterprise plan')).toBeTruthy();
+    expect(screen.getByText('On via plan')).toBeTruthy();
   });
 
   it('toasts an error and keeps state when the PATCH fails', async () => {

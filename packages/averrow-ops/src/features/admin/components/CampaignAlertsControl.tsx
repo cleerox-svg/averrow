@@ -1,4 +1,5 @@
 import { Card, Badge } from '@/design-system/components';
+import { Switch } from '@averrow/shared/ui';
 import { SectionLabel } from '@/components/ui/SectionLabel';
 import { useToast } from '@/components/ui/Toast';
 import { useAdminUpdateOrg } from '@/hooks/useAdminOrgs';
@@ -17,9 +18,9 @@ export function resolveCampaignAlerts(org: AdminOrg): { enabled: boolean; reason
 }
 
 const STATE_LABEL: Record<Reason, string> = {
-  plan: 'On — included in Enterprise plan',
-  override: 'On — enabled by override',
-  none: 'Off — Enterprise feature',
+  plan: 'On via plan',
+  override: 'On via override',
+  none: 'Off',
 };
 
 export function CampaignAlertsControl({ orgId, org, canEdit }: { orgId: string; org: AdminOrg; canEdit: boolean }) {
@@ -46,40 +47,32 @@ export function CampaignAlertsControl({ orgId, org, canEdit }: { orgId: string; 
   return (
     <Card>
       <SectionLabel className="mb-3">Campaign alerts</SectionLabel>
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div className="min-w-0">
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span id={labelId} className="text-sm text-[color:var(--text-primary)]">Campaign alerts</span>
-            <Badge variant={enabled ? 'success' : 'default'}>{STATE_LABEL[reason]}</Badge>
+            <span id={labelId} className="text-sm text-[color:var(--text-primary)]">
+              Alert on campaigns targeting this organization&rsquo;s brands
+            </span>
+            <Badge status={enabled ? 'active' : 'inactive'} font="sans" label={STATE_LABEL[reason]} />
           </div>
           <p id={helpId} className="text-type-small text-[color:var(--text-tertiary)] mt-1">
             {viaPlan
-              ? 'Included with the Enterprise plan; no override needed.'
+              ? 'On via plan: included with the Enterprise plan, no override needed.'
               : canEdit
-                ? 'Alerts when a campaign targets this organization’s brands. An Enterprise feature; switch on to enable it on this plan.'
+                ? (reason === 'override'
+                  ? 'On via override: enabled by a super admin on a plan that does not include it. Switch off to follow the plan.'
+                  : 'Off: an Enterprise feature. Switch on to enable it on this plan.')
                 : 'An Enterprise feature. Only a super admin can switch it on for another plan.'}
           </p>
         </div>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={enabled}
+        <Switch
+          checked={enabled}
+          disabled={!interactive}
+          aria-busy={updateOrg.isPending}
+          onCheckedChange={handleToggle}
           aria-labelledby={labelId}
           aria-describedby={helpId}
-          disabled={!interactive || updateOrg.isPending}
-          onClick={handleToggle}
-          className="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border border-[color:var(--border-base)] transition-colors disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--focus-ring)]"
-          style={{ background: enabled ? 'var(--primary)' : 'var(--bg-card)' }}
-        >
-          <span
-            aria-hidden="true"
-            className="inline-block h-4 w-4 rounded-full transition-transform"
-            style={{
-              background: enabled ? 'var(--primary-ink)' : 'var(--text-muted)',
-              transform: enabled ? 'translateX(24px)' : 'translateX(4px)',
-            }}
-          />
-        </button>
+        />
       </div>
     </Card>
   );
