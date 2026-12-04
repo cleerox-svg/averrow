@@ -85,4 +85,20 @@ describe('CampaignAlertsControl', () => {
     await userEvent.click(screen.getByRole('switch'));
     await waitFor(() => expect(mocks.showToast).toHaveBeenCalledWith('nope', 'error'));
   });
+
+  it('offers Clear override on Enterprise with a leftover override', async () => {
+    patch.mockResolvedValue({ success: true, data: {} });
+    renderControl(org({ plan: 'enterprise', campaign_alerts_override: 1, campaign_alerts_enabled: true, campaign_alerts_reason: 'plan' }));
+    expect(screen.getByText(/override is also set/i)).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: 'Clear override' }));
+    await waitFor(() => expect(patch).toHaveBeenCalledWith('/api/admin/organizations/org1', { campaign_alerts_override: null }));
+  });
+
+  it('hides Clear override without a leftover override or for non super admins', () => {
+    const { unmount } = renderControl(org({ plan: 'enterprise', campaign_alerts_override: null, campaign_alerts_reason: 'plan', campaign_alerts_enabled: true }));
+    expect(screen.queryByRole('button', { name: 'Clear override' })).toBeNull();
+    unmount();
+    renderControl(org({ plan: 'enterprise', campaign_alerts_override: 1, campaign_alerts_reason: 'plan', campaign_alerts_enabled: true }), false);
+    expect(screen.queryByRole('button', { name: 'Clear override' })).toBeNull();
+  });
 });

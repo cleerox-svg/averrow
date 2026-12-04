@@ -1,4 +1,5 @@
 import { Card, Badge } from '@/design-system/components';
+import { Button } from '@/components/ui/Button';
 import { Switch } from '@averrow/shared/ui';
 import { SectionLabel } from '@/components/ui/SectionLabel';
 import { useToast } from '@/components/ui/Toast';
@@ -32,9 +33,10 @@ export function CampaignAlertsControl({ orgId, org, canEdit }: { orgId: string; 
   const labelId = `campaign-alerts-label-${orgId}`;
   const helpId = `campaign-alerts-help-${orgId}`;
 
-  const handleToggle = async () => {
-    if (!interactive || updateOrg.isPending) return;
-    const turnOn = !enabled;
+  const staleOverride = viaPlan && org.campaign_alerts_override === 1;
+
+  const setOverride = async (turnOn: boolean) => {
+    if (updateOrg.isPending) return;
     try {
       const { res } = await updateOrg.mutateAsync({ orgId, campaign_alerts_override: turnOn ? true : null });
       if (!res.success) throw new Error(res.error ?? 'Could not update campaign alerts');
@@ -42,6 +44,11 @@ export function CampaignAlertsControl({ orgId, org, canEdit }: { orgId: string; 
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Could not update campaign alerts', 'error');
     }
+  };
+
+  const handleToggle = () => {
+    if (!interactive) return;
+    void setOverride(!enabled);
   };
 
   return (
@@ -74,6 +81,16 @@ export function CampaignAlertsControl({ orgId, org, canEdit }: { orgId: string; 
           aria-describedby={helpId}
         />
       </div>
+      {staleOverride && canEdit && (
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <p className="text-type-small text-[color:var(--text-tertiary)]">
+            An override is also set and will keep campaign alerts on if the plan changes.
+          </p>
+          <Button variant="secondary" size="sm" disabled={updateOrg.isPending} onClick={() => void setOverride(false)}>
+            Clear override
+          </Button>
+        </div>
+      )}
     </Card>
   );
 }
