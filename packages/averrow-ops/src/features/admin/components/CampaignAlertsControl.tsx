@@ -27,8 +27,15 @@ const STATE_LABEL: Record<Reason, string> = {
 export function CampaignAlertsControl({ orgId, org, canEdit }: { orgId: string; org: AdminOrg; canEdit: boolean }) {
   const updateOrg = useAdminUpdateOrg();
   const { showToast } = useToast();
-  const { enabled, reason } = resolveCampaignAlerts(org);
-  const viaPlan = reason === 'plan';
+  const resolved = resolveCampaignAlerts(org);
+  const billingBlocked = org.campaign_alerts_billing_ok === false;
+  const isEnterprise = org.plan === 'enterprise';
+  // Billing-blocked: alerts are off, but the switch keeps showing the configured
+  // plan / override so a super admin can pre-set it.
+  const reason: Reason = billingBlocked ? 'none' : resolved.reason;
+  const enabled = billingBlocked ? false : resolved.enabled;
+  const switchChecked = billingBlocked ? isEnterprise || org.campaign_alerts_override === 1 : enabled;
+  const viaPlan = billingBlocked ? isEnterprise : reason === 'plan';
   const interactive = canEdit && !viaPlan;
   const labelId = `campaign-alerts-label-${orgId}`;
   const helpId = `campaign-alerts-help-${orgId}`;
@@ -48,7 +55,7 @@ export function CampaignAlertsControl({ orgId, org, canEdit }: { orgId: string; 
 
   const handleToggle = () => {
     if (!interactive) return;
-    void setOverride(!enabled);
+    void setOverride(!switchChecked);
   };
 
   return (
@@ -63,7 +70,10 @@ export function CampaignAlertsControl({ orgId, org, canEdit }: { orgId: string; 
             <Badge status={enabled ? 'active' : 'inactive'} font="sans" label={STATE_LABEL[reason]} />
           </div>
           <p id={helpId} className="text-type-small text-[color:var(--text-tertiary)] mt-1">
-            {viaPlan
+            {billingBlocked
+              ? `Off \u2014 billing is ${org.billing_status ?? 'not active'}. Campaign alerts resume when billing is active.${
+                  canEdit && !viaPlan ? ' The override takes effect once billing is active.' : ''}`
+              : viaPlan
               ? 'On via plan: included with the Enterprise plan, no override needed.'
               : canEdit
                 ? (reason === 'override'
@@ -73,7 +83,7 @@ export function CampaignAlertsControl({ orgId, org, canEdit }: { orgId: string; 
           </p>
         </div>
         <Switch
-          checked={enabled}
+          checked={switchChecked}
           disabled={!interactive}
           aria-busy={updateOrg.isPending}
           onCheckedChange={handleToggle}

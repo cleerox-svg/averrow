@@ -19,6 +19,9 @@ export interface AdminOrg {
   campaign_alerts_override?: 0 | 1 | null;
   campaign_alerts_enabled?: boolean;
   campaign_alerts_reason?: 'plan' | 'override' | 'none';
+  /** false = billing cancelled / past due / incomplete checkout: alerts are off regardless of plan or override. Missing = true. */
+  campaign_alerts_billing_ok?: boolean;
+  billing_status?: string | null;
 }
 
 export interface AdminOrgDetail extends AdminOrg {

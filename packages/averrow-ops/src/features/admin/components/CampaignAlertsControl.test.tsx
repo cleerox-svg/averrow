@@ -101,4 +101,37 @@ describe('CampaignAlertsControl', () => {
     renderControl(org({ plan: 'enterprise', campaign_alerts_override: 1, campaign_alerts_reason: 'plan', campaign_alerts_enabled: true }), false);
     expect(screen.queryByRole('button', { name: 'Clear override' })).toBeNull();
   });
+
+  it('shows Off with billing help when billing is blocked, and lets the override be pre-set', async () => {
+    patch.mockResolvedValue({ success: true, data: {} });
+    renderControl(org({
+      campaign_alerts_billing_ok: false, billing_status: 'past_due',
+      campaign_alerts_enabled: false, campaign_alerts_reason: 'none',
+    }));
+    expect(screen.getByText('Off')).toBeTruthy();
+    expect(screen.getByText(/billing is past_due\. Campaign alerts resume when billing is active\./)).toBeTruthy();
+    expect(screen.getByText(/override takes effect once billing is active/i)).toBeTruthy();
+    const sw = screen.getByRole('switch') as HTMLButtonElement;
+    expect(sw.disabled).toBe(false);
+    expect(sw.getAttribute('aria-checked')).toBe('false');
+    await userEvent.click(sw);
+    await waitFor(() => expect(patch).toHaveBeenCalledWith('/api/admin/organizations/org1', { campaign_alerts_override: true }));
+  });
+
+  it('billing-blocked with an override set shows the switch on but the badge Off', () => {
+    renderControl(org({ campaign_alerts_billing_ok: false, billing_status: 'canceled', campaign_alerts_override: 1, campaign_alerts_enabled: false, campaign_alerts_reason: 'none' }));
+    expect(screen.getByText('Off')).toBeTruthy();
+    expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('billing-blocked Enterprise stays plan-locked without the override note', () => {
+    renderControl(org({ plan: 'enterprise', campaign_alerts_billing_ok: false, billing_status: 'incomplete', campaign_alerts_enabled: false, campaign_alerts_reason: 'none' }));
+    expect((screen.getByRole('switch') as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByText(/override takes effect/i)).toBeNull();
+  });
+
+  it('treats a missing billing flag as ok', () => {
+    renderControl(org({ plan: 'enterprise', campaign_alerts_reason: 'plan', campaign_alerts_enabled: true }));
+    expect(screen.getByText('On via plan')).toBeTruthy();
+  });
 });
