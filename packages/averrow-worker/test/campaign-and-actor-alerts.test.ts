@@ -46,6 +46,7 @@ const {
   ACTOR_LINKS_PROBE_SQL,
   pickActorCountSide,
   GENERIC_ACTOR_LABEL,
+  actorAlertSweepOutput,
 } = await import("../src/lib/threat-actor-alerts");
 const { handleUpdateOrg } = await import("../src/handlers/organizations");
 const { tenantDashboardCacheKey } = await import("../src/handlers/tenantData");
@@ -890,5 +891,36 @@ describe.skipIf(!hasSqlite())("tenant investigation item summaries", () => {
     const items = await resolveItemSummaries(env, "101", rows);
     expect(items.filter((it) => it.label !== null)).toHaveLength(n);
     expect(maxBinds).toBeLessThanOrEqual(100);
+  });
+});
+
+describe("actor alert sweep diagnostic output", () => {
+  const base = {
+    rows_scanned: 0, pages: 0, candidates: 0, created: 0, skipped: {}, errors: 0,
+    cursor_forced: false, budget_stop: false, cursor: null,
+  };
+
+  it("records an idle sweep at info severity", () => {
+    const o = actorAlertSweepOutput(base);
+    expect(o.type).toBe("diagnostic");
+    expect(o.severity).toBe("info");
+    expect(o.summary).toBe("Actor alert sweep: 0 new attribution rows read; 0 candidates; 0 alerts created");
+    expect(o.details).toMatchObject({ kind: "actor_alert_sweep", created: 0, cursor: null });
+  });
+
+  it("lists skip reasons in a stable order and flags errors", () => {
+    const o = actorAlertSweepOutput({
+      ...base, rows_scanned: 1, candidates: 1, created: 1, errors: 2, budget_stop: true,
+      skipped: { unclaimed: 4, deduped: 1 },
+    });
+    expect(o.severity).toBe("medium");
+    expect(o.summary).toBe(
+      "Actor alert sweep: 1 new attribution row read; 1 candidate; 1 alert created; "
+      + "skipped: deduped 1, unclaimed 4; 2 errors; stopped on budget, resumes next run",
+    );
+  });
+
+  it("flags a forced cursor skip", () => {
+    expect(actorAlertSweepOutput({ ...base, cursor_forced: true }).severity).toBe("medium");
   });
 });
