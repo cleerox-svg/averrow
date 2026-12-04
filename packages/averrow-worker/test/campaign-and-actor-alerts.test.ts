@@ -31,12 +31,27 @@ const {
   buildThreatActorAlertContent,
   actorAlertSeverity,
   sanitizeActorName,
+  customerActorName,
   mergeAttributionPages,
+  groupActorAlertCandidates,
+  completedRowPrefix,
   parseActorAlertCursor,
   sqliteUtc,
   ACTOR_ALERT_CURSOR_KEY,
   ACTOR_ALERT_DEDUPE_HOURS,
+  ACTOR_ALERT_COUNT_CAP,
+  ATTRIBUTION_PAGE_SQL,
+  ACTOR_BRAND_THREATS_SQL,
+  ACTOR_BRAND_THREATS_BY_ACTOR_SQL,
+  ACTOR_LINKS_PROBE_SQL,
+  pickActorCountSide,
+  GENERIC_ACTOR_LABEL,
 } = await import("../src/lib/threat-actor-alerts");
+const { handleUpdateOrg } = await import("../src/handlers/organizations");
+const { tenantDashboardCacheKey } = await import("../src/handlers/tenantData");
+const { cachedValueKvKey } = await import("../src/lib/cached-value");
+const { tenantOpenAlertsCountKey } = await import("../src/lib/tenant-open-alerts");
+const { resolveItemSummaries, ITEM_SUMMARY_CHUNK } = await import("../src/handlers/tenantInvestigations");
 
 // ─── Entitlement (pure) ───────────────────────────────────────────────────
 
@@ -50,6 +65,13 @@ describe("campaign-alert entitlement", () => {
     [{ plan_id: "enterprise", plan: "enterprise", campaign_alerts_override: 1 }, "plan"],
     [{ plan_id: "professional", plan: "professional", campaign_alerts_override: null }, "none"],
     [{ plan_id: null, plan: "starter", campaign_alerts_override: 0 }, "none"],
+    // billing: only 'cancelled' ends it; past_due keeps it (dunning grace)
+    [{ plan_id: "enterprise", plan: "enterprise", campaign_alerts_override: null, billing_status: "cancelled" }, "none"],
+    [{ plan_id: "business", plan: "business", campaign_alerts_override: 1, billing_status: "cancelled" }, "none"],
+    [{ plan_id: "enterprise", plan: "enterprise", campaign_alerts_override: null, billing_status: "past_due" }, "plan"],
+    [{ plan_id: "business", plan: "business", campaign_alerts_override: 1, billing_status: "past_due" }, "override"],
+    [{ plan_id: "enterprise", plan: "enterprise", campaign_alerts_override: null, billing_status: "unbilled" }, "plan"],
+    [{ plan_id: "enterprise", plan: "enterprise", campaign_alerts_override: null, billing_status: "trialing" }, "plan"],
   ] as const)("%j → %s", (org, reason) => {
     expect(campaignAlertsReason(org)).toBe(reason);
     expect(orgHasCampaignAlerts(org)).toBe(reason !== "none");
@@ -94,18 +116,24 @@ describe.skipIf(!hasSqlite())("entitlement SQL twin agrees with the pure predica
   it("every combination", () => {
     const raw = openMigratedDb();
     let id = 1000;
-    const cases: Array<{ plan: string; planId: string | null; override: number | null }> = [];
+    const cases: Array<{ plan: string; planId: string | null; override: number | null; billing: string }> = [];
     for (const plan of ["enterprise", "business", "starter"]) {
       for (const planId of [null, "", "enterprise", "business"]) {
-        for (const override of [null, 0, 1]) cases.push({ plan, planId, override });
+        for (const override of [null, 0, 1]) {
+          for (const billing of ["unbilled", "trialing", "active", "past_due", "cancelled"]) {
+            cases.push({ plan, planId, override, billing });
+          }
+        }
       }
     }
     for (const c of cases) {
-      raw.prepare("INSERT INTO organizations (id, name, slug, plan, plan_id, campaign_alerts_override) VALUES (?, ?, ?, ?, ?, ?)")
-        .run(id, `o${id}`, `o${id}`, c.plan, c.planId, c.override);
+      raw.prepare("INSERT INTO organizations (id, name, slug, plan, plan_id, campaign_alerts_override, billing_status) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(id, `o${id}`, `o${id}`, c.plan, c.planId, c.override, c.billing);
       const sqlRow = raw.prepare(`SELECT CASE WHEN ${campaignAlertsEntitledSql("o")} THEN 1 ELSE 0 END AS e FROM organizations o WHERE o.id = ?`)
         .get(id) as { e: number };
-      expect(sqlRow.e === 1, JSON.stringify(c)).toBe(orgHasCampaignAlerts({ plan: c.plan, plan_id: c.planId, campaign_alerts_override: c.override }));
+      expect(sqlRow.e === 1, JSON.stringify(c)).toBe(orgHasCampaignAlerts({
+        plan: c.plan, plan_id: c.planId, campaign_alerts_override: c.override, billing_status: c.billing,
+      }));
       id++;
     }
   });
@@ -180,6 +208,14 @@ describe.skipIf(!hasSqlite())("createBrandAlertsForCampaign (real SQLite)", () =
     expect(s2.created).toBe(1);
   });
 
+  it("a caller deadline already past starts no pair (counted as budget)", async () => {
+    addOrg(raw, 101);
+    const s = await createBrandAlertsForCampaign(env, input, Date.now(), Date.now() - 1);
+    expect(s.created).toBe(0);
+    expect(s.budget).toBeGreaterThan(0);
+    expect(campaignAlerts()).toHaveLength(0);
+  });
+
   it("an existing alert for org A does not block org B on the same brand", async () => {
     addOrg(raw, 108);
     await createBrandAlertsForCampaign(env, input);
@@ -230,7 +266,7 @@ describe("threat-actor alert content", () => {
 
   it("does not overclaim and names the source kind", () => {
     const c = buildThreatActorAlertContent(base);
-    expect(c.title).toBe("Threat activity linked to APT28 targeting Acme Corp");
+    expect(c.title).toBe("Threat activity against Acme Corp linked to APT28");
     expect(c.summary).toContain("AlienVault OTX community reporting");
     expect(c.summary).toContain("not a confirmed attribution");
     expect(c.summary).toContain("3 active threats");
@@ -243,22 +279,86 @@ describe("threat-actor alert content", () => {
     ["manual", "an Averrow analyst"],
     ["nexus", "Averrow infrastructure correlation"],
     ["news", "public reporting"],
+    ["otx_inherited", "AlienVault OTX community reporting, extended to related infrastructure by Averrow correlation"],
   ])("source %s → %s", (source, phrase) => {
     expect(buildThreatActorAlertContent({ ...base, source }).summary).toContain(phrase);
   });
 
-  it("severity is high only for confirmed / high confidence", () => {
+  it("an inherited row never reads as Averrow's own correlation alone", () => {
+    const c = buildThreatActorAlertContent({ ...base, source: "otx_inherited" });
+    expect(c.summary).toMatch(/community reporting, extended/);
+    expect(c.details.attribution_source).toBe("otx_inherited");
+  });
+
+  it("severity: high for confirmed / high, low for low, else medium", () => {
     expect(actorAlertSeverity("confirmed")).toBe("high");
     expect(actorAlertSeverity("high")).toBe("high");
     expect(actorAlertSeverity("medium")).toBe("medium");
-    expect(actorAlertSeverity("low")).toBe("medium");
+    expect(actorAlertSeverity("low")).toBe("low");
     expect(actorAlertSeverity(null)).toBe("medium");
+  });
+
+  it("an unknown actor reads as the generic label with a null actor_name", () => {
+    const c = buildThreatActorAlertContent({ ...base, actorName: null });
+    expect(c.title).toBe(`Threat activity against Acme Corp linked to ${GENERIC_ACTOR_LABEL}`);
+    expect(c.summary).toContain(GENERIC_ACTOR_LABEL);
+    expect(c.details).toMatchObject({ actor_id: "ta_apt28", actor_name: null });
+  });
+
+  it("a capped count reads N+", () => {
+    const c = buildThreatActorAlertContent({ ...base, threatCount: ACTOR_ALERT_COUNT_CAP, threatCountCapped: true });
+    expect(c.summary).toContain(`${ACTOR_ALERT_COUNT_CAP}+ active threats against Acme Corp have`);
+    expect(c.details.threat_count).toBe(ACTOR_ALERT_COUNT_CAP);
+  });
+
+  it("customer-visible names: curated registry or curated row only, strict charset", () => {
+    expect(customerActorName("fancy bear", "otx")).toBe("APT28");      // registry alias → canonical
+    expect(customerActorName("APT28", "otx")).toBe("APT28");
+    expect(customerActorName("Evil Pulse Author Group", "otx")).toBeNull(); // OTX free text
+    expect(customerActorName("Evil Pulse Author Group", "news")).toBeNull();
+    expect(customerActorName("Curated Crew (staff)", "manual")).toBe("Curated Crew (staff)");
+    expect(customerActorName("Crew <script>", "manual")).toBeNull();     // outside the charset
+    expect(customerActorName("Crew https://x.example/a", "manual")).toBeNull();
+    expect(customerActorName("", "manual")).toBeNull();
   });
 
   it("sanitizes actor names", () => {
     expect(sanitizeActorName("  Fancy\u0000\nBear‮ ")).toBe("Fancy Bear");
     expect(sanitizeActorName("x".repeat(200))!.length).toBe(80);
     expect(sanitizeActorName("   ")).toBeNull();
+    expect(sanitizeActorName("Bear\u202eraeB")).toBe("Bear raeB");
+    expect(sanitizeActorName("O'Brien-Team_2 (v1.0)")).toBe("O'Brien-Team_2 (v1.0)");
+    expect(sanitizeActorName("Bear/Wolf")).toBeNull();
+    expect(sanitizeActorName("Медведь")).toBeNull();
+  });
+
+  it("groups candidates in first-row order; the strongest row's source + confidence wins", () => {
+    const r = (id: string, i: number, actor: string, brand: string, confidence: string, source = "otx") =>
+      ({ id, observed_at: `2026-01-01 00:00:0${i}`, actor_id: actor, actor_name: "APT28", actor_source: "manual", source, confidence, brand_id: brand });
+    const claims = new Map([["b1", [{ orgId: 1 }]], ["b2", [{ orgId: 1 }, { orgId: 2 }]]]);
+    const { candidates } = groupActorAlertCandidates([
+      r("r0", 0, "a1", "b2", "low"),
+      r("r1", 1, "a1", "b1", "medium"),
+      r("r2", 2, "a1", "b2", "high", "manual"),
+    ], claims);
+    expect(candidates.map((c) => [c.orgId, c.brandId, c.firstIndex, c.confidence, c.source])).toEqual([
+      [1, "b2", 0, "high", "manual"],
+      [2, "b2", 0, "high", "manual"],
+      [1, "b1", 1, "medium", "otx"],
+    ]);
+  });
+
+  it("pickActorCountSide drives from the smaller side", () => {
+    expect(pickActorCountSide(3, 50_000)).toBe("actor");
+    expect(pickActorCountSide(51, 50)).toBe("brand");
+    expect(pickActorCountSide(1, 0)).toBe("brand");
+    expect(pickActorCountSide(0, 0)).toBe("actor");
+  });
+
+  it("completedRowPrefix: rows before the first unfinished candidate are done", () => {
+    expect(completedRowPrefix(5, null)).toBe(5);
+    expect(completedRowPrefix(5, 3)).toBe(3);
+    expect(completedRowPrefix(5, 0)).toBe(0);
   });
 
   it("merges per-source pages by (observed_at, id) and caps", () => {
@@ -276,6 +376,34 @@ describe("threat-actor alert content", () => {
 
 // ─── Threat-actor alerts: sweep ───────────────────────────────────────────
 
+/** env.DB whose `.first()` throws `fail(sql, binds)` when it returns an error. */
+function failingFirst(db: D1Database, fail: (sql: string, args: unknown[]) => Error | null): D1Database {
+  const wrapStmt = (stmt: D1PreparedStatement, sql: string, args: unknown[]): D1PreparedStatement =>
+    new Proxy(stmt, {
+      get(target, key) {
+        const real = (target as unknown as Record<string | symbol, unknown>)[key];
+        if (key === "bind") {
+          return (...a: unknown[]) => wrapStmt((real as (...x: unknown[]) => D1PreparedStatement).apply(target, a), sql, a);
+        }
+        if (key === "first") {
+          return async (...a: unknown[]) => {
+            const err = fail(sql, args);
+            if (err) throw err;
+            return (real as (...x: unknown[]) => Promise<unknown>).apply(target, a);
+          };
+        }
+        return typeof real === "function" ? (real as (...x: unknown[]) => unknown).bind(target) : real;
+      },
+    });
+  return new Proxy(db, {
+    get(target, key) {
+      const real = (target as unknown as Record<string | symbol, unknown>)[key];
+      if (key === "prepare") return (sql: string) => wrapStmt((real as (s: string) => D1PreparedStatement).call(target, sql), sql, []);
+      return typeof real === "function" ? (real as (...x: unknown[]) => unknown).bind(target) : real;
+    },
+  });
+}
+
 describe.skipIf(!hasSqlite())("runThreatActorAlertSweep (real SQLite)", () => {
   let raw: SqliteDb;
   let env: Env;
@@ -283,12 +411,16 @@ describe.skipIf(!hasSqlite())("runThreatActorAlertSweep (real SQLite)", () => {
   const actorAlerts = () =>
     raw.prepare("SELECT * FROM alerts WHERE alert_type = 'threat_actor_targeting_brand' ORDER BY org_id").all() as Array<Record<string, unknown>>;
 
-  function attribute(id: string, threatId: string, opts: { actor?: string; source?: string; confidence?: string; minutesAgo?: number } = {}) {
+  function attribute(
+    id: string,
+    threatId: string,
+    opts: { actor?: string; source?: string; confidence?: string; minutesAgo?: number; metadata?: string | null } = {},
+  ) {
     raw.prepare(
-      `INSERT INTO threat_attributions (id, threat_id, actor_id, source, source_pulse_id, source_pulse_name, confidence, observed_at)
-       VALUES (?, ?, ?, ?, 'pulse_secret', 'Pulse SECRETNAME', ?, ?)`,
+      `INSERT INTO threat_attributions (id, threat_id, actor_id, source, source_pulse_id, source_pulse_name, confidence, observed_at, metadata)
+       VALUES (?, ?, ?, ?, 'pulse_secret', 'Pulse SECRETNAME', ?, ?, ?)`,
     ).run(id, threatId, opts.actor ?? "ta_apt28", opts.source ?? "otx", opts.confidence ?? "medium",
-      sqliteUtc(NOW - (opts.minutesAgo ?? 60) * 60_000));
+      sqliteUtc(NOW - (opts.minutesAgo ?? 60) * 60_000), opts.metadata ?? null);
   }
 
   beforeEach(() => {
@@ -369,6 +501,136 @@ describe.skipIf(!hasSqlite())("runThreatActorAlertSweep (real SQLite)", () => {
     expect(s.rows_scanned).toBe(0);
   });
 
+  it("an OTX free-text actor is never named to the customer (generic label, actor_name null, actor_id kept)", async () => {
+    addOrg(raw, 101);
+    raw.prepare("INSERT INTO threat_actors (id, name, status, source) VALUES ('ta_evil', 'Evil Pulse Author Group', 'active', 'otx')").run();
+    attribute("ta1", "t_acme_0", { actor: "ta_evil" });
+    const s = await runThreatActorAlertSweep(env, NOW);
+    expect(s.created).toBe(1);
+    const [row] = actorAlerts();
+    expect(String(row!.title)).toBe(`Threat activity against Acme Corp linked to ${GENERIC_ACTOR_LABEL}`);
+    expect(JSON.stringify(row)).not.toMatch(/Evil Pulse/);
+    expect(JSON.parse(String(row!.details))).toMatchObject({ actor_id: "ta_evil", actor_name: null });
+  });
+
+  it("an inherited row reads as community reporting extended by Averrow; low confidence → low severity", async () => {
+    addOrg(raw, 101, { brands: ["b_acme", "b_other"] });
+    // id prefix only (metadata malformed — must not break the page read) …
+    attribute("tat_otxinherit_0123", "t_acme_0", { source: "nexus", confidence: "low", metadata: "{not json" });
+    // … and metadata.inherit_origin only.
+    attribute("tat_nexus_x", "t_other_0", { source: "nexus", confidence: "low", metadata: JSON.stringify({ inherited: true, inherit_origin: "otx" }) });
+    const s = await runThreatActorAlertSweep(env, NOW);
+    expect(s.errors).toBe(0);
+    expect(s.created).toBe(2);
+    for (const row of actorAlerts()) {
+      expect(row.severity).toBe("low");
+      expect(String(row.summary)).toContain("AlienVault OTX community reporting, extended to related infrastructure by Averrow correlation");
+      expect(JSON.parse(String(row.details))).toMatchObject({ attribution_source: "otx_inherited", confidence: "low" });
+    }
+  });
+
+  it("a claimed tracked-tier brand is counted as tier_gated, not deduped", async () => {
+    raw.prepare("INSERT INTO brands (id, name, canonical_domain, tier) VALUES ('b_tracked', 'Tracked Co', 'tracked.example', 'tracked')").run();
+    insertThreats(raw, [{ id: "t_tr_0", brand: "b_tracked" }]);
+    addOrg(raw, 101, { brands: ["b_tracked"] });
+    attribute("ta1", "t_tr_0");
+    const s = await runThreatActorAlertSweep(env, NOW);
+    expect(s.skipped).toMatchObject({ tier_gated: 1 });
+    expect(s.skipped.deduped).toBeUndefined();
+    expect(actorAlerts()).toHaveLength(0);
+  });
+
+  it.each([
+    ["brand side", 0],
+    ["actor side", 1_000_000],
+  ])("threat_count is exact over every link of the actor, capped at ACTOR_ALERT_COUNT_CAP (%s)", async (_label, brandActive) => {
+    addOrg(raw, 101);
+    raw.prepare("UPDATE brands SET active_threat_count = ? WHERE id = 'b_acme'").run(brandActive);
+    const n = ACTOR_ALERT_COUNT_CAP + 2;
+    insertThreats(raw, many(n, (i) => ({ id: `t_bulk_${i}`, brand: "b_acme" })));
+    const ins = raw.prepare(
+      "INSERT INTO threat_attributions (id, threat_id, actor_id, source, confidence, observed_at) VALUES (?, ?, 'ta_apt28', 'otx', 'medium', ?)",
+    );
+    // Old links (before the first-run lookback) still count; only the newest is swept.
+    for (let i = 0; i < n; i++) ins.run(`old_${i}`, `t_bulk_${i}`, sqliteUtc(NOW - 30 * 86_400_000));
+    attribute("new1", "t_acme_0");
+    const s = await runThreatActorAlertSweep(env, NOW);
+    expect(s.created).toBe(1);
+    const [row] = actorAlerts();
+    expect(JSON.parse(String(row!.details))).toMatchObject({ threat_count: ACTOR_ALERT_COUNT_CAP });
+    expect(String(row!.summary)).toContain(`${ACTOR_ALERT_COUNT_CAP}+ active threats`);
+  });
+
+  it.each([
+    ["brand side", 0],
+    ["actor side", 1_000_000],
+  ])("the exact count reads every link, not a window, and only ACTIVE threats (%s)", async (_label, brandActive) => {
+    addOrg(raw, 101);
+    raw.prepare("UPDATE brands SET active_threat_count = ? WHERE id = 'b_acme'").run(brandActive);
+    attribute("old_inactive", "t_acme_old", { minutesAgo: 20 * 24 * 60 });
+    attribute("old_link", "t_acme_1", { minutesAgo: 20 * 24 * 60 });
+    attribute("ta1", "t_acme_0");
+    await runThreatActorAlertSweep(env, NOW);
+    expect(JSON.parse(String(actorAlerts()[0]!.details))).toMatchObject({ threat_count: 2 });
+  });
+
+  it("a deadline give-up mid-page is a budget stop: the finished prefix is kept, no error, no failed run", async () => {
+    addOrg(raw, 101, { brands: ["b_acme", "b_other"] });
+    attribute("r0", "t_acme_0", { minutesAgo: 60 });
+    attribute("r1", "t_other_0", { minutesAgo: 50 });
+    attribute("r2", "t_acme_1", { minutesAgo: 40 });
+    let armed = true;
+    const giveUp = () => {
+      const e = new Error("out of time (marked as a retry deadline give-up)");
+      Object.defineProperty(e, Symbol.for("averrow.d1Retry.deadlineGiveUp"), { value: true });
+      return e;
+    };
+    const wrapped = failingFirst(env.DB, (sql, args) =>
+      armed && sql.includes("SELECT name, tier") && args[0] === "b_other" ? giveUp() : null);
+    const s = await runThreatActorAlertSweep({ ...env, DB: wrapped } as Env, NOW);
+    expect(s).toMatchObject({ created: 1, errors: 0, budget_stop: true, cursor_forced: false });
+    const cursor = parseActorAlertCursor(await env.CACHE.get(ACTOR_ALERT_CURSOR_KEY));
+    expect(cursor).toMatchObject({ id: "r0", failed_runs: 0 });
+
+    armed = false;
+    const next = await runThreatActorAlertSweep(env, NOW);
+    expect(next.rows_scanned).toBe(2); // r1, r2
+    expect(next.created).toBe(1);      // b_other
+    expect(next.skipped.deduped).toBe(1); // r2 → (101, b_acme) already alerted
+    expect(actorAlerts().map((r) => r.brand_id).sort()).toEqual(["b_acme", "b_other"]);
+  });
+
+  it("a non-deadline error at the head counts a failed run and keeps the cursor", async () => {
+    addOrg(raw, 101);
+    attribute("r0", "t_acme_0");
+    const wrapped = failingFirst(env.DB, (sql) => (sql.includes("SELECT name, tier") ? new Error("boom") : null));
+    const s = await runThreatActorAlertSweep({ ...env, DB: wrapped } as Env, NOW);
+    expect(s).toMatchObject({ errors: 1, budget_stop: false });
+    const cursor = parseActorAlertCursor(await env.CACHE.get(ACTOR_ALERT_CURSOR_KEY));
+    expect(cursor?.failed_runs).toBe(1);
+    expect(cursor?.id).toBe("");
+  });
+
+  it("query plans: the page is one range seek on idx_attribution_source; the count probes idx_attribution_threat", () => {
+    const plan = (sql: string) => {
+      const n = (sql.match(/\?/g) ?? []).length;
+      return (raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...Array(n).fill("x")) as Array<{ detail: string }>).map((r) => r.detail);
+    };
+    const page = plan(ATTRIBUTION_PAGE_SQL);
+    expect(page[0]).toBe("SEARCH ta USING INDEX idx_attribution_source (source=? AND observed_at>? AND observed_at<?)");
+    expect(page.join("|")).not.toMatch(/SCAN ta/);
+    expect(plan(ACTOR_LINKS_PROBE_SQL)).toContain("SEARCH threat_attributions USING COVERING INDEX idx_attribution_actor (actor_id=?)");
+    const byActor = plan(ACTOR_BRAND_THREATS_BY_ACTOR_SQL);
+    expect(byActor).toContain("SEARCH ta USING INDEX idx_attribution_actor (actor_id=?)");
+    expect(byActor).toContain("SEARCH t USING INDEX sqlite_autoindex_threats_1 (id=?)");
+    expect(byActor.join("|")).not.toMatch(/idx_threats_brand_status/);
+    const count = plan(ACTOR_BRAND_THREATS_SQL);
+    expect(count).toContain("SEARCH t USING INDEX idx_threats_brand_status (target_brand_id=? AND status=?)");
+    expect(count).toContain("SEARCH te EXISTS USING INDEX idx_attribution_threat (threat_id=?)");
+    expect(count).toContain("SEARCH tf USING INDEX idx_attribution_threat (threat_id=?)");
+    expect(count.join("|")).not.toMatch(/idx_attribution_actor/);
+  });
+
   it("an unknown actor (no threat_actors row) is skipped", async () => {
     addOrg(raw, 101);
     raw.exec("PRAGMA foreign_keys = OFF");
@@ -421,5 +683,164 @@ describe.skipIf(!hasSqlite())("strategist new-campaign fan-out sees the linked b
       (raw.prepare("SELECT campaign_id AS c FROM threats WHERE target_brand_id = ? LIMIT 1").get(b) as { c: string }).c;
     expect(alerts[0]!.source_id).toBe(campaignOf("b_acme"));
     expect(alerts[1]!.source_id).toBe(campaignOf("b_other"));
+  });
+});
+
+describe.skipIf(!hasSqlite())("strategist escalation fan-out runs after the threat link", () => {
+  it("brands of the newly linked threats are alerted on the escalation run", async () => {
+    const { strategistAgent } = await import("../src/agents/strategist");
+    const raw = openMigratedDb();
+    raw.exec("DELETE FROM campaigns");
+    seedBrands(raw);
+    raw.prepare("INSERT INTO brands (id, name, canonical_domain, tier) VALUES ('b_new', 'Initech', 'initech.example', 'monitored')").run();
+    addOrg(raw, 101, { brands: ["b_acme"] });
+    addOrg(raw, 103, { brands: ["b_new"] });
+    // Existing campaign with a stale threat_count (5 vs 25 linked) → escalation.
+    raw.prepare(
+      `INSERT INTO campaigns (id, name, threat_count, attack_pattern, status, brand_count_at_first_detection)
+       VALUES ('camp_esc', 'Op Escalate', 5, ?, 'active', 1)`,
+    ).run(JSON.stringify({ type: "shared_ip", ip: "203.0.113.60" }));
+    insertThreats(raw, [
+      ...many(25, (i) => ({ id: `esc_old_${i}`, brand: "b_acme", ip: "203.0.113.60", campaign: "camp_esc" })),
+      // Three new unlinked threats on the same IP, against a brand only org 103 claims.
+      ...many(3, (i) => ({ id: `esc_new_${i}`, brand: "b_new", ip: "203.0.113.60" })),
+    ]);
+    const env = {
+      DB: d1FromSqlite(raw, { swallow: (_s, e) => /no such table/.test(e.message) }),
+      CACHE: fakeKv(),
+      AI_MODE: "rules_only",
+    } as unknown as Env;
+
+    await strategistAgent.execute({ env, runId: "r", agentName: "strategist", input: {}, triggeredBy: null } as never);
+
+    expect((raw.prepare("SELECT COUNT(*) AS n FROM threats WHERE campaign_id = 'camp_esc'").get() as { n: number }).n).toBe(28);
+    const alerts = raw.prepare(
+      "SELECT org_id, brand_id, source_id FROM alerts WHERE alert_type = 'campaign_impacts_brand' ORDER BY org_id",
+    ).all() as Array<{ org_id: number; brand_id: string; source_id: string }>;
+    expect(alerts).toEqual([
+      { org_id: 101, brand_id: "b_acme", source_id: "camp_esc" },
+      { org_id: 103, brand_id: "b_new", source_id: "camp_esc" },
+    ]);
+  });
+});
+
+describe.skipIf(!hasSqlite())("PATCH /api/admin/organizations/:orgId — plan / override audit + cache invalidation", () => {
+  interface AuditRow { action: string; details: Record<string, unknown> | null }
+  function rig() {
+    const raw = openMigratedDb();
+    seedBrands(raw);
+    addOrg(raw, 101, { plan: "business" });
+    const audits: AuditRow[] = [];
+    const auditDb = {
+      prepare() {
+        return {
+          bind(...args: unknown[]) {
+            return {
+              async run() {
+                audits.push({ action: String(args[2]), details: args[5] ? JSON.parse(String(args[5])) as Record<string, unknown> : null });
+                return { success: true };
+              },
+            };
+          },
+        };
+      },
+    };
+    const kv = fakeKv();
+    const env = { DB: d1FromSqlite(raw), AUDIT_DB: auditDb, CACHE: kv } as unknown as Env;
+    return { raw, env, kv, audits };
+  }
+  const ctx = { userId: "root", email: "r@averrow.com", role: "super_admin", orgId: null, orgRole: null } as never;
+  const patch = (env: Env, body: unknown) => handleUpdateOrg(new Request("https://averrow.com/api/admin/organizations/101", {
+    method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }), env, "101", ctx);
+  async function seedCaches(kv: ReturnType<typeof fakeKv>): Promise<{ dash: string; count: string }> {
+    const dash = cachedValueKvKey(await tenantDashboardCacheKey("101", ["b_acme"]));
+    const count = `cc:${tenantOpenAlertsCountKey(101)}`;
+    await kv.put(dash, "{}");
+    await kv.put(count, "{}");
+    return { dash, count };
+  }
+
+  it("override: audited only on a change; an entitlement flip drops the tenant caches", async () => {
+    const { env, kv, audits } = rig();
+    let keys = await seedCaches(kv);
+    expect((await patch(env, { campaign_alerts_override: true })).status).toBe(200);
+    expect(audits.map((a) => a.action)).toEqual(["org_campaign_alerts_override_set"]);
+    expect(await kv.get(keys.dash)).toBeNull();
+    expect(await kv.get(keys.count)).toBeNull();
+
+    keys = await seedCaches(kv);
+    expect((await patch(env, { campaign_alerts_override: true })).status).toBe(200);
+    expect(audits).toHaveLength(1); // unchanged → no row
+    expect(await kv.get(keys.dash)).not.toBeNull(); // no flip → kept
+  });
+
+  it("plan: audited on an actual change; caches dropped only when entitlement flips", async () => {
+    const { env, kv, audits } = rig();
+    let keys = await seedCaches(kv);
+    expect((await patch(env, { plan: "enterprise" })).status).toBe(200);
+    expect(audits.find((a) => a.action === "org_plan_changed")?.details).toMatchObject({
+      previous_plan: "business", new_plan: "enterprise", new_plan_id: "enterprise",
+    });
+    expect(await kv.get(keys.dash)).toBeNull();
+
+    keys = await seedCaches(kv);
+    const before = audits.length;
+    expect((await patch(env, { plan: "enterprise" })).status).toBe(200);
+    expect(audits.length).toBe(before); // same plan → no audit
+    expect(await kv.get(keys.count)).not.toBeNull();
+
+    expect((await patch(env, { campaign_alerts_override: true })).status).toBe(200);
+    keys = await seedCaches(kv);
+    expect((await patch(env, { plan: "business" })).status).toBe(200); // override keeps it on
+    expect(await kv.get(keys.dash)).not.toBeNull();
+    expect((await patch(env, { campaign_alerts_override: null })).status).toBe(200); // now off
+    expect(await kv.get(keys.dash)).toBeNull();
+    const body = await (await patch(env, { name: "Org 101" })).json() as { data: Record<string, unknown> };
+    expect(body.data).toMatchObject({ campaign_alerts_override: null, campaign_alerts_enabled: false, campaign_alerts_reason: "none" });
+  });
+
+  it("a cancelled subscription reads as not entitled even with the override", async () => {
+    const { raw, env } = rig();
+    raw.prepare("UPDATE organizations SET billing_status = 'cancelled', campaign_alerts_override = 1 WHERE id = 101").run();
+    const body = await (await patch(env, { name: "x" })).json() as { data: Record<string, unknown> };
+    expect(body.data).toMatchObject({ campaign_alerts_enabled: false, campaign_alerts_reason: "none" });
+  });
+});
+
+describe.skipIf(!hasSqlite())("tenant investigation item summaries", () => {
+  it(`chunk alert ids at ${ITEM_SUMMARY_CHUNK} so a statement never exceeds 100 binds`, async () => {
+    const raw = openMigratedDb();
+    seedBrands(raw);
+    addOrg(raw, 101);
+    const ins = raw.prepare(
+      "INSERT INTO alerts (id, user_id, brand_id, org_id, alert_type, severity, title, summary, status) VALUES (?, 'u', 'b_acme', 101, 'phishing_detected', 'high', ?, 's', 'new')",
+    );
+    const n = 150;
+    for (let i = 0; i < n; i++) ins.run(`al_${i}`, `Alert ${i}`);
+    let maxBinds = 0;
+    const db = d1FromSqlite(raw);
+    const env = {
+      DB: new Proxy(db, {
+        get(target, key) {
+          const real = (target as unknown as Record<string | symbol, unknown>)[key];
+          if (key !== "prepare") return typeof real === "function" ? (real as (...a: unknown[]) => unknown).bind(target) : real;
+          return (sql: string) => {
+            const stmt = (real as (s: string) => D1PreparedStatement).call(target, sql);
+            return new Proxy(stmt, {
+              get(t, k) {
+                const r = (t as unknown as Record<string | symbol, unknown>)[k];
+                if (k === "bind") return (...a: unknown[]) => { maxBinds = Math.max(maxBinds, a.length); return (r as (...x: unknown[]) => unknown).apply(t, a); };
+                return typeof r === "function" ? (r as (...x: unknown[]) => unknown).bind(t) : r;
+              },
+            });
+          };
+        },
+      }),
+    } as unknown as Env;
+    const rows = Array.from({ length: n }, (_, i) => ({ id: `ii_${i}`, item_type: "alert", item_id: `al_${i}` }));
+    const items = await resolveItemSummaries(env, "101", rows);
+    expect(items.filter((it) => it.label !== null)).toHaveLength(n);
+    expect(maxBinds).toBeLessThanOrEqual(100);
   });
 });

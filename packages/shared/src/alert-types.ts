@@ -198,8 +198,10 @@ export const ALERT_TYPES: readonly AlertTypeDef[] = [
     key: 'threat_actor_targeting_brand',
     label: 'Threat Actor Targeting Brand',
     description: 'Threat intelligence links a known threat actor to active threats against your brand',
-    // The writer sets 'high' only for confirmed/high-confidence links and
-    // 'medium' otherwise (lib/threat-actor-alerts.ts actorAlertSeverity).
+    // The writer sets 'high' for confirmed/high-confidence links, 'low' for
+    // low and 'medium' otherwise (lib/threat-actor-alerts.ts actorAlertSeverity).
+    // An actor is named only when it is a known / curated one; otherwise the
+    // alert reads "an actor reported in community threat intelligence".
     defaultSeverity: 'high',
     // One alert per (org, brand, actor) per 30 days — new attributions of
     // the same actor to the same brand don't re-fire inside the window.

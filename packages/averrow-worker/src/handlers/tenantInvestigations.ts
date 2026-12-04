@@ -194,8 +194,11 @@ export async function handleGetInvestigation(
   }
 }
 
+/** Item ids per summary statement (D1 binds ≤ 100 incl. the extra binds). */
+export const ITEM_SUMMARY_CHUNK = 90;
+
 // Resolve a friendly title/severity/status per linked item, batched by type.
-async function resolveItemSummaries(env: Env, orgId: string, rows: Array<Record<string, unknown>>) {
+export async function resolveItemSummaries(env: Env, orgId: string, rows: Array<Record<string, unknown>>) {
   const byType = { alert: [] as string[], threat: [] as string[], takedown: [] as string[] };
   for (const r of rows) {
     const t = r.item_type as keyof typeof byType;
@@ -203,11 +206,15 @@ async function resolveItemSummaries(env: Env, orgId: string, rows: Array<Record<
   }
 
   const summary: Record<string, { label: string; severity: string | null; status: string | null }> = {};
+  // Chunked so ids + extra binds stay under D1's 100-bind cap
+  // (ITEM_SUMMARY_CHUNK ids + at most 2 extra binds per statement).
   const fetchInto = async (ids: string[], sql: (ph: string) => string, extra: unknown[] = []) => {
-    if (ids.length === 0) return;
-    const ph = ids.map(() => "?").join(",");
-    const res = await env.DB.prepare(sql(ph)).bind(...ids, ...extra).all<{ id: string; label: string; severity: string | null; status: string | null }>();
-    for (const row of res.results ?? []) summary[`${row.id}`] = { label: row.label, severity: row.severity, status: row.status };
+    for (let i = 0; i < ids.length; i += ITEM_SUMMARY_CHUNK) {
+      const chunk = ids.slice(i, i + ITEM_SUMMARY_CHUNK);
+      const ph = chunk.map(() => "?").join(",");
+      const res = await env.DB.prepare(sql(ph)).bind(...chunk, ...extra).all<{ id: string; label: string; severity: string | null; status: string | null }>();
+      for (const row of res.results ?? []) summary[`${row.id}`] = { label: row.label, severity: row.severity, status: row.status };
+    }
   };
 
   // Defense-in-depth: org-private alerts (exec-impersonation) only resolve

@@ -1921,21 +1921,35 @@ alerts                    ← Platform alerts. `operation_movement` (migration 0
                             row for the brand + campaign blocks it too. Only for orgs entitled to
                             campaign alerts (suspended orgs still get rows — outbound delivery is gated): Enterprise (`COALESCE(NULLIF(plan_id,''), plan) = 'enterprise'`)
                             or `organizations.campaign_alerts_override = 1` (migration 0348, set by the
-                            super_admin `PATCH /api/admin/organizations/:orgId`); the single definition is
+                            super_admin `PATCH /api/admin/organizations/:orgId`), and never while
+                            `billing_status = 'cancelled'` (past_due keeps it); the single definition is
                             `lib/campaign-alert-entitlement.ts`. Every tenant alert read (tenantData list /
                             count / detail / PATCH / bulk / dashboard / brand detail, investigations,
                             takedown source, brand-admin dashboard, tenant-open-alerts, tenant digest)
                             appends `campaignAlertVisibleForOrgSql`, hiding legacy and left-over campaign
                             alerts from a non-entitled org; ops `/api/alerts*` is unchanged. New campaigns fan
-                            out after their threats are linked (the fan-out resolves brands via campaign_id).
+                            out after their threats are linked (the fan-out resolves brands via campaign_id);
+                            so does the escalation path. The fan-out's deadline is min(60 s, Strategist head
+                            deadline). The PATCH audits `org_plan_changed` and the override only on an actual
+                            change, and drops the org's tenant dashboard + open-alert-count KV keys when the
+                            entitlement flips.
                             `threat_actor_targeting_brand` (`lib/threat-actor-alerts.ts`, run at the end of
                             the attributor, hour % 4 === 1): a KV keyset sweep (`threat_actor_alerts:cursor`,
                             (observed_at, id), one seek per source on idx_attribution_source, rows < 2 min old
                             left for the next run, first run looks back 7 days) over NEW `threat_attributions`
                             rows from every writer (OTX feed, news, staff, OTX inheritance). Org-private, orgs
                             holding `threat_actor` (suspended included — delivery is gated), the actor must exist, ≥ 1 ACTIVE threat of the brand
-                            linked to the actor; 720h dedupe per (org, brand, actor); severity high only for
-                            confirmed/high confidence. `details` = actor_id, actor_name, attribution_source,
+                            linked to the actor; 720h dedupe per (org, brand, actor); severity high for
+                            confirmed/high confidence, low for low, else medium. The actor is NAMED only when
+                            known (canonicalActorName registry or a curated `threat_actors.source='manual'`
+                            row, then strict charset [A-Za-z0-9 .-_()'] ≤ 80) — else "an actor reported in
+                            community threat intelligence" with details.actor_name null. Inherited rows
+                            (tat_otxinherit_ / metadata.inherit_origin='otx') read as OTX community reporting
+                            extended by Averrow correlation (`attribution_source: 'otx_inherited'`).
+                            threat_count is exact up to 1000 ("1000+"), counted from the smaller side (actor
+                            links vs the brand's active threats). Candidates run in row order; the cursor
+                            keeps the finished prefix on a budget / retry-deadline stop.
+                            `details` = actor_id, actor_name, attribution_source,
                             confidence, threat_count, first_observed_at — never pulse ids / names / tags.
                             The old `threat_actor_targets` writer (never called) was deleted.
 agent_runs                ← Agent execution log

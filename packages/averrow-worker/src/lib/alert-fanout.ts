@@ -10,7 +10,7 @@
  * this wrote ONE brand-wide alert per brand (org_id NULL, routed to the first
  * owner/admin/analyst of ANY org claiming it), visible to every co-monitoring
  * org. Those legacy rows stay; tenant reads hide them from orgs that are not
- * entitled (`campaignAlertsHiddenSql`).
+ * entitled (`campaignAlertVisibleForOrgSql`).
  *
  * Gate per (org, brand) pair:
  *   - org STATUS is not a gate: a suspended org still gets the row (CLAUDE.md
@@ -31,7 +31,8 @@
  * already-alerted. A strategist re-evaluation or retry never duplicates.
  *
  * Reads and writes go to the PRIMARY core DB; every statement rides out D1's
- * overload window (withOverloadRetry) inside CAMPAIGN_FANOUT_BUDGET_MS. A
+ * overload window (withOverloadRetry) inside min(CAMPAIGN_FANOUT_BUDGET_MS,
+ * the caller's deadline — the Strategist passes its head deadline). A
  * failure is counted in `errors`; nothing here throws past the initial read.
  */
 
@@ -44,7 +45,8 @@ import { withOverloadRetry } from "./d1-retry";
 import { storeBinding } from "./db-registry";
 import type { CampaignSignificanceReason } from "./campaign-significance";
 
-/** Wall-clock budget for one fan-out call; no new pair starts past it. */
+/** Wall-clock budget for one fan-out call; no new pair starts past it (or
+ *  past the caller's `deadlineMs`, whichever is earlier). */
 export const CAMPAIGN_FANOUT_BUDGET_MS = 60_000;
 
 export const CAMPAIGN_ALERT_SOURCE_TYPE = "campaign";
@@ -98,6 +100,7 @@ export async function createBrandAlertsForCampaign(
   env: Env,
   input: CampaignFanoutInput,
   nowMs: number = Date.now(),
+  deadlineMs?: number,
 ): Promise<FanoutSummary> {
   const summary: FanoutSummary = {
     source_id: input.campaign_id,
@@ -116,7 +119,7 @@ export async function createBrandAlertsForCampaign(
     summary.errors++;
     return summary;
   }
-  const deadline = nowMs + CAMPAIGN_FANOUT_BUDGET_MS;
+  const deadline = Math.min(nowMs + CAMPAIGN_FANOUT_BUDGET_MS, deadlineMs ?? Number.POSITIVE_INFINITY);
 
   let pairs: CampaignOrgBrandRow[];
   try {

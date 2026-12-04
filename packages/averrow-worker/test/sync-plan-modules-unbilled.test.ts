@@ -228,6 +228,8 @@ describe.skipIf(!hasSqlite())("explicit-override callers are unchanged", () => {
     const res = await handleUpdateOrg(
       new Request("https://x/api/admin/organizations/1", { method: "PATCH", body: JSON.stringify({ plan: "business" }) }),
       env, "1",
+      // ctx is required (the plan change is audited with ctx.userId).
+      { userId: "root", email: "root@averrow.com", role: "super_admin", orgId: null, orgRole: null } as never,
     );
     expect(res.status).toBe(200);
     const st = statuses(raw, 1);

@@ -629,9 +629,10 @@ export const strategistAgent: AgentModule = {
         const existingId = ipCampaignIds.get(asciiLower(cluster.ip_address));
 
         let campaignId: string;
-        // New-campaign tenant fan-out is deferred until the threats are
-        // linked below: the fan-out resolves brands through
-        // threats.campaign_id, so running it before the UPDATE finds none.
+        // Tenant fan-out (new campaign AND escalation) is deferred until the
+        // threats are linked below: the fan-out resolves brands through
+        // threats.campaign_id, so running it before the threat link misses the
+        // cluster's unlinked threats (all of them, for a new campaign).
         let pendingFanout: CampaignFanoutInput | null = null;
 
         if (existingId) {
@@ -692,15 +693,16 @@ export const strategistAgent: AgentModule = {
                 brand_count_at_first_detection: bcRow?.n ?? 0,
               });
               if (sigEsc.significant) {
-                await createBrandAlertsForCampaign(env, {
+                // Runs after the threat link below.
+                pendingFanout = {
                   campaign_id: campaignId,
                   campaign_name: newCount.name,
                   threat_count: newCount.threat_count,
                   reasons: sigEsc.reasons,
-                });
+                };
               }
             } catch (e) {
-              console.error(`[strategist] escalation fanout error:`, e);
+              console.error(`[strategist] escalation significance error:`, e);
             }
           }
         } else {
@@ -816,7 +818,7 @@ export const strategistAgent: AgentModule = {
 
         if (pendingFanout) {
           try {
-            await createBrandAlertsForCampaign(env, pendingFanout);
+            await createBrandAlertsForCampaign(env, pendingFanout, Date.now(), headDeadline);
           } catch (e) {
             console.error('[strategist] campaign fanout error:', e);
           }
@@ -1007,7 +1009,7 @@ export const strategistAgent: AgentModule = {
 
         if (pendingFanout) {
           try {
-            await createBrandAlertsForCampaign(env, pendingFanout);
+            await createBrandAlertsForCampaign(env, pendingFanout, Date.now(), headDeadline);
           } catch (e) {
             console.error('[strategist] registrar-campaign fanout error:', e);
           }

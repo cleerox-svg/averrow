@@ -801,12 +801,11 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "writes": [
         "campaigns",
-        "finds",
         "threats"
       ],
       "ai_models_referenced": [],
-      "loc": 1298,
-      "last_modified": "2026-12-04T00:41:10.995Z"
+      "loc": 1300,
+      "last_modified": "2026-12-04T00:57:28.175Z"
     },
     {
       "name": "trademarkMonitor",

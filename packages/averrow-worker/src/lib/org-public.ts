@@ -130,6 +130,7 @@ export function toPublicOrg(
       campaign_alerts_override: row.campaign_alerts_override as number | null,
       plan_id: typeof row.plan_id === "string" ? row.plan_id : null,
       plan: typeof row.plan === "string" ? row.plan : null,
+      billing_status: typeof row.billing_status === "string" ? row.billing_status : null,
     });
     out.campaign_alerts_enabled = reason !== "none";
     out.campaign_alerts_reason = reason;
