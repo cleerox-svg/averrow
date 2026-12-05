@@ -254,7 +254,8 @@ describe.skipIf(!hasSqlite())("threatAggregate unfiltered base scan", () => {
         get(target, prop, receiver) {
           if (prop === "prepare") {
             return (sql: string) => {
-              if (isBase(sql)) throw new Error("D1 DB is overloaded");
+              // Not transient: the inline walk gives up at once.
+              if (isBase(sql)) throw new Error("D1_ERROR: no such column: t.severity");
               return target.prepare(sql);
             };
           }
@@ -273,6 +274,39 @@ describe.skipIf(!hasSqlite())("threatAggregate unfiltered base scan", () => {
       expect(kv.store.has(`cv:${THREAT_AGGREGATE_BASE_KEY}`)).toBe(false);
     } finally {
       warn.mockRestore();
+    }
+  });
+
+  it("an overload-rejected chunk of the inline walk is retried, so the walk completes and is cached", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    try {
+      const base = d1FromSqlite(seed());
+      let rejected = 0;
+      const flaky = new Proxy(base, {
+        get(target, prop, receiver) {
+          if (prop === "prepare") {
+            return (sql: string) => {
+              if (isBase(sql) && rejected === 0) {
+                rejected++;
+                throw new Error("D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window.");
+              }
+              return target.prepare(sql);
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      const kv = fakeKv();
+      const p = threatAggregateBase({ DB: flaky, CACHE: kv } as unknown as Env, flaky);
+      await vi.advanceTimersByTimeAsync(30_000);
+      const got = await p;
+      expect(rejected).toBe(1);
+      expect(got.total).toBeGreaterThan(0);
+      expect(kv.store.has(`cv:${THREAT_AGGREGATE_BASE_KEY}`)).toBe(true);
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
     }
   });
 

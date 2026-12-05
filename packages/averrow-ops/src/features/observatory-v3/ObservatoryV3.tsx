@@ -135,6 +135,14 @@ const qState = (q: { isLoading: boolean; error: Error | null; refetch: () => Pro
   isLoading: q.isLoading, error: q.error, refetch: q.refetch,
 });
 
+/**
+ * A query's error only while it has nothing to show. A failed background
+ * refetch keeps its data (and polling queries never retry), so a transient
+ * server failure must not raise the banner over a map that is still drawn.
+ */
+export const failedWithoutData = (q: { error: Error | null; data?: unknown }): Error | null =>
+  q.data === undefined ? q.error : null;
+
 const LOW_EVIDENCE = 'low-evidence clusters';
 /** The Operations panel's count line: what is held back (or, with the toggle on, how many of those are shown). */
 export function lowEvidenceNote(total: number, shown: boolean, returned: number | null | undefined): string {
@@ -316,11 +324,13 @@ export function ObservatoryV3() {
 
   // Only failures from queries the current view actually uses raise the banner.
   const failures = relevantFailures(needs, {
-    nodes: threatsQ.error, arcs: arcsQ.error, heatmap: heatmapQ.error, stats: statsQ.error,
-    operations: L.operationsQ.error, movements: L.movementsQ.error, providers: L.providersQ.error,
-    overindex: L.overindexQ.error, campaigns: L.campaignsQ.error, actors: L.actorsQ.error,
-    timeline: L.timelineQ.error, velocity: L.velocityQ.error,
-    takedownsCountry: L.takedownCountriesQ.error, takedownsProvider: L.takedownProvidersQ.error,
+    nodes: failedWithoutData(threatsQ), arcs: failedWithoutData(arcsQ), heatmap: failedWithoutData(heatmapQ),
+    stats: failedWithoutData(statsQ), operations: failedWithoutData(L.operationsQ),
+    movements: failedWithoutData(L.movementsQ), providers: failedWithoutData(L.providersQ),
+    overindex: failedWithoutData(L.overindexQ), campaigns: failedWithoutData(L.campaignsQ),
+    actors: failedWithoutData(L.actorsQ), timeline: failedWithoutData(L.timelineQ),
+    velocity: failedWithoutData(L.velocityQ), takedownsCountry: failedWithoutData(L.takedownCountriesQ),
+    takedownsProvider: failedWithoutData(L.takedownProvidersQ),
   });
   const loadError = failures.length > 0 || (isBotMode && !!botError);
   const retryFailed = useCallback(() => {
@@ -1156,7 +1166,7 @@ export function ObservatoryV3() {
           countries={stats?.countries ?? null}
           operations={L.operationsModel ? L.operationsModel.placedOps.size : null}
           tiles={isBotMode ? wallBotTiles : undefined}
-          loadFailed={isBotMode ? !!botError : !!statsQ.error}
+          loadFailed={isBotMode ? !!botError : !!failedWithoutData(statsQ)}
           phone={phone}
           onExit={exitWall}
           zIndex={Z_TOOLBAR}
@@ -1190,7 +1200,7 @@ export function ObservatoryV3() {
         <ReplayTimeline
           data={L.timelineQ.data?.data}
           isLoading={L.timelineQ.isLoading}
-          error={L.timelineQ.error}
+          error={failedWithoutData(L.timelineQ)}
           onRetry={() => void L.timelineQ.refetch()}
           clock={clock}
           subscribe={playhead.subscribe}

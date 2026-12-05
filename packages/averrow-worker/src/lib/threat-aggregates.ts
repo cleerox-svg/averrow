@@ -128,11 +128,21 @@ export const THREAT_AGGREGATE_BASE_SQL = `
 export const THREAT_AGGREGATE_BASE_MAX_ROWID_SQL = 'SELECT MAX(rowid) AS m FROM threats';
 /** Rowid span per base chunk. */
 export const THREAT_AGGREGATE_BASE_CHUNK_ROWS = 200_000;
-/** Pause between chunks: cube_healer (off the request path) / an inline page-view refill. */
+/**
+ * Pause between chunks, for cube_healer and an inline (cold-key) page-view
+ * refill alike. Each chunk is ~0.6 s of D1 time; a 150 ms inline pause kept
+ * the DB ~80% busy with one walk and was the likely trigger of a D1 overload
+ * window right after the cold-key deploy (2026-12-05 22:40 UTC).
+ */
 export const THREAT_AGGREGATE_BASE_PAUSE_MS = 750;
-export const THREAT_AGGREGATE_BASE_INLINE_PAUSE_MS = 150;
 /** cube_healer's retry budget for overload-rejected chunks (the whole walk). */
 export const THREAT_AGGREGATE_BASE_REFRESH_BUDGET_MS = 120_000;
+/**
+ * The inline refill's retry budget: one overload-rejected chunk no longer
+ * throws away the walk (leaving the key cold for the next view to repeat it).
+ * Walk (~14 s) + retries stay well inside THREAT_AGGREGATE_LOCK_TTL_S.
+ */
+export const THREAT_AGGREGATE_BASE_INLINE_RETRY_BUDGET_MS = 60_000;
 
 /**
  * Threats created in the last 24h, from threat_cube_status (rebuilt for the
@@ -243,13 +253,16 @@ export async function refreshThreatAggregateBase(env: Env, db: AggregateReadDb):
  * the unscoped, unfiltered slice. A failed scan throws and caches nothing.
  */
 export async function threatAggregateBase(env: Env, db: AggregateReadDb): Promise<ThreatAggregateBase> {
-  return cachedValue<ThreatAggregateBase>(env, THREAT_AGGREGATE_BASE_KEY, THREAT_AGGREGATE_BASE_TTL_S, () => computeThreatAggregateBase(db, { pauseMs: THREAT_AGGREGATE_BASE_INLINE_PAUSE_MS }), {
+  return cachedValue<ThreatAggregateBase>(env, THREAT_AGGREGATE_BASE_KEY, THREAT_AGGREGATE_BASE_TTL_S, () => computeThreatAggregateBase(db, {
+    pauseMs: THREAT_AGGREGATE_BASE_PAUSE_MS,
+    retryDeadline: Date.now() + THREAT_AGGREGATE_BASE_INLINE_RETRY_BUDGET_MS,
+  }), {
     singleFlight: {
       lockTtlSeconds: THREAT_AGGREGATE_LOCK_TTL_S,
       waitMs: THREAT_AGGREGATE_SINGLE_FLIGHT_WAIT_MS,
       pollMs: THREAT_AGGREGATE_SINGLE_FLIGHT_POLL_MS,
-      // The inline walk takes about as long as the wait (~7-9s at 1.8M rows,
-      // longer as the table grows). A cold caller that outwaits the holder
+      // The inline walk outlasts the wait (~14 s at 1.8M rows, longer as
+      // the table grows). A cold caller that outwaits the holder
       // must not start a second whole-table walk beside it: it throws
       // SingleFlightBusyError, the aggregate degrades the base-fed sections
       // (the page re-polls in 5 min) and the holder's write serves the next
