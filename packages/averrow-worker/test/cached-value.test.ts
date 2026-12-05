@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { cachedValue, SINGLE_FLIGHT_MAX_WAIT_MS } from "../src/lib/cached-value";
+import { cachedValue, SINGLE_FLIGHT_MAX_WAIT_MS, SingleFlightBusyError } from "../src/lib/cached-value";
 import type { Env } from "../src/types";
 
 // Mirrors the MockKV from cached-count.test.ts. Kept inline so each
@@ -317,6 +317,28 @@ describe("cachedValue", () => {
       expect(Date.now() - t0).toBeGreaterThanOrEqual(45);
       // A lock it does not own is left to expire, not deleted.
       expect(kv.store.has("cvlock:test.stuck")).toBe(true);
+    });
+
+    it("cold key + lock whose holder never writes + onColdWaitExpired 'throw': throws SingleFlightBusyError, never computes", async () => {
+      kv.store.set("cvlock:test.busy", "1");
+      const compute = vi.fn().mockResolvedValue({ n: 7 });
+      await expect(cachedValue(env, "test.busy", 60, compute, { singleFlight: { ...SF, waitMs: 50, onColdWaitExpired: "throw" } }))
+        .rejects.toBeInstanceOf(SingleFlightBusyError);
+      expect(compute).not.toHaveBeenCalled();
+      expect(kv.store.has("cv:test.busy")).toBe(false);
+      expect(kv.store.has("cvlock:test.busy")).toBe(true); // not ours: left to expire
+    });
+
+    it("onColdWaitExpired 'throw' still returns the holder's write when it lands in time, and still serves stale at once", async () => {
+      kv.store.set("cvlock:test.busy-ok", "1");
+      setTimeout(() => kv.store.set("cv:test.busy-ok", JSON.stringify({ v: { n: 42 }, t: Date.now() })), 30);
+      const compute = vi.fn().mockResolvedValue({ n: 0 });
+      const throwSF = { ...SF, onColdWaitExpired: "throw" as const };
+      expect(await cachedValue(env, "test.busy-ok", 60, compute, { singleFlight: throwSF })).toEqual({ n: 42 });
+      stale("test.busy-stale", { n: "old" });
+      kv.store.set("cvlock:test.busy-stale", "1");
+      expect(await cachedValue(env, "test.busy-stale", 60, compute, { singleFlight: throwSF })).toEqual({ n: "old" });
+      expect(compute).not.toHaveBeenCalled();
     });
 
     it("caps the cold-key wait at SINGLE_FLIGHT_MAX_WAIT_MS", async () => {

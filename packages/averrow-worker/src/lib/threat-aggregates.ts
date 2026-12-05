@@ -248,6 +248,14 @@ export async function threatAggregateBase(env: Env, db: AggregateReadDb): Promis
       lockTtlSeconds: THREAT_AGGREGATE_LOCK_TTL_S,
       waitMs: THREAT_AGGREGATE_SINGLE_FLIGHT_WAIT_MS,
       pollMs: THREAT_AGGREGATE_SINGLE_FLIGHT_POLL_MS,
+      // The inline walk takes about as long as the wait (~7-9s at 1.8M rows,
+      // longer as the table grows). A cold caller that outwaits the holder
+      // must not start a second whole-table walk beside it: it throws
+      // SingleFlightBusyError, the aggregate degrades the base-fed sections
+      // (the page re-polls in 5 min) and the holder's write serves the next
+      // read. Only a cold key (no entry at all) waits; an expired entry is
+      // served stale at once.
+      onColdWaitExpired: 'throw',
     },
   });
 }
