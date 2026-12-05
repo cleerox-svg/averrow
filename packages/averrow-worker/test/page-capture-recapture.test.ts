@@ -14,8 +14,11 @@ import {
   CATCHUP_SQL,
   RECAPTURE_DUE_SQL,
   catchUpCaptureEvidence,
+  CAPTURE_BATCH,
+  RECAPTURE_RESERVED_SLOTS,
   claimCaptures,
   d1Ts,
+  recaptureReservedSlots,
   enqueueAutoCaptures,
   enqueueManualCapture,
   promoteDueRecaptures,
@@ -27,7 +30,7 @@ import {
 } from "../src/lib/page-capture";
 import type { Env } from "../src/types";
 
-const TABLES = ["page_captures", "page_capture_targets", "page_capture_kit_matches", "threats", "takedown_requests", "takedown_evidence", "brands"];
+const TABLES = ["page_captures", "page_capture_targets", "page_capture_kit_matches", "threats", "takedown_requests", "takedown_evidence", "brands", "brand_safe_domains"];
 const MIGRATIONS = ["0290_page_captures.sql", "0342_page_capture_state.sql"].map((f) => resolve(__dirname, "..", "migrations", f));
 const T0 = new Date("2026-12-01T00:05:00Z");
 const hours = (h: number): Date => new Date(T0.getTime() + h * 3_600_000);
@@ -117,8 +120,11 @@ describe.skipIf(!hasSqlite())("page state + scheduled re-captures (real SQLite)"
       BROWSER: { fetch: async () => new Response("") } as unknown as Fetcher,
       PHISH_CAPTURES: { put: async () => ({}), delete: async () => undefined } as unknown as R2Bucket,
     } as unknown as Env;
-    rawDb.exec(`INSERT INTO threats (id, source_feed, threat_type, malicious_domain, malicious_url, technique, status, created_at)
-      VALUES ('t1', 'certstream', 'phishing', 'acme-sso-login.com', '${TARGET}', 'idp_lookalike', 'active', '${d1Ts(T0)}')`);
+    // The threat targets brand Acme (trusted canonical acme.com): a password
+    // page naming "Acme" off acme.com is impersonation evidence.
+    rawDb.exec(`INSERT INTO brands (id, name, canonical_domain, source, tier) VALUES ('b_acme', 'Acme', 'acme.com', 'manual', 'monitored')`);
+    rawDb.exec(`INSERT INTO threats (id, source_feed, threat_type, malicious_domain, malicious_url, technique, target_brand_id, status, created_at)
+      VALUES ('t1', 'certstream', 'phishing', 'acme-sso-login.com', '${TARGET}', 'idp_lookalike', 'b_acme', 'active', '${d1Ts(T0)}')`);
     await enqueueAutoCaptures(db, [{ threatId: "t1", maliciousUrl: TARGET }], T0);
   });
 
@@ -178,14 +184,11 @@ describe.skipIf(!hasSqlite())("page state + scheduled re-captures (real SQLite)"
     // A retryable failure re-queues the same row first (attempt cap 3) — drive it to the final failure.
     await run(hours(24.3), [new Error("navigation failed: net::ERR_CONNECTION_RESET")]);
     const s2 = await run(hours(24.5), [new Error("navigation failed: net::ERR_CONNECTION_RESET")]);
-    expect(s2).toMatchObject({ failed: 1, recaptures_scheduled: 1, page_states: { unreachable: 1 } });
+    // A re-capture that finds the target dead ends the chain (one dead re-check at most).
+    expect(s2).toMatchObject({ failed: 1, recaptures_scheduled: 0, page_states: { unreachable: 1 } });
     all = caps();
-    expect(all[2]).toMatchObject({ recapture_seq: 2, status: "failed", page_state: "unreachable", next_recapture_at: d1Ts(hours(72)) });
-
-    await run(hours(72.2), [raw({ title: "Hello", bodyText: "A normal looking page with plenty of content on it, nothing more." })]);
-    all = caps();
-    expect(all).toHaveLength(4);
-    expect(all[3]).toMatchObject({ recapture_seq: 3, page_state: "other", next_recapture_at: null });
+    expect(all[2]).toMatchObject({ recapture_seq: 2, status: "failed", page_state: "unreachable", page_state_reason: "dead_target", next_recapture_at: null });
+    expect(all).toHaveLength(3);
     // Nothing left to promote, ever.
     expect(await promoteDueRecaptures(db, hours(500))).toBe(0);
     expect(log.every((l) => !l.error)).toBe(true);
@@ -390,19 +393,117 @@ describe.skipIf(!hasSqlite())("page state + scheduled re-captures (real SQLite)"
       .toEqual({ status: "failed", page_state: null, next_recapture_at: null });
   });
 
-  it("claim order: manual first, then first captures, then re-captures (newest first within each)", async () => {
-    rawDb.exec(`DELETE FROM page_captures`);
-    const ins = rawDb.prepare(`INSERT INTO page_captures (id, threat_id, target_url, status, requested_by, recapture_seq, queued_at, created_at)
-      VALUES (?, ?, 'https://x.example/', 'queued', ?, ?, ?, ?)`);
-    ins.run("re_new", "a", null, 1, "2026-12-01 10:00:00", "2026-12-01 10:00:00");
-    ins.run("first_old", "b", null, 0, "2026-12-01 08:00:00", "2026-12-01 08:00:00");
-    ins.run("first_new", "c", null, 0, "2026-12-01 09:00:00", "2026-12-01 09:00:00");
-    ins.run("manual", "d", "u1", 0, "2026-12-01 07:00:00", "2026-12-01 07:00:00");
-    ins.run("re_newer", "e", null, 2, "2026-12-01 11:00:00", "2026-12-01 11:00:00");
-    expect((await claimCaptures(db, 3, hours(12))).map((c) => c.id).sort()).toEqual(["first_new", "first_old", "manual"]);
-    expect((await claimCaptures(db, 1, hours(12))).map((c) => c.id)).toEqual(["re_newer"]);
-    const [last] = await claimCaptures(db, 1, hours(12));
-    expect(last).toMatchObject({ id: "re_new", recapture_seq: 1 });
+  describe("claim: re-capture slots reserved in every batch", () => {
+    const ins = (id: string, opts: { manual?: boolean; seq?: number; at: string }): void => {
+      rawDb.prepare(`INSERT INTO page_captures (id, threat_id, target_url, status, requested_by, recapture_seq, queued_at, created_at)
+        VALUES (?, ?, 'https://x.example/', 'queued', ?, ?, ?, ?)`)
+        .run(id, `t_${id}`, opts.manual ? "u1" : null, opts.seq ?? 0, opts.at, opts.at);
+    };
+    const ts = (h: number): string => d1Ts(hours(h));
+    beforeEach(() => { rawDb.exec(`DELETE FROM page_captures`); });
+
+    it("reserves 3 of 8 slots (scaled down for smaller limits)", () => {
+      expect(recaptureReservedSlots(CAPTURE_BATCH)).toBe(RECAPTURE_RESERVED_SLOTS);
+      expect(RECAPTURE_RESERVED_SLOTS).toBe(3);
+      expect(recaptureReservedSlots(1)).toBe(0);
+      expect(recaptureReservedSlots(3)).toBe(1);
+      expect(recaptureReservedSlots(100)).toBe(3);
+    });
+
+    it("both kinds queued: manual first, then 3 re-captures (oldest first), then first captures (newest first)", async () => {
+      ins("manual", { manual: true, at: ts(-10) });
+      for (let i = 0; i < 10; i++) ins(`first_${i}`, { at: ts(-5 + i * 0.1) });
+      for (let i = 0; i < 10; i++) ins(`re_${i}`, { seq: 1 + (i % 3), at: ts(-48 + i) });
+      const got = (await claimCaptures(db, CAPTURE_BATCH, hours(1))).map((c) => c.id).sort();
+      expect(got).toEqual(["first_6", "first_7", "first_8", "first_9", "manual", "re_0", "re_1", "re_2"].sort());
+    });
+
+    it("no manual: exactly 3 re-captures + 5 first captures; the oldest-queued re-captures go first", async () => {
+      for (let i = 0; i < 10; i++) ins(`first_${i}`, { at: ts(-5 + i * 0.1) });
+      for (let i = 0; i < 10; i++) ins(`re_${i}`, { seq: 1, at: ts(-48 + i) });
+      const got = await claimCaptures(db, CAPTURE_BATCH, hours(1));
+      expect(got.filter((c) => (c.recapture_seq ?? 0) > 0).map((c) => c.id).sort()).toEqual(["re_0", "re_1", "re_2"]);
+      expect(got.filter((c) => (c.recapture_seq ?? 0) === 0).map((c) => c.id).sort()).toEqual(["first_5", "first_6", "first_7", "first_8", "first_9"]);
+    });
+
+    it("few re-captures queued: their unused slots go to first captures", async () => {
+      for (let i = 0; i < 10; i++) ins(`first_${i}`, { at: ts(-5 + i * 0.1) });
+      ins("re_only", { seq: 2, at: ts(-30) });
+      const got = (await claimCaptures(db, CAPTURE_BATCH, hours(1))).map((c) => c.id);
+      expect(got).toHaveLength(8);
+      expect(got.filter((id) => id.startsWith("first_"))).toHaveLength(7);
+      expect(got).toContain("re_only");
+    });
+
+    it("few first captures queued: re-captures fill the rest (oldest first), no slot idles", async () => {
+      ins("first_a", { at: ts(-1) });
+      ins("first_b", { at: ts(-2) });
+      for (let i = 0; i < 10; i++) ins(`re_${i}`, { seq: 1, at: ts(-48 + i) });
+      const got = (await claimCaptures(db, CAPTURE_BATCH, hours(1))).map((c) => c.id).sort();
+      expect(got).toEqual(["first_a", "first_b", "re_0", "re_1", "re_2", "re_3", "re_4", "re_5"].sort());
+    });
+
+    it("only re-captures queued: a full batch of them, oldest first", async () => {
+      for (let i = 0; i < 12; i++) ins(`re_${String(i).padStart(2, "0")}`, { seq: 1, at: ts(-48 + i) });
+      const got = (await claimCaptures(db, CAPTURE_BATCH, hours(1))).map((c) => c.id).sort();
+      expect(got).toEqual(["re_00", "re_01", "re_02", "re_03", "re_04", "re_05", "re_06", "re_07"]);
+    });
+
+    it("a non-cron claim of 1 still prefers manual, then first captures", async () => {
+      ins("re_a", { seq: 1, at: ts(-48) });
+      ins("first_a", { at: ts(-1) });
+      ins("manual", { manual: true, at: ts(-10) });
+      expect((await claimCaptures(db, 1, hours(1))).map((c) => c.id)).toEqual(["manual"]);
+      expect((await claimCaptures(db, 1, hours(1))).map((c) => c.id)).toEqual(["first_a"]);
+      expect((await claimCaptures(db, 1, hours(1))).map((c) => c.id)).toEqual(["re_a"]);
+      expect(await claimCaptures(db, 1, hours(1))).toEqual([]);
+    });
+
+    it("concurrent runs never claim the same row; together they take the queue in claim order", async () => {
+      for (let i = 0; i < 6; i++) ins(`first_${i}`, { at: ts(-5 + i * 0.1) });
+      for (let i = 0; i < 6; i++) ins(`re_${i}`, { seq: 1, at: ts(-48 + i) });
+      const [a, b] = await Promise.all([claimCaptures(db, CAPTURE_BATCH, hours(1)), claimCaptures(db, CAPTURE_BATCH, hours(1))]);
+      const ids = [...a!, ...b!].map((c) => c.id);
+      expect(new Set(ids).size).toBe(ids.length);
+      expect(ids).toHaveLength(12);
+      // The first claim got its 3 reserved re-captures (the oldest) + 5 first captures.
+      expect(a!.filter((c) => (c.recapture_seq ?? 0) > 0).map((c) => c.id).sort()).toEqual(["re_0", "re_1", "re_2"]);
+      expect(rows(`SELECT COUNT(*) AS n FROM page_captures WHERE status = 'capturing' AND attempts = 1`)[0]!["n"]).toBe(12);
+    });
+  });
+
+  it("a dead FIRST capture gets one +24h re-check; that re-check finding it dead ends the chain", async () => {
+    const dead = new Error("target unresolvable: unresolvable");
+    for (const h of [0, 0.2, 0.4]) await run(hours(h), [dead]);
+    expect(caps()[0]).toMatchObject({ status: "failed", page_state: "unreachable", page_state_reason: "dead_target", next_recapture_at: d1Ts(hours(24)) });
+    // Not promoted at +6h (no +6h re-check for a dead target).
+    expect(await promoteDueRecaptures(db, hours(6.1))).toBe(0);
+    for (const h of [24.1, 24.3, 24.5]) await run(hours(h), [dead]);
+    const all = caps();
+    expect(all).toHaveLength(2);
+    expect(all[1]).toMatchObject({ recapture_seq: 1, status: "failed", page_state: "unreachable", next_recapture_at: null });
+    expect(await promoteDueRecaptures(db, hours(500))).toBe(0);
+  });
+
+  it("a password page that names no impersonation target is other / login_page: linked as evidence, chain continues", async () => {
+    rawDb.exec(`UPDATE threats SET target_brand_id = NULL, technique = NULL WHERE id = 't1'`);
+    const VPN = raw({ title: "NetBird", bodyText: "Sign in to NetBird Email Password Continue", formActions: [""], passwordFields: 1, identityInputs: 1, identityNearForm: true });
+    const s0 = await run(T0, [VPN]);
+    expect(s0).toMatchObject({ captured: 1, recaptures_scheduled: 1, page_states: { other: 1 } });
+    expect(caps()[0]).toMatchObject({ page_state: "other", page_state_reason: "login_page", has_password_field: 1, next_recapture_at: d1Ts(hours(6)) });
+  });
+
+  it("the threat's IdP vendor named on a password page → live_login (no brand needed)", async () => {
+    rawDb.exec(`UPDATE threats SET target_brand_id = NULL, technique = 'idp_lookalike', impersonated_idp = 'okta' WHERE id = 't1'`);
+    await run(T0, [raw({ title: "Okta Sign In", bodyText: "Sign in", formActions: [""], passwordFields: 1, identityInputs: 1, identityNearForm: true })]);
+    expect(caps()[0]).toMatchObject({ page_state: "live_login", page_state_reason: "password_field", next_recapture_at: null });
+  });
+
+  it("a failed impersonation lookup means 'none known' (login_page), never a failed capture", async () => {
+    rawDb.exec(`DROP TABLE brand_safe_domains`);
+    const stats = await run(T0, [LIVE]);
+    expect(stats).toMatchObject({ captured: 1, impersonation_errors: 1 });
+    expect(caps()[0]).toMatchObject({ status: "captured", page_state: "other", page_state_reason: "login_page" });
   });
 
   it("the due-sweep reads the partial index, never scans page_captures", () => {

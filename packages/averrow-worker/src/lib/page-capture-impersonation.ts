@@ -1,0 +1,155 @@
+// Averrow — who a captured page would have to name to be a FAKE login
+// (docs/PHISH_PAGE_CAPTURE_SPEC_2026-10.md "Page state and re-captures",
+// 2026-12-05).
+//
+// A visible password field alone is not a phishing kit: most CertStream
+// lure-word captures turned out to be genuine VPN portals, webmail and SaaS
+// tenant sign-ins. lib/page-capture-state.ts classifies a password page as
+// live_login only when it ALSO names an impersonation target off that
+// target's own hosts (pageShowsImpersonation). This module builds those
+// targets for one capture from its threat:
+//   - the threat's target brand (threats.target_brand_id → brands): its name
+//     and canonical domain; the canonical counts as the brand's own host only
+//     when trusted (TRUSTED_BRAND_CANONICAL_SQL), plus its trusted safe
+//     domains (manual / csv_upload);
+//   - the impersonated IdP vendor of an IdP-family threat (technique in
+//     IDP_FAMILY_TECHNIQUES, impersonated_idp a named vendor — never
+//     generic_sso): Microsoft / Okta / Google / … page names.
+// One indexed lookup per capture (threats PK → brands PK →
+// idx_safe_domains_brand, ≤ 20 rows). No monitored-brand scan: the brand set
+// is not cached anywhere the capture job can reach.
+//
+// Loaded by lib/page-capture.ts through a dynamic import: this module pulls in
+// lib/brandDetect.ts, which itself imports lib/page-capture.ts.
+
+import { isGenericBrandName } from "./brandDetect";
+import { IDP_FAMILY_TECHNIQUES, type IdpProvider } from "./idp-impersonation";
+import { isGenericKeyword } from "./nrd-brand-match";
+import type { ImpersonationContext, ImpersonationTarget } from "./page-capture-state";
+import { TRUSTED_BRAND_CANONICAL_SQL, TRUSTED_SAFE_DOMAIN_SOURCES } from "./safeDomains";
+
+/** Names a page must show to impersonate an IdP vendor. The vendor's own
+ *  sign-in hosts are official via ImpersonationTarget.idpVendor (tenants on
+ *  the vendor's platform — acme.okta.com — are NOT official). */
+export const IDP_VENDOR_PAGE_NAMES: Readonly<Record<Exclude<IdpProvider, "generic_sso">, { names: string[]; titleNames: string[] }>> = {
+  entra: { names: ["microsoft", "office 365", "microsoft 365", "outlook", "onedrive", "sharepoint", "entra", "azure"], titleNames: [] },
+  okta: { names: ["okta"], titleNames: [] },
+  onelogin: { names: ["onelogin"], titleNames: [] },
+  auth0: { names: ["auth0"], titleNames: [] },
+  ping: { names: ["ping identity", "pingone", "pingid", "pingfederate", "forgerock"], titleNames: [] },
+  duo: { names: ["duo security", "duo mobile"], titleNames: ["duo"] },
+  google: { names: ["google", "gmail"], titleNames: [] },
+};
+
+/** Brand names at or below this many letters/digits count only in the title
+ *  (or as the full canonical domain anywhere): "dhl", "bbc", "pure". */
+export const SHORT_BRAND_NAME_MAX = 4;
+const MAX_SAFE_DOMAINS = 20;
+
+export interface ImpersonationRow {
+  technique: string | null;
+  impersonated_idp: string | null;
+  brand_name: string | null;
+  canonical_domain: string | null;
+  /** 1 when the canonical is a trusted official domain. */
+  canonical_trusted: number | null;
+  /** Space-separated trusted safe domains of the brand. */
+  safe_domains: string | null;
+}
+
+const clean = (s: string | null | undefined): string => (s ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+const flat = (s: string): string => s.replace(/[^a-z0-9]/g, "");
+
+/** A bare domain (lowercase; `*.`, `www.`, trailing dot removed), or null for
+ *  junk / an IP / a single label. */
+function domainOf(raw: string | null | undefined): string | null {
+  const d = clean(raw).replace(/^[a-z][a-z0-9+.-]*:\/\//, "").replace(/[/?#:].*$/, "")
+    .replace(/^(\*\.)+/, "").replace(/^www\./, "").replace(/\.+$/, "");
+  if (!d.includes(".") || /^[\d.]+$/.test(d) || /\s/.test(d)) return null;
+  return d;
+}
+
+/**
+ * The brand's target. Dictionary-word brands (isGenericBrandName, or a
+ * generic NRD keyword such as "apple" / "office") count only by their
+ * canonical domain; short names (≤ SHORT_BRAND_NAME_MAX) only in the title or
+ * by canonical; other names (and the canonical's owner label) anywhere.
+ */
+export function brandImpersonationTarget(
+  name: string | null,
+  canonical: string | null,
+  canonicalTrusted: boolean,
+  safeDomains: readonly string[] = [],
+): ImpersonationTarget | null {
+  const n = clean(name);
+  const canon = domainOf(canonical);
+  const names: string[] = [];
+  const titleNames: string[] = [];
+  const add = (list: string[], v: string): void => { if (v && !list.includes(v)) list.push(v); };
+  if (canon) add(names, canon);
+  const nf = flat(n);
+  const generic = nf.length > 0 && (isGenericBrandName(name) || (nf.length > SHORT_BRAND_NAME_MAX && isGenericKeyword(nf)));
+  if (nf.length > 0 && !generic) {
+    if (nf.length <= SHORT_BRAND_NAME_MAX) add(titleNames, n);
+    else add(names, n);
+    const owner = canon ? canon.split(".")[0] ?? "" : "";
+    if (owner && owner !== n && !isGenericBrandName(owner)) {
+      if (owner.length <= SHORT_BRAND_NAME_MAX) add(titleNames, owner);
+      else if (!isGenericKeyword(owner)) add(names, owner);
+    }
+  }
+  if (names.length === 0 && titleNames.length === 0) return null;
+  const officialHosts: string[] = [];
+  if (canon && canonicalTrusted) officialHosts.push(canon);
+  for (const s of safeDomains.slice(0, MAX_SAFE_DOMAINS)) {
+    const d = domainOf(s);
+    if (d && !officialHosts.includes(d)) officialHosts.push(d);
+  }
+  return { kind: "brand", names, titleNames, officialHosts };
+}
+
+/** The IdP vendor's target, or null (not IdP-family, generic_sso, unknown). */
+export function idpImpersonationTarget(technique: string | null, impersonatedIdp: string | null): ImpersonationTarget | null {
+  if (!technique || !IDP_FAMILY_TECHNIQUES.includes(technique)) return null;
+  const v = (impersonatedIdp ?? "") as Exclude<IdpProvider, "generic_sso">;
+  if (!Object.hasOwn(IDP_VENDOR_PAGE_NAMES, v)) return null;
+  const p = IDP_VENDOR_PAGE_NAMES[v];
+  return { kind: "idp", names: [...p.names], titleNames: [...p.titleNames], officialHosts: [], idpVendor: true };
+}
+
+export function buildImpersonationContext(row: ImpersonationRow | null): ImpersonationContext {
+  if (!row) return { targets: [] };
+  const targets: ImpersonationTarget[] = [];
+  const brand = brandImpersonationTarget(
+    row.brand_name, row.canonical_domain, row.canonical_trusted === 1,
+    (row.safe_domains ?? "").split(/\s+/).filter((s) => s.length > 0),
+  );
+  if (brand) targets.push(brand);
+  const idp = idpImpersonationTarget(row.technique, row.impersonated_idp);
+  if (idp) targets.push(idp);
+  return { targets };
+}
+
+/** One row: the threat, its target brand (PK) and up to 20 trusted safe
+ *  domains (idx_safe_domains_brand). 1 bind. */
+export const IMPERSONATION_SQL =
+  `SELECT t.technique, t.impersonated_idp, b.name AS brand_name, b.canonical_domain,
+          CASE WHEN b.id IS NULL THEN 0 ELSE ${TRUSTED_BRAND_CANONICAL_SQL} END AS canonical_trusted,
+          (SELECT group_concat(sd.domain, ' ')
+             FROM (SELECT s.domain FROM brand_safe_domains s
+                    WHERE s.brand_id = b.id AND s.source IN (${TRUSTED_SAFE_DOMAIN_SOURCES.map((x) => `'${x}'`).join(", ")})
+                    LIMIT ${MAX_SAFE_DOMAINS}) sd) AS safe_domains
+     FROM threats t LEFT JOIN brands b ON b.id = t.target_brand_id
+    WHERE t.id = ?`;
+
+/** The capture's impersonation context. A threat-less capture or a failed
+ *  read → no targets (the page can then only be live through a kit match). */
+export async function loadImpersonationContext(db: D1Database, threatId: string | null): Promise<{ context: ImpersonationContext; error: string | null }> {
+  if (!threatId) return { context: { targets: [] }, error: null };
+  try {
+    const row = await db.prepare(IMPERSONATION_SQL).bind(threatId).first<ImpersonationRow>();
+    return { context: buildImpersonationContext(row ?? null), error: null };
+  } catch (err) {
+    return { context: { targets: [] }, error: err instanceof Error ? err.message : String(err) };
+  }
+}

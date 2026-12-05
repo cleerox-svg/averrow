@@ -58,6 +58,7 @@ import {
   classifyCaptureFailure,
   classifyCapturePage,
   nextRecaptureAt,
+  type ImpersonationContext,
   type PageState,
   type PageStateInput,
 } from "./page-capture-state";
@@ -107,6 +108,12 @@ const MAX_LINKED_THREATS = 200;
 export const CAPTURE_DETAIL_LIMIT = 5;
 /** Due re-captures turned into queued rows per run (start-of-run sweep). */
 export const RECAPTURE_PROMOTE_LIMIT = 5;
+/** Of each CAPTURE_BATCH, slots reserved for queued automatic re-captures
+ *  (2026-12-05: with first captures claimed first, ~500 re-captures sat
+ *  queued and +6h re-checks ran ~2 days late). Scaled down for a smaller
+ *  limit (a non-cron run of 1 reserves none). Unused reserved slots go to
+ *  first captures and vice versa; manual captures still come first. */
+export const RECAPTURE_RESERVED_SLOTS = 3;
 /** Sweep: rows per round / rounds per run. */
 const SWEEP_PAGE = 90;
 const SWEEP_MAX_ROUNDS = 10;
@@ -325,23 +332,55 @@ export interface ClaimedCapture {
   created_at?: string | null;
 }
 
+/** Re-capture slots reserved within a claim of `limit` rows. */
+export function recaptureReservedSlots(limit: number): number {
+  const l = Math.max(0, Math.floor(limit));
+  return Math.min(RECAPTURE_RESERVED_SLOTS, Math.floor((l * RECAPTURE_RESERVED_SLOTS) / CAPTURE_BATCH));
+}
+
 /**
- * Atomically move up to `limit` queued rows to `capturing` (attempts+1).
- * Manual requests first, then first captures before automatic re-captures
- * (a fresh kit is the evidence most likely to vanish), then newest first.
+ * The claim: every queued row ranked into one order, the first `limit` taken.
+ *   tier 0  manual requests, newest first;
+ *   tier 1  the oldest-queued `reserved` automatic re-captures (promoted
+ *           oldest-due first, so this is oldest-due first);
+ *   tier 2  first captures, newest first (a fresh kit is the evidence most
+ *           likely to vanish);
+ *   tier 3  the remaining re-captures, oldest first.
+ * So up to `reserved` slots go to re-captures whenever any are queued, a
+ * slot they don't need goes to first captures, and re-captures fill any slot
+ * first captures leave. 3 binds: claimed_at, reserved, limit.
+ */
+export const CLAIM_SQL =
+  `UPDATE page_captures
+      SET status = 'capturing', attempts = attempts + 1, claimed_at = ?
+    WHERE status = 'queued'
+      AND id IN (
+        SELECT id FROM (
+          SELECT id, queued_at,
+                 CASE WHEN requested_by IS NOT NULL THEN 0
+                      WHEN IFNULL(recapture_seq, 0) > 0 THEN 1
+                      ELSE 2 END AS cls,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY (requested_by IS NULL AND IFNULL(recapture_seq, 0) > 0)
+                   ORDER BY queued_at, id) AS rn
+            FROM page_captures
+           WHERE status = 'queued') q
+         ORDER BY CASE WHEN q.cls = 1 AND q.rn > ? THEN 3 ELSE q.cls END,
+                  CASE WHEN q.cls = 1 THEN q.queued_at END ASC,
+                  q.queued_at DESC, q.id
+         LIMIT ?)
+    RETURNING id, threat_id, target_url, attempts, requested_by, queued_at, target_key,
+              recapture_seq, recapture_base_at, created_at`;
+
+/**
+ * Atomically move up to `limit` queued rows to `capturing` (attempts+1), in
+ * CLAIM_SQL's order: manual first, then up to recaptureReservedSlots(limit)
+ * automatic re-captures (oldest first), then first captures (newest first),
+ * then any remaining re-captures. One statement, so two concurrent runs
+ * never claim the same row.
  */
 export async function claimCaptures(db: D1Database, limit: number, now: Date = new Date()): Promise<ClaimedCapture[]> {
-  const res = await db.prepare(
-    `UPDATE page_captures
-        SET status = 'capturing', attempts = attempts + 1, claimed_at = ?
-      WHERE status = 'queued'
-        AND id IN (SELECT id FROM page_captures
-                    WHERE status = 'queued'
-                    ORDER BY (requested_by IS NULL), (IFNULL(recapture_seq, 0) > 0), queued_at DESC
-                    LIMIT ?)
-      RETURNING id, threat_id, target_url, attempts, requested_by, queued_at, target_key,
-                recapture_seq, recapture_base_at, created_at`,
-  ).bind(d1Ts(now), limit).all<ClaimedCapture>();
+  const res = await db.prepare(CLAIM_SQL).bind(d1Ts(now), recaptureReservedSlots(limit), limit).all<ClaimedCapture>();
   return res.results ?? [];
 }
 
@@ -887,9 +926,15 @@ export interface StoredCapture {
 }
 
 /** Classifier input from what the driver returned. */
-function pageStateInputOf(raw: RawCapture, antiBotWall: string | null, targetUrl: string): PageStateInput {
+function pageStateInputOf(
+  raw: RawCapture,
+  antiBotWall: string | null,
+  targetUrl: string,
+  impersonation: ImpersonationContext | null,
+): PageStateInput {
   return {
     targetUrl,
+    impersonation,
     httpStatus: raw.httpStatus,
     title: raw.title,
     bodyText: raw.bodyText,
@@ -910,6 +955,9 @@ export async function storeCapture(
   row: ClaimedCapture,
   raw: RawCapture,
   now: Date = new Date(),
+  /** Who the threat says is impersonated (lib/page-capture-impersonation.ts);
+   *  null = none known → a password page is live only on a kit match. */
+  impersonation: ImpersonationContext | null = null,
 ): Promise<StoredCapture> {
   const prefix = captureKeyPrefix(row.id, now);
   const finalUrl = clip(raw.finalUrl, MAX_TARGET_URL_LENGTH);
@@ -921,7 +969,7 @@ export async function storeCapture(
   // Page state (lib/page-capture-state.ts). Kit matching runs after the row
   // is stored, so this verdict is kit-less; runPageCapture upgrades it to
   // live_login when a kit rule matched (upgradeStateOnKitMatch).
-  const stateInput = pageStateInputOf(raw, detectedWall, row.target_url);
+  const stateInput = pageStateInputOf(raw, detectedWall, row.target_url, impersonation);
   const verdict = classifyCapturePage(stateInput);
   // A takedown notice (Cloudflare phishing interstitial, suspension page, a
   // 404 with no form) is proof of takedown, never an anti-bot wall: stored
@@ -1476,7 +1524,10 @@ export async function maybeDailySweep(
 // other, failed / unreachable) is retried at +6h, +24h and +72h from the
 // threat's FIRST capture (RECAPTURE_OFFSETS_HOURS, lib/page-capture-state.ts):
 // kits registered at certificate issuance often go live hours later, and
-// cloaked kits sometimes let a later visit through. The chain stops as soon as
+// cloaked kits sometimes let a later visit through. A dead first capture
+// (`unreachable`) gets ONE re-check at +24h instead, and a re-capture that
+// finds the target dead ends the chain (DEAD_TARGET_RECHECK_HOURS). Queued
+// re-captures get up to RECAPTURE_RESERVED_SLOTS of every claim. The chain stops as soon as
 // ANY capture of the threat is live_login (we have the kit) or a DEFINITIVE
 // takedown (Cloudflare phishing interstitial / suspension notice —
 // endsRecaptureChain). An HTTP 404/410/451 "takedown" does NOT stop it:
@@ -1773,8 +1824,8 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
   } catch (err) {
     stats.catchup_error = err instanceof Error ? err.message : String(err);
   }
-  // Due re-captures → queued rows (bounded). First captures still win the
-  // claim below (claimCaptures ordering).
+  // Due re-captures → queued rows (bounded). The claim below reserves up to
+  // RECAPTURE_RESERVED_SLOTS of the batch for them (claimCaptures).
   try {
     stats.recaptures_queued = await promoteDueRecaptures(db, startedAt);
   } catch (err) {
@@ -1823,7 +1874,12 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
           if (raw.blockedRetryable) throw new Error(`navigation unresolvable: ${raw.blockedNavigation}`);
           throw new CaptureRefusedError(`refused navigation: ${raw.blockedNavigation}`);
         }
-        const stored = await storeCapture(store, row, raw, clock());
+        // Impersonation targets for the page-state verdict (one indexed read;
+        // a failure means "none known", never a failed capture).
+        const { loadImpersonationContext } = await import("./page-capture-impersonation");
+        const imp = await loadImpersonationContext(db, row.threat_id);
+        if (imp.error) stats.impersonation_errors = (typeof stats.impersonation_errors === "number" ? stats.impersonation_errors : 0) + 1;
+        const stored = await storeCapture(store, row, raw, clock(), imp.context);
         if (stored.status === "blocked") stats.blocked++;
         else stats.captured++;
         // Kit matching first: a match can upgrade the page to live_login,

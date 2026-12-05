@@ -1,0 +1,89 @@
+// lib/page-capture-impersonation.ts — who a captured password page must name
+// to be a live FAKE (2026-12-05): the threat's target brand and its IdP
+// vendor. Pure builders + the one-row lookup against SQLite derived from
+// migrations/.
+
+import { describe, it, expect } from "vitest";
+import {
+  IMPERSONATION_SQL,
+  brandImpersonationTarget,
+  buildImpersonationContext,
+  idpImpersonationTarget,
+  loadImpersonationContext,
+} from "../src/lib/page-capture-impersonation";
+import { hasSqlite, openDerivedDb, d1FromSqlite } from "./sqlite-d1-harness";
+
+describe("brandImpersonationTarget", () => {
+  it("a distinctive brand counts by name, canonical and owner label; the trusted canonical is its own host", () => {
+    expect(brandImpersonationTarget("Proton", "proton.me", true)).toEqual({
+      kind: "brand", names: ["proton.me", "proton"], titleNames: [], officialHosts: ["proton.me"],
+    });
+    expect(brandImpersonationTarget("Trust Wallet", "trustwallet.com", true)?.names).toEqual(["trustwallet.com", "trust wallet", "trustwallet"]);
+  });
+
+  it("an UNTRUSTED canonical is a name but never an official host", () => {
+    expect(brandImpersonationTarget("Pendo", "pendo.io", false)).toMatchObject({ names: ["pendo.io", "pendo"], officialHosts: [] });
+  });
+
+  it("short names (≤ 4) count only in the title; dictionary-word brands only by canonical domain", () => {
+    expect(brandImpersonationTarget("DHL", "dhl.com", true)).toMatchObject({ names: ["dhl.com"], titleNames: ["dhl"] });
+    expect(brandImpersonationTarget("Bbc", "bbc.com", true)).toMatchObject({ names: ["bbc.com"], titleNames: ["bbc"] });
+    expect(brandImpersonationTarget("Apple", "apple.com", true)).toMatchObject({ names: ["apple.com"], titleNames: [] });
+  });
+
+  it("junk canonicals are ignored; trusted safe domains are official hosts", () => {
+    expect(brandImpersonationTarget("Steam", "realbenjo", false)).toMatchObject({ names: ["steam"], officialHosts: [] });
+    expect(brandImpersonationTarget("npm", "217.69.3.51", false)).toMatchObject({ names: [], titleNames: ["npm"] });
+    expect(brandImpersonationTarget("Acme", "acme.com", true, ["*.acme-cdn.net", "acme.co.uk"])?.officialHosts)
+      .toEqual(["acme.com", "acme-cdn.net", "acme.co.uk"]);
+    expect(brandImpersonationTarget(null, null, false)).toBeNull();
+  });
+});
+
+describe("idpImpersonationTarget", () => {
+  it("a named vendor of an IdP-family threat; never generic_sso or a non-family technique", () => {
+    expect(idpImpersonationTarget("idp_lookalike", "entra")).toMatchObject({ kind: "idp", idpVendor: true, officialHosts: [] });
+    expect(idpImpersonationTarget("idp_lookalike", "entra")?.names).toContain("microsoft");
+    expect(idpImpersonationTarget("idp_tenant_abuse", "okta")?.names).toEqual(["okta"]);
+    expect(idpImpersonationTarget("idp_lookalike", "generic_sso")).toBeNull();
+    expect(idpImpersonationTarget("credential_harvesting", "okta")).toBeNull();
+    expect(idpImpersonationTarget(null, "okta")).toBeNull();
+    expect(idpImpersonationTarget("idp_lookalike", "toString")).toBeNull();
+  });
+
+  it("buildImpersonationContext: brand and vendor together; nothing for a null row", () => {
+    expect(buildImpersonationContext(null)).toEqual({ targets: [] });
+    const ctx = buildImpersonationContext({
+      technique: "idp_lookalike", impersonated_idp: "okta", brand_name: "Kraken", canonical_domain: "kraken.com", canonical_trusted: 1, safe_domains: "kraken.io",
+    });
+    expect(ctx.targets.map((t) => t.kind)).toEqual(["brand", "idp"]);
+    expect(ctx.targets[0]!.officialHosts).toEqual(["kraken.com", "kraken.io"]);
+  });
+});
+
+describe.skipIf(!hasSqlite())("loadImpersonationContext (real SQLite)", () => {
+  it("one row: the threat's brand, trust from TRUSTED_BRAND_CANONICAL_SQL, trusted safe domains only", async () => {
+    const raw = openDerivedDb(["threats", "brands", "brand_safe_domains"]);
+    raw.exec(`INSERT INTO brands (id, name, canonical_domain, source, tier, tranco_rank) VALUES
+      ('b1', 'Acme', 'acme.com', 'manual', 'monitored', NULL),
+      ('b2', 'Shady', 'shady-login.com', 'ai_attributed', 'monitored', 5)`);
+    raw.exec(`INSERT INTO brand_safe_domains (id, brand_id, domain, source) VALUES
+      ('s1', 'b1', 'acme.co.uk', 'manual'), ('s2', 'b1', 'acme-auto.net', 'auto_detected')`);
+    raw.exec(`INSERT INTO threats (id, source_feed, threat_type, malicious_domain, target_brand_id, technique, impersonated_idp, status) VALUES
+      ('t1', 'certstream', 'phishing', 'x.com', 'b1', 'idp_lookalike', 'entra', 'active'),
+      ('t2', 'certstream', 'phishing', 'y.com', 'b2', NULL, NULL, 'active'),
+      ('t3', 'certstream', 'phishing', 'z.com', NULL, NULL, NULL, 'active')`);
+    const db = d1FromSqlite(raw);
+    const t1 = await loadImpersonationContext(db, "t1");
+    expect(t1.error).toBeNull();
+    expect(t1.context.targets[0]).toMatchObject({ kind: "brand", officialHosts: ["acme.com", "acme.co.uk"] });
+    expect(t1.context.targets[1]).toMatchObject({ kind: "idp", idpVendor: true });
+    expect((await loadImpersonationContext(db, "t2")).context.targets[0]).toMatchObject({ names: ["shady-login.com", "shady", "shady-login"], officialHosts: [] });
+    expect((await loadImpersonationContext(db, "t3")).context).toEqual({ targets: [] });
+    expect((await loadImpersonationContext(db, "nope")).context).toEqual({ targets: [] });
+    expect((await loadImpersonationContext(db, null)).context).toEqual({ targets: [] });
+    // Index-only access: threats PK, brands PK, idx_safe_domains_brand.
+    const plan = raw.prepare(`EXPLAIN QUERY PLAN ${IMPERSONATION_SQL}`).all("t1").map((x) => String((x as { detail: string }).detail)).join(" | ");
+    expect(plan).not.toMatch(/SCAN (t|b|s)\b/);
+  });
+});
