@@ -28,7 +28,7 @@ function stubDb(log: { sql: string; via: "primary" | "session" }[]) {
             ? [{ status: "active", severity: "high", threat_type: "phishing", country_code: "US", n: 4, confirmed: 1, correlated_by_campaign: 2 }]
             : [],
         }),
-        first: async () => null,
+        first: async () => (/MAX\(rowid\)/.test(sql) ? { m: 10 } : null),
       };
       return stmt;
     },

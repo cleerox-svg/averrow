@@ -130,6 +130,16 @@ const PRIMARY_TOKEN = ['--primary'] as const;
 const SELECTION_FALLBACK: Rgba = [229, 168, 50, 255];
 /** Width (px) of the invisible arc-picking corridor, on top of the pick radius: a corridor is thin, a fingertip is not. */
 const ARC_PICK_PX = { fine: 10, touch: 20 } as const;
+/** Blend that leaves the target unchanged: the arc-pick corridor is drawn as nothing in the visible pass. */
+export const ARC_PICK_DRAW_NOTHING = {
+  blend: true,
+  blendColorOperation: 'add',
+  blendColorSrcFactor: 'zero',
+  blendColorDstFactor: 'one',
+  blendAlphaOperation: 'add',
+  blendAlphaSrcFactor: 'zero',
+  blendAlphaDstFactor: 'one',
+} as const;
 /** The loop keeps running this long after a trigger (ring life) so spawned rings can finish. */
 const LOOP_HOLD_MS = 2800;
 
@@ -786,10 +796,15 @@ function ThreatMapV3Inner({
           id: 'arc-pick',
           data: geoArcs,
           getPath: arcPath,
-          // Alpha 1/255: drawn as nothing, but not alpha 0, which deck.gl's picking pass skips.
+          // Alpha 1/255, not 0, which deck.gl's picking pass skips.
           getColor: [255, 255, 255, 1],
           getWidth: isMobile ? ARC_PICK_PX.touch : ARC_PICK_PX.fine,
           widthUnits: 'pixels',
+          // Draw pass writes nothing (src x 0 + dst x 1). Alpha 1/255 alone was not invisible:
+          // ~2,000 overlapping corridors (20px wide on touch) stacked into a grey-white band
+          // along the busiest routes on phones. deck.gl's picking pass replaces these blend
+          // settings with its own, so picking is unaffected.
+          parameters: ARC_PICK_DRAW_NOTHING,
           pickable: true,
           onHover: handlers.hoverArc,
           onClick: handlers.clickArc,
@@ -808,7 +823,9 @@ function ThreatMapV3Inner({
               const c = getSeverityColor(d.top_severity?.toLowerCase() || 'low');
               return isGhostNode(d) ? [c[0], c[1], c[2], 0] as Rgba : c;
             },
-            stroked: true, filled: true,
+            // No stroke: its default line colour is black, and on iOS GPUs the near-zero stroke
+            // band could swallow the whole disc, so busy nodes flashed as black circles.
+            stroked: false, filled: true,
             radiusMinPixels: 1.5, radiusMaxPixels: 9,
             pickable: true,
             onHover: handlers.hover,

@@ -377,6 +377,8 @@ describe('ThreatMapV3 motion policy', () => {
     expect(pick).toBeDefined();
     expect(pick.props.pickable).toBe(true);
     expect((pick.props.getColor as number[])[3]).toBeLessThan(5); // drawn as nothing
+    // and its visible-pass blend writes nothing, so ~2,000 stacked corridors never show as a band
+    expect(pick.props.parameters).toMatchObject({ blend: true, blendColorSrcFactor: 'zero', blendColorDstFactor: 'one', blendAlphaSrcFactor: 'zero', blendAlphaDstFactor: 'one' });
     expect(pick.props.onClick).toBeTypeOf('function');
     expect(layerOf('beam-core')).toBeUndefined();
     // and it sits UNDER the nodes, so a node on a corridor still wins the pick

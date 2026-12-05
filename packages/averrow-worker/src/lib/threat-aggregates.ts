@@ -33,7 +33,8 @@ import type { OrgScope } from '../middleware/auth';
 import { cachedValue, seedValue } from './cached-value';
 import { logger } from './logger';
 import { scopeCacheSegment } from './scope-cache-key';
-import { runSequential, softSection, type SectionErrors } from './run-sequential';
+import { runSequential, sleep, softSection, type SectionErrors } from './run-sequential';
+import { withOverloadRetry } from './d1-retry';
 
 /** KV TTL for the per-slice threat aggregate (raised 300 → 1800, D1 read spend 2026-10). */
 export const THREAT_AGGREGATE_TTL_S = 1800;
@@ -67,8 +68,8 @@ export const THREAT_AGGREGATE_SINGLE_FLIGHT_POLL_MS = 1_000;
 /**
  * Shared base of the unfiltered, unscoped slice: every whole-table number the
  * aggregate shows (headline counts, severity / type / status mix, top
- * countries), computed by ONE `NOT INDEXED` scan of `threats` (~1.55M rows)
- * and cached 8h with single-flight. Before 2026-11-10 each unfiltered refill
+ * countries), computed by ONE chunked walk of `threats` (rowid ranges, see
+ * THREAT_AGGREGATE_BASE_SQL) and cached 8h with single-flight. Before 2026-11-10 each unfiltered refill
  * ran five separate full-table reads for these (headline + severity + status
  * + type + country ≈ 10–12M rows, severity alone ~3.1M via an index walk);
  * prod D1 analytics showed ~20M unmetered rows per refill and 4–9 refills an
@@ -83,10 +84,12 @@ export const THREAT_AGGREGATE_SINGLE_FLIGHT_POLL_MS = 1_000;
  * campaign_id (the `confirmed` / `correlated` headline numbers would still
  * need a full scan); and _geo is active + lat/lng only.
  *
- * Cost (prod EXPLAIN + run, 2026-11-10): `SCAN t` + temp B-tree, 2,716
- * groups, rows_read ~3.1M (the GROUP BY sorter doubles the 1.55M table
- * rows), ~10s. Refreshed off the request path by cube_healer every 6h
- * (`refreshThreatAggregateBase`), so ≤ 4 scans (~12M rows) a day; the TTL is
+ * Cost: as one statement (2026-11-10) `SCAN t` + temp B-tree, rows_read
+ * ~2x the table, ~10s — at 1.8M rows (2026-12) it overloaded D1 on every
+ * run, so it is now walked in rowid chunks (prod: ~0.6s / 400K rows read
+ * per 200K-row chunk; same total rows). Refreshed off the request path by
+ * cube_healer every 6h (`refreshThreatAggregateBase`), so ≤ 4 walks
+ * (~15M rows) a day; the TTL is
  * 8h so a live read finds it fresh between two healer runs and only computes
  * it inline if the healer missed a run (single-flight then serves the stale
  * copy to everyone else; KV keeps it 2× TTL).
@@ -97,15 +100,39 @@ export const THREAT_AGGREGATE_BASE_KEY = 'threats.aggregate_base.v1';
 const BASE_FED_SECTIONS = ['by_severity', 'by_type', 'by_status', 'top_countries'] as const;
 export const THREAT_AGGREGATE_BASE_TTL_S = 28800;
 
-/** The whole-table base scan (see THREAT_AGGREGATE_BASE_KEY). Exported for tests. */
+/**
+ * One chunk of the whole-table base scan (see THREAT_AGGREGATE_BASE_KEY).
+ * Binds: lo (exclusive), hi (inclusive) rowid. Exported for tests.
+ *
+ * Chunked 2026-12-05: as ONE statement the scan (now ~1.8M rows + its GROUP BY
+ * sorter, ~3.6M rows read) spent D1's 10 s overload window by itself, so every
+ * cube_healer refresh since at least 2026-11-23 failed "D1 DB is overloaded",
+ * the KV base was never written, and the Threats page's hero tiles stayed on
+ * their loading state while each page view retried the same failing scan.
+ * Walked in THREAT_AGGREGATE_BASE_CHUNK_ROWS rowid ranges (a PK range seek;
+ * prod: 200K rows ≈ 0.6 s, 400K rows read) with a pause between chunks, and
+ * the per-chunk groups are merged by reduceThreatAggregateBase (which sums
+ * per key), so the result equals the single statement's.
+ */
 export const THREAT_AGGREGATE_BASE_SQL = `
   SELECT t.status AS status, t.severity AS severity, t.threat_type AS threat_type,
          t.country_code AS country_code,
          COUNT(*) AS n,
          SUM(CASE WHEN t.confidence_score >= 70 THEN 1 ELSE 0 END) AS confirmed,
          SUM(CASE WHEN t.campaign_id IS NOT NULL THEN 1 ELSE 0 END) AS correlated_by_campaign
-  FROM threats t NOT INDEXED
+  FROM threats t
+  WHERE t.rowid > ? AND t.rowid <= ?
   GROUP BY t.status, t.severity, t.threat_type, t.country_code`;
+
+/** Upper bound of the walk (PK max, O(1)). Exported for tests. */
+export const THREAT_AGGREGATE_BASE_MAX_ROWID_SQL = 'SELECT MAX(rowid) AS m FROM threats';
+/** Rowid span per base chunk. */
+export const THREAT_AGGREGATE_BASE_CHUNK_ROWS = 200_000;
+/** Pause between chunks: cube_healer (off the request path) / an inline page-view refill. */
+export const THREAT_AGGREGATE_BASE_PAUSE_MS = 750;
+export const THREAT_AGGREGATE_BASE_INLINE_PAUSE_MS = 150;
+/** cube_healer's retry budget for overload-rejected chunks (the whole walk). */
+export const THREAT_AGGREGATE_BASE_REFRESH_BUDGET_MS = 120_000;
 
 /**
  * Threats created in the last 24h, from threat_cube_status (rebuilt for the
@@ -173,9 +200,28 @@ export function reduceThreatAggregateBase(rows: ThreatAggregateBaseRow[]): Threa
   };
 }
 
-async function computeThreatAggregateBase(db: AggregateReadDb): Promise<ThreatAggregateBase> {
-  const r = await db.prepare(THREAT_AGGREGATE_BASE_SQL).all<ThreatAggregateBaseRow>();
-  return reduceThreatAggregateBase(r.results ?? []);
+async function computeThreatAggregateBase(
+  db: AggregateReadDb,
+  opts: { pauseMs: number; retryDeadline?: number },
+): Promise<ThreatAggregateBase> {
+  const read = <T>(fn: () => Promise<T>, label: string): Promise<T> =>
+    opts.retryDeadline !== undefined ? withOverloadRetry(fn, opts.retryDeadline, label) : fn();
+  const max = await read(
+    () => db.prepare(THREAT_AGGREGATE_BASE_MAX_ROWID_SQL).first<{ m: number | null }>(),
+    'threat_aggregate_base:max_rowid',
+  );
+  const maxRowid = Number(max?.m ?? 0);
+  const rows: ThreatAggregateBaseRow[] = [];
+  for (let lo = 0; lo < maxRowid; lo += THREAT_AGGREGATE_BASE_CHUNK_ROWS) {
+    if (lo > 0 && opts.pauseMs > 0) await sleep(opts.pauseMs);
+    const hi = lo + THREAT_AGGREGATE_BASE_CHUNK_ROWS;
+    const r = await read(
+      () => db.prepare(THREAT_AGGREGATE_BASE_SQL).bind(lo, hi).all<ThreatAggregateBaseRow>(),
+      'threat_aggregate_base:chunk',
+    );
+    for (const row of r.results ?? []) rows.push(row);
+  }
+  return reduceThreatAggregateBase(rows);
 }
 
 /**
@@ -183,7 +229,10 @@ async function computeThreatAggregateBase(db: AggregateReadDb): Promise<ThreatAg
  * failed scan and leaves the previous entry in place.
  */
 export async function refreshThreatAggregateBase(env: Env, db: AggregateReadDb): Promise<ThreatAggregateBase> {
-  const base = await computeThreatAggregateBase(db);
+  const base = await computeThreatAggregateBase(db, {
+    pauseMs: THREAT_AGGREGATE_BASE_PAUSE_MS,
+    retryDeadline: Date.now() + THREAT_AGGREGATE_BASE_REFRESH_BUDGET_MS,
+  });
   await seedValue(env, THREAT_AGGREGATE_BASE_KEY, base, THREAT_AGGREGATE_BASE_TTL_S);
   return base;
 }
@@ -194,7 +243,7 @@ export async function refreshThreatAggregateBase(env: Env, db: AggregateReadDb):
  * the unscoped, unfiltered slice. A failed scan throws and caches nothing.
  */
 export async function threatAggregateBase(env: Env, db: AggregateReadDb): Promise<ThreatAggregateBase> {
-  return cachedValue<ThreatAggregateBase>(env, THREAT_AGGREGATE_BASE_KEY, THREAT_AGGREGATE_BASE_TTL_S, () => computeThreatAggregateBase(db), {
+  return cachedValue<ThreatAggregateBase>(env, THREAT_AGGREGATE_BASE_KEY, THREAT_AGGREGATE_BASE_TTL_S, () => computeThreatAggregateBase(db, { pauseMs: THREAT_AGGREGATE_BASE_INLINE_PAUSE_MS }), {
     singleFlight: {
       lockTtlSeconds: THREAT_AGGREGATE_LOCK_TTL_S,
       waitMs: THREAT_AGGREGATE_SINGLE_FLIGHT_WAIT_MS,
