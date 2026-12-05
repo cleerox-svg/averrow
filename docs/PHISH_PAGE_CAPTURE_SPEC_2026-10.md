@@ -362,7 +362,9 @@ late) because first captures always won the claim.
   password field (no anti-bot wall) is `live_login` / `password_field` only
   when it ALSO shows impersonation evidence (`pageShowsImpersonation`,
   `lib/page-capture-state.ts`, pure): it names one of the threat's
-  impersonation targets in its title, its visible text, or the host of a form
+  impersonation targets in its title, its visible text (brand targets only —
+  an IdP vendor named only in body text, e.g. a "Continue with Google"
+  button on a genuine login, is not evidence), or the host of a form
   that posts OFF the page's own host (the target / final host never counts —
   it is how the threat was found), and the final host is not that target's
   own. Otherwise an IOK kit match still makes it `live_login` / `kit_match`;
@@ -376,24 +378,32 @@ late) because first captures always won the claim.
   - the threat's target brand (`threats.target_brand_id`): its canonical
     domain always; its name and canonical owner label when distinctive; a
     short name (≤ 4 letters/digits: DHL, BBC) only in the TITLE; a
-    dictionary-word brand (`isGenericBrandName`, or a generic NRD keyword
-    such as Apple / Office) only by its canonical domain. Its own hosts: the
+    generic-word brand name (`isGenericBrandName`: Mail, Login, Line, Office
+    …) only by its canonical domain. The NRD matcher's `GENERIC_KEYWORDS`
+    (apple, amazon, dropbox, stripe, …) DO count by name: the threat is
+    already attributed to the brand and matching is word-bounded, so "Apple
+    ID" on a non-Apple host is evidence. Its own hosts: the
     canonical when trusted (`TRUSTED_BRAND_CANONICAL_SQL`) plus its trusted
     (`manual` / `csv_upload`) safe domains;
   - the IdP vendor of an IdP-family threat (technique in
     `IDP_FAMILY_TECHNIQUES`, `impersonated_idp` a named vendor — never
     `generic_sso`): Microsoft / Office 365 / Outlook / … for `entra`, Okta,
     OneLogin, Auth0, Ping / PingOne / ForgeRock, Duo (title only for bare
-    "Duo"), Google / Gmail. Its own hosts: `isOfficialIdpSignInHost` /
+    "Duo"), Google / Gmail — counted only in the title or an off-site
+    form-action host, never body text. Its own hosts: `isOfficialIdpSignInHost` /
     `isIdpVendorOfficialHost` (never a tenant such as acme.okta.com).
   No monitored-brand scan: the capture job has no cached brand set, so a
   threat with no target brand and no named vendor can only be live through a
   kit match. A failed read means "no targets" (counted in
-  `impersonation_errors`), never a failed capture.
+  `impersonation_errors`), never a failed capture. The read is skipped for a
+  page with no visible password field (a kit match alone is live without
+  targets).
 - **Zoho's account service** (`accounts.zoho.com`, `.eu`, `.in`, `.com.au`,
-  `.jp`, `.com.cn`) joins the vendor-own sign-in hosts for
-  `redirected_to_official_idp` (a Zoho-hosted helpdesk bounced to it). It is
-  not an OAuth consent plane (only Microsoft and accounts.google.com are).
+  `.jp`, `.com.cn`, `.sa`, `.uk`, `accounts.zohocloud.ca`) joins the
+  vendor-own sign-in hosts for `redirected_to_official_idp` (a Zoho-hosted
+  helpdesk bounced to it) AND the OAuth consent planes: a `client_id` URL
+  there (any Zoho user can register an OAuth client) stays consent-phishing
+  evidence and is classified normally.
 - **Legacy rows** stay as stored: `live_login` / `password_field` rows
   classified before 2026-12-05 keep reading as strong live (no read-time
   remap — the stored row has no record of the threat's brand at the time).
@@ -415,8 +425,9 @@ late) because first captures always won the claim.
   reserves none). Capacity ≈ 3 × 144 runs = 432 re-captures/day.
 - **Dead targets get one re-check.** A FIRST capture that failed as a dead
   target (`unreachable` / `dead_target`) is re-checked once, at the first
-  capture + 24 h (`DEAD_TARGET_RECHECK_HOURS`, still ≥ 3 h after it
-  finished; skipped when already past); a re-capture that finds the target
+  capture + 24 h (`DEAD_TARGET_RECHECK_HOURS`), or 3 h after it finished
+  when that is later (a late first capture still gets its one re-check); a
+  re-capture that finds the target
   dead ends the chain. A first capture showing Cloudflare's phishing
   interstitial already ends the chain (definitive takedown).
 - **Uncapturable CertStream hosts are never enqueued.** A CertStream name

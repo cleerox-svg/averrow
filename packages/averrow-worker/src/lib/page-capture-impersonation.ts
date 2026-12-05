@@ -24,11 +24,12 @@
 
 import { isGenericBrandName } from "./brandDetect";
 import { IDP_FAMILY_TECHNIQUES, type IdpProvider } from "./idp-impersonation";
-import { isGenericKeyword } from "./nrd-brand-match";
 import type { ImpersonationContext, ImpersonationTarget } from "./page-capture-state";
 import { TRUSTED_BRAND_CANONICAL_SQL, TRUSTED_SAFE_DOMAIN_SOURCES } from "./safeDomains";
 
-/** Names a page must show to impersonate an IdP vendor. The vendor's own
+/** Names a page must show to impersonate an IdP vendor — in its TITLE or an
+ *  off-site form-action host only, never body text (pageShowsImpersonation:
+ *  "Continue with Google" buttons sit on genuine logins). The vendor's own
  *  sign-in hosts are official via ImpersonationTarget.idpVendor (tenants on
  *  the vendor's platform — acme.okta.com — are NOT official). */
 export const IDP_VENDOR_PAGE_NAMES: Readonly<Record<Exclude<IdpProvider, "generic_sso">, { names: string[]; titleNames: string[] }>> = {
@@ -70,10 +71,13 @@ function domainOf(raw: string | null | undefined): string | null {
 }
 
 /**
- * The brand's target. Dictionary-word brands (isGenericBrandName, or a
- * generic NRD keyword such as "apple" / "office") count only by their
- * canonical domain; short names (≤ SHORT_BRAND_NAME_MAX) only in the title or
- * by canonical; other names (and the canonical's owner label) anywhere.
+ * The brand's target. Generic-word brands (isGenericBrandName: "Mail",
+ * "Login", …) count only by their canonical domain; short names (≤
+ * SHORT_BRAND_NAME_MAX) only in the title or by canonical; other names (and
+ * the canonical's owner label) in the title, visible text or an off-site form
+ * host. The NRD matcher's GENERIC_KEYWORDS (apple, amazon, dropbox, stripe…)
+ * are NOT canonical-only here: the threat is already attributed to the brand
+ * and matching is word-bounded, so "Apple ID" on a non-Apple host is evidence.
  */
 export function brandImpersonationTarget(
   name: string | null,
@@ -88,14 +92,14 @@ export function brandImpersonationTarget(
   const add = (list: string[], v: string): void => { if (v && !list.includes(v)) list.push(v); };
   if (canon) add(names, canon);
   const nf = flat(n);
-  const generic = nf.length > 0 && (isGenericBrandName(name) || (nf.length > SHORT_BRAND_NAME_MAX && isGenericKeyword(nf)));
+  const generic = nf.length > 0 && isGenericBrandName(name);
   if (nf.length > 0 && !generic) {
     if (nf.length <= SHORT_BRAND_NAME_MAX) add(titleNames, n);
     else add(names, n);
     const owner = canon ? canon.split(".")[0] ?? "" : "";
     if (owner && owner !== n && !isGenericBrandName(owner)) {
       if (owner.length <= SHORT_BRAND_NAME_MAX) add(titleNames, owner);
-      else if (!isGenericKeyword(owner)) add(names, owner);
+      else add(names, owner);
     }
   }
   if (names.length === 0 && titleNames.length === 0) return null;

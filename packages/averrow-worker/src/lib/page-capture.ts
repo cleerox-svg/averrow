@@ -1276,7 +1276,7 @@ const NOT_DECOY_SQL = `IFNULL(pc.anti_bot_wall, '') <> '${OFFSITE_REDIRECT_WALL}
                 AND ${evidenceEligibleSql("pc.")}`;
 /** The same preference as the detail's primary capture (primaryRank /
  *  selectPrimaryCapture): a strong live fake login screen first (earliest),
- *  then the newest capture of the best rank. Rank 4
+ *  then the newest capture of the best rank. Rank 5
  *  (redirected_to_official_idp) never reaches here — evidenceEligibleSql
  *  excludes it. */
 const CATCHUP_ORDER_SQL =
@@ -1696,6 +1696,9 @@ export interface PageCaptureRunStats {
   recaptures_queued: number;
   recaptures_claimed: number;
   recaptures_scheduled: number;
+  /** Impersonation-context reads that failed (the capture was classified
+   *  with no targets, i.e. it can only be live through a kit match). */
+  impersonation_errors: number;
   /** Finished captures by page_state (failures only when classified). */
   page_states: Partial<Record<PageState, number>>;
   reaped: ReapResult;
@@ -1789,7 +1792,7 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
     skipped: null, claimed: 0, captured: 0, blocked: 0, failed: 0, requeued: 0,
     released: 0, evidence_linked: 0,
     kit_evaluated: 0, kit_matches: 0, kit_budget_exhausted: 0, kit_truncated: 0, kit_errors: 0, kit_work_max: 0,
-    recaptures_queued: 0, recaptures_claimed: 0, recaptures_scheduled: 0, page_states: {},
+    recaptures_queued: 0, recaptures_claimed: 0, recaptures_scheduled: 0, impersonation_errors: 0, page_states: {},
     reaped: { requeued: 0, failed: 0, stale: 0, recaptures_scheduled: 0 },
     sweep: { expired: 0, objectsDeleted: 0, ran: false },
   };
@@ -1875,11 +1878,18 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
           throw new CaptureRefusedError(`refused navigation: ${raw.blockedNavigation}`);
         }
         // Impersonation targets for the page-state verdict (one indexed read;
-        // a failure means "none known", never a failed capture).
-        const { loadImpersonationContext } = await import("./page-capture-impersonation");
-        const imp = await loadImpersonationContext(db, row.threat_id);
-        if (imp.error) stats.impersonation_errors = (typeof stats.impersonation_errors === "number" ? stats.impersonation_errors : 0) + 1;
-        const stored = await storeCapture(store, row, raw, clock(), imp.context);
+        // a failure means "none known", never a failed capture). Only a page
+        // with a visible password field consults them — a kit match alone
+        // (upgradeStateOnKitMatch) is live without targets — so the read is
+        // skipped otherwise.
+        let impersonation: ImpersonationContext | null = null;
+        if ((raw.passwordFields ?? 0) > 0) {
+          const { loadImpersonationContext } = await import("./page-capture-impersonation");
+          const imp = await loadImpersonationContext(db, row.threat_id);
+          if (imp.error) stats.impersonation_errors++;
+          impersonation = imp.context;
+        }
+        const stored = await storeCapture(store, row, raw, clock(), impersonation);
         if (stored.status === "blocked") stats.blocked++;
         else stats.captured++;
         // Kit matching first: a match can upgrade the page to live_login,
@@ -2113,10 +2123,11 @@ function newerFirst(a: Pick<CaptureRow, "created_at" | "id">, b: Pick<CaptureRow
  *     initial fake login screen; later visits may get a decoy or a takedown;
  *   1 else the newest usable `captured` page (unclassified pre-0342, other
  *     reasons such as iframe_content);
- *   2 identity_field (incl. legacy live_login / identity_field rows);
- *   3 plain other / rendered;
- *   4 redirected_to_official_idp (the vendor's own page; never evidence);
- *   5 the newest screenshot of any other kind (a wall, a lander or the
+ *   2 login_page (a real login form that names no impersonation target);
+ *   3 identity_field (incl. legacy live_login / identity_field rows);
+ *   4 plain other / rendered;
+ *   5 redirected_to_official_idp (the vendor's own page; never evidence);
+ *   6 the newest screenshot of any other kind (a wall, a lander or the
  *     takedown notice — still better than nothing);
  * else null.
  */

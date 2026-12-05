@@ -250,8 +250,8 @@ describe("nextRecaptureAt", () => {
     expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "unreachable", reason: "dead_target", baseAt: base, now: at(0.2) })).toEqual(at(24));
     // A late first capture still keeps the 3 h minimum gap.
     expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "unreachable", reason: "dead_target", baseAt: base, now: at(22) })).toEqual(at(25));
-    // +24h already past → no re-check.
-    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "unreachable", reason: "dead_target", baseAt: base, now: at(30) })).toBeNull();
+    // +24h already past → still one re-check, 3 h after it finished.
+    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "unreachable", reason: "dead_target", baseAt: base, now: at(30) })).toEqual(at(33));
     // The re-check (or any re-capture) finding it dead ends the chain.
     expect(nextRecaptureAt({ requestedBy: null, seq: 1, state: "unreachable", reason: "dead_target", baseAt: base, now: at(24.2) })).toBeNull();
     expect(nextRecaptureAt({ requestedBy: null, seq: 2, state: "unreachable", reason: "dead_target", baseAt: base, now: at(24.2) })).toBeNull();
@@ -607,11 +607,28 @@ describe("impersonation evidence (2026-12-05: a password field alone is not a li
     expect(classifyCapturePage(login({ targetUrl: "https://protonvpn-5ja.pages.dev/", finalUrl: "https://protonvpn-5ja.pages.dev/",
       title: "Proton VPN Custom — Manajemen Akun", bodyText: "Masuk", impersonation: brand(["proton.me", "proton"], ["proton.me"]) })))
       .toEqual({ state: "live_login", reason: "password_field" });
-    // auth0-login-bs0.pages.dev (IdP auth0): vendor named in the body
-    expect(classifyCapturePage(login({ targetUrl: "https://auth0-login-bs0.pages.dev/", finalUrl: "https://auth0-login-bs0.pages.dev/",
-      title: "dpa-ID Login", bodyText: "Log in to dpa-ID to continue. Secured by Auth0",
-      impersonation: { targets: [{ kind: "idp", names: ["auth0"], titleNames: [], officialHosts: [], idpVendor: true }] } })))
+    // auth0-login-bs0.pages.dev (IdP auth0): an IdP vendor counts in the title or an off-site form host …
+    const auth0: ImpersonationContext = { targets: [{ kind: "idp", names: ["auth0"], titleNames: [], officialHosts: [], idpVendor: true }] };
+    const a0 = { targetUrl: "https://auth0-login-bs0.pages.dev/", finalUrl: "https://auth0-login-bs0.pages.dev/", impersonation: auth0 };
+    expect(classifyCapturePage(login({ ...a0, title: "Log in | Auth0", bodyText: "Log in to continue" })))
       .toEqual({ state: "live_login", reason: "password_field" });
+    expect(classifyCapturePage(login({ ...a0, title: "dpa-ID Login", bodyText: "Email Password", formActions: ["https://collect.auth0-verify.example/p"] })))
+      .toEqual({ state: "live_login", reason: "password_field" });
+    // … never in body text alone ("Secured by Auth0", "Continue with Google" on genuine logins).
+    expect(classifyCapturePage(login({ ...a0, title: "dpa-ID Login", bodyText: "Log in to dpa-ID to continue. Secured by Auth0" })))
+      .toEqual({ state: "other", reason: LOGIN_PAGE_REASON });
+    const google: ImpersonationContext = { targets: [{ kind: "idp", names: ["google", "gmail"], titleNames: [], officialHosts: [], idpVendor: true }] };
+    expect(classifyCapturePage(login({ title: "Sign in to Acme Portal", bodyText: "Email Password Continue with Google", impersonation: google })))
+      .toEqual({ state: "other", reason: LOGIN_PAGE_REASON });
+    // An Apple-targeted threat: "Apple ID" in the page text on a non-Apple host is evidence; on Apple's own hosts it is not.
+    const apple: ImpersonationContext = { targets: [{ kind: "brand", names: ["apple.com", "apple"], titleNames: [], officialHosts: ["apple.com"] }] };
+    const appleText = { title: "Sign in", bodyText: "Sign in with your Apple ID. Forgot password? Copyright © 2026 Apple Inc. All rights reserved.", impersonation: apple };
+    expect(classifyCapturePage(login({ ...appleText, targetUrl: "https://appleid-verify-account.com/", finalUrl: "https://appleid-verify-account.com/signin" })))
+      .toEqual({ state: "live_login", reason: "password_field" });
+    for (const fin of ["https://apple.com/", "https://appleid.apple.com/sign-in"]) {
+      expect(classifyCapturePage(login({ ...appleText, targetUrl: "https://appleid-verify-account.com/", finalUrl: fin })), fin)
+        .toEqual({ state: "other", reason: LOGIN_PAGE_REASON });
+    }
     // A short brand name counts in the title…
     expect(classifyCapturePage(login({ title: "DHL Express | Login", bodyText: "Track", impersonation: brand(["dhl.com"], ["dhl.com"], ["dhl"]) })).state).toBe("live_login");
     // …but not in body text.
@@ -645,16 +662,22 @@ describe("impersonation evidence (2026-12-05: a password field alone is not a li
     expect(containsWord("", "x")).toBe(false);
   });
 
-  it("Zoho's own account service (all regions) is an official sign-in redirect, never a consent plane", () => {
-    for (const h of ["accounts.zoho.com", "accounts.zoho.eu", "accounts.zoho.in", "accounts.zoho.com.au", "accounts.zoho.jp", "accounts.zoho.com.cn"]) {
+  it("Zoho's own account service (all regions) is an official sign-in redirect and an OAuth consent plane", () => {
+    for (const h of ["accounts.zoho.com", "accounts.zoho.eu", "accounts.zoho.in", "accounts.zoho.com.au", "accounts.zoho.jp",
+      "accounts.zoho.com.cn", "accounts.zoho.sa", "accounts.zoho.uk", "accounts.zohocloud.ca"]) {
       expect(isOfficialIdpSignInHost(h), h).toBe(true);
-      expect(CONSENT_PLANE_HOSTS.includes(h), h).toBe(false);
+      expect(CONSENT_PLANE_HOSTS.includes(h), h).toBe(true);
+      expect(isOfficialIdpRedirect("https://helpdesk.att.qa/", `https://${h}/signin?servicename=SDPOnDemand`), h).toBe(true);
+      expect(isOfficialIdpRedirect("https://helpdesk.att.qa/", `https://${h}/oauth/v2/auth?client_id=1000.ABC&scope=ZohoMail.messages.READ`), `${h} consent`).toBe(false);
     }
-    // helpdesk.att.qa → accounts.zoho.com/signin (prod 2026-12-04), client_id-less and with it alike.
-    for (const q of ["servicename=SDPOnDemand", "servicename=SDPOnDemand&client_id=abc"]) {
-      expect(classifyCapturePage(login({ targetUrl: "https://helpdesk.att.qa/", finalUrl: `https://accounts.zoho.com/signin?${q}`, title: "Zoho Accounts" })))
-        .toEqual({ state: "other", reason: "redirected_to_official_idp" });
-    }
+    // helpdesk.att.qa → accounts.zoho.com/signin (prod 2026-12-04): the vendor's own sign-in, not evidence.
+    expect(classifyCapturePage(login({ targetUrl: "https://helpdesk.att.qa/", finalUrl: "https://accounts.zoho.com/signin?servicename=SDPOnDemand", title: "Zoho Accounts" })))
+      .toEqual({ state: "other", reason: "redirected_to_official_idp" });
+    // An OAuth client_id request there is consent phishing: classified normally, stays evidence.
+    const consent = classifyCapturePage(login({ targetUrl: "https://zoho-docs-share.com/x",
+      finalUrl: "https://accounts.zoho.com/oauth/v2/auth?client_id=1000.ABC&scope=ZohoMail.messages.READ", title: "Zoho Accounts" }));
+    expect(consent.reason).not.toBe("redirected_to_official_idp");
+    expect(isNonEvidence(consent.state, consent.reason)).toBe(false);
     expect(isOfficialIdpSignInHost("acme.zoho.com")).toBe(false);
   });
 });

@@ -25,10 +25,17 @@ describe("brandImpersonationTarget", () => {
     expect(brandImpersonationTarget("Pendo", "pendo.io", false)).toMatchObject({ names: ["pendo.io", "pendo"], officialHosts: [] });
   });
 
-  it("short names (≤ 4) count only in the title; dictionary-word brands only by canonical domain", () => {
+  it("short names (≤ 4) count only in the title; generic-word brand names (isGenericBrandName) only by canonical domain", () => {
     expect(brandImpersonationTarget("DHL", "dhl.com", true)).toMatchObject({ names: ["dhl.com"], titleNames: ["dhl"] });
     expect(brandImpersonationTarget("Bbc", "bbc.com", true)).toMatchObject({ names: ["bbc.com"], titleNames: ["bbc"] });
-    expect(brandImpersonationTarget("Apple", "apple.com", true)).toMatchObject({ names: ["apple.com"], titleNames: [] });
+    expect(brandImpersonationTarget("Mail", "mail.ru", true)).toMatchObject({ names: ["mail.ru"], titleNames: [] });
+    expect(brandImpersonationTarget("Line", "line.me", true)).toMatchObject({ names: ["line.me"], titleNames: [] });
+  });
+
+  it("NRD generic keywords (apple, amazon, dropbox, stripe) still count by name: the threat is already attributed", () => {
+    expect(brandImpersonationTarget("Apple", "apple.com", true)).toMatchObject({ names: ["apple.com", "apple"], titleNames: [], officialHosts: ["apple.com"] });
+    expect(brandImpersonationTarget("Dropbox", "dropbox.com", true)?.names).toEqual(["dropbox.com", "dropbox"]);
+    expect(brandImpersonationTarget("Stripe", "stripe.com", true)?.names).toEqual(["stripe.com", "stripe"]);
   });
 
   it("junk canonicals are ignored; trusted safe domains are official hosts", () => {

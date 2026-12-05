@@ -499,6 +499,18 @@ describe.skipIf(!hasSqlite())("page state + scheduled re-captures (real SQLite)"
     expect(caps()[0]).toMatchObject({ page_state: "live_login", page_state_reason: "password_field", next_recapture_at: null });
   });
 
+  it("the impersonation read runs only for a page with a password field (a kit match alone needs no targets)", async () => {
+    const reads = (): number => log.filter((l) => l.sql.includes("brand_safe_domains")).length;
+    await run(T0, [PARKED]);
+    expect(reads()).toBe(0);
+    expect(caps()[0]).toMatchObject({ page_state: "parked_or_empty" });
+    rawDb.exec(`DELETE FROM page_captures`);
+    await enqueueAutoCaptures(db, [{ threatId: "t1", maliciousUrl: TARGET }], hours(1));
+    const stats = await run(hours(1), [LIVE]);
+    expect(reads()).toBe(1);
+    expect(stats.impersonation_errors).toBe(0);
+  });
+
   it("a failed impersonation lookup means 'none known' (login_page), never a failed capture", async () => {
     rawDb.exec(`DROP TABLE brand_safe_domains`);
     const stats = await run(T0, [LIVE]);

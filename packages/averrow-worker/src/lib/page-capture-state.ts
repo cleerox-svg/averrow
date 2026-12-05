@@ -320,8 +320,11 @@ export interface PageStateInput {
 /** One impersonation target: a brand or an IdP vendor. */
 export interface ImpersonationTarget {
   kind: "brand" | "idp";
-  /** Lowercased names counted anywhere: title, visible text, or the host of
-   *  a form that posts OFF the page's own host. */
+  /** Lowercased names counted in the title or the host of a form that posts
+   *  OFF the page's own host — and, for a BRAND target only, the visible
+   *  text. An IdP vendor named only in body text ("Continue with Google",
+   *  "Sign in with Microsoft") is a federated-login button on a genuine
+   *  page, not evidence. */
   names: string[];
   /** Lowercased names counted only in the title (short names such as "dhl",
    *  which in body text are too often part of something else). */
@@ -409,11 +412,9 @@ export function isDomainMarketplaceUrl(finalUrl: string | null | undefined): boo
 export const EXTRA_OFFICIAL_SIGNIN_HOSTS: readonly string[] = [
   "accounts.google.com",
   "accounts.zoho.com", "accounts.zoho.eu", "accounts.zoho.in", "accounts.zoho.com.au",
-  "accounts.zoho.jp", "accounts.zoho.com.cn",
+  "accounts.zoho.jp", "accounts.zoho.com.cn", "accounts.zoho.sa", "accounts.zoho.uk",
+  "accounts.zohocloud.ca",
 ];
-/** Google's own sign-in only — the consent-plane half (an attacker can
- *  register a Google OAuth app; Zoho is not a consent plane here). */
-const GOOGLE_SIGNIN_HOSTS: readonly string[] = ["accounts.google.com"];
 
 /** Microsoft's own sign-in hosts, sovereign clouds included — the only
  *  Microsoft hosts the redirect rule accepts (not all of *.microsoft.com,
@@ -437,10 +438,11 @@ const isMicrosoftHost = (h: string): boolean => MICROSOFT_DOMAINS.some((b) => on
  * Multi-tenant consent planes: there an attacker can register an OAuth app of
  * their own, so a `client_id` on the final URL is an oauth_consent_phishing
  * landing (evidence), never "just the vendor's sign-in". Microsoft's identity
- * plane and Google accounts only — Okta / Auth0 / OneLogin / Ping client ids
- * belong to the tenant the page is on.
+ * plane, Google accounts and Zoho accounts (any Zoho user can register an
+ * OAuth client) — Okta / Auth0 / OneLogin / Ping client ids belong to the
+ * tenant the page is on. Every EXTRA_OFFICIAL_SIGNIN_HOSTS entry is one.
  */
-export const CONSENT_PLANE_HOSTS: readonly string[] = [...MICROSOFT_SIGNIN_HOSTS, ...GOOGLE_SIGNIN_HOSTS];
+export const CONSENT_PLANE_HOSTS: readonly string[] = [...MICROSOFT_SIGNIN_HOSTS, ...EXTRA_OFFICIAL_SIGNIN_HOSTS];
 
 /**
  * An IdP vendor's OWN sign-in infrastructure: isIdpVendorOfficialHost (okta.com
@@ -619,8 +621,8 @@ function isTargetOwnHost(t: ImpersonationTarget, host: string): boolean {
 /**
  * Impersonation evidence for a page with a login form: it names one of the
  * threat's impersonation targets (target brand / IdP vendor) in its title,
- * visible text (titleNames: title only) or the host of a form that posts off
- * the page's own host — the page's own host never counts, it is how the
+ * visible text (brand targets only; titleNames: title only) or the host of a
+ * form that posts off the page's own host — the page's own host never counts, it is how the
  * threat was found — and the final host is not that target's own.
  */
 export function pageShowsImpersonation(input: PageStateInput): boolean {
@@ -650,7 +652,8 @@ export function pageShowsImpersonation(input: PageStateInput): boolean {
     if (finHost && isTargetOwnHost(t, finHost)) continue;
     for (const n of t.names.slice(0, 10)) {
       if (n.length < 3) continue;
-      if (containsWord(title, n) || containsWord(body, n) || offsiteFormHosts.some((h) => containsWord(h, n))) return true;
+      if (containsWord(title, n) || offsiteFormHosts.some((h) => containsWord(h, n))) return true;
+      if (t.kind === "brand" && containsWord(body, n)) return true;
     }
     for (const n of t.titleNames.slice(0, 10)) {
       if (n.length >= 2 && containsWord(title, n)) return true;
@@ -811,8 +814,8 @@ export interface RecaptureInput {
  * manual capture, live_login or a DEFINITIVE takedown (endsRecaptureChain —
  * an http_404/410/451 takedown keeps the schedule), or all three re-captures
  * spent. A dead target (`unreachable`) gets at most ONE re-check: a dead
- * first capture is re-checked at +DEAD_TARGET_RECHECK_HOURS (24 h) from the
- * first capture, and a re-capture that finds the target dead ends the chain. Offsets already in the past are SKIPPED (a late first capture does
+ * first capture is re-checked at max(first capture + DEAD_TARGET_RECHECK_HOURS
+ * (24 h), finish + RECAPTURE_MIN_GAP_HOURS), and a re-capture that finds the target dead ends the chain. Offsets already in the past are SKIPPED (a late first capture does
  * not fire its +6h and +24h re-captures back to back), and a due time is
  * never sooner than RECAPTURE_MIN_GAP_HOURS after `now` (the finish time).
  * The chain still holds at most three re-captures: offset index ≥ seq.
@@ -825,8 +828,8 @@ export function nextRecaptureAt(input: RecaptureInput): Date | null {
     // Dead target: one re-check of a dead FIRST capture, none after a
     // re-capture that found the target dead.
     if (Math.floor(input.seq) > 0) return null;
+    // Always one re-check, even when the first capture finished after +24 h.
     const due = input.baseAt.getTime() + DEAD_TARGET_RECHECK_HOURS * 3_600_000;
-    if (due <= now) return null;
     return new Date(Math.max(due, now + RECAPTURE_MIN_GAP_HOURS * 3_600_000));
   }
   for (let i = Math.max(0, Math.floor(input.seq)); i < RECAPTURE_OFFSETS_HOURS.length; i++) {
