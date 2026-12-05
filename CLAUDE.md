@@ -1880,7 +1880,10 @@ page_captures             ← Phishing-page capture queue + evidence index (migr
                             hosts (`lib/page-capture-impersonation.ts`), or a kit rule matched; otherwise
                             `other` / `login_page` (evidence-eligible, keeps the chain). A dead first capture
                             gets one re-check at max(+24h, finish+3h); a dead re-capture ends the chain. IdP
-                            vendor names count only in the title or an off-site form host. Vendor-own sign-in
+                            vendor names count only in the title or an off-site form host. Body-text brand
+                            matches ignore federated sign-in buttons ("continue with X"); a brand that is the
+                            threat's own IdP vendor follows the IdP rule; windows / apache / android / docker /
+                            unity / example count only in the title. Vendor-own sign-in
                             hosts include accounts.zoho.* (also an OAuth consent plane: a `client_id` URL there
                             stays evidence). CertStream's IdP-family tag
                             (`ctIdpTag`): "vpn" alone is not an IdP lure
