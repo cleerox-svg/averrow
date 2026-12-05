@@ -15,9 +15,11 @@
  *      (NULL groups, the 'XX' exclusion, LIMIT 8 / LIMIT 10 included).
  *   4. A failing base scan degrades exactly the sections it feeds and caches
  *      no base.
- *   5. Plans: the base is a plain table scan (rows read = table rows, never an
- *      index walk + lookups like the old severity GROUP BY's ~2× read) and the
- *      cube read seeks idx_cube_status_hour.
+ *   5. Plans: each base chunk is a rowid range seek on the table itself
+ *      (never an index walk + lookups like the old severity GROUP BY's ~2×
+ *      read) and the cube read seeks idx_cube_status_hour.
+ *   6. The chunked walk (2026-12-05) merges to exactly one-statement totals
+ *      when the table spans several chunks.
  */
 
 import { describe, it, expect, vi } from "vitest";
@@ -101,7 +103,7 @@ const FORMER_SHAPES = [
   /COUNT\(\*\) AS total, SUM\(CASE WHEN t\.confidence_score >= 70/,
 ];
 
-const isBase = (sql: string) => norm(sql).includes("FROM threats t NOT INDEXED");
+const isBase = (sql: string) => norm(sql).includes("FROM threats t WHERE t.rowid > ? AND t.rowid <= ?");
 
 describe.skipIf(!hasSqlite())("threatAggregate unfiltered base scan", () => {
   it("the unfiltered refill runs none of the former whole-table statements: one base scan + the cube", async () => {
@@ -161,6 +163,26 @@ describe.skipIf(!hasSqlite())("threatAggregate unfiltered base scan", () => {
     expect(agg.active).toBe(h.active);
     expect(agg.addressed).toBe(h.addressed);
     expect(agg.remediation_rate).toBeCloseTo(h.addressed / h.total);
+  });
+
+  it("walks the table in rowid chunks and merges them to the one-statement totals", async () => {
+    const db = seed();
+    // Spread rows over three 200K rowid chunks (one left empty in between).
+    db.exec("UPDATE threats SET rowid = rowid + 450000 WHERE rowid % 3 = 0");
+    db.exec("UPDATE threats SET rowid = rowid + 900000 WHERE rowid % 3 = 1 AND rowid < 450000");
+    const log: StatementLogEntry[] = [];
+    const env = { DB: d1FromSqlite(db, { log }), CACHE: fakeKv() } as unknown as Env;
+    const agg = await threatAggregate(env, {});
+    const h = db.prepare(`SELECT COUNT(*) AS total,
+        SUM(CASE WHEN confidence_score >= 70 THEN 1 ELSE 0 END) AS confirmed,
+        SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active
+      FROM threats`).get() as { total: number; confirmed: number; active: number };
+    expect(agg.degraded_sections).toEqual([]);
+    expect(agg.total).toBe(h.total);
+    expect(agg.confirmed).toBe(h.confirmed);
+    expect(agg.active).toBe(h.active);
+    const maxRowid = (db.prepare("SELECT MAX(rowid) AS m FROM threats").get() as { m: number }).m;
+    expect(log.map((e) => e.sql).filter(isBase).length).toBe(Math.ceil(maxRowid / 200_000));
   });
 
   it("new_24h comes from threat_cube_status (hour buckets in the last 24h), not threats", async () => {
@@ -240,13 +262,13 @@ describe.skipIf(!hasSqlite())("threatAggregate unfiltered base scan", () => {
     });
   });
 
-  it("plans: the base is a plain table scan; the cube read seeks idx_cube_status_hour", () => {
+  it("plans: a base chunk is a rowid range seek; the cube read seeks idx_cube_status_hour", () => {
     const db = openMigratedDb();
     const plan = (sql: string) =>
       (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{ detail: string }>).map((r) => r.detail).join(" | ");
     const basePlan = plan(THREAT_AGGREGATE_BASE_SQL);
-    expect(basePlan).toMatch(/SCAN t\b/);
-    expect(basePlan).not.toMatch(/INDEX/);
+    expect(basePlan).toMatch(/SEARCH t USING INTEGER PRIMARY KEY \(rowid>\? AND rowid<\?\)/);
+    expect(basePlan).not.toMatch(/USING (COVERING )?INDEX/);
     expect(plan(THREAT_AGGREGATE_NEW_24H_CUBE_SQL)).toMatch(/SEARCH threat_cube_status USING (COVERING )?INDEX idx_cube_status_hour \(hour_bucket>\?\)/);
   });
 });
