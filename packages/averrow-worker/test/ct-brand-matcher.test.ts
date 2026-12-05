@@ -7,7 +7,8 @@
 // unchanged (reference copy below).
 
 import { describe, it, expect } from "vitest";
-import { CtBrandMatcher, ctIdpQualifies, normalizeOwnDomain, scorePhishingPatterns } from "../src/lib/ct-brand-matcher";
+import { CtBrandMatcher, ctIdpQualifies, ctIdpTag, normalizeOwnDomain, scorePhishingPatterns } from "../src/lib/ct-brand-matcher";
+import { tagThreat } from "../src/lib/idp-tagging";
 import { registrableDomain } from "../src/lib/registrable-domain";
 
 /** Deterministic PRNG so the fuzz case is reproducible. */
@@ -118,6 +119,43 @@ describe("ctIdpQualifies — CT-local IdP-family tightening", () => {
     expect(q("microsoftonline-login-verify.pages.dev")).toBe(true);
     expect(q("okta-acme-login.com")).toBe(true);
     expect(q("oktalogin-acme.net")).toBe(true);
+  });
+});
+
+describe("ctIdpTag — \"vpn\" alone is not IdP impersonation in CT (2026-12-05)", () => {
+  const m = new CtBrandMatcher([], []);
+  const tag = (host: string, kw: string | null) => ctIdpTag(m.candidate(host)!, kw);
+
+  it("<brand>vpn names (prod 2026-12-04: VPN products, resellers, self-hosted portals) are not IdP-family", () => {
+    for (const [host, kw] of [
+      ["guardvpn.top", "guard"], ["purevpn.es", "pure"], ["bbcvpn.cools.my", "bbc"], ["test-mango-vpn.duckdns.org", "mango"],
+      ["protonvpn-5ja.pages.dev", "proton"], ["vpn-cloudflare.workers.dev", "cloudflare"], ["cdn1.chromevpn.cc", "chrome"],
+      ["garcia-business-technology-zynq-vpn-zyxel-zynq-update.net.ph", "zyxel"], ["vpnproton.pro", "proton"],
+    ] as const) {
+      // tagThreat (every other writer) still says IdP-family …
+      expect(tagThreat({ malicious_domain: host, malicious_url: `https://${host}` }, [kw]).technique, host).toBe("idp_lookalike");
+      // … the CT-local tag does not.
+      expect(tag(host, kw), host).toEqual({ technique: null, impersonated_idp: null });
+    }
+  });
+
+  it("vpn with an IdP vendor token, another IdP lure or a credential lure stays IdP-family", () => {
+    expect(tag("okta-vpn.com", null)).toEqual({ technique: "idp_lookalike", impersonated_idp: "okta" });
+    expect(tag("acme-vpn-helpdesk.com", "acme").technique).toBe("idp_lookalike");
+    expect(tag("acme-vpn-sso.com", "acme").technique).toBe("idp_lookalike");
+    expect(tag("acme-vpn-login.com", "acme").technique).toBe("idp_lookalike");
+  });
+
+  it("names without vpn are tagged exactly like tagThreat", () => {
+    for (const [host, kw] of [["acme-helpdesk.com", "acme"], ["sso-godaddy-x.pages.dev", "godaddy"], ["kraken-okta.com", "kraken"],
+      ["sso-klrraken-login.pages.dev", null], ["example.com", null], ["acme-shop.com", "acme"]] as const) {
+      expect(tag(host, kw), host).toEqual(tagThreat({ malicious_domain: m.candidate(host)!.host, malicious_url: `https://${m.candidate(host)!.host}` }, kw ? [kw] : undefined));
+    }
+  });
+
+  it("a brand keyword that itself contains vpn does not count as the lure", () => {
+    expect(tag("expressvpn-shop.com", "expressvpn")).toEqual({ technique: null, impersonated_idp: null });
+    expect(tag("expressvpn-helpdesk.com", "expressvpn").technique).toBe("idp_lookalike");
   });
 });
 

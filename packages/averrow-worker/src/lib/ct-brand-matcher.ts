@@ -35,11 +35,17 @@
  *      certificates, mostly dictionary-word brands of the monitored tier
  *      (portfolio, paris, salon, …). The NRD feed itself is unchanged.
  *   6. IdP-family is tightened for CT only (ctIdpQualifies): see below.
+ *   7. "vpn" is not, by itself, an IdP lure in CT (ctIdpTag, 2026-12-05):
+ *      `<brand>vpn` names are overwhelmingly VPN products, resellers and
+ *      self-hosted portals (purevpn, protonvpn, guardvpn, bbcvpn), not
+ *      login impersonation.
  */
 
 import { BrandMatcher as NrdBrandMatcher, STRONG_WORDS, buildBrandKeywords } from './nrd-brand-match';
 import { IDP_TENANT_HOSTS, IDP_VENDOR_CANONICAL_DOMAINS, isIdpVendorOfficialHost, splitIdpLureToken } from './idp-impersonation';
 import { registrableDomain, TENANT_HOST_SUFFIXES } from './registrable-domain';
+import { tagThreat, isIdpFamilyTag, type IdpTag } from './idp-tagging';
+import { hasCredentialLure } from './ct-capture-priority';
 import { SHARED_HOSTING_DOMAINS, findHostSuffix, hostAndParents } from './safeDomains';
 
 export interface CtBrandRow {
@@ -188,6 +194,37 @@ export function ctIdpQualifies(c: CtCandidate): boolean {
     if (split && split.rest && STRONG_WORDS.has(split.rest) && !IDP_VENDOR_ONLY_TOKENS.has(split.rest)) return true;
   }
   return false;
+}
+
+/** Lure that is not, on its own, IdP impersonation in CT (ctIdpTag). */
+export const CT_NON_IDP_ALONE_LURE = 'vpn';
+
+/**
+ * CT-local IdP tag for a certificate name (what CertStream stamps on the
+ * threat and uses for the `idp` capture tier). tagThreat as everywhere,
+ * except: a `generic_sso` hit whose only IdP lure is "vpn" is NOT IdP-family
+ * — the name must also carry an IdP vendor token (okta-vpn → okta, never
+ * reaches here), another IdP lure (acme-vpn-sso, acme-vpn-helpdesk) or a
+ * credential-lure word (acme-vpn-login; ct-capture-priority
+ * hasCredentialLure). The brand keyword counts as a brand token only for
+ * those other lures. "Only vpn" is tested by re-tagging the name with every
+ * "vpn" removed (from the host and the brand token alike), so the lure
+ * vocabulary stays in lib/idp-impersonation.ts. tagThreat itself, and every
+ * other writer, is unchanged.
+ */
+export function ctIdpTag(
+  c: Pick<CtCandidate, 'host' | 'key' | 'sharedSuffix'>,
+  brandKeyword: string | null | undefined,
+): IdpTag {
+  const tokens = brandKeyword ? [brandKeyword] : undefined;
+  const tag = tagThreat({ malicious_domain: c.host, malicious_url: `https://${c.host}` }, tokens);
+  if (!isIdpFamilyTag(tag) || tag.impersonated_idp !== 'generic_sso' || !c.host.includes(CT_NON_IDP_ALONE_LURE)) return tag;
+  const stripped = c.host.split(CT_NON_IDP_ALONE_LURE).join('-');
+  const strippedTokens = tokens?.map((t) => t.toLowerCase().split(CT_NON_IDP_ALONE_LURE).join('')).filter((t) => t.length >= 3);
+  const re = tagThreat({ malicious_domain: stripped, malicious_url: `https://${stripped}` }, strippedTokens);
+  if (isIdpFamilyTag(re)) return tag;
+  if (hasCredentialLure(c.host, c.key, c.sharedSuffix, brandKeyword)) return tag;
+  return { technique: null, impersonated_idp: null };
 }
 
 const SUSPICIOUS_TLDS = ['.tk', '.ml', '.ga', '.cf', '.gq', '.xyz', '.top',

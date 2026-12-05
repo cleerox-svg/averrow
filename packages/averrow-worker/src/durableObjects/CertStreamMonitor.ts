@@ -23,7 +23,7 @@
 import type { Env } from '../types';
 import { familyStore } from '../lib/db-route';
 import { computeSanHash } from '../lib/ssl-cert-identity';
-import { tagThreat, isIdpFamilyTag } from '../lib/idp-tagging';
+import { isIdpFamilyTag } from '../lib/idp-tagging';
 import { enqueueAutoCaptures } from '../lib/page-capture';
 import {
   CT_TIER_QUOTAS, allocateCtCaptures, ctCaptureTier, idpRollover, tierAllowance, usedFromRecord,
@@ -48,7 +48,7 @@ import {
   planCursor,
   type CtTiledLog,
 } from '../lib/ct-tiles';
-import { CtBrandMatcher, ctIdpQualifies, normalizeOwnDomain, scorePhishingPatterns, type CtBrandRow, type CtCandidate } from '../lib/ct-brand-matcher';
+import { CtBrandMatcher, ctIdpQualifies, ctIdpTag, normalizeOwnDomain, scorePhishingPatterns, type CtBrandRow, type CtCandidate } from '../lib/ct-brand-matcher';
 import { MONITORED_BRAND_PREDICATE_SQL } from '../lib/monitored-brands';
 import { TRUSTED_BRAND_CANONICAL_SQL, TRUSTED_SAFE_DOMAIN_SQL, TRUSTED_TRANCO_RANK_MAX } from '../lib/safeDomains';
 import { bumpBrandThreatCountStmt } from '../db/brands';
@@ -823,12 +823,10 @@ export class CertStreamMonitor {
     }
     for (const cand of fresh) {
       const brand = this.matcher.match(cand);
-      // IdP-family, CT-tightened: tagThreat must say IdP-family AND the
+      // IdP-family, CT-tightened: ctIdpTag (tagThreat minus vpn-only) must say IdP-family AND the
       // label must carry a lure, off the IdP vendors' own platforms
       // (lib/ct-brand-matcher.ts ctIdpQualifies).
-      const idp = !brand && isIdpFamilyTag(tagThreat(
-        { malicious_domain: cand.host, malicious_url: `https://${cand.host}` },
-      )) && ctIdpQualifies(cand);
+      const idp = !brand && isIdpFamilyTag(ctIdpTag(cand, null)) && ctIdpQualifies(cand);
       const phishScore = scorePhishingPatterns(cand.host);
 
       // Write gate: a brand match or an IdP-family host. Pattern-only hits
@@ -980,11 +978,12 @@ export class CertStreamMonitor {
       const sanHashes = await Promise.all(
         matches.map((m) => computeSanHash(m.sanDomains)),
       );
-      // IdP-impersonation tagging (lib/idp-tagging.ts). The matched brand
+      // IdP-impersonation tagging, CT-local (lib/ct-brand-matcher.ts
+      // ctIdpTag: tagThreat, minus "vpn"-only lures). The matched brand
       // keyword doubles as the brand token for weak lures (acme-helpdesk).
-      const idpTags = matches.map((m) => tagThreat(
-        { malicious_domain: m.domain, malicious_url: `https://${m.domain}` },
-        m.brandMatch ? [m.brandMatch] : undefined,
+      const idpTags = matches.map((m) => ctIdpTag(
+        { host: m.domain, key: m.key, sharedSuffix: m.sharedSuffix ?? null },
+        m.brandMatch,
       ));
       const threatIds = await Promise.all(matches.map((m) => threatId64('certstream', 'domain', m.key)));
       const stmts = matches.map((m, i) =>
