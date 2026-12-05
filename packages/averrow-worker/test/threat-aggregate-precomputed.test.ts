@@ -225,13 +225,18 @@ describe.skipIf(!hasSqlite())("threatAggregate fail-soft sections", () => {
   });
 
   it("every section failing logs at error level", async () => {
+    // The unfiltered base walk retries overload errors (30 s budget): run the clock.
+    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
     const error = vi.spyOn(logger, "error").mockImplementation(() => {});
     try {
       const env = { DB: failingDb(d1FromSqlite(seed()), () => true), CACHE: fakeKv() } as unknown as Env;
-      await expect(threatAggregate(env, {})).rejects.toThrow(/every section failed/);
+      const p = expect(threatAggregate(env, {})).rejects.toThrow(/every section failed/);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await p;
       expect(error).toHaveBeenCalledWith("threat_aggregate_sections_degraded", expect.any(Object));
     } finally {
       error.mockRestore();
+      vi.useRealTimers();
     }
   });
 
@@ -288,10 +293,17 @@ describe.skipIf(!hasSqlite())("threatAggregate fail-soft sections", () => {
   });
 
   it("every section failing throws and caches nothing", async () => {
-    const kv = fakeKv();
-    const env = { DB: failingDb(d1FromSqlite(seed()), () => true), CACHE: kv } as unknown as Env;
-    await expect(threatAggregate(env, {})).rejects.toThrow(/every section failed/);
-    expect([...kv.store.keys()].some((k) => k.startsWith("cv:threat-agg:"))).toBe(false);
+    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+    try {
+      const kv = fakeKv();
+      const env = { DB: failingDb(d1FromSqlite(seed()), () => true), CACHE: kv } as unknown as Env;
+      const p = expect(threatAggregate(env, {})).rejects.toThrow(/every section failed/);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await p;
+      expect([...kv.store.keys()].some((k) => k.startsWith("cv:threat-agg:"))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
