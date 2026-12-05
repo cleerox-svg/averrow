@@ -20,7 +20,9 @@ import type { BrandListingStatsV2, OfficialAppV2 } from "../../src/lib/app-store
 
 export interface AlertLabelledBrand {
   name: string; canonical_domain: string; sector: string | null; source: string; tier: string;
-  tranco_rank: number | null; aliases: string[]; brand_keywords: string[]; official_apps: OfficialAppV2[];
+  tranco_rank: number | null; aliases: string[]; brand_keywords: string[];
+  /** Stored rows also carry the official developer name (not read by v2). */
+  official_apps: (OfficialAppV2 & { developer_name?: string })[];
   stats: BrandListingStatsV2;
 }
 

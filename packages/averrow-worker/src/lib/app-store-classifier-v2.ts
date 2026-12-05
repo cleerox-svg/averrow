@@ -46,6 +46,10 @@
  *   S1u  strict developer match without corroboration          → suspicious
  *   S1e  generic brand whose word is in the developer name: a different
  *        entity with the same word ("Sentry Credit Union")      → unrelated
+ *        Not when the brand is generic only as "popular_lexical" (a popular
+ *        dictionary word outside money / crypto sectors, round 6): the
+ *        developer goes on to S3e / S3u; that reason also never relaxes the
+ *        exact-name tier (S3c, FN1).
  *   S2a  no whole-word brand token in the app name             → unrelated
  *   S2c  lure word or credential phrase IN THE APP NAME: brand-led (the brand
  *        leads or is the exact name) + new + low-rated AGGRAVATES (HIGH /
@@ -112,13 +116,19 @@
  *        the exact name, no name lure                         → S2o
  *   R3   every store category implausible for the sector
  *        (SECTOR_PLAUSIBLE_CATEGORIES; NEUTRAL_STORE_CATEGORIES never count),
- *        no name lure, the canonical domain not in the description
+ *        no name lure, the canonical domain not in the description (a
+ *        literal, dot-preserving match since round 6)
  *   R5   not the exact name, no lure: a legal disclaimer ("not affiliated
  *        with") AND an informational / reseller word in the description
  *   R6   bridge name "<brand> to|2 <x>" / "<x> to|2 <brand>", not exact, no lure
  *   R7   publisher is a licensed firm of the brand's sector (insurance
  *        company; bank / credit union / broking / securities …), not an
- *        individual, not the exact name, no lure
+ *        individual, not the exact name, no lure (round 6: banca / banco /
+ *        banque count as bank)
+ *   R8   organisation, not the exact name, no lure, released > 90 days ago,
+ *        bundle id >= 3 parts whose namespace (2nd part) does not contain the
+ *        brand and the brand is whole words of a later part
+ *        ("com.chalhoub.gap", "ai.plnar.ChubbSnap")       → vendor_namespace
  * R3 needs the listing's categories (AppListingV2.categories); without them
  * it never fires. Both callers pass them: the scanner (iTunes genres,
  * v2ListingFromITunesApp) and the shadow backfill (stored JSON text).
@@ -342,7 +352,8 @@ export type PrecisionCapV2 =
   | "category_mismatch" // R3: every store category implausible for the brand's sector
   | "informational_disclaimer" // R5: legal disclaimer + informational / reseller description
   | "bridge_name" // R6: "<brand> to <x>" / "<x> to <brand>"
-  | "regulated_publisher"; // R7: the publisher is a licensed firm of the brand's own sector
+  | "regulated_publisher" // R7: the publisher is a licensed firm of the brand's own sector
+  | "vendor_namespace"; // R8: an organisation's build under its own reverse-DNS namespace
 
 export interface AppClassificationV2Result {
   classification: AppClassificationV2;
@@ -400,6 +411,18 @@ export const DISPERSION_MIN_CATEGORIES = 5;
  */
 export const DISPERSION_MIN_DEVELOPERS_WEAK = 5;
 export const DISPERSION_MIN_CATEGORIES_WEAK = 3;
+/**
+ * Round 6 "popular_lexical": a dictionary-word brand ranked between this and
+ * DOMINANT_TRANCO_RANK_MAX is generic despite its rank when the strong
+ * dispersion floor holds (Ledger, Gusto). Ranks above this floor (Chase, 900)
+ * stay dominant.
+ */
+export const POPULAR_LEXICAL_RANK_MIN = 1_000;
+/**
+ * Sectors where a popular dictionary-word brand is never made generic: a
+ * money / crypto lure there is the impostor's whole point ("Ledger").
+ */
+export const POPULAR_LEXICAL_EXCLUDED_SECTORS: ReadonlySet<string> = new Set(["crypto", "banking", "finance", "fintech", "payments"]);
 export const SHORT_CORE_MAX = 4;
 /** Dominance: a brand ranked this high on Tranco is a household name, never generic (the safe-domain trust cut-off). */
 export const DOMINANT_TRANCO_RANK_MAX = TRUSTED_TRANCO_RANK_MAX;
@@ -415,7 +438,8 @@ export type GenericReasonV2 =
   | "lexical"
   | "dispersion"
   | "short_dispersion"
-  | "phrase_dispersion";
+  | "phrase_dispersion"
+  | "popular_lexical";
 
 /**
  * Description terms that put a listing in its brand's sector (the S3h /
@@ -505,7 +529,7 @@ const INFORMATIONAL = wordRegex(
 );
 /** R7: a licensed firm of the brand's own sector (raw developer name). */
 const REGULATED_PUBLISHER: Readonly<Record<string, RegExp>> = (() => {
-  const bank = wordRegex("bank|bancorp|credit union|broking|securities|building society", "iu");
+  const bank = wordRegex("bank|banca|banco|banque|bancorp|credit union|broking|securities|building society", "iu");
   return {
     insurance: wordRegex("(?:insurance|assurance|reinsurance) (?:company|co|corporation|corp)", "iu"),
     banking: bank,
@@ -602,11 +626,15 @@ const VANITY_CCTLDS: ReadonlySet<string> = new Set(["us", "io", "co", "me", "tv"
 /** Legal-form suffixes stripped (repeatedly) from the end of a developer name. */
 const COMPANY_SUFFIX = /\s(?:inc|incorporated|corp|corporation|ltd|limited|llc|l l c|co|company|plc|gmbh|ag|sa|s a|s a s|sas|srl|bv|b v|nv|pty|oy|kk|se|pte|tbk|pt|berhad|bhd|sdn|as|ab|spa|ou|gbr|sp z o o|sl|s l|private|pvt|akciova spolocnost|a s|s r o|sro|kft|zrt|doo|d o o|ooo|llp|ltda|sarl|eirl|jsc|pjsc)$/u;
 
-/** Organisation markers: a developer name without any reads as an individual. */
+/**
+ * Organisation markers: a developer name without any reads as an individual.
+ * Tested against the mark-folded name (foldMarks: "União" → "Uniao").
+ */
 const ORG_MARKER = wordRegex(
   "inc|llc|l\\.l\\.c|ltd|limited|corp|corporation|company|co|gmbh|ag|sa|s\\.a|sas|bv|b\\.v|pty|oy|ou|plc|se|tbk|berhad|sdn|" +
   "sl|s\\.l|pvt|private limited|akciova spolocnost|akciová společnost|a\\.s|s\\.r\\.o|sro|kft|zrt|doo|d\\.o\\.o|ooo|llp|ltda|sarl|eirl|jsc|pjsc|" +
-  "association|university|bank|district|city|group|games|technologies|technology|software|solutions|systems|academy|services|foundation|school|hospital|council|government|authority|credit union|insurance|productions|trading",
+  "association|initiative|union|uniao|federation|society|institute|instituto|associacao|asociacion|organisation|organization|" +
+  "university|bank|district|city|group|games|technologies|technology|software|solutions|systems|academy|services|foundation|school|hospital|council|government|authority|credit union|insurance|productions|trading",
   "iu",
 );
 // "codes" (plural) or a promo / redeem / gift / reward / cheat code; a bare
@@ -934,11 +962,13 @@ export const EMPTY_LISTING_STATS: BrandListingStatsV2 = Object.freeze({
  * categories), anything else the strong one (>= 8, >= 5). A dominant brand
  * is never generic: official_apps or an old 50K-rating owned listing beats
  * every signal; a Tranco rank <= 20,000 beats the data / dictionary signals
- * but not the curated generic lists (or a <= 3-character core). Generic only
- * raises the evidence bar in classifyAppV2.
+ * but not the curated generic lists (or a <= 3-character core) — except a
+ * dictionary word ranked >= POPULAR_LEXICAL_RANK_MIN with the strong
+ * dispersion floor ("popular_lexical", round 6). Generic only raises the
+ * evidence bar in classifyAppV2.
  */
 export function genericnessV2(
-  brand: Pick<AppStoreBrandV2, "name" | "official_apps"> & Partial<Pick<AppStoreBrandV2, "tranco_rank">>,
+  brand: Pick<AppStoreBrandV2, "name" | "official_apps"> & Partial<Pick<AppStoreBrandV2, "tranco_rank" | "sector">>,
   dataGenericTokens: ReadonlySet<string> = new Set(),
   stats: BrandListingStatsV2 = EMPTY_LISTING_STATS,
 ): { core: string; generic: boolean; reason: GenericReasonV2 | null; dominant: boolean } {
@@ -956,6 +986,20 @@ export function genericnessV2(
     const reason: GenericReasonV2 = compactText(core).length <= 3 ? "short"
       : dataGenericTokens.has(core) ? "developer_names" : "curated";
     if (!(popular && reason === "developer_names")) return { core, generic: true, reason, dominant: false };
+  }
+  // A popular dictionary word with strong dispersion (many unrelated
+  // developers, many categories, impostor-like names excluded by
+  // computeBrandListingStatsV2) is still a common word in app names ("Gusto",
+  // a food app). It only raises the relevance bar for a NON-exact name
+  // (classifyAppV2): the exact-name tier (S3c) and FN1 treat the brand as
+  // distinctive, S1e never fires on this reason, the core stays an ownership
+  // phrase, and a lure in the name still alerts (S2c). Never in a money /
+  // crypto sector (POPULAR_LEXICAL_EXCLUDED_SECTORS).
+  const sector = (brand.sector ?? "").trim().toLowerCase();
+  if (popular && rank! >= POPULAR_LEXICAL_RANK_MIN && !POPULAR_LEXICAL_EXCLUDED_SECTORS.has(sector) &&
+    lexicalClass(core) === "word" &&
+    stats.dispersionDevelopers >= DISPERSION_MIN_DEVELOPERS && stats.dispersionCategories >= DISPERSION_MIN_CATEGORIES) {
+    return { core, generic: true, reason: "popular_lexical", dominant: false };
   }
   if (popular) return { core, generic: false, reason: null, dominant: true };
   const dominant = false;
@@ -1051,7 +1095,9 @@ export function prepareAppStoreBrandV2(
     dominant,
     tokens: [...new Set([core, ...phrases].filter(Boolean).map((t) => confusableSkeleton(t, digitFold)))],
     digitFold,
-    ownershipPhrases: [...new Set([...(generic ? [] : [core]), ...phrases].filter(Boolean))],
+    // A "popular_lexical" brand keeps its core: its own company ("Gusto Inc")
+    // is still a strict developer match.
+    ownershipPhrases: [...new Set([...(generic && reason !== "popular_lexical" ? [] : [core]), ...phrases].filter(Boolean))],
     eligibility: isAppStoreEligibleBrand(brand, stats),
     canonical,
     canonicalRegistered: canonical ? registeredDomain(`https://${canonical}`) : null,
@@ -1144,7 +1190,7 @@ export function classifyAppV2(
   ctx: AppClassifyV2Context,
 ): AppClassificationV2Result {
   const p = isPreparedBrand(brandInput) ? brandInput : prepareAppStoreBrandV2(brandInput);
-  const { core, generic } = p;
+  const { core } = p;
 
   // Plain normalized forms for intent-word tests; skeleton forms (lookalike
   // letters folded) for matching names to brand tokens; developer ownership
@@ -1166,7 +1212,7 @@ export function classifyAppV2(
   // like any app name; a split-only match is capped below.
   let splitOnly = false;
   const coreCompactSkeleton = compactText(coreSkeleton);
-  if (!generic && !core.includes(" ") && coreCompactSkeleton.length >= SPLIT_NAME_MIN_CORE &&
+  if (!p.generic && !core.includes(" ") && coreCompactSkeleton.length >= SPLIT_NAME_MIN_CORE &&
     !p.tokens.some((t) => wordIn(t, appName))) {
     const words = appName.split(" ");
     for (let i = 0; i + 1 < words.length; i++) {
@@ -1204,10 +1250,13 @@ export function classifyAppV2(
     new RegExp(`^${escapeRegex(coreSkeleton)} (?:${EXACT_NAME_SUFFIXES_SKELETON})$`, "u").test(appName);
   const leadingBrand = p.tokens.some((t) => appName.startsWith(`${t} `) || wordIn(t, appName.split(" ")[0] ?? ""));
   const devWords = devRaw.split(/\s+/u).filter(Boolean);
-  const individual = devRaw.length > 0 && !ORG_MARKER.test(devRaw) && devWords.length <= 4;
+  const individual = devRaw.length > 0 && !ORG_MARKER.test(foldMarks(devRaw)) && devWords.length <= 4;
   const nameLure = LURE_GENRE.test(appPlain) || CREDENTIAL_PHRASE.test(appPlain);
   const descriptionCredential = CREDENTIAL_PHRASE.test(description);
   const brandLed = leadingBrand || exactName;
+  // "popular_lexical" raises only the relevance bar of a non-exact name: the
+  // exact name (S3c, FN1, the floors) is judged as a distinctive brand.
+  const generic = p.generic && !(p.genericReason === "popular_lexical" && exactName);
 
   // Ratings are from the US storefront only, so a regional listing's low
   // count is not an aggravator. The only regional signal is a real
@@ -1231,7 +1280,12 @@ export function classifyAppV2(
   const sectorKey = (p.brand.sector ?? "").trim().toLowerCase();
   const sectorTerms = (SECTOR_CONTEXT_TERMS[sectorKey] ?? []).filter((t) => wordIn(t, description)).length;
   const categories = listingCategories(listing.categories);
-  const canonicalInDescription = p.canonical.length > 0 && wordIn(normalizeText(p.canonical), description);
+  // The canonical domain as a literal, dot-preserving token ("visit
+  // aave.com", "www.lido.fi"); "Lido Fi is …" is the app's own name, not
+  // the domain (round 6).
+  const canonicalInDescription = p.canonical.length > 0 &&
+    new RegExp(`(?<![\\p{L}\\p{N}_-])${escapeRegex(p.canonical)}(?![\\p{L}\\p{N}_-])`, "u")
+      .test(foldMarks(listing.description ?? "").toLowerCase());
   const officialClaim = individual && (OFFICIAL_CLAIM.test(description) || OFFICIAL_CLAIM.test(appPlain));
   const context = sectorTerms >= (generic ? GENERIC_SECTOR_TERMS_MIN : 1) || canonicalInDescription || officialClaim;
 
@@ -1321,7 +1375,10 @@ export function classifyAppV2(
       return corroborated ? result("legitimate", "S1c") : result("suspicious", "S1u", "MEDIUM");
     }
     const devLoose = devTokens.length > 0;
-    if (devLoose && generic) return result("unrelated", "S1e");
+    // Not for "popular_lexical": the brand is popular, so a developer carrying
+    // its word ("Prudential Financial" for Prudential) is not a namesake to
+    // clear — it goes on to S3e / S3u.
+    if (devLoose && generic && p.genericReason !== "popular_lexical") return result("unrelated", "S1e");
 
     // ── S2 relevance ──
     const coreCompact = compactText(coreSkeleton);
@@ -1533,8 +1590,43 @@ export function classifyAppV2(
     if (regulated && !individual && !exactName && !nameLure && regulated.test(devRaw)) {
       return cap("regulated_publisher");
     }
+    // R8: an organisation's build under its OWN reverse-DNS namespace
+    // ("ai.plnar.ChubbSnap", "com.chalhoub.gap"), on a listing older than 90
+    // days: a bundle id of >= 3 parts whose namespace (second part) does not
+    // contain the brand, the brand appearing after it as whole words of a
+    // segment (camelCase / digit / _ / - split: "ChubbSnap" = chubb + snap,
+    // but "chubbhome" is not). Not the exact name, no lure. A fake that
+    // claims the brand's namespace ("com.chubb.home") is not capped.
+    const rawSegs = (listing.bundle_id ?? "").split(".").filter(Boolean);
+    if (!individual && devRaw.length > 0 && !exactName && !nameLure && rawSegs.length >= 3 &&
+      relMs !== null && !within90d) {
+      const head = rawSegs.slice(0, 2).map((s) => compactText(s));
+      const toks = p.tokens.map((t) => compactText(t)).filter((t) => t.length > 0);
+      if (head[1]!.length >= 3 && !toks.some((t) => head.some((h) => h.includes(t))) &&
+        rawSegs.slice(2).some((seg) => bundleSegmentHasToken(seg, toks))) {
+        return cap("vendor_namespace");
+      }
+    }
     return verdict;
   }
+}
+
+/**
+ * R8: a brand token (compact form) is a whole word, or a run of whole words,
+ * of a bundle segment split at camelCase, digits, "_" and "-"
+ * ("ChubbSnap" → chubb snap; "NewBalanceStore" → new balance store).
+ */
+function bundleSegmentHasToken(seg: string, compactTokens: readonly string[]): boolean {
+  const words = seg.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/([A-Za-z])(?=\d)|(\d)(?=[A-Za-z])/g, "$1$2 ")
+    .split(/[\s_-]+/u).map((w) => w.toLowerCase()).filter(Boolean);
+  for (let i = 0; i < words.length; i++) {
+    let run = "";
+    for (let j = i; j < words.length; j++) {
+      run += words[j];
+      if (compactTokens.includes(run)) return true;
+    }
+  }
+  return false;
 }
 
 /**

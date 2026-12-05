@@ -24,6 +24,8 @@ export interface ImpostorCase {
   release_days?: number;
   seller_url?: string | null;
   description?: string;
+  /** Bundle id (R8). Absent = null, as for the pre-round-6 cases. */
+  bundle_id?: string;
   /** Store categories (R3). Absent = unknown, as for the pre-round-5 cases. */
   categories?: string[];
   /** Expected v2 rule (classification is always impersonation unless known_gap). */
@@ -62,6 +64,17 @@ const STATISTA = brand("Statista", "statista.com", null);
 const SHEIN = brand("Shein", "shein.com", "ecommerce");
 const ETSY = brand("Etsy", "etsy.com", "ecommerce");
 const KRAKEN = brand("Kraken", "kraken.com", "crypto");                      // not in the SCOWL <= 50 list: distinctive
+
+// Round 6: a popular dictionary word (Tranco 1,000–20,000) with strong
+// dispersion is generic as "popular_lexical" (prod: Gusto 16,020, 32 / 7) —
+// but never in a money / crypto sector (prod: Ledger 7,936, 39 / 5 stays
+// dominant).
+const LEDGER_POPULAR = brand("Ledger", "ledger.com", "crypto", { tranco_rank: 7936 });
+const LEDGER_POPULAR_STATS = { dispersionDevelopers: 39, dispersionCategories: 5 };
+const GUSTO_POPULAR = brand("Gusto", "gusto.com", "tech", { tranco_rank: 16020 });
+const GUSTO_POPULAR_STATS = { dispersionDevelopers: 32, dispersionCategories: 7 };
+const CHUBB = brand("Chubb", "chubb.com", "insurance", { tranco_rank: 16594 });
+const INTESA = brand("Intesa Sanpaolo", "intesasanpaolo.com", "banking", { tranco_rank: 20540 });
 
 /** Dispersion that makes a dictionary-word brand generic (>= 5 developers, >= 3 categories). */
 const WORDY = { dispersionDevelopers: 6, dispersionCategories: 4 };
@@ -165,6 +178,41 @@ export const IMPOSTOR_CASES: ImpostorCase[] = [
   { brand: brand("LinkedIn", "linkedin.com", "tech"), app_name: "LinkedIn Jobs Finder", developer_name: "LinkedIn Mobile Tools",
     rating_count: 3, release_days: 12, rule: "S3u" },
   { brand: PAYPAL, app_name: "PayPal Jobs Finder", developer_name: "PayPaI Mobile Tools", rating_count: 3, release_days: 12, rule: "S3u" },
+  // Round 6 (2026-12-05). A popular crypto dictionary word (never
+  // "popular_lexical") alerts as before; a "popular_lexical" brand still
+  // alerts on a lure / credential name, on the exact name (S3c is never
+  // relaxed), and — S1e never clears it — on a developer that carries the
+  // brand word.
+  { brand: LEDGER_POPULAR, stats: LEDGER_POPULAR_STATS, app_name: "Ledger Live Wallet", developer_name: "Wallet Sync Ltd",
+    categories: ["Finance"], rule: "S2c" },
+  { brand: LEDGER_POPULAR, stats: LEDGER_POPULAR_STATS, app_name: "Ledger Login", developer_name: "Jane Doe", rule: "S2c" },
+  { brand: LEDGER_POPULAR, stats: LEDGER_POPULAR_STATS, app_name: "Ledger", developer_name: "Jane Doe", categories: ["Finance"],
+    description: "Buy bitcoin and ethereum, staking and trading on the exchange.", rule: "S3c" },
+  { brand: LEDGER_POPULAR, stats: LEDGER_POPULAR_STATS, app_name: "Ledger Wallet", developer_name: "Ledger Apps Ltd",
+    rating_count: 3, release_days: 12, rule: "S3u" },
+  { brand: LEDGER_POPULAR, stats: LEDGER_POPULAR_STATS, app_name: "Ledger Live", developer_name: "Jane Doe", release_days: 20,
+    description: "Manage your bitcoin safely.", rule: "S3h" },
+  { brand: GUSTO_POPULAR, stats: GUSTO_POPULAR_STATS, app_name: "Gusto", developer_name: "Jane Doe", release_days: 20, rule: "S3c" },
+  { brand: GUSTO_POPULAR, stats: GUSTO_POPULAR_STATS, app_name: "Gusto Payroll Login", developer_name: "Jane Doe", rule: "S2c" },
+  { brand: GUSTO_POPULAR, stats: GUSTO_POPULAR_STATS, app_name: "Gusto HR", developer_name: "Gusto Tools Ltd",
+    rating_count: 2, release_days: 15, description: "Payroll software for your company, cloud app and online tools.", rule: "S3u" },
+  // R8 vendor_namespace never caps a lure-worded name from an organisation
+  // under its own namespace, nor a fake that claims the brand's namespace.
+  { brand: CHUBB, app_name: "Chubb Login", developer_name: "Snap Tech Ltd", bundle_id: "com.snaptech.chubblogin",
+    categories: ["Finance"], rule: "S2c" },
+  { brand: CHUBB, app_name: "Chubb Home Claims", developer_name: "Claims Apps Ltd", bundle_id: "com.chubb.homeclaims",
+    release_days: 60, categories: ["Finance"], description: "File an insurance claim, check your coverage and pay your premium.", rule: "S3h" },
+  // … nor a new (<= 90 days) organisation build under its own namespace, the
+  // brand a whole word of the tail or not.
+  { brand: CHUBB, app_name: "Chubb Home Claims", developer_name: "Claims Apps Ltd", bundle_id: "com.claimsapps.ChubbHome",
+    release_days: 20, categories: ["Finance"], description: "File an insurance claim, check your coverage and pay your premium.", rule: "S3h" },
+  { brand: CHUBB, app_name: "Chubb Home Claims", developer_name: "Claims Apps Ltd", bundle_id: "com.claimsapps.chubbhome",
+    release_days: 20, categories: ["Finance"], description: "File an insurance claim, check your coverage and pay your premium.", rule: "S3h" },
+  { brand: PAYPAL, app_name: "PayPal Business Hub", developer_name: "Hub Apps Inc", bundle_id: "com.hubapps.paypal",
+    release_days: 30, categories: ["Finance"], description: "Send money, payments, transfer funds to your bank account.", rule: "S3h" },
+  // The widened organisation markers and foreign bank words never cap a lure.
+  { brand: INTESA, app_name: "Intesa Sanpaolo Login", developer_name: "Banca Digitale SA", categories: ["Finance"], rule: "S2c" },
+  { brand: PAYPAL, app_name: "PayPal Wallet", developer_name: "Global Payments Institute", categories: ["Finance"], rule: "S2c" },
   // Known gaps (deliberate): a brand-led listing without sector context
   // (S3h gate), and a lure / credential word that does not lead the name
   // (S2c helper). Both go to review.

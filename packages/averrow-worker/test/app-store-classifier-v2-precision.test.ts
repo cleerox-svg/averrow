@@ -33,6 +33,7 @@ import {
   type AppListingV2,
   type AppStoreBrandV2,
   type BrandListingStatsV2,
+  type PreparedAppStoreBrandV2,
 } from "../src/lib/app-store-classifier-v2";
 import {
   allowedAppStoreSearchTerms,
@@ -47,6 +48,7 @@ import { EN_COMMON_WORDS_COUNT, EN_COMMON_WORDS_PACKED } from "../src/data/app-s
 import { ALERT_LABELLED_BRANDS, ALERT_LABELLED_NOW_MS, ALERT_LABELLED_ROWS, type AlertLabelledRow } from "./fixtures/app-store-v2-alerts-labelled";
 import { IMPOSTOR_CASES, IMPOSTOR_NOW_MS } from "./fixtures/app-store-v2-impostors";
 import { PROD19_NOW_MS, PROD19_ROWS, type Prod19Row } from "./fixtures/app-store-v2-prod19-labelled";
+import { PROD12_NOW_MS, PROD12_ROWS, type Prod12Row } from "./fixtures/app-store-v2-prod12-labelled";
 
 const alertTier = new Set<string>(APP_V2_ALERT_CLASSIFICATIONS);
 const DAY = 86_400_000;
@@ -132,7 +134,7 @@ describe("synthetic impostors keep alerting", () => {
     const prepared = prepareAppStoreBrandV2(c.brand, c.generic ? new Set([c.brand.name.toLowerCase()]) : new Set(),
       { ...EMPTY_LISTING_STATS, ...c.stats });
     return classifyAppV2(prepared, {
-      store: "ios", app_id: "x", bundle_id: null, app_name: c.app_name, developer_name: c.developer_name, developer_id: "d",
+      store: "ios", app_id: "x", bundle_id: c.bundle_id ?? null, app_name: c.app_name, developer_name: c.developer_name, developer_id: "d",
       seller_url: c.seller_url ?? null, rating_count: c.rating_count ?? 0,
       release_date: new Date(IMPOSTOR_NOW_MS - (c.release_days ?? 30) * DAY).toISOString(), description: c.description ?? null,
       categories: c.categories ?? null,
@@ -171,7 +173,7 @@ const L = (app_name: string, developer_name: string, over: Partial<AppListingV2>
 });
 const ctx = (over: Partial<AppClassifyV2Context> = {}): AppClassifyV2Context =>
   ({ publishers: new Map(), trustedSellerDomains: new Set(), nowMs: NOW, ...over });
-const v = (brand: AppStoreBrandV2, listing: AppListingV2, c: AppClassifyV2Context = ctx()) => {
+const v = (brand: AppStoreBrandV2 | PreparedAppStoreBrandV2, listing: AppListingV2, c: AppClassifyV2Context = ctx()) => {
   const r = classifyAppV2(brand, listing, c);
   return [r.classification, r.severity, r.rule].join(" ");
 };
@@ -540,16 +542,24 @@ describe("round 5: the analyst's 19 prod rows v2 still rated impersonation", () 
     expect(by).toEqual({ F: 3, U: 7, N: 3, P: 6 });
   });
 
-  it("alerts on 4: the 3 fakes and Chubb (a known residual vendor-build false positive)", () => {
+  // Round 6 (2026-12-05, owner-approved): the round-5 "known residual false
+  // positive" Chubb Home Snap is a vendor build (Smart Picture Technologies'
+  // ai.plnar.* namespace) and is now held at review by R8 vendor_namespace —
+  // the vendor-footprint follow-up the analyst's proposed_fix pointed at. The
+  // generated fixture keeps the analyst's round-5 `expected`; the override
+  // below records the round-6 verdict.
+  const ROUND6_EXPECTED: Record<string, string> = { "Chubb Home Snap": "suspicious MEDIUM" };
+
+  it("alerts on 3: the 3 fakes (Chubb, the round-5 residual vendor build, is review since round 6 R8)", () => {
     const alerts = PROD19_ROWS.filter((r) => alertTier.has(classifyProd19(r).classification));
     expect(alerts.map((r) => `${r.label} ${r.app_name}`).sort()).toEqual([
-      "F Aave Pro", "F Statista", "F new balance store", "P Chubb Home Snap",
+      "F Aave Pro", "F Statista", "F new balance store",
     ]);
   });
 
   it("every row gets the analyst's verdict, through the cap the analyst proposed", () => {
     const cap: Record<string, string | undefined> = {
-      "Ali Baba Mediterranean Grill": "category_mismatch", "Chubb Home Snap": undefined,
+      "Ali Baba Mediterranean Grill": "category_mismatch", "Chubb Home Snap": "vendor_namespace",
       "Coles for Business Credit": "own_domain_seller", "Deutsche Bank Institute": "category_mismatch",
       "new balance store": undefined, "Aave Pro": undefined, "AAVE LINGO": "category_mismatch",
       "Shein Orders": "informational_disclaimer", "Social Security Retirement": "informational_disclaimer",
@@ -560,10 +570,162 @@ describe("round 5: the analyst's 19 prod rows v2 still rated impersonation", () 
     };
     for (const r of PROD19_ROWS) {
       const got = classifyProd19(r);
-      const [cls, sev] = r.expected.split(" ");
+      const [cls, sev] = (ROUND6_EXPECTED[r.app_name] ?? r.expected).split(" ");
       expect(`${got.classification} ${got.severity}`, r.app_name).toBe(`${cls} ${sev}`);
       if (r.expected.includes("(S2o)")) expect(got.rule, r.app_name).toBe("S2o");
       expect(got.evidence.precision_cap, r.app_name).toBe(cap[r.app_name]);
+    }
+  });
+});
+
+// ─── Round 6 (2026-12-05): 12 more prod rows ────────────────────
+
+function classifyProd12(row: Prod12Row) {
+  return classifyAppV2(prepareAppStoreBrandV2(row.brand, new Set(), row.stats), row.listing,
+    { publishers: new Map(), trustedSellerDomains: new Set(), nowMs: PROD12_NOW_MS });
+}
+
+describe("round 6: the analyst's 12 prod rows", () => {
+  it("has the 12 rows (3 F, 6 U, 3 P), every one alert-tier before round 6", () => {
+    const by: Record<string, number> = {};
+    for (const r of PROD12_ROWS) by[r.label] = (by[r.label] ?? 0) + 1;
+    expect(PROD12_ROWS).toHaveLength(12);
+    expect(by).toEqual({ F: 3, U: 6, P: 3 });
+    for (const r of PROD12_ROWS) expect(r.before, r.listing.app_name ?? "").toMatch(/^impersonation (HIGH|CRITICAL) S3/);
+  });
+
+  it("alerts on 6: the 3 fakes and 3 documented residual false positives", () => {
+    const alerts = PROD12_ROWS.filter((r) => alertTier.has(classifyProd12(r).classification));
+    expect(alerts.map((r) => `${r.label} ${r.listing.app_name}`).sort()).toEqual([
+      "F Aave Pro", "F NorthernTrust", "F new balance store",
+      // The exact name from a new, unrated individual: indistinguishable
+      // from a squat without the language of the description. The exact-name
+      // tier is never relaxed by "popular_lexical" (Gusto, a food app).
+      "U DZEN", "U Gusto",
+      // A crypto brand never gets "popular_lexical": a household-finance
+      // "Ledger:" tracker with finance context stays S3h.
+      "U Ledger: Net Worth Tracker",
+    ]);
+  });
+
+  it("every row gets the expected verdict through the round-6 fix named for it", () => {
+    const want: Record<string, [string | undefined, string | null]> = {
+      "Chubb Home Snap": ["vendor_namespace", null], "Gap Middle East": ["vendor_namespace", null],
+      "Intesa Sanpaolo Bank mToken": ["regulated_publisher", null],
+      "Ledger: Net Worth Tracker": [undefined, null], "Gusto": [undefined, "popular_lexical"],
+    };
+    for (const r of PROD12_ROWS) {
+      const got = classifyProd12(r);
+      const name = r.listing.app_name ?? "";
+      expect(`${got.classification} ${got.severity}`, name).toBe(r.expected);
+      if (want[name]) {
+        expect(got.evidence.precision_cap, name).toBe(want[name]![0]);
+        expect(got.evidence.generic_reason, name).toBe(want[name]![1]);
+      }
+    }
+    // Fix 1 (organisation markers) and fix 3 (own name repeats the domain).
+    const byName = (n: string) => classifyProd12(PROD12_ROWS.find((r) => r.listing.app_name === n)!);
+    expect(byName("DWP Global Summit 2025").evidence.individual_publisher).toBe(false);
+    expect(byName("UBC Mobile").evidence.individual_publisher).toBe(false);
+    expect(byName("Lido Fi").evidence.context).toBe(false);
+    // Gusto keeps "popular_lexical" but the exact name is judged as distinctive.
+    expect([byName("Gusto").rule, byName("Gusto").evidence.generic_brand]).toEqual(["S3c", false]);
+  });
+});
+
+describe("round 6 rules", () => {
+  const LEDGER = B("Ledger", "ledger.com", { sector: "crypto", tranco_rank: 7936 });
+  const GUSTO = B("Gusto", "gusto.com", { sector: "tech", tranco_rank: 16020 });
+  const SPREAD = { ...EMPTY_LISTING_STATS, dispersionDevelopers: 39, dispersionCategories: 5 };
+
+  it("popular_lexical: a popular dictionary word with strong dispersion, rank 1,000–20,000, not money / crypto", () => {
+    expect(genericnessV2(GUSTO, new Set(), SPREAD).reason).toBe("popular_lexical");
+    // Rank below the floor (Chase 900) stays dominant; weak dispersion too.
+    expect(genericnessV2(B("Chase", "chase.com", { tranco_rank: 900 }), new Set(), SPREAD))
+      .toMatchObject({ generic: false, dominant: true });
+    expect(genericnessV2(GUSTO, new Set(), { ...SPREAD, dispersionDevelopers: 7 })).toMatchObject({ generic: false, dominant: true });
+    expect(genericnessV2(GUSTO, new Set(), { ...SPREAD, dispersionCategories: 4 })).toMatchObject({ generic: false, dominant: true });
+    // Never in a money / crypto sector.
+    for (const sector of ["crypto", "banking", "finance", "fintech", "payments"]) {
+      expect(genericnessV2({ ...LEDGER, sector }, new Set(), SPREAD), sector).toMatchObject({ generic: false, dominant: true });
+    }
+    // Not a dictionary word: rank wins.
+    expect(genericnessV2(B("Kraken", "kraken.com", { tranco_rank: 5000 }), new Set(), SPREAD).generic).toBe(false);
+    // Owned evidence still wins.
+    expect(genericnessV2({ ...GUSTO, official_apps: [{ platform: "ios", app_id: "1" }] }, new Set(), SPREAD).dominant).toBe(true);
+  });
+
+  it("popular_lexical relaxes only a non-exact name: the exact-name tier, FN1 and ownership are untouched", () => {
+    const gusto = prepareAppStoreBrandV2(GUSTO, new Set(), SPREAD);
+    expect(gusto.genericReason).toBe("popular_lexical");
+    expect(v(gusto, L("Gusto", "Jane Doe"))).toBe("impersonation CRITICAL S3c"); // exact name, no context
+    expect(v(gusto, L("Gusto", "Acme Ltd", { bundle_id: "com.acme.foo", release_date: new Date(NOW - 200 * DAY).toISOString() })))
+      .toBe("impersonation HIGH S3c"); // FN1
+    expect(v(gusto, L("Gusto Kitchen", "Jane Doe"))).toBe("suspicious MEDIUM S3g"); // non-exact, no context
+    // A non-exact name needs the generic context bar (>= 3 "tech" sector
+    // terms): payroll words are not tech terms, so review …
+    expect(v(gusto, L("Gusto Payroll", "Jane Doe", { description: "Run payroll, HR and benefits for your small business employees." })))
+      .toBe("suspicious MEDIUM S3g");
+    // … and a lure in the name alerts whatever the context.
+    expect(v(gusto, L("Gusto Payroll Login", "Jane Doe"))).toBe("impersonation HIGH S2c");
+    expect(gusto.ownershipPhrases).toContain("gusto"); // "Gusto Inc" stays a strict match
+    expect(v(gusto, L("Gusto Wallet", "Gusto Inc"))).toBe("suspicious MEDIUM S1u");
+  });
+
+  it("popular_lexical never enables S1e: the brand-word developer goes on to S3e / S3u", () => {
+    // Prudential's own app from "Prudential Financial" (not a strict match):
+    // third_party S3e, never cleared as an unrelated namesake (S1e).
+    const pru = prepareAppStoreBrandV2(B("Prudential", "prudential.com", { sector: "insurance", tranco_rank: 3000 }), new Set(), SPREAD);
+    expect(pru.genericReason).toBe("popular_lexical");
+    expect(v(pru, L("Prudential", "Prudential Financial Inc", old))).toBe("third_party LOW S3e");
+    // A new, brand-led listing from a brand-word developer with context still alerts.
+    const ledger = prepareAppStoreBrandV2(LEDGER, new Set(), SPREAD);
+    expect(v(ledger, L("Ledger Sync", "Ledger Group Ltd",
+      { description: "Buy bitcoin and ethereum, staking and trading on the exchange." }))).toBe("impersonation HIGH S3u");
+  });
+
+  it("R8 vendor_namespace: org, not exact, no lure, the brand only after a namespace without it", () => {
+    const chubb = B("Chubb", "chubb.com", { sector: "insurance", tranco_rank: 16594 });
+    const desc = { description: "File an insurance claim, check your coverage and pay your premium." };
+    const aged = new Date(NOW - 200 * DAY).toISOString();
+    const at = (bundle_id: string, name = "Chubb Home Claims", dev = "Smart Picture Technologies Inc.", release_date = aged) =>
+      classifyAppV2(chubb, L(name, dev, { ...desc, bundle_id, release_date }), ctx());
+    expect(at("ai.plnar.ChubbSnap").evidence.precision_cap).toBe("vendor_namespace");
+    expect(at("ai.plnar.ChubbSnap").classification).toBe("suspicious");
+    expect(at("ai.plnar.chubb_snap").evidence.precision_cap).toBe("vendor_namespace");
+    expect(at("ai.plnar.chubb").evidence.precision_cap).toBe("vendor_namespace");
+    // Whole words only: "chubbhome" (one lowercase word) is not the brand.
+    expect(at("com.claimsapps.chubbhome").classification).toBe("impersonation");
+    // <= 90 days old: an own-account impostor build, not a vendor build.
+    expect(at("ai.plnar.ChubbSnap", undefined, undefined, new Date(NOW - 20 * DAY).toISOString()).classification).toBe("impersonation");
+    expect(at("ai.plnar.ChubbSnap", undefined, undefined, "").evidence.precision_cap).toBeUndefined();
+    expect(at("com.chubb.homeclaims").classification).toBe("impersonation"); // namespace claims the brand
+    expect(at("chubb.plnar.snap").classification).toBe("impersonation"); // brand before the namespace
+    expect(at("com.plnar").classification).toBe("impersonation"); // < 3 parts
+    expect(at("com.ab.chubbsnap").classification).toBe("impersonation"); // namespace < 3 characters
+    expect(at("com.plnar.homeclaims").classification).toBe("impersonation"); // brand not in the bundle
+    expect(at("ai.plnar.ChubbSnap", "Chubb Login").rule).toBe("S2c"); // a lure
+    expect(at("ai.plnar.ChubbSnap", "Chubb Home Claims", "Jane Doe").evidence.precision_cap).toBeUndefined(); // individual
+  });
+
+  it("the canonical domain is context only as a literal, dot-preserving token", () => {
+    const aave = B("Aave", "aave.com", { sector: "crypto" });
+    const ctxOf = (name: string, description: string) => classifyAppV2(aave, L(name, "Jane Doe", { description }), ctx()).evidence.context;
+    expect(ctxOf("Aave.com Lending", "Visit aave.com for more.")).toBe(true); // in the name too: still context
+    expect(ctxOf("Aave Lending", "Visit www.aave.com.")).toBe(true);
+    expect(ctxOf("Aave Lending", "Aave com is a recipe app.")).toBe(false);
+    expect(ctxOf("Aave Lending", "See myaave.com or aave.com-recipes.example.")).toBe(false);
+  });
+
+  it("banca / banco / banque count as a bank (R7); the wider organisation markers", () => {
+    const intesa = B("Intesa Sanpaolo", "intesasanpaolo.com", { sector: "banking", tranco_rank: 20540 });
+    const d = { description: "Online banking: check your bank account and pay your credit card." };
+    for (const dev of ["Banca Comerciala EXIMBANK S.A.", "Banco Exemplo S.A.", "Banque Exemple SA"]) {
+      expect(classifyAppV2(intesa, L("Intesa Sanpaolo mToken", dev, d), ctx()).evidence.precision_cap, dev).toBe("regulated_publisher");
+    }
+    for (const dev of ["Global e-Sustainability Initiative", "Uniao Brasileira de Compositores", "União Brasileira",
+      "Royal Society", "Instituto Nacional", "Associação Exemplo", "Asociación Exemplo", "World Health Organization"]) {
+      expect(classifyAppV2(PAYPAL, L("PayPal Helper", dev), ctx()).evidence.individual_publisher, dev).toBe(false);
     }
   });
 });
