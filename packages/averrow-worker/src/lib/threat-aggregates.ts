@@ -84,10 +84,12 @@ export const THREAT_AGGREGATE_SINGLE_FLIGHT_POLL_MS = 1_000;
  * campaign_id (the `confirmed` / `correlated` headline numbers would still
  * need a full scan); and _geo is active + lat/lng only.
  *
- * Cost (prod EXPLAIN + run, 2026-11-10): `SCAN t` + temp B-tree, 2,716
- * groups, rows_read ~3.1M (the GROUP BY sorter doubles the 1.55M table
- * rows), ~10s. Refreshed off the request path by cube_healer every 6h
- * (`refreshThreatAggregateBase`), so ≤ 4 scans (~12M rows) a day; the TTL is
+ * Cost: as one statement (2026-11-10) `SCAN t` + temp B-tree, rows_read
+ * ~2x the table, ~10s — at 1.8M rows (2026-12) it overloaded D1 on every
+ * run, so it is now walked in rowid chunks (prod: ~0.6s / 400K rows read
+ * per 200K-row chunk; same total rows). Refreshed off the request path by
+ * cube_healer every 6h (`refreshThreatAggregateBase`), so ≤ 4 walks
+ * (~15M rows) a day; the TTL is
  * 8h so a live read finds it fresh between two healer runs and only computes
  * it inline if the healer missed a run (single-flight then serves the stale
  * copy to everyone else; KV keeps it 2× TTL).

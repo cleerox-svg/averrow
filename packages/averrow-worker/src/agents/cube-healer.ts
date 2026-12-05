@@ -593,7 +593,8 @@ export const cubeHealerAgent: AgentModule = {
     // ── Threats aggregate base (D1 spike 2026-11-09/10) ─────────
     // The unfiltered Threats-page aggregate's whole-table numbers come from
     // one shared base scan (lib/threat-aggregates.ts, THREAT_AGGREGATE_BASE_KEY,
-    // ~3.1M rows read / ~10s). Refreshed here every 6h so the HTTP path reads
+    // walked in 200K rowid chunks with overload retry, ~10 chunks of
+    // ~0.6s / 400K rows read each at 1.8M rows). Refreshed here every 6h so the HTTP path reads
     // KV and never runs it on a page view; its 8h TTL outlives one healer
     // interval. Reads go through a read-replica session. Non-fatal.
     try {
