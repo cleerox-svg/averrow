@@ -225,6 +225,27 @@ describe.skipIf(!hasSqlite())("threatAggregate unfiltered base scan", () => {
     expect(log.map((e) => e.sql).filter(isBase)).toEqual([]);
   });
 
+  it("single-flight: a cold caller that outwaits a stuck holder degrades instead of starting a second walk", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    try {
+      const log: StatementLogEntry[] = [];
+      const kv = fakeKv();
+      const env = { DB: d1FromSqlite(seed(), { log }), CACHE: kv } as unknown as Env;
+      // Another isolate holds the base lock and never writes (still walking, or died).
+      kv.store.set(`cvlock:${THREAT_AGGREGATE_BASE_KEY}`, String(Date.now()));
+      const p = threatAggregate(env, {});
+      await vi.advanceTimersByTimeAsync(30_000);
+      const agg = await p;
+      expect(log.map((e) => e.sql).filter(isBase)).toEqual([]);
+      expect(agg.degraded_sections).toEqual(expect.arrayContaining(["headline", "by_severity", "by_type", "by_status", "top_countries"]));
+      expect(kv.store.has(`cv:${THREAT_AGGREGATE_BASE_KEY}`)).toBe(false);
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("a failing base scan degrades exactly the sections it feeds and caches no base", async () => {
     const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
     try {

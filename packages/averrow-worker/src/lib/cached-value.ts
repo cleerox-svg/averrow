@@ -78,6 +78,25 @@ export interface SingleFlightOptions {
   waitMs: number;
   /** Re-read interval during that wait. Default 1000ms. */
   pollMs?: number;
+  /**
+   * Cold key, lock held, and the wait ran out with no write: `compute`
+   * (default, fail-open) computes here anyway; `throw` throws
+   * SingleFlightBusyError instead. Use `throw` for a compute that is
+   * expensive enough that a second concurrent run would hurt (e.g. a
+   * whole-table walk that takes about as long as the wait): the caller
+   * degrades and retries later while the holder finishes. A crashed
+   * holder's lock still expires after `lockTtlSeconds`, after which the
+   * next caller takes it and computes.
+   */
+  onColdWaitExpired?: "compute" | "throw";
+}
+
+/** Thrown by `cachedValue` with `singleFlight.onColdWaitExpired: 'throw'` (see there). */
+export class SingleFlightBusyError extends Error {
+  constructor(key: string) {
+    super(`cachedValue ${key}: another caller is computing it (single-flight lock held, no value yet)`);
+    this.name = "SingleFlightBusyError";
+  }
 }
 
 interface CachedEntry<T> {
@@ -340,6 +359,7 @@ export async function cachedValue<T>(
           return filled.entry.v;
         }
       }
+      if (sf.onColdWaitExpired === "throw") throw new SingleFlightBusyError(key);
     } else {
       try {
         await env.CACHE.put(lockKey, String(Date.now()), {
