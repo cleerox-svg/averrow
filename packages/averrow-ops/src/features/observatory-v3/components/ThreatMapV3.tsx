@@ -130,6 +130,14 @@ const PRIMARY_TOKEN = ['--primary'] as const;
 const SELECTION_FALLBACK: Rgba = [229, 168, 50, 255];
 /** Width (px) of the invisible arc-picking corridor, on top of the pick radius: a corridor is thin, a fingertip is not. */
 const ARC_PICK_PX = { fine: 10, touch: 20 } as const;
+/**
+ * Layers that exist only to be hit-tested. They are drawn in deck.gl's picking passes and never in the visible frame:
+ * at alpha 1/255 one corridor is invisible, but ~2,000 arcs stacked along the same route summed to a solid white band
+ * (worst on phones, where the corridor is twice as wide).
+ */
+const PICK_ONLY_LAYER_IDS = new Set(['arc-pick']);
+export const pickOnlyLayerFilter = ({ layer, isPicking }: { layer: { id: string }; isPicking: boolean }): boolean =>
+  isPicking || !PICK_ONLY_LAYER_IDS.has(layer.id);
 /** The loop keeps running this long after a trigger (ring life) so spawned rings can finish. */
 const LOOP_HOLD_MS = 2800;
 
@@ -1250,7 +1258,7 @@ function ThreatMapV3Inner({
       const created: MapboxOverlay = new MapboxOverlay({
         interleaved,
         ...(interleaved ? globeOverlayProps() : { deviceProps: repaintOnResizeProps(() => created) }),
-        layers, onClick: handlers.clickEmpty, pickingRadius });
+        layers, layerFilter: pickOnlyLayerFilter, onClick: handlers.clickEmpty, pickingRadius });
       overlay = created;
       map.addControl(overlay as unknown as maplibregl.IControl);
       slots[kind] = overlay;

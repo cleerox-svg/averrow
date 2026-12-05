@@ -81,13 +81,13 @@ function buildV4Nav(opts: { isSuperAdmin: boolean; role: string | null | undefin
     {
       label: 'SOC CONSOLE',
       items: [
-        // Console consolidates Alerts / Threats / Incidents / Takedowns as
+        // Overview is home, so it leads. Console consolidates Alerts / Threats / Incidents / Takedowns as
         // tabs — so those don't appear as separate menu items in v4 (their
         // old standalone paths redirect to the tabs). Abuse Mailbox + Spam Trap are NOT
         // Console tabs, so they remain standalone here — but both pages
         // hard-bounce non-super-admins, so their rows are gated to match.
-        { label: 'Console',       to: '/console',              icon: SquareTerminal, count: openAlerts },
         { label: 'Overview',      to: '/',                     icon: LayoutDashboard, end: true },
+        { label: 'Console',       to: '/console',              icon: SquareTerminal, count: openAlerts },
         ...(isSuperAdmin
           ? [
               { label: 'Abuse Mailbox', to: '/admin/abuse-mailbox', icon: Mail } as NavItem,
