@@ -27,7 +27,7 @@ vi.mock('./components/SidePanel', () => ({
   },
 }));
 
-import { ObservatoryV3 } from './ObservatoryV3';
+import { ObservatoryV3, failedWithoutData } from './ObservatoryV3';
 
 const node = { lat: 10, lng: 20, threat_count: 3, top_severity: 'high', critical: 0, high: 3, medium: 0, low: 0, country_code: 'DE', top_threat_type: 'phishing' };
 const okStats = { threats_mapped: 0, threats_total: 0, geo_coverage_pct: null, countries: 0, active_campaigns: 0, brands_monitored: 0, period: '7d' };
@@ -1632,5 +1632,15 @@ describe('ObservatoryV3 wall screen', () => {
     expect(within(group).getByText('Germany (DE)')).toBeInTheDocument();
     expect(within(group).queryByText('Threats')).toBeNull();
     expect(group.textContent).not.toContain('—');
+  });
+});
+
+describe('failedWithoutData', () => {
+  it('reports an error only while the query has nothing to show', () => {
+    const err = new Error('D1 DB is overloaded');
+    expect(failedWithoutData({ error: err, data: undefined })).toBe(err);
+    // A failed background refetch keeps its data: no banner, no "unavailable" over a drawn view.
+    expect(failedWithoutData({ error: err, data: { data: [] } })).toBeNull();
+    expect(failedWithoutData({ error: null, data: undefined })).toBeNull();
   });
 });

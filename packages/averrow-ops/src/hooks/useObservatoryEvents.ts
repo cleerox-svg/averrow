@@ -14,7 +14,7 @@
  * minutes, and nothing polls in a background tab.
  */
 
-import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api';
 import { buildObservatoryUrl, shape, type ObservatoryQueryResult } from '@/hooks/useObservatory';
 import {
@@ -76,6 +76,16 @@ export function normalizeEvents(res: EventsEnvelope, period: EventPeriod): Event
   };
 }
 
+/**
+ * Every kind the request asked for failed (a D1 overload window on the
+ * server). Such a response carries no events, so it must not replace a good
+ * one already on screen.
+ */
+export function everyKindFailed(result: EventsResult, kinds: readonly EventKind[]): boolean {
+  const asked = (kinds.length > 0 ? kinds.length : EVENT_KINDS.length) - result.meta.omitted_kinds.length;
+  return result.meta.failed_kinds.length > 0 && result.meta.failed_kinds.length >= asked;
+}
+
 export interface UseObservatoryEventsOptions {
   period?: EventPeriod;
   /** Kind filter. Empty / all seven = every kind (the default, warmed request). */
@@ -87,12 +97,21 @@ export interface UseObservatoryEventsOptions {
 export function useObservatoryEvents(options: UseObservatoryEventsOptions = {}): ObservatoryQueryResult<EventsResult> {
   const { period = EVENTS_DEFAULT_PERIOD, limit = EVENTS_DEFAULT_LIMIT, enabled = true } = options;
   const kinds = canonicalKinds(options.kinds);
+  const queryClient = useQueryClient();
+  const key = eventsKey(period, kinds, limit);
   const q = useQuery({
-    queryKey: eventsKey(period, kinds, limit),
+    queryKey: key,
     queryFn: async ({ signal }) => {
       const res = (await api.fetch<ObservatoryEvent[]>(eventsUrl(period, kinds, limit), { signal })) as EventsEnvelope;
       if (!res.success) throw new Error(res.error || 'Observatory events request failed');
-      return normalizeEvents(res, period);
+      const result = normalizeEvents(res, period);
+      // A poll where every kind failed keeps the last good feed (the query
+      // errors, its data stays; the next poll, ≤ 30 s, recovers). With
+      // nothing shown yet it is returned, so the bar says the feed is down.
+      if (everyKindFailed(result, kinds) && queryClient.getQueryData(key) !== undefined) {
+        throw new Error('Observatory events: every kind failed');
+      }
+      return result;
     },
     enabled,
     refetchInterval: eventsPollMs(period),

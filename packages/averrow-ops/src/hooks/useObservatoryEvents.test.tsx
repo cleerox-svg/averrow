@@ -7,7 +7,7 @@ const fetchMock = vi.fn();
 vi.mock('@/lib/api', () => ({ api: { fetch: (...a: unknown[]) => fetchMock(...a) } }));
 
 import {
-  useObservatoryEvents, eventsUrl, eventsPollMs, canonicalKinds, normalizeEvents,
+  useObservatoryEvents, eventsUrl, eventsPollMs, canonicalKinds, normalizeEvents, everyKindFailed,
   EVENTS_POLL_MS, EVENTS_POLL_7D_MS,
 } from './useObservatoryEvents';
 import { EVENTS_DEFAULT_LIMIT, EVENTS_DEFAULT_PERIOD, type ObservatoryEvent } from '@/features/observatory-v3/lib/events';
@@ -86,6 +86,41 @@ describe('result', () => {
     const { result } = renderHook(() => useObservatoryEvents(), { wrapper: wrap() });
     await waitFor(() => expect(result.current.error).not.toBeNull());
     expect(result.current.data).toBeUndefined();
+  });
+});
+
+type Envelope = Parameters<typeof normalizeEvents>[0];
+
+describe('every kind failed', () => {
+  const allFailed = () => ({
+    success: true, data: [], counts_by_kind: {},
+    meta: { generated_at: null, period: '1h', omitted_kinds: ['takedown'], capped_kinds: [],
+      failed_kinds: ['critical', 'operation', 'fast', 'lookalike', 'actor', 'spike'] },
+  });
+
+  it('counts the asked kinds less the omitted ones', () => {
+    const r = normalizeEvents(allFailed() as Envelope, '1h');
+    expect(everyKindFailed(r, [])).toBe(true);
+    expect(everyKindFailed({ ...r, meta: { ...r.meta, failed_kinds: ['critical'] } }, [])).toBe(false);
+    expect(everyKindFailed({ ...r, meta: { ...r.meta, omitted_kinds: [], failed_kinds: ['critical', 'spike'] } }, ['critical', 'spike'])).toBe(true);
+    expect(everyKindFailed(normalizeEvents(envelope() as Envelope, '1h'), [])).toBe(false);
+  });
+
+  it('with nothing shown yet, the all-failed result is returned (the bar says the feed is down)', async () => {
+    fetchMock.mockImplementation(() => Promise.resolve(allFailed()));
+    const { result } = renderHook(() => useObservatoryEvents(), { wrapper: wrap() });
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(result.current.error).toBeNull();
+    expect(result.current.data?.meta.failed_kinds).toHaveLength(6);
+  });
+
+  it('a later all-failed poll keeps the last good feed and errors instead', async () => {
+    const { result } = renderHook(() => useObservatoryEvents(), { wrapper: wrap() });
+    await waitFor(() => expect(result.current.data?.events).toHaveLength(1));
+    fetchMock.mockImplementation(() => Promise.resolve(allFailed()));
+    await act(async () => { await result.current.refetch(); });
+    await waitFor(() => expect(result.current.error).not.toBeNull());
+    expect(result.current.data?.events).toHaveLength(1);
   });
 });
 
