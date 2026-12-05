@@ -419,6 +419,15 @@ late) because first captures always won the claim.
   finished; skipped when already past); a re-capture that finds the target
   dead ends the chain. A first capture showing Cloudflare's phishing
   interstitial already ends the chain (definitive takedown).
+- **Uncapturable CertStream hosts are never enqueued.** A CertStream name
+  exactly one label under `workers.dev` is a Cloudflare account apex (from a
+  `*.<account>.workers.dev` wildcard certificate) with no A record; the
+  Worker's own name is not in the certificate, so no page can be rendered.
+  The threat is still written; no capture is enqueued or charged to a CT
+  tier quota (`isUncapturableCtHost`, `lib/ct-capture-priority.ts`;
+  `/api/certstream/stats` `stats.capturesSkippedUncapturable`). Other
+  shared-hosting suffixes checked against prod outcomes (pages.dev,
+  square.site, wasmer.app) serve their apex and are unchanged.
 
 ## Network evidence (2026-11-15, migration 0335)
 A capture also stores ONE compact JSON object, `captures/{yyyy}/{mm}/{id}/network.json`,

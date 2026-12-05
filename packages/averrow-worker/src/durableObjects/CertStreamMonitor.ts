@@ -26,7 +26,7 @@ import { computeSanHash } from '../lib/ssl-cert-identity';
 import { isIdpFamilyTag } from '../lib/idp-tagging';
 import { enqueueAutoCaptures } from '../lib/page-capture';
 import {
-  CT_TIER_QUOTAS, allocateCtCaptures, ctCaptureTier, idpRollover, tierAllowance, usedFromRecord,
+  CT_TIER_QUOTAS, allocateCtCaptures, ctCaptureTier, idpRollover, isUncapturableCtHost, tierAllowance, usedFromRecord,
   type CtCaptureTier, type CtTierCounts,
 } from '../lib/ct-capture-priority';
 import { enqueueIdpDns } from '../lib/dns-queue-priority';
@@ -329,6 +329,10 @@ export class CertStreamMonitor {
     /** Page captures enqueued / skipped by the daily cap (CT_CAPTURES_PER_DAY). */
     capturesQueued: 0,
     capturesCapped: 0,
+    /** Inserted threats never offered to page capture: the host cannot be
+     *  rendered (a bare `<account>.workers.dev` apex — ct-capture-priority
+     *  isUncapturableCtHost). Not charged to any tier quota. */
+    capturesSkippedUncapturable: 0,
     /** The same two counters split by priority tier (lib/ct-capture-priority.ts). */
     capturesQueuedByTier: { idp: 0, tenant: 0, lure: 0, other: 0 } as CtTierCounts,
     capturesCappedByTier: { idp: 0, tenant: 0, lure: 0, other: 0 } as CtTierCounts,
@@ -1042,6 +1046,12 @@ export class CertStreamMonitor {
       // awaits the browser.
       const captureItems = matches.flatMap((m, i) => {
         if (!inserted[i]) return [];
+        // A bare `<account>.workers.dev` apex (wildcard cert) never serves a
+        // page: the threat is written, no capture is offered or charged.
+        if (isUncapturableCtHost(m.domain)) {
+          this.stats.capturesSkippedUncapturable++;
+          return [];
+        }
         const idpFamily = !!idpTags[i] && isIdpFamilyTag(idpTags[i]);
         return [{
           threatId: threatIds[i]!, maliciousDomain: m.key, maliciousUrl: `https://${m.domain}`, idpFamily,
