@@ -107,7 +107,7 @@ export function pageStateLabel(state: PageState | null): string {
 
 /** Neutral `other` reasons worth naming (a real login form that names no impersonated brand or IdP). */
 const OTHER_REASONS: Record<string, string> = {
-  login_page: 'Login page (no brand match)',
+  login_page: 'Has a login form, but names no brand or IdP',
 };
 
 /** Plain-words reason for a takedown screen or a notable neutral page; rendered as wrapping text beside the badge. */
@@ -385,7 +385,7 @@ function Timeline({ captures, selectedId, primaryId, onSelect }: {
                 }}
               >
                 {stateBadge(c)}
-                {why && <span className="text-[13px]" style={MUTED}>{why}</span>}
+                {why && <span data-state-reason className="text-[13px]" style={MUTED}>{why}</span>}
                 <span className="font-mono" style={MUTED}>{relativeTime(captureIso(c))}</span>
                 {c.recapture_seq > 0 && <span style={MUTED}>re-capture #{c.recapture_seq}</span>}
                 {c.id === primaryId && <span className="font-mono text-[11px] font-bold uppercase tracking-[0.12em]" style={{ color: 'var(--primary-text)' }}>Main evidence</span>}
