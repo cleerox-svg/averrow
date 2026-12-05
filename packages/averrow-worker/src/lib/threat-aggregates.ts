@@ -140,9 +140,15 @@ export const THREAT_AGGREGATE_BASE_REFRESH_BUDGET_MS = 120_000;
 /**
  * The inline refill's retry budget: one overload-rejected chunk no longer
  * throws away the walk (leaving the key cold for the next view to repeat it).
- * Walk (~14 s) + retries stay well inside THREAT_AGGREGATE_LOCK_TTL_S.
  */
-export const THREAT_AGGREGATE_BASE_INLINE_RETRY_BUDGET_MS = 60_000;
+export const THREAT_AGGREGATE_BASE_INLINE_RETRY_BUDGET_MS = 30_000;
+/**
+ * Hard stop for the inline walk: no chunk starts past it (the walk throws and
+ * caches nothing). The walk runs under the outer aggregate's 120 s lock
+ * (THREAT_AGGREGATE_LOCK_TTL_S) with ~20 more reads after it, so it must end
+ * well inside that. ~1.35 s per 200K-rowid chunk: ~14 s at 1.8M rowid.
+ */
+export const THREAT_AGGREGATE_BASE_INLINE_WALK_BUDGET_MS = 60_000;
 
 /**
  * Threats created in the last 24h, from threat_cube_status (rebuilt for the
@@ -212,7 +218,7 @@ export function reduceThreatAggregateBase(rows: ThreatAggregateBaseRow[]): Threa
 
 async function computeThreatAggregateBase(
   db: AggregateReadDb,
-  opts: { pauseMs: number; retryDeadline?: number },
+  opts: { pauseMs: number; retryDeadline?: number; walkDeadline?: number },
 ): Promise<ThreatAggregateBase> {
   const read = <T>(fn: () => Promise<T>, label: string): Promise<T> =>
     opts.retryDeadline !== undefined ? withOverloadRetry(fn, opts.retryDeadline, label) : fn();
@@ -224,6 +230,9 @@ async function computeThreatAggregateBase(
   const rows: ThreatAggregateBaseRow[] = [];
   for (let lo = 0; lo < maxRowid; lo += THREAT_AGGREGATE_BASE_CHUNK_ROWS) {
     if (lo > 0 && opts.pauseMs > 0) await sleep(opts.pauseMs);
+    if (opts.walkDeadline !== undefined && Date.now() > opts.walkDeadline) {
+      throw new Error(`threat_aggregate_base: walk budget spent at rowid ${lo} of ${maxRowid}`);
+    }
     const hi = lo + THREAT_AGGREGATE_BASE_CHUNK_ROWS;
     const r = await read(
       () => db.prepare(THREAT_AGGREGATE_BASE_SQL).bind(lo, hi).all<ThreatAggregateBaseRow>(),
@@ -253,10 +262,14 @@ export async function refreshThreatAggregateBase(env: Env, db: AggregateReadDb):
  * the unscoped, unfiltered slice. A failed scan throws and caches nothing.
  */
 export async function threatAggregateBase(env: Env, db: AggregateReadDb): Promise<ThreatAggregateBase> {
-  return cachedValue<ThreatAggregateBase>(env, THREAT_AGGREGATE_BASE_KEY, THREAT_AGGREGATE_BASE_TTL_S, () => computeThreatAggregateBase(db, {
-    pauseMs: THREAT_AGGREGATE_BASE_PAUSE_MS,
-    retryDeadline: Date.now() + THREAT_AGGREGATE_BASE_INLINE_RETRY_BUDGET_MS,
-  }), {
+  return cachedValue<ThreatAggregateBase>(env, THREAT_AGGREGATE_BASE_KEY, THREAT_AGGREGATE_BASE_TTL_S, () => {
+    const start = Date.now();
+    return computeThreatAggregateBase(db, {
+      pauseMs: THREAT_AGGREGATE_BASE_PAUSE_MS,
+      retryDeadline: start + THREAT_AGGREGATE_BASE_INLINE_RETRY_BUDGET_MS,
+      walkDeadline: start + THREAT_AGGREGATE_BASE_INLINE_WALK_BUDGET_MS,
+    });
+  }, {
     singleFlight: {
       lockTtlSeconds: THREAT_AGGREGATE_LOCK_TTL_S,
       waitMs: THREAT_AGGREGATE_SINGLE_FLIGHT_WAIT_MS,

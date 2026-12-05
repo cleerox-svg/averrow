@@ -155,7 +155,8 @@ const SummaryHeader = memo(function SummaryHeader({ period, source }: { period: 
   const stats = useObservatoryStats({ period, source });
   const nodesQ = useObservatoryThreats({ period, source });
   const nodes = nodesQ.data ?? [];
-  const summaryError = stats.error || nodesQ.error;
+  // A failed poll keeps the numbers on screen: only a read with nothing to show is a failure.
+  const summaryError = (stats.data === undefined && stats.error) || (nodesQ.data === undefined && nodesQ.error);
   const updating = stats.isUpdating || nodesQ.isUpdating;
 
   const sev = nodes.reduce(

@@ -40,6 +40,7 @@ import {
   threatAggregateBase,
   reduceThreatAggregateBase,
   THREAT_AGGREGATE_BASE_KEY,
+  THREAT_AGGREGATE_BASE_MAX_ROWID_SQL,
   THREAT_AGGREGATE_BASE_SQL,
   THREAT_AGGREGATE_BASE_TTL_S,
   THREAT_AGGREGATE_NEW_24H_CUBE_SQL,
@@ -306,6 +307,42 @@ describe.skipIf(!hasSqlite())("threatAggregate unfiltered base scan", () => {
       expect(kv.store.has(`cv:${THREAT_AGGREGATE_BASE_KEY}`)).toBe(true);
     } finally {
       warn.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("the inline walk stops at its budget instead of running past the aggregate lock, and caches nothing", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+    try {
+      const base = d1FromSqlite(seed());
+      let chunks = 0;
+      const slow = new Proxy(base, {
+        get(target, prop, receiver) {
+          if (prop === "prepare") {
+            return (sql: string) => {
+              if (sql === THREAT_AGGREGATE_BASE_MAX_ROWID_SQL) {
+                return { first: async () => ({ m: 4_000_000 }) };
+              }
+              if (isBase(sql)) {
+                chunks++;
+                // Each chunk takes 25 s of wall time (a badly degraded D1).
+                vi.setSystemTime(Date.now() + 25_000);
+              }
+              return target.prepare(sql);
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      const kv = fakeKv();
+      const p = threatAggregateBase({ DB: slow, CACHE: kv } as unknown as Env, slow);
+      const settled = p.then(() => "ok", (e: Error) => e.message);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await settled).toMatch(/walk budget spent/);
+      // 20 chunks were due; it stopped after the budget (60 s) was passed.
+      expect(chunks).toBe(3);
+      expect(kv.store.has(`cv:${THREAT_AGGREGATE_BASE_KEY}`)).toBe(false);
+    } finally {
       vi.useRealTimers();
     }
   });

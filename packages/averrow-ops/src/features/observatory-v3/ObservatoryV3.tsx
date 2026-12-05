@@ -131,9 +131,6 @@ const PICK_TO_SEL: Record<LensPick['kind'], 'op' | 'provider' | 'country' | 'cam
   operation: 'op', provider: 'provider', country: 'country', campaign: 'campaign', movement: 'move', actor: 'actor',
 };
 
-const qState = (q: { isLoading: boolean; error: Error | null; refetch: () => Promise<unknown> }) => ({
-  isLoading: q.isLoading, error: q.error, refetch: q.refetch,
-});
 
 /**
  * A query's error only while it has nothing to show. A failed background
@@ -142,6 +139,11 @@ const qState = (q: { isLoading: boolean; error: Error | null; refetch: () => Pro
  */
 export const failedWithoutData = (q: { error: Error | null; data?: unknown }): Error | null =>
   q.data === undefined ? q.error : null;
+
+/** A legend's load state: a failed poll over drawn data is not a load failure. */
+const qState = (q: { isLoading: boolean; error: Error | null; data?: unknown; refetch: () => Promise<unknown> }) => ({
+  isLoading: q.isLoading, error: failedWithoutData(q), refetch: q.refetch,
+});
 
 const LOW_EVIDENCE = 'low-evidence clusters';
 /** The Operations panel's count line: what is held back (or, with the toggle on, how many of those are shown). */
