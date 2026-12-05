@@ -329,6 +329,10 @@ export interface ImpersonationTarget {
   /** Lowercased names counted only in the title (short names such as "dhl",
    *  which in body text are too often part of something else). */
   titleNames: string[];
+  /** A BRAND target whose names count like an IdP vendor's: title or
+   *  off-site form host only, never body text (the brand IS the threat's
+   *  IdP vendor — "Continue with Google" on a genuine login). */
+  noBody?: boolean;
   /** The target's own hosts (registrable domains or hosts). A final page on
    *  one of them (or a subdomain) is the real thing, not an impersonation. */
   officialHosts: string[];
@@ -350,6 +354,37 @@ export interface PageStateVerdict {
 /** Characters that continue a word for the impersonation name match. */
 function isWordChar(c: string | undefined): boolean {
   return c !== undefined && ((c >= "a" && c <= "z") || (c >= "0" && c <= "9"));
+}
+
+/**
+ * Federated / social sign-in button phrases: an occurrence of a brand name
+ * directly after one of these ("Continue with Google", "Sign in with Apple",
+ * "Log in with Facebook") is a third-party login button on a genuine page,
+ * not impersonation. Lowercased; matched against the text just before the
+ * name with whitespace collapsed.
+ */
+export const FEDERATED_SIGNIN_PHRASES: readonly string[] = [
+  "sign in with", "sign-in with", "signin with", "log in with", "log-in with", "login with",
+  "continue with", "sign up with", "sign-up with", "connect with",
+];
+/** Characters before an occurrence inspected for a federated phrase. */
+const FEDERATED_WINDOW = 24;
+
+function afterFederatedPhrase(text: string, at: number): boolean {
+  const before = text.slice(Math.max(0, at - FEDERATED_WINDOW), at).replace(/\s+/g, " ").trimEnd();
+  return FEDERATED_SIGNIN_PHRASES.some((p) => before.endsWith(p));
+}
+
+/** Like containsWord, but an occurrence right after a federated sign-in
+ *  phrase (FEDERATED_SIGNIN_PHRASES) does not count. */
+export function containsWordOutsideFederated(text: string, term: string): boolean {
+  if (!term) return false;
+  let i = text.indexOf(term);
+  for (let n = 0; i !== -1 && n < 50; n++) {
+    if (!isWordChar(text[i - 1]) && !isWordChar(text[i + term.length]) && !afterFederatedPhrase(text, i)) return true;
+    i = text.indexOf(term, i + 1);
+  }
+  return false;
 }
 
 /** `term` occurs in `text` with no letter / digit directly before or after it
@@ -621,8 +656,9 @@ function isTargetOwnHost(t: ImpersonationTarget, host: string): boolean {
 /**
  * Impersonation evidence for a page with a login form: it names one of the
  * threat's impersonation targets (target brand / IdP vendor) in its title,
- * visible text (brand targets only; titleNames: title only) or the host of a
- * form that posts off the page's own host — the page's own host never counts, it is how the
+ * visible text (brand targets only, not `noBody`, and never right after a
+ * federated sign-in phrase such as "continue with"; titleNames: title only)
+ * or the host of a form that posts off the page's own host — the page's own host never counts, it is how the
  * threat was found — and the final host is not that target's own.
  */
 export function pageShowsImpersonation(input: PageStateInput): boolean {
@@ -653,7 +689,7 @@ export function pageShowsImpersonation(input: PageStateInput): boolean {
     for (const n of t.names.slice(0, 10)) {
       if (n.length < 3) continue;
       if (containsWord(title, n) || offsiteFormHosts.some((h) => containsWord(h, n))) return true;
-      if (t.kind === "brand" && containsWord(body, n)) return true;
+      if (t.kind === "brand" && !t.noBody && containsWordOutsideFederated(body, n)) return true;
     }
     for (const n of t.titleNames.slice(0, 10)) {
       if (n.length >= 2 && containsWord(title, n)) return true;

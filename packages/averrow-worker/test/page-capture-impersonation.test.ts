@@ -4,8 +4,10 @@
 // migrations/.
 
 import { describe, it, expect } from "vitest";
+import { classifyCapturePage, containsWordOutsideFederated, LOGIN_PAGE_REASON, type PageStateInput } from "../src/lib/page-capture-state";
 import {
   IMPERSONATION_SQL,
+  TITLE_ONLY_BRAND_WORDS,
   brandImpersonationTarget,
   buildImpersonationContext,
   idpImpersonationTarget,
@@ -92,5 +94,64 @@ describe.skipIf(!hasSqlite())("loadImpersonationContext (real SQLite)", () => {
     // Index-only access: threats PK, brands PK, idx_safe_domains_brand.
     const plan = raw.prepare(`EXPLAIN QUERY PLAN ${IMPERSONATION_SQL}`).all("t1").map((x) => String((x as { detail: string }).detail)).join(" | ");
     expect(plan).not.toMatch(/SCAN (t|b|s)\b/);
+  });
+});
+
+describe("federated sign-in buttons and vendor brands are not impersonation evidence (review M, 2026-12-05)", () => {
+  const page = (over: Partial<PageStateInput>): PageStateInput => ({
+    httpStatus: 200, title: "Sign in", bodyText: "Email Password", formActions: [""],
+    targetUrl: "https://portal.example-saas.net/", finalUrl: "https://portal.example-saas.net/login",
+    antiBotWall: null, passwordFields: 1, identityInputs: 1, identityNearForm: true, kitMatched: false, ...over,
+  });
+  const row = (brand: string, canonical: string, technique: string | null = null, idp: string | null = null) =>
+    buildImpersonationContext({ technique, impersonated_idp: idp, brand_name: brand, canonical_domain: canonical, canonical_trusted: 1, safe_domains: null });
+
+  it("brand Google + impersonated_idp google: body 'Continue with Google' → login_page; title 'Google Sign in' → live", () => {
+    const ctx = row("Google", "google.com", "idp_lookalike", "google");
+    expect(ctx.targets[0]).toMatchObject({ kind: "brand", noBody: true });
+    expect(classifyCapturePage(page({ bodyText: "Email Password Sign in Continue with Google", impersonation: ctx })))
+      .toEqual({ state: "other", reason: LOGIN_PAGE_REASON });
+    // Even a non-federated body mention does not count for the vendor brand.
+    expect(classifyCapturePage(page({ bodyText: "Use your Google Account", impersonation: ctx })).reason).toBe(LOGIN_PAGE_REASON);
+    expect(classifyCapturePage(page({ title: "Google Sign in", bodyText: "Continue with Google", impersonation: ctx })))
+      .toEqual({ state: "live_login", reason: "password_field" });
+  });
+
+  it("brand Microsoft + entra: 'Sign in with Microsoft' in the body → login_page", () => {
+    const ctx = row("Microsoft", "microsoft.com", "idp_lookalike", "entra");
+    expect(classifyCapturePage(page({ bodyText: "Sign in with Microsoft  Username Password", impersonation: ctx })).reason).toBe(LOGIN_PAGE_REASON);
+  });
+
+  it("Apple brand: body 'Sign in with Apple' only → login_page; body 'Your Apple ID' → live", () => {
+    const ctx = row("Apple", "apple.com");
+    expect(ctx.targets[0]!.noBody).toBeUndefined();
+    expect(classifyCapturePage(page({ bodyText: "Email Password or Sign in with Apple", impersonation: ctx })))
+      .toEqual({ state: "other", reason: LOGIN_PAGE_REASON });
+    expect(classifyCapturePage(page({ bodyText: "Sign in to manage your Apple ID", impersonation: ctx })))
+      .toEqual({ state: "live_login", reason: "password_field" });
+    // Other button phrasings, across whitespace / case.
+    for (const b of ["Log in with   Amazon", "LOGIN WITH Amazon", "Continue with\nAmazon", "Sign up with Amazon", "Connect with Amazon"]) {
+      expect(classifyCapturePage(page({ bodyText: `Email Password ${b}`, impersonation: row("Amazon", "amazon.com") })).reason, b).toBe(LOGIN_PAGE_REASON);
+    }
+    // A button AND a real mention: the real mention counts.
+    expect(classifyCapturePage(page({ bodyText: "Sign in with Apple. Your Apple ID password", impersonation: ctx })).state).toBe("live_login");
+  });
+
+  it("platform-word brands (Windows, Apache, …) count only in the title", () => {
+    expect(TITLE_ONLY_BRAND_WORDS.has("windows")).toBe(true);
+    const ctx = row("Windows", "windows.net");
+    expect(ctx.targets[0]).toMatchObject({ names: ["windows.net"], titleNames: ["windows"] });
+    // RD Web Access page attributed to "Windows".
+    expect(classifyCapturePage(page({ title: "RD Web Access", bodyText: "Enter your Windows domain credentials. Domain\\user name Password", impersonation: ctx })))
+      .toEqual({ state: "other", reason: LOGIN_PAGE_REASON });
+    expect(classifyCapturePage(page({ title: "Microsoft Windows Sign In", bodyText: "Password", impersonation: ctx })))
+      .toEqual({ state: "live_login", reason: "password_field" });
+  });
+
+  it("containsWordOutsideFederated", () => {
+    expect(containsWordOutsideFederated("continue with google", "google")).toBe(false);
+    expect(containsWordOutsideFederated("google account", "google")).toBe(true);
+    expect(containsWordOutsideFederated("continue with google or your google account", "google")).toBe(true);
+    expect(containsWordOutsideFederated("sign-in with apple", "apple")).toBe(false);
   });
 });

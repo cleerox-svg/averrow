@@ -382,7 +382,16 @@ late) because first captures always won the claim.
     …) only by its canonical domain. The NRD matcher's `GENERIC_KEYWORDS`
     (apple, amazon, dropbox, stripe, …) DO count by name: the threat is
     already attributed to the brand and matching is word-bounded, so "Apple
-    ID" on a non-Apple host is evidence. Its own hosts: the
+    ID" on a non-Apple host is evidence. Platform / product words common on
+    ordinary logins (`TITLE_ONLY_BRAND_WORDS`: windows, apache, android,
+    docker, unity, example) count only in the title. In body text a brand
+    name right after a federated sign-in phrase (`FEDERATED_SIGNIN_PHRASES`:
+    "sign in with", "log in with", "login with", "continue with", "sign up
+    with", "connect with", …) does not count — "Sign in with Apple" is a
+    button on a genuine page. A brand target that names the threat's own IdP
+    vendor (brandDetect credits a vendor-only lure such as
+    okta-login-secure.com to Okta) follows the IdP rule below: title or
+    off-site form host only (`noBody`). Its own hosts: the
     canonical when trusted (`TRUSTED_BRAND_CANONICAL_SQL`) plus its trusted
     (`manual` / `csv_upload`) safe domains;
   - the IdP vendor of an IdP-family threat (technique in

@@ -42,6 +42,16 @@ export const IDP_VENDOR_PAGE_NAMES: Readonly<Record<Exclude<IdpProvider, "generi
   google: { names: ["google", "gmail"], titleNames: [] },
 };
 
+/**
+ * Brand names that are also platform / product words common on ordinary
+ * login pages ("Windows domain credentials", "Powered by Apache", "Get it on
+ * Android"): counted only in the title (their canonical domain still counts
+ * anywhere). Keep short.
+ */
+export const TITLE_ONLY_BRAND_WORDS: ReadonlySet<string> = new Set([
+  "windows", "apache", "android", "docker", "unity", "example",
+]);
+
 /** Brand names at or below this many letters/digits count only in the title
  *  (or as the full canonical domain anywhere): "dhl", "bbc", "pure". */
 export const SHORT_BRAND_NAME_MAX = 4;
@@ -94,11 +104,11 @@ export function brandImpersonationTarget(
   const nf = flat(n);
   const generic = nf.length > 0 && isGenericBrandName(name);
   if (nf.length > 0 && !generic) {
-    if (nf.length <= SHORT_BRAND_NAME_MAX) add(titleNames, n);
+    if (nf.length <= SHORT_BRAND_NAME_MAX || TITLE_ONLY_BRAND_WORDS.has(nf)) add(titleNames, n);
     else add(names, n);
     const owner = canon ? canon.split(".")[0] ?? "" : "";
     if (owner && owner !== n && !isGenericBrandName(owner)) {
-      if (owner.length <= SHORT_BRAND_NAME_MAX) add(titleNames, owner);
+      if (owner.length <= SHORT_BRAND_NAME_MAX || TITLE_ONLY_BRAND_WORDS.has(owner)) add(titleNames, owner);
       else add(names, owner);
     }
   }
@@ -128,8 +138,14 @@ export function buildImpersonationContext(row: ImpersonationRow | null): Imperso
     row.brand_name, row.canonical_domain, row.canonical_trusted === 1,
     (row.safe_domains ?? "").split(/\s+/).filter((s) => s.length > 0),
   );
-  if (brand) targets.push(brand);
   const idp = idpImpersonationTarget(row.technique, row.impersonated_idp);
+  // A brand target that names the threat's own IdP vendor (brandDetect
+  // credits okta-login-secure.com to Okta, a Google lure to Google) follows
+  // the IdP rule: title / off-site form host only, never body text.
+  if (brand && idp && [...brand.names, ...brand.titleNames].some((n) => idp.names.includes(n) || idp.titleNames.includes(n))) {
+    brand.noBody = true;
+  }
+  if (brand) targets.push(brand);
   if (idp) targets.push(idp);
   return { targets };
 }
