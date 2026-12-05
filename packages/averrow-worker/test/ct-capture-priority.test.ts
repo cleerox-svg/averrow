@@ -1,7 +1,7 @@
 // CertStream page-capture per-tier quotas + pacing (lib/ct-capture-priority.ts).
 
 import { describe, it, expect } from "vitest";
-import {
+import { isUncapturableCtHost, CT_UNSERVED_ACCOUNT_APEX_SUFFIXES,
   CT_CAPTURES_PER_DAY,
   CT_TIER_QUOTAS,
   allocateCtCaptures,
@@ -129,5 +129,20 @@ describe("usedFromRecord", () => {
     expect(usedFromRecord({ day: "2026-12-03", count: 150 }, "2026-12-03")).toEqual(used({ idp: 150 }));
     expect(usedFromRecord(undefined, "2026-12-03")).toEqual(zeroTierCounts());
     expect(usedFromRecord({ day: "2026-12-03", tiers: { idp: "x", tenant: -3 } }, "2026-12-03")).toEqual(zeroTierCounts());
+  });
+});
+
+describe("isUncapturableCtHost — bare account apexes that never serve a page", () => {
+  it("exactly one label under workers.dev (wildcard or not) is uncapturable", () => {
+    expect(CT_UNSERVED_ACCOUNT_APEX_SUFFIXES).toEqual(["workers.dev"]);
+    for (const h of ["setero-main-account.workers.dev", "*.nexo-account.workers.dev", "ACCT.workers.dev.", "x.workers.dev"]) {
+      expect(isUncapturableCtHost(h), h).toBe(true);
+    }
+  });
+  it("a worker host under an account, the suffix itself, and other platforms' apexes are capturable", () => {
+    for (const h of ["gcash.setero-main-account.workers.dev", "workers.dev", ".workers.dev", "acct.pages.dev", "acct.vercel.app",
+      "notworkers.dev", "acct.myworkers.dev", "example.com"]) {
+      expect(isUncapturableCtHost(h), h).toBe(false);
+    }
   });
 });

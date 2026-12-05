@@ -23,10 +23,10 @@
 import type { Env } from '../types';
 import { familyStore } from '../lib/db-route';
 import { computeSanHash } from '../lib/ssl-cert-identity';
-import { tagThreat, isIdpFamilyTag } from '../lib/idp-tagging';
+import { isIdpFamilyTag } from '../lib/idp-tagging';
 import { enqueueAutoCaptures } from '../lib/page-capture';
 import {
-  CT_TIER_QUOTAS, allocateCtCaptures, ctCaptureTier, idpRollover, tierAllowance, usedFromRecord,
+  CT_TIER_QUOTAS, allocateCtCaptures, ctCaptureTier, idpRollover, isUncapturableCtHost, tierAllowance, usedFromRecord,
   type CtCaptureTier, type CtTierCounts,
 } from '../lib/ct-capture-priority';
 import { enqueueIdpDns } from '../lib/dns-queue-priority';
@@ -48,7 +48,7 @@ import {
   planCursor,
   type CtTiledLog,
 } from '../lib/ct-tiles';
-import { CtBrandMatcher, ctIdpQualifies, normalizeOwnDomain, scorePhishingPatterns, type CtBrandRow, type CtCandidate } from '../lib/ct-brand-matcher';
+import { CtBrandMatcher, ctIdpQualifies, ctIdpTag, normalizeOwnDomain, scorePhishingPatterns, type CtBrandRow, type CtCandidate } from '../lib/ct-brand-matcher';
 import { MONITORED_BRAND_PREDICATE_SQL } from '../lib/monitored-brands';
 import { TRUSTED_BRAND_CANONICAL_SQL, TRUSTED_SAFE_DOMAIN_SQL, TRUSTED_TRANCO_RANK_MAX } from '../lib/safeDomains';
 import { bumpBrandThreatCountStmt } from '../db/brands';
@@ -329,6 +329,10 @@ export class CertStreamMonitor {
     /** Page captures enqueued / skipped by the daily cap (CT_CAPTURES_PER_DAY). */
     capturesQueued: 0,
     capturesCapped: 0,
+    /** Inserted threats never offered to page capture: the host cannot be
+     *  rendered (a bare `<account>.workers.dev` apex — ct-capture-priority
+     *  isUncapturableCtHost). Not charged to any tier quota. */
+    capturesSkippedUncapturable: 0,
     /** The same two counters split by priority tier (lib/ct-capture-priority.ts). */
     capturesQueuedByTier: { idp: 0, tenant: 0, lure: 0, other: 0 } as CtTierCounts,
     capturesCappedByTier: { idp: 0, tenant: 0, lure: 0, other: 0 } as CtTierCounts,
@@ -823,12 +827,10 @@ export class CertStreamMonitor {
     }
     for (const cand of fresh) {
       const brand = this.matcher.match(cand);
-      // IdP-family, CT-tightened: tagThreat must say IdP-family AND the
+      // IdP-family, CT-tightened: ctIdpTag (tagThreat minus vpn-only) must say IdP-family AND the
       // label must carry a lure, off the IdP vendors' own platforms
       // (lib/ct-brand-matcher.ts ctIdpQualifies).
-      const idp = !brand && isIdpFamilyTag(tagThreat(
-        { malicious_domain: cand.host, malicious_url: `https://${cand.host}` },
-      )) && ctIdpQualifies(cand);
+      const idp = !brand && isIdpFamilyTag(ctIdpTag(cand, null)) && ctIdpQualifies(cand);
       const phishScore = scorePhishingPatterns(cand.host);
 
       // Write gate: a brand match or an IdP-family host. Pattern-only hits
@@ -980,11 +982,12 @@ export class CertStreamMonitor {
       const sanHashes = await Promise.all(
         matches.map((m) => computeSanHash(m.sanDomains)),
       );
-      // IdP-impersonation tagging (lib/idp-tagging.ts). The matched brand
+      // IdP-impersonation tagging, CT-local (lib/ct-brand-matcher.ts
+      // ctIdpTag: tagThreat, minus "vpn"-only lures). The matched brand
       // keyword doubles as the brand token for weak lures (acme-helpdesk).
-      const idpTags = matches.map((m) => tagThreat(
-        { malicious_domain: m.domain, malicious_url: `https://${m.domain}` },
-        m.brandMatch ? [m.brandMatch] : undefined,
+      const idpTags = matches.map((m) => ctIdpTag(
+        { host: m.domain, key: m.key, sharedSuffix: m.sharedSuffix ?? null },
+        m.brandMatch,
       ));
       const threatIds = await Promise.all(matches.map((m) => threatId64('certstream', 'domain', m.key)));
       const stmts = matches.map((m, i) =>
@@ -1043,6 +1046,12 @@ export class CertStreamMonitor {
       // awaits the browser.
       const captureItems = matches.flatMap((m, i) => {
         if (!inserted[i]) return [];
+        // A bare `<account>.workers.dev` apex (wildcard cert) never serves a
+        // page: the threat is written, no capture is offered or charged.
+        if (isUncapturableCtHost(m.domain)) {
+          this.stats.capturesSkippedUncapturable++;
+          return [];
+        }
         const idpFamily = !!idpTags[i] && isIdpFamilyTag(idpTags[i]);
         return [{
           threatId: threatIds[i]!, maliciousDomain: m.key, maliciousUrl: `https://${m.domain}`, idpFamily,

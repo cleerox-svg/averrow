@@ -73,7 +73,7 @@ vi.mock("../src/lib/alerts", async (importOriginal) => {
   return { ...mod, createAlert: (...args: Parameters<typeof mod.createAlert>) => { createAlertSpy(...args); return mod.createAlert(...args); } };
 });
 
-const TABLES = ["page_captures", "page_capture_targets", "page_capture_kit_matches", "threats", "takedown_requests", "takedown_evidence", "brands"];
+const TABLES = ["page_captures", "page_capture_targets", "page_capture_kit_matches", "threats", "takedown_requests", "takedown_evidence", "brands", "brand_safe_domains"];
 const MIGRATION = resolve(__dirname, "..", "migrations", "0290_page_captures.sql");
 const NOW = new Date("2026-10-12T00:05:00Z");
 const PNG_D = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);

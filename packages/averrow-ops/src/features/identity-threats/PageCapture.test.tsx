@@ -392,6 +392,26 @@ describe('evidence state: primary capture, labels, timeline', () => {
     }
   });
 
+  it('a login page with no brand match keeps the neutral "Page captured" badge and names the reason in text', async () => {
+    await open([
+      cap({ id: 'x', page_state: 'other', page_state_reason: 'login_page', has_password_field: true, captured_at: '2026-10-12T10:05:00Z' }),
+      cap({ id: 'p', page_state: 'parked_or_empty', page_state_reason: 'parking_page', captured_at: '2026-10-10T10:05:00Z' }),
+    ], 'analyst', undefined, 'x');
+    const region = screen.getByRole('region', { name: 'Page capture' });
+    const reasonText = 'Has a login form, but names no brand or IdP';
+    expect(region.querySelector('[data-state-reason]')).toHaveTextContent(reasonText);
+    // The timeline row carries it too — visibly and in its accessible name.
+    const row = region.querySelector('[data-capture-timeline] [data-capture-id="x"]') as HTMLElement;
+    expect(row.querySelector('[data-state-reason]')).toHaveTextContent(reasonText);
+    expect(row).toHaveAccessibleName(expect.stringContaining(`Page captured, ${reasonText}`));
+    expect(within(region).getAllByText('Page captured').length).toBeGreaterThan(0);
+    expect(within(region).queryByText('Live fake login page')).toBeNull();
+    cleanup();
+    // Other neutral reasons get no text line.
+    await open([cap({ id: 'y', page_state: 'other', page_state_reason: 'rendered' })]);
+    expect(screen.getByRole('region', { name: 'Page capture' }).querySelector('[data-state-reason]')).toBeNull();
+  });
+
   it('renders "Page captured" the same, and neutral, in header and timeline for legacy rows', async () => {
     await open([cap({ id: 'a', captured_at: '2026-10-10T10:05:00Z' }), cap({ id: 'b', captured_at: '2026-10-11T10:05:00Z' })]);
     expect(screen.queryByText('Captured')).toBeNull();

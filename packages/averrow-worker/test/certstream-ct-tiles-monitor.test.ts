@@ -420,6 +420,22 @@ describe.skipIf(!hasSqlite())("CertStreamMonitor page-capture cap", () => {
     expect(body.captureBudget).toMatchObject({ used: tiers({ idp: CT_TIER_QUOTAS.idp, lure: 1 }), quotas: { idp: 250, tenant: 100, lure: 40, other: 10 } });
   });
 
+  it("a bare <account>.workers.dev apex (wildcard cert) is written but never offered to page capture or charged to a tier", async () => {
+    const raw = openDerivedDb(["threats"]);
+    const fc = fakeCtx();
+    const mon = new CertStreamMonitor(fc.ctx, { DB: d1FromSqlite(raw), CACHE: fakeKv() } as unknown as Env);
+    mon.handleCert(rec(["*.microsoftonline-login-verify.workers.dev", "microsoftonline-login-verify.workers.dev"]));
+    mon.handleCert(rec(["app.okta-secure-login-verify.workers.dev"]));
+    await flush(mon);
+    const st = (mon as unknown as { stats: { certsWritten: number; capturesQueued: number; capturesCapped: number; capturesSkippedUncapturable: number } }).stats;
+    expect(st).toMatchObject({ certsWritten: 2, capturesQueued: 1, capturesCapped: 0, capturesSkippedUncapturable: 1 });
+    expect((fc.store.get("ct:captures") as { count: number }).count).toBe(1);
+    const urls = (raw.prepare("SELECT malicious_url FROM threats ORDER BY malicious_url").all() as Array<{ malicious_url: string }>).map((r) => r.malicious_url);
+    expect(urls).toEqual(["https://app.okta-secure-login-verify.workers.dev", "https://microsoftonline-login-verify.workers.dev"]);
+    const body = await (await mon.fetch(new Request("https://do/stats"))).json() as { stats: { capturesSkippedUncapturable: number } };
+    expect(body.stats.capturesSkippedUncapturable).toBe(1);
+  });
+
   it("a legacy {day, count} record counts as IdP spend", async () => {
     const raw = openDerivedDb(["threats"]);
     const fc = fakeCtx();

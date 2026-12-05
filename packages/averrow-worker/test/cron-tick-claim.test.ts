@@ -145,13 +145,16 @@ describe.skipIf(!hasSqlite())("handleScheduled — duplicate delivery is skipped
     await claimCronTick(env, "7 * * * *", Date.now() - CRON_TICK_CLAIM_RETENTION_MS - 3600_000);
     const waits: Promise<unknown>[] = [];
     const ctx = { waitUntil: (p: Promise<unknown>) => { waits.push(p); } };
-    expect(await guardCronTick(env, ctx, "7 * * * *", T)).toBe(true);
+    // The purge cutoff is Date.now() - 7 days, so the new claim must be
+    // relative to now, not the fixed T (which ages out of the window).
+    const fresh = Date.now();
+    expect(await guardCronTick(env, ctx, "7 * * * *", fresh)).toBe(true);
     expect(waits).toHaveLength(1);
     await Promise.all(waits);
     const rows = raw.prepare("SELECT scheduled_time FROM cron_tick_claims").all() as Array<{ scheduled_time: number }>;
-    expect(rows.map((r) => Number(r.scheduled_time))).toEqual([T]);
+    expect(rows.map((r) => Number(r.scheduled_time))).toEqual([fresh]);
     // Its duplicate is refused and schedules nothing more.
-    expect(await guardCronTick(env, ctx, "7 * * * *", T)).toBe(false);
+    expect(await guardCronTick(env, ctx, "7 * * * *", fresh)).toBe(false);
     expect(waits).toHaveLength(1);
   });
 

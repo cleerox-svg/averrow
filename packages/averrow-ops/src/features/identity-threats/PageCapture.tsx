@@ -105,9 +105,17 @@ export function pageStateLabel(state: PageState | null): string {
   }
 }
 
-/** Plain-words reason for a takedown screen; rendered as wrapping text beside the badge. */
+/** Neutral `other` reasons worth naming (a real login form that names no impersonated brand or IdP). */
+const OTHER_REASONS: Record<string, string> = {
+  login_page: 'Has a login form, but names no brand or IdP',
+};
+
+/** Plain-words reason for a takedown screen or a notable neutral page; rendered as wrapping text beside the badge. */
 export function pageStateReason(state: PageState | null, reason: string | null): string | null {
-  return state === 'takedown' && reason ? (TAKEDOWN_REASONS[reason] ?? null) : null;
+  if (!reason) return null;
+  if (state === 'takedown') return TAKEDOWN_REASONS[reason] ?? null;
+  if (state === 'other') return OTHER_REASONS[reason] ?? null;
+  return null;
 }
 
 export function pageStateBadge(state: PageState | null): ReactNode {
@@ -377,7 +385,7 @@ function Timeline({ captures, selectedId, primaryId, onSelect }: {
                 }}
               >
                 {stateBadge(c)}
-                {why && <span className="text-[13px]" style={MUTED}>{why}</span>}
+                {why && <span data-state-reason className="text-[13px]" style={MUTED}>{why}</span>}
                 <span className="font-mono" style={MUTED}>{relativeTime(captureIso(c))}</span>
                 {c.recapture_seq > 0 && <span style={MUTED}>re-capture #{c.recapture_seq}</span>}
                 {c.id === primaryId && <span className="font-mono text-[11px] font-bold uppercase tracking-[0.12em]" style={{ color: 'var(--primary-text)' }}>Main evidence</span>}

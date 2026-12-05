@@ -45,6 +45,15 @@ export const IDENTITY_ONLY_REASON = "identity_field";
 export const OFFICIAL_IDP_REDIRECT_REASON = "redirected_to_official_idp";
 /** page_state_reason of a domain-marketplace / for-sale page (`parked_or_empty`). */
 export const DOMAIN_FOR_SALE_REASON = "domain_for_sale";
+/**
+ * page_state_reason of a real login form (visible password field) that shows
+ * NO impersonation evidence (`other`, 2026-12-05): the page names neither the
+ * threat's target brand nor the impersonated IdP vendor, and no kit rule
+ * matched — a self-hosted VPN portal, webmail, a SaaS tenant's own sign-in.
+ * Evidence-eligible (it may still be the kit), ranks just above
+ * identity_field, never ends the re-capture chain.
+ */
+export const LOGIN_PAGE_REASON = "login_page";
 
 /** True for a STRONG live_login (password field / kit match) — the only kind
  *  that ends the chain, wins the primary slot or upgrades linked evidence. */
@@ -112,32 +121,35 @@ export function evidenceEligibleSql(alias: string): string {
  * capture:
  *   0 strong live_login (earliest wins; every other rank: newest wins)
  *   1 captured, usable and not one of the reasons below (unclassified,
- *     iframe_content, empty_page is NOT here — see 5)
- *   2 identity_field (incl. legacy live_login / identity_field rows)
- *   3 plain other / rendered
- *   4 redirected_to_official_idp (never takedown evidence; shown only as a
+ *     iframe_content, empty_page is NOT here — see 6)
+ *   2 login_page (a real login form, no impersonation evidence)
+ *   3 identity_field (incl. legacy live_login / identity_field rows)
+ *   4 plain other / rendered
+ *   5 redirected_to_official_idp (never takedown evidence; shown only as a
  *     last resort among rendered pages)
- *   5 anything else: not `captured` (blocked status), or a blocked /
+ *   6 anything else: not `captured` (blocked status), or a blocked /
  *     parked_or_empty / takedown / unreachable page
  */
 export function primaryRank(status: string | null | undefined, state: string | null | undefined, reason: string | null | undefined): number {
   if (isStrongLive(state, reason)) return 0;
-  if (status !== "captured") return 5;
-  if (state === "blocked" || state === "parked_or_empty" || state === "takedown" || state === "unreachable") return 5;
-  if (reason === IDENTITY_ONLY_REASON) return 2;
-  if (reason === "rendered") return 3;
-  if (reason === OFFICIAL_IDP_REDIRECT_REASON) return 4;
+  if (status !== "captured") return 6;
+  if (state === "blocked" || state === "parked_or_empty" || state === "takedown" || state === "unreachable") return 6;
+  if (reason === LOGIN_PAGE_REASON) return 2;
+  if (reason === IDENTITY_ONLY_REASON) return 3;
+  if (reason === "rendered") return 4;
+  if (reason === OFFICIAL_IDP_REDIRECT_REASON) return 5;
   return 1;
 }
 
 /** SQL twin of primaryRank over an alias (`pc.`). */
 export function primaryRankSql(alias: string): string {
   return `(CASE WHEN ${strongLiveSql(alias)} THEN 0` +
-    ` WHEN ${alias}status <> 'captured' THEN 5` +
-    ` WHEN IFNULL(${alias}page_state, '') IN ('blocked', 'parked_or_empty', 'takedown', 'unreachable') THEN 5` +
-    ` WHEN ${alias}page_state_reason = '${IDENTITY_ONLY_REASON}' THEN 2` +
-    ` WHEN ${alias}page_state_reason = 'rendered' THEN 3` +
-    ` WHEN ${alias}page_state_reason = '${OFFICIAL_IDP_REDIRECT_REASON}' THEN 4` +
+    ` WHEN ${alias}status <> 'captured' THEN 6` +
+    ` WHEN IFNULL(${alias}page_state, '') IN ('blocked', 'parked_or_empty', 'takedown', 'unreachable') THEN 6` +
+    ` WHEN ${alias}page_state_reason = '${LOGIN_PAGE_REASON}' THEN 2` +
+    ` WHEN ${alias}page_state_reason = '${IDENTITY_ONLY_REASON}' THEN 3` +
+    ` WHEN ${alias}page_state_reason = 'rendered' THEN 4` +
+    ` WHEN ${alias}page_state_reason = '${OFFICIAL_IDP_REDIRECT_REASON}' THEN 5` +
     ` ELSE 1 END)`;
 }
 
@@ -146,6 +158,11 @@ export function primaryRankSql(alias: string): string {
 export const RECAPTURE_OFFSETS_HOURS: readonly number[] = [6, 24, 72];
 /** Minimum gap between a capture finishing and its re-capture being due. */
 export const RECAPTURE_MIN_GAP_HOURS = 3;
+/** A FIRST capture whose target was dead (`unreachable` / dead_target) gets
+ *  ONE re-check at this offset instead of the full chain (2026-12-05: 243 of
+ *  ~715 first captures were dead; most stay dead, a few NRD-style domains
+ *  come alive a day later). */
+export const DEAD_TARGET_RECHECK_HOURS = 24;
 
 /** Must equal page-capture.ts OFFSITE_REDIRECT_WALL (kept here so this module
  *  has no import cycle). */
@@ -292,12 +309,96 @@ export interface PageStateInput {
   /** The URL the capture was asked to load (row.target_url). Needed for the
    *  official-IdP redirect rule; absent → that rule never fires. */
   targetUrl?: string | null;
+  /** Who the threat says is being impersonated (its target brand, its IdP
+   *  vendor), built at finalize time (lib/page-capture-impersonation.ts). A
+   *  password field makes a capture live_login only when the page names one
+   *  of these on a host that is not its own (pageShowsImpersonation) or a kit
+   *  rule matched. Absent / no targets = no impersonation evidence. */
+  impersonation?: ImpersonationContext | null;
+}
+
+/** One impersonation target: a brand or an IdP vendor. */
+export interface ImpersonationTarget {
+  kind: "brand" | "idp";
+  /** Lowercased names counted in the title or the host of a form that posts
+   *  OFF the page's own host — and, for a BRAND target only, the visible
+   *  text. An IdP vendor named only in body text ("Continue with Google",
+   *  "Sign in with Microsoft") is a federated-login button on a genuine
+   *  page, not evidence. */
+  names: string[];
+  /** Lowercased names counted only in the title (short names such as "dhl",
+   *  which in body text are too often part of something else). */
+  titleNames: string[];
+  /** A BRAND target whose names count like an IdP vendor's: title or
+   *  off-site form host only, never body text (the brand IS the threat's
+   *  IdP vendor — "Continue with Google" on a genuine login). */
+  noBody?: boolean;
+  /** The target's own hosts (registrable domains or hosts). A final page on
+   *  one of them (or a subdomain) is the real thing, not an impersonation. */
+  officialHosts: string[];
+  /** IdP vendor: its own sign-in infrastructure (isOfficialIdpSignInHost /
+   *  isIdpVendorOfficialHost) also counts as official. */
+  idpVendor?: boolean;
+}
+
+export interface ImpersonationContext {
+  targets: ImpersonationTarget[];
 }
 
 export interface PageStateVerdict {
   state: PageState;
   /** Short machine reason, e.g. `password_field`, `cf_phishing_interstitial`, `http_404`. */
   reason: string;
+}
+
+/** Characters that continue a word for the impersonation name match. */
+function isWordChar(c: string | undefined): boolean {
+  return c !== undefined && ((c >= "a" && c <= "z") || (c >= "0" && c <= "9"));
+}
+
+/**
+ * Federated / social sign-in button phrases: an occurrence of a brand name
+ * directly after one of these ("Continue with Google", "Sign in with Apple",
+ * "Log in with Facebook") is a third-party login button on a genuine page,
+ * not impersonation. Lowercased; matched against the text just before the
+ * name with whitespace collapsed.
+ */
+export const FEDERATED_SIGNIN_PHRASES: readonly string[] = [
+  "sign in with", "sign-in with", "signin with", "log in with", "log-in with", "login with",
+  "continue with", "sign up with", "sign-up with", "connect with",
+];
+/** Characters before an occurrence inspected for a federated phrase. */
+const FEDERATED_WINDOW = 24;
+
+function afterFederatedPhrase(text: string, at: number): boolean {
+  const before = text.slice(Math.max(0, at - FEDERATED_WINDOW), at).replace(/\s+/g, " ").trimEnd();
+  return FEDERATED_SIGNIN_PHRASES.some((p) => before.endsWith(p));
+}
+
+/** Like containsWord, but an occurrence right after a federated sign-in
+ *  phrase (FEDERATED_SIGNIN_PHRASES) does not count. */
+export function containsWordOutsideFederated(text: string, term: string): boolean {
+  if (!term) return false;
+  let i = text.indexOf(term);
+  for (let n = 0; i !== -1 && n < 50; n++) {
+    if (!isWordChar(text[i - 1]) && !isWordChar(text[i + term.length]) && !afterFederatedPhrase(text, i)) return true;
+    i = text.indexOf(term, i + 1);
+  }
+  return false;
+}
+
+/** `term` occurs in `text` with no letter / digit directly before or after it
+ *  ("pendo" in "sign in to pendo.io-test", not "pure" in "purevpn" nor
+ *  "script" in "javascript"). Bounded plain indexOf — no regex over attacker
+ *  text. */
+export function containsWord(text: string, term: string): boolean {
+  if (!term) return false;
+  let i = text.indexOf(term);
+  for (let n = 0; i !== -1 && n < 50; n++) {
+    if (!isWordChar(text[i - 1]) && !isWordChar(text[i + term.length])) return true;
+    i = text.indexOf(term, i + 1);
+  }
+  return false;
 }
 
 function includesAny(text: string, phrases: readonly string[]): boolean {
@@ -340,8 +441,15 @@ export function isDomainMarketplaceUrl(finalUrl: string | null | undefined): boo
   return false;
 }
 
-/** Sign-in hosts of IdP vendors outside lib/idp-impersonation's lists. */
-export const EXTRA_OFFICIAL_SIGNIN_HOSTS: readonly string[] = ["accounts.google.com"];
+/** Sign-in hosts of IdP vendors outside lib/idp-impersonation's lists:
+ *  Google, and Zoho's account service incl. its regional data centres (a
+ *  Zoho-hosted helpdesk / SDP portal bounces to it — 2026-12-05). */
+export const EXTRA_OFFICIAL_SIGNIN_HOSTS: readonly string[] = [
+  "accounts.google.com",
+  "accounts.zoho.com", "accounts.zoho.eu", "accounts.zoho.in", "accounts.zoho.com.au",
+  "accounts.zoho.jp", "accounts.zoho.com.cn", "accounts.zoho.sa", "accounts.zoho.uk",
+  "accounts.zohocloud.ca",
+];
 
 /** Microsoft's own sign-in hosts, sovereign clouds included — the only
  *  Microsoft hosts the redirect rule accepts (not all of *.microsoft.com,
@@ -365,8 +473,9 @@ const isMicrosoftHost = (h: string): boolean => MICROSOFT_DOMAINS.some((b) => on
  * Multi-tenant consent planes: there an attacker can register an OAuth app of
  * their own, so a `client_id` on the final URL is an oauth_consent_phishing
  * landing (evidence), never "just the vendor's sign-in". Microsoft's identity
- * plane and Google accounts only — Okta / Auth0 / OneLogin / Ping client ids
- * belong to the tenant the page is on.
+ * plane, Google accounts and Zoho accounts (any Zoho user can register an
+ * OAuth client) — Okta / Auth0 / OneLogin / Ping client ids belong to the
+ * tenant the page is on. Every EXTRA_OFFICIAL_SIGNIN_HOSTS entry is one.
  */
 export const CONSENT_PLANE_HOSTS: readonly string[] = [...MICROSOFT_SIGNIN_HOSTS, ...EXTRA_OFFICIAL_SIGNIN_HOSTS];
 
@@ -374,7 +483,7 @@ export const CONSENT_PLANE_HOSTS: readonly string[] = [...MICROSOFT_SIGNIN_HOSTS
  * An IdP vendor's OWN sign-in infrastructure: isIdpVendorOfficialHost (okta.com
  * and its corp subdomains, pingone.*, duosecurity.com …) except that a
  * Microsoft host counts only when it is one of MICROSOFT_SIGNIN_HOSTS, plus
- * accounts.google.com. NEVER a customer / attacker tenant on an IdP platform
+ * EXTRA_OFFICIAL_SIGNIN_HOSTS (accounts.google.com, accounts.zoho.*). NEVER a customer / attacker tenant on an IdP platform
  * (`*.okta.com`, `*.oktapreview.com`, `*.auth0.com` incl. regional,
  * `*.onelogin.com`, `*.forgeblocks.com`): free tenants carry custom
  * attacker login pages, so they go through the normal rules.
@@ -537,6 +646,58 @@ function isForSaleText(title: string, body: string, hosts: readonly string[], ha
   return hasOfferNearDomain(title, hosts) || hasOfferNearDomain(body, hosts);
 }
 
+/** The final host is the target's own (official host, or its own IdP
+ *  sign-in infrastructure). */
+function isTargetOwnHost(t: ImpersonationTarget, host: string): boolean {
+  if (t.officialHosts.some((o) => o && onHost(host, o))) return true;
+  return t.idpVendor === true && (isOfficialIdpSignInHost(host) || isIdpVendorOfficialHost(host));
+}
+
+/**
+ * Impersonation evidence for a page with a login form: it names one of the
+ * threat's impersonation targets (target brand / IdP vendor) in its title,
+ * visible text (brand targets only, not `noBody`, and never right after a
+ * federated sign-in phrase such as "continue with"; titleNames: title only)
+ * or the host of a form that posts off the page's own host — the page's own host never counts, it is how the
+ * threat was found — and the final host is not that target's own.
+ */
+export function pageShowsImpersonation(input: PageStateInput): boolean {
+  const targets = input.impersonation?.targets ?? [];
+  if (targets.length === 0) return false;
+  const fin = parseUrl(input.finalUrl) ?? parseUrl(input.targetUrl);
+  const finHost = fin ? hostOf(fin) : "";
+  const ownHosts = new Set<string>();
+  for (const raw of [input.targetUrl, input.finalUrl]) {
+    const u = parseUrl(raw);
+    if (u) ownHosts.add(hostOf(u));
+  }
+  const offsiteFormHosts: string[] = [];
+  for (const raw of input.formActions.slice(0, 50)) {
+    const a = (raw ?? "").trim();
+    if (!a || !fin) continue;
+    try {
+      const u = new URL(a, fin);
+      if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+      const h = hostOf(u);
+      if (!ownHosts.has(h) && !offsiteFormHosts.includes(h)) offsiteFormHosts.push(h);
+    } catch { /* unparseable action: no host */ }
+  }
+  const title = input.title.toLowerCase().slice(0, MAX_TITLE_CHARS);
+  const body = input.bodyText.toLowerCase().slice(0, MAX_BODY_CHARS);
+  for (const t of targets.slice(0, 10)) {
+    if (finHost && isTargetOwnHost(t, finHost)) continue;
+    for (const n of t.names.slice(0, 10)) {
+      if (n.length < 3) continue;
+      if (containsWord(title, n) || offsiteFormHosts.some((h) => containsWord(h, n))) return true;
+      if (t.kind === "brand" && !t.noBody && containsWordOutsideFederated(body, n)) return true;
+    }
+    for (const n of t.titleNames.slice(0, 10)) {
+      if (n.length >= 2 && containsWord(title, n)) return true;
+    }
+  }
+  return false;
+}
+
 /** 2xx / 3xx final response, or no status at all (the page committed but the
  *  load event never fired — it still rendered). */
 function renderedOk(status: number | null): boolean {
@@ -561,7 +722,11 @@ function isCfInterstitial(title: string, body: string, status: number | null): b
  *      consent request on a multi-tenant plane)              → other (redirected_to_official_idp)
  *   4. no credential input + Cloudflare phishing interstitial → takedown
  *   5. no wall + visible password field (ANY HTTP status —
- *      kits serve the login with 403 / 404 too)               → live_login (password_field)
+ *      kits serve the login with 403 / 404 too):
+ *        the page names an impersonation target off its own
+ *        host (pageShowsImpersonation)                       → live_login (password_field)
+ *        else an IOK kit match                               → live_login (kit_match)
+ *        else (a real login, nobody impersonated)            → other (login_page)
  *   6. no wall + rendered OK + IOK kit match                  → live_login (kit_match)
  *   7. suspension / removal notice                            → takedown
  *   8. HTTP 404/410/451 with no credential field              → takedown (http_<status>, not definitive)
@@ -576,7 +741,9 @@ function isCfInterstitial(title: string, body: string, status: number | null): b
  *  14. anything else                                          → other
  * Parking / suspension text wins over an identity-only signal, never over a
  * password field or a kit match. An identity-only page is never live_login
- * (2026-12-03).
+ * (2026-12-03); nor is a password page without impersonation evidence
+ * (2026-12-05: most CertStream lure-word hits were genuine VPN portals,
+ * webmail and SaaS tenant sign-ins).
  */
 export function classifyCapturePage(input: PageStateInput): PageStateVerdict {
   const title = input.title.toLowerCase().slice(0, MAX_TITLE_CHARS);
@@ -598,7 +765,11 @@ export function classifyCapturePage(input: PageStateInput): PageStateVerdict {
     return { state: "takedown", reason: "cf_phishing_interstitial" };
   }
 
-  if (wall === null && pw > 0) return { state: "live_login", reason: "password_field" };
+  if (wall === null && pw > 0) {
+    if (pageShowsImpersonation(input)) return { state: "live_login", reason: "password_field" };
+    if (input.kitMatched) return { state: "live_login", reason: "kit_match" };
+    return { state: "other", reason: LOGIN_PAGE_REASON };
+  }
   if (wall === null && renderedOk(input.httpStatus) && input.kitMatched) return { state: "live_login", reason: "kit_match" };
 
   if (includesAny(title, SUSPENSION_PHRASES) || includesAny(body, SUSPENSION_PHRASES) || includesAny(title, SUSPENSION_TITLE_PHRASES)) {
@@ -678,7 +849,9 @@ export interface RecaptureInput {
  * When the next automatic re-capture is due, or null when the chain stops:
  * manual capture, live_login or a DEFINITIVE takedown (endsRecaptureChain —
  * an http_404/410/451 takedown keeps the schedule), or all three re-captures
- * spent. Offsets already in the past are SKIPPED (a late first capture does
+ * spent. A dead target (`unreachable`) gets at most ONE re-check: a dead
+ * first capture is re-checked at max(first capture + DEAD_TARGET_RECHECK_HOURS
+ * (24 h), finish + RECAPTURE_MIN_GAP_HOURS), and a re-capture that finds the target dead ends the chain. Offsets already in the past are SKIPPED (a late first capture does
  * not fire its +6h and +24h re-captures back to back), and a due time is
  * never sooner than RECAPTURE_MIN_GAP_HOURS after `now` (the finish time).
  * The chain still holds at most three re-captures: offset index ≥ seq.
@@ -687,6 +860,14 @@ export function nextRecaptureAt(input: RecaptureInput): Date | null {
   if (input.requestedBy !== null) return null;
   if (endsRecaptureChain(input.state, input.reason)) return null;
   const now = input.now.getTime();
+  if (input.state === "unreachable") {
+    // Dead target: one re-check of a dead FIRST capture, none after a
+    // re-capture that found the target dead.
+    if (Math.floor(input.seq) > 0) return null;
+    // Always one re-check, even when the first capture finished after +24 h.
+    const due = input.baseAt.getTime() + DEAD_TARGET_RECHECK_HOURS * 3_600_000;
+    return new Date(Math.max(due, now + RECAPTURE_MIN_GAP_HOURS * 3_600_000));
+  }
   for (let i = Math.max(0, Math.floor(input.seq)); i < RECAPTURE_OFFSETS_HOURS.length; i++) {
     const due = input.baseAt.getTime() + RECAPTURE_OFFSETS_HOURS[i]! * 3_600_000;
     if (due <= now) continue;

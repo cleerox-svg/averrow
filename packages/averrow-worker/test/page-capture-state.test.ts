@@ -20,13 +20,23 @@ import {
   primaryRankSql,
   MICROSOFT_SIGNIN_HOSTS,
   CONSENT_PLANE_HOSTS,
+  DEAD_TARGET_RECHECK_HOURS,
+  LOGIN_PAGE_REASON,
+  containsWord,
+  pageShowsImpersonation,
+  type ImpersonationContext,
   type PageStateInput,
 } from "../src/lib/page-capture-state";
 import { OFFSITE_REDIRECT_WALL, detectAntiBotWall } from "../src/lib/page-capture";
 import { hasSqlite, openDerivedDb } from "./sqlite-d1-harness";
 
+/** The default threat targets brand "Acme" (acme.com, trusted). */
+const ACME: ImpersonationContext = { targets: [{ kind: "brand", names: ["acme.com", "acme"], titleNames: [], officialHosts: ["acme.com"] }] };
+const NONE: ImpersonationContext = { targets: [] };
+
 function input(over: Partial<PageStateInput> = {}): PageStateInput {
   return {
+    impersonation: ACME,
     httpStatus: 200,
     title: "Sign in to your account",
     bodyText: "Sign in with your Acme account. Email, phone, or Skype. Can't access your account? Next",
@@ -84,7 +94,7 @@ describe("classifyCapturePage", () => {
 
   it("H1: a lure TITLED like a phishing warning but asking for a password is the kit, not a takedown", () => {
     expect(classifyCapturePage(input({
-      title: "Suspected phishing attempt detected – verify your account",
+      title: "Suspected phishing attempt detected – verify your Acme account",
       bodyText: "We detected suspected phishing activity. Sign in to verify your account.",
       passwordFields: 1, identityInputs: 1, identityNearForm: true,
     }))).toEqual({ state: "live_login", reason: "password_field" });
@@ -118,7 +128,9 @@ describe("classifyCapturePage", () => {
     // A suspension notice wins over an identity-only box too.
     expect(classifyCapturePage(input({ title: "Account Suspended", bodyText: "This account has been suspended.", identityInputs: 1, identityNearForm: true })).state).toBe("takedown");
     // …but for-sale TEXT never wins over a password field.
-    expect(classifyCapturePage(input({ title: "Domain for sale", bodyText: "This domain may be for sale", passwordFields: 1 })).state).toBe("live_login");
+    expect(classifyCapturePage(input({ title: "Domain for sale", bodyText: "This domain may be for sale. Acme sign-in", passwordFields: 1 })).state).toBe("live_login");
+    expect(classifyCapturePage(input({ title: "Domain for sale", bodyText: "This domain may be for sale", passwordFields: 1 })))
+      .toEqual({ state: "other", reason: LOGIN_PAGE_REASON });
     // "Make an offer" without "domain" is a shop listing, not a sale lander.
     expect(classifyCapturePage(input({ title: "Vintage camera", bodyText: "Make an offer — free shipping", formActions: [] })).reason).not.toBe("domain_for_sale");
   });
@@ -152,7 +164,7 @@ describe("classifyCapturePage", () => {
   it("a lure that SAYS 'your account has been suspended' but asks for a password stays live_login", () => {
     expect(classifyCapturePage(input({
       title: "Account suspended - verify",
-      bodyText: "Your account has been suspended. This account has been suspended until you verify.",
+      bodyText: "Your Acme account has been suspended. This account has been suspended until you verify.",
       passwordFields: 1,
     })).state).toBe("live_login");
     // Generic short phrases count only in the title, not in body text.
@@ -229,7 +241,26 @@ describe("nextRecaptureAt", () => {
 
   it("failed (unclassified) and unreachable captures re-capture too", () => {
     expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: null, reason: null, baseAt: base, now: at(0.2) })).toEqual(at(6));
-    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "unreachable", reason: null, baseAt: base, now: at(0.2) })).toEqual(at(6));
+    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "unreachable", reason: "dead_target", baseAt: base, now: at(0.2) })).toEqual(at(DEAD_TARGET_RECHECK_HOURS));
+  });
+
+  it("a dead target gets ONE re-check (+24h from the first capture), never three", () => {
+    expect(DEAD_TARGET_RECHECK_HOURS).toBe(24);
+    // First capture dead → +24h (not +6h).
+    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "unreachable", reason: "dead_target", baseAt: base, now: at(0.2) })).toEqual(at(24));
+    // A late first capture still keeps the 3 h minimum gap.
+    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "unreachable", reason: "dead_target", baseAt: base, now: at(22) })).toEqual(at(25));
+    // +24h already past → still one re-check, 3 h after it finished.
+    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "unreachable", reason: "dead_target", baseAt: base, now: at(30) })).toEqual(at(33));
+    // The re-check (or any re-capture) finding it dead ends the chain.
+    expect(nextRecaptureAt({ requestedBy: null, seq: 1, state: "unreachable", reason: "dead_target", baseAt: base, now: at(24.2) })).toBeNull();
+    expect(nextRecaptureAt({ requestedBy: null, seq: 2, state: "unreachable", reason: "dead_target", baseAt: base, now: at(24.2) })).toBeNull();
+    // A re-check that finds the site alive but not live continues the normal schedule.
+    expect(nextRecaptureAt({ requestedBy: null, seq: 1, state: "parked_or_empty", reason: "parking_page", baseAt: base, now: at(24.2) })).toEqual(at(72));
+  });
+
+  it("the Cloudflare phishing interstitial on a FIRST capture ends the chain (nothing scheduled)", () => {
+    expect(nextRecaptureAt({ requestedBy: null, seq: 0, state: "takedown", reason: "cf_phishing_interstitial", baseAt: base, now: at(0.2) })).toBeNull();
   });
 
   it("live_login / a DEFINITIVE takedown stop the chain; manual captures never start one", () => {
@@ -395,15 +426,21 @@ describe("2026-12-03 precision fixes — real fixtures", () => {
       .toEqual({ state: "other", reason: "identity_field" });
   });
 
-  it("a lookalike redirecting to an Okta TENANT (diligent.okta.com) is classified normally — a password field is live_login", () => {
+  it("a lookalike redirecting to an Okta TENANT (diligent.okta.com) is classified normally — a password field naming the target is live_login", () => {
     // Acceptable by design: it IS an Okta login reached from a lookalike, and
     // free IdP tenants carry custom attacker login pages.
-    expect(classifyCapturePage(input({
+    const page = input({
       targetUrl: "https://diligent.cloudflaresso.com/",
       finalUrl: "https://diligent.okta.com/oauth2/v1/authorize?client_id=0oa1b2c3d4&response_type=code",
       title: "Diligent Corporation - Sign In", bodyText: "Sign In Username Password Remember me",
       passwordFields: 1, identityInputs: 1, identityNearForm: true, formActions: [""],
-    }))).toEqual({ state: "live_login", reason: "password_field" });
+    });
+    const diligent: ImpersonationContext = { targets: [{ kind: "brand", names: ["diligent"], titleNames: [], officialHosts: ["diligent.com"] }] };
+    expect(classifyCapturePage({ ...page, impersonation: diligent })).toEqual({ state: "live_login", reason: "password_field" });
+    // An Okta-family threat: the tenant is not Okta's own sign-in, but this page never names Okta.
+    const okta: ImpersonationContext = { targets: [{ kind: "idp", names: ["okta"], titleNames: [], officialHosts: [], idpVendor: true }] };
+    expect(classifyCapturePage({ ...page, impersonation: okta })).toEqual({ state: "other", reason: LOGIN_PAGE_REASON });
+    expect(classifyCapturePage({ ...page, impersonation: okta, title: "Diligent - Sign in with Okta" })).toEqual({ state: "live_login", reason: "password_field" });
   });
 
   it("attacker IdP tenants never count as official: password → live, kit match → live", () => {
@@ -439,11 +476,18 @@ describe("2026-12-03 precision fixes — real fixtures", () => {
     expect(classifyCapturePage({ ...google, targetUrl: undefined }).reason).toBe("identity_field");
   });
 
-  it("an attacker page on its own host with a password field stays live_login (Blockify)", () => {
-    expect(classifyCapturePage(input({
+  it("an attacker page on its own host with a password field is live_login when it names the target brand (Blockify)", () => {
+    const blockify: ImpersonationContext = { targets: [{ kind: "brand", names: ["blockify"], titleNames: [], officialHosts: ["blockify.io"] }] };
+    const page = input({
       targetUrl: "https://login-blockify-sso.pages.dev/", finalUrl: "https://login-blockify-sso.pages.dev/",
-      title: "Blockify Login | Secure Blockchain Access", passwordFields: 1, identityInputs: 1, identityNearForm: true,
-    }))).toEqual({ state: "live_login", reason: "password_field" });
+      title: "Blockify Login | Secure Blockchain Access", bodyText: "Sign in", passwordFields: 1, identityInputs: 1, identityNearForm: true,
+    });
+    expect(classifyCapturePage({ ...page, impersonation: blockify })).toEqual({ state: "live_login", reason: "password_field" });
+    // No known target (the threat has no brand / IdP vendor) → a login page, not a live fake.
+    expect(classifyCapturePage({ ...page, impersonation: NONE })).toEqual({ state: "other", reason: LOGIN_PAGE_REASON });
+    expect(classifyCapturePage({ ...page, impersonation: undefined })).toEqual({ state: "other", reason: LOGIN_PAGE_REASON });
+    // ... unless a kit rule matched.
+    expect(classifyCapturePage({ ...page, impersonation: NONE, kitMatched: true })).toEqual({ state: "live_login", reason: "kit_match" });
   });
 
   it("oauth_consent_phishing (email-first Microsoft sign-in with client_id): evidence, never redirected_to_official_idp", () => {
@@ -508,10 +552,11 @@ describe("2026-12-03 precision fixes — real fixtures", () => {
     const cases: Array<[string, string | null, string | null, number]> = [
       ["captured", "live_login", "password_field", 0], ["blocked", "live_login", "kit_match", 0],
       ["captured", null, null, 1], ["captured", "other", "iframe_content", 1], ["captured", "live_login", null, 1],
-      ["captured", "other", "identity_field", 2], ["captured", "live_login", "identity_field", 2],
-      ["captured", "other", "rendered", 3], ["captured", "other", "redirected_to_official_idp", 4],
-      ["captured", "takedown", "suspension_notice", 5], ["captured", "parked_or_empty", "empty_page", 5],
-      ["captured", "blocked", "cf_challenge", 5], ["blocked", null, null, 5], ["captured", "unreachable", "dead_target", 5],
+      ["captured", "other", "login_page", 2],
+      ["captured", "other", "identity_field", 3], ["captured", "live_login", "identity_field", 3],
+      ["captured", "other", "rendered", 4], ["captured", "other", "redirected_to_official_idp", 5],
+      ["captured", "takedown", "suspension_notice", 6], ["captured", "parked_or_empty", "empty_page", 6],
+      ["captured", "blocked", "cf_challenge", 6], ["blocked", null, null, 6], ["captured", "unreachable", "dead_target", 6],
     ];
     for (const [st, ps, r, rank] of cases) expect(primaryRank(st, ps, r), `${st}/${ps}/${r}`).toBe(rank);
     if (!hasSqlite()) return;
@@ -521,5 +566,118 @@ describe("2026-12-03 precision fixes — real fixtures", () => {
         .get(st, ps, r) as { rk: number };
       expect(row.rk, `sql ${st}/${ps}/${r}`).toBe(rank);
     }
+  });
+});
+
+describe("impersonation evidence (2026-12-05: a password field alone is not a live fake)", () => {
+  const brand = (names: string[], officialHosts: string[], titleNames: string[] = []): ImpersonationContext =>
+    ({ targets: [{ kind: "brand", names, titleNames, officialHosts }] });
+  const login = (over: Partial<PageStateInput>): PageStateInput => input({ passwordFields: 1, identityInputs: 1, identityNearForm: true, formActions: [""], ...over });
+
+  it("real prod logins without the target brand on the page → other / login_page (evidence-eligible, ranks above identity_field, chain continues)", () => {
+    const cases: Array<[Partial<PageStateInput>, ImpersonationContext]> = [
+      // guardvpn.top → NetBird (brand Guard / guard.io)
+      [{ targetUrl: "https://guardvpn.top/", finalUrl: "https://guardvpn.top/oauth2/auth/local/login", title: "NetBird", bodyText: "Sign in to NetBird Email Password Continue" }, brand(["guard.io"], ["guard.io"])],
+      // bbcvpn.cools.my → Pritunl (brand BBC: short name, title only)
+      [{ targetUrl: "https://bbcvpn.cools.my/", finalUrl: "https://bbcvpn.cools.my/login", title: "Pritunl", bodyText: "Username Password Sign In" }, brand(["bbc.com"], ["bbc.com"], ["bbc"])],
+      // paymentsteam…zendesk.com (brand Steam): "Payments Team" is not "steam"
+      [{ targetUrl: "https://paymentsteam1796299917.zendesk.com/", finalUrl: "https://paymentsteam1796299917.zendesk.com/auth/v3/signin", title: "Sign in to Payments Team", bodyText: "Sign in to Payments Team Email Password" }, brand(["steam"], [])],
+      // purevpn.es → purevpn.com order page (brand Pure): "purevpn" is not the word "pure"
+      [{ targetUrl: "https://purevpn.es/", finalUrl: "https://www.purevpn.com/order-now.php", title: "Get PureVPN at amazing discounts", bodyText: "PureVPN Login Email Password" }, brand(["pure.cloud"], ["pure.cloud"], ["pure"])],
+      // scriptverify.com → pciapply.com (brand Script): "javascript" is not "script"
+      [{ targetUrl: "https://scriptverify.com/", finalUrl: "https://pciapply.com/demo", title: "PCI Login", bodyText: "Please enable JavaScript. Username Password" }, brand(["script.ac", "script"], [])],
+      // phd-dhl-billing.pages.dev → dhl.phdlogistics.de (brand DHL): the page's OWN host never counts
+      [{ targetUrl: "https://phd-dhl-billing.pages.dev/", finalUrl: "https://dhl.phdlogistics.de/login", title: "登录 | PHD Logistics Billing Control", bodyText: "PHD Logistics Username Password", formActions: ["https://dhl.phdlogistics.de/login"] }, brand(["dhlbnl.cfd"], [], ["dhl"])],
+      // sso.ip-api.cn: no brand on the threat
+      [{ targetUrl: "https://sso.ip-api.cn/", finalUrl: "https://sso.ip-api.cn/login", title: "SSO 统一登录", bodyText: "用户名 密码 登录" }, NONE],
+    ];
+    for (const [over, ctx] of cases) {
+      const v = classifyCapturePage(login({ ...over, impersonation: ctx }));
+      expect(v, String(over.finalUrl)).toEqual({ state: "other", reason: LOGIN_PAGE_REASON });
+      expect(isNonEvidence(v.state, v.reason)).toBe(false);
+      expect(endsRecaptureChain(v.state, v.reason)).toBe(false);
+      expect(isStrongLive(v.state, v.reason)).toBe(false);
+    }
+    expect(primaryRank("captured", "other", LOGIN_PAGE_REASON)).toBeLessThan(primaryRank("captured", "other", "identity_field"));
+    expect(primaryRank("captured", "other", LOGIN_PAGE_REASON)).toBeGreaterThan(primaryRank("captured", "live_login", "password_field"));
+  });
+
+  it("real fakes: the page names the target brand / IdP vendor on a host that is not its own → live_login", () => {
+    // protonvpn-5ja.pages.dev "Proton VPN Custom — Manajemen Akun" (brand Proton)
+    expect(classifyCapturePage(login({ targetUrl: "https://protonvpn-5ja.pages.dev/", finalUrl: "https://protonvpn-5ja.pages.dev/",
+      title: "Proton VPN Custom — Manajemen Akun", bodyText: "Masuk", impersonation: brand(["proton.me", "proton"], ["proton.me"]) })))
+      .toEqual({ state: "live_login", reason: "password_field" });
+    // auth0-login-bs0.pages.dev (IdP auth0): an IdP vendor counts in the title or an off-site form host …
+    const auth0: ImpersonationContext = { targets: [{ kind: "idp", names: ["auth0"], titleNames: [], officialHosts: [], idpVendor: true }] };
+    const a0 = { targetUrl: "https://auth0-login-bs0.pages.dev/", finalUrl: "https://auth0-login-bs0.pages.dev/", impersonation: auth0 };
+    expect(classifyCapturePage(login({ ...a0, title: "Log in | Auth0", bodyText: "Log in to continue" })))
+      .toEqual({ state: "live_login", reason: "password_field" });
+    expect(classifyCapturePage(login({ ...a0, title: "dpa-ID Login", bodyText: "Email Password", formActions: ["https://collect.auth0-verify.example/p"] })))
+      .toEqual({ state: "live_login", reason: "password_field" });
+    // … never in body text alone ("Secured by Auth0", "Continue with Google" on genuine logins).
+    expect(classifyCapturePage(login({ ...a0, title: "dpa-ID Login", bodyText: "Log in to dpa-ID to continue. Secured by Auth0" })))
+      .toEqual({ state: "other", reason: LOGIN_PAGE_REASON });
+    const google: ImpersonationContext = { targets: [{ kind: "idp", names: ["google", "gmail"], titleNames: [], officialHosts: [], idpVendor: true }] };
+    expect(classifyCapturePage(login({ title: "Sign in to Acme Portal", bodyText: "Email Password Continue with Google", impersonation: google })))
+      .toEqual({ state: "other", reason: LOGIN_PAGE_REASON });
+    // An Apple-targeted threat: "Apple ID" in the page text on a non-Apple host is evidence; on Apple's own hosts it is not.
+    const apple: ImpersonationContext = { targets: [{ kind: "brand", names: ["apple.com", "apple"], titleNames: [], officialHosts: ["apple.com"] }] };
+    const appleText = { title: "Sign in", bodyText: "Sign in with your Apple ID. Forgot password? Copyright © 2026 Apple Inc. All rights reserved.", impersonation: apple };
+    expect(classifyCapturePage(login({ ...appleText, targetUrl: "https://appleid-verify-account.com/", finalUrl: "https://appleid-verify-account.com/signin" })))
+      .toEqual({ state: "live_login", reason: "password_field" });
+    for (const fin of ["https://apple.com/", "https://appleid.apple.com/sign-in"]) {
+      expect(classifyCapturePage(login({ ...appleText, targetUrl: "https://appleid-verify-account.com/", finalUrl: fin })), fin)
+        .toEqual({ state: "other", reason: LOGIN_PAGE_REASON });
+    }
+    // A short brand name counts in the title…
+    expect(classifyCapturePage(login({ title: "DHL Express | Login", bodyText: "Track", impersonation: brand(["dhl.com"], ["dhl.com"], ["dhl"]) })).state).toBe("live_login");
+    // …but not in body text.
+    expect(classifyCapturePage(login({ title: "Login", bodyText: "Track your DHL parcel", impersonation: brand(["dhl.com"], ["dhl.com"], ["dhl"]) })).reason).toBe(LOGIN_PAGE_REASON);
+    // A form posting OFF the page's host to a brand-named host counts.
+    expect(classifyCapturePage(login({ title: "Sign in", bodyText: "Email Password", formActions: ["https://acme-verify.example/p"] })).state).toBe("live_login");
+  });
+
+  it("the brand's own trusted host (or a subdomain) is never an impersonation", () => {
+    for (const fin of ["https://acme.com/login", "https://sso.acme.com/login"]) {
+      expect(classifyCapturePage(login({ targetUrl: "https://acme-login.com/", finalUrl: fin, title: "Sign in to Acme" })))
+        .toEqual({ state: "other", reason: LOGIN_PAGE_REASON });
+    }
+    // An IdP vendor's own sign-in is official for an idp target; a TENANT is not.
+    const okta: ImpersonationContext = { targets: [{ kind: "idp", names: ["okta"], titleNames: [], officialHosts: [], idpVendor: true }] };
+    expect(pageShowsImpersonation(login({ finalUrl: "https://login.okta.com/", title: "Okta", impersonation: okta }))).toBe(false);
+    expect(pageShowsImpersonation(login({ finalUrl: "https://acme-hr.okta.com/", title: "Okta", impersonation: okta }))).toBe(true);
+  });
+
+  it("a kit match still makes a password page live without impersonation evidence; kit precedence is unchanged", () => {
+    expect(classifyCapturePage(login({ impersonation: NONE, kitMatched: true }))).toEqual({ state: "live_login", reason: "kit_match" });
+    expect(classifyCapturePage(login({ impersonation: NONE, kitMatched: true, httpStatus: 403 }))).toEqual({ state: "live_login", reason: "kit_match" });
+  });
+
+  it("containsWord is letter/digit-bounded", () => {
+    expect(containsWord("sign in to pendo.io-test", "pendo")).toBe(true);
+    expect(containsWord("get purevpn", "pure")).toBe(false);
+    expect(containsWord("enable javascript", "script")).toBe(false);
+    expect(containsWord("payments team", "steam")).toBe(false);
+    expect(containsWord("crypto.com login", "crypto.com")).toBe(true);
+    expect(containsWord("", "x")).toBe(false);
+  });
+
+  it("Zoho's own account service (all regions) is an official sign-in redirect and an OAuth consent plane", () => {
+    for (const h of ["accounts.zoho.com", "accounts.zoho.eu", "accounts.zoho.in", "accounts.zoho.com.au", "accounts.zoho.jp",
+      "accounts.zoho.com.cn", "accounts.zoho.sa", "accounts.zoho.uk", "accounts.zohocloud.ca"]) {
+      expect(isOfficialIdpSignInHost(h), h).toBe(true);
+      expect(CONSENT_PLANE_HOSTS.includes(h), h).toBe(true);
+      expect(isOfficialIdpRedirect("https://helpdesk.att.qa/", `https://${h}/signin?servicename=SDPOnDemand`), h).toBe(true);
+      expect(isOfficialIdpRedirect("https://helpdesk.att.qa/", `https://${h}/oauth/v2/auth?client_id=1000.ABC&scope=ZohoMail.messages.READ`), `${h} consent`).toBe(false);
+    }
+    // helpdesk.att.qa → accounts.zoho.com/signin (prod 2026-12-04): the vendor's own sign-in, not evidence.
+    expect(classifyCapturePage(login({ targetUrl: "https://helpdesk.att.qa/", finalUrl: "https://accounts.zoho.com/signin?servicename=SDPOnDemand", title: "Zoho Accounts" })))
+      .toEqual({ state: "other", reason: "redirected_to_official_idp" });
+    // An OAuth client_id request there is consent phishing: classified normally, stays evidence.
+    const consent = classifyCapturePage(login({ targetUrl: "https://zoho-docs-share.com/x",
+      finalUrl: "https://accounts.zoho.com/oauth/v2/auth?client_id=1000.ABC&scope=ZohoMail.messages.READ", title: "Zoho Accounts" }));
+    expect(consent.reason).not.toBe("redirected_to_official_idp");
+    expect(isNonEvidence(consent.state, consent.reason)).toBe(false);
+    expect(isOfficialIdpSignInHost("acme.zoho.com")).toBe(false);
   });
 });

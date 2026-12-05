@@ -142,6 +142,30 @@ export function hasCredentialLure(host: string, key: string, sharedSuffix: strin
   return false;
 }
 
+/**
+ * Shared-hosting suffixes whose bare ACCOUNT apex is never served. Cloudflare
+ * Workers: a CT certificate names `*.<account>.workers.dev` (the matcher
+ * strips `*.`), but `<account>.workers.dev` is a delegated zone with no A
+ * record — only `<worker>.<account>.workers.dev` resolves, and the worker's
+ * name is not in the certificate (prod 2026-12-05: every CertStream
+ * workers.dev capture failed `target unresolvable`). pages.dev is NOT here:
+ * a `<project>.pages.dev` apex serves the project.
+ */
+export const CT_UNSERVED_ACCOUNT_APEX_SUFFIXES: readonly string[] = ["workers.dev"];
+
+/** True when `host` is exactly one label under an unserved-apex suffix
+ *  (`acct.workers.dev`) — no page can be rendered there, so CertStream
+ *  writes the threat but never enqueues a capture for it. */
+export function isUncapturableCtHost(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^(\*\.)+/, "").replace(/\.+$/, "");
+  for (const suf of CT_UNSERVED_ACCOUNT_APEX_SUFFIXES) {
+    if (!h.endsWith(`.${suf}`)) continue;
+    const label = h.slice(0, h.length - suf.length - 1);
+    if (label.length > 0 && !label.includes(".")) return true;
+  }
+  return false;
+}
+
 export interface CtCaptureCandidate {
   /** The certificate name that matched. */
   host: string;

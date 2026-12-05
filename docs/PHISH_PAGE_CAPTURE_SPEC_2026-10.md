@@ -214,11 +214,12 @@ Changes (`lib/page-capture-state.ts`; `page_state_reason` is free text):
 - **Main-capture rank** (`primaryRank` / SQL twin `primaryRankSql`, shared by
   the detail's `selectPrimaryCapture` and the takedown catch-up order so both
   pick the same capture): 0 strong `live_login` (earliest wins); 1 other usable
-  `captured` page (unclassified, `iframe_content`, …); 2 `identity_field`; 3
-  `other` / `rendered`; 4 `redirected_to_official_idp`; 5 anything else
+  `captured` page (unclassified, `iframe_content`, …); 2 `login_page`
+  (2026-12-05, see "Impersonation evidence" below); 3 `identity_field`; 4
+  `other` / `rendered`; 5 `redirected_to_official_idp`; 6 anything else
   (blocked, parked incl. `empty_page`, takedown, unreachable, `blocked`
-  status). Newest wins within ranks 1-5. Catch-up only considers
-  evidence-eligible rows, so rank 4 never reaches it.
+  status). Newest wins within ranks 1-6. Catch-up only considers
+  evidence-eligible rows, so rank 5 never reaches it.
 
 ## Page state and re-captures (2026-12-01, migration 0342)
 Owner goal: the **initial fake login screen** is the primary evidence; a
@@ -311,8 +312,10 @@ that one-shot kits answered with a decoy.
   meanwhile) schedules nothing — the reaper owns it. The "never captured"
   auto-enqueue guard and the 7-day `target_key` dedup are unchanged — the
   sweep is the only new insert path and does not consult the dedup. Claim
-  order: manual, then first captures, then re-captures (newest first within
-  each). Re-captures go through the same SSRF guard and stale-queue rule. Run
+  order (since 2026-12-05, see "Re-check capacity" below): manual, then up to
+  3 of the 8 slots for re-captures (oldest first), then first captures
+  (newest first), then any remaining re-captures. A dead target
+  (`unreachable`) gets ONE re-check instead of three. Re-captures go through the same SSRF guard and stale-queue rule. Run
   stats / the `pages_captured` event carry `recaptures_queued`,
   `recaptures_claimed`, `recaptures_scheduled`, `page_states` and
   `reaped.recaptures_scheduled`.
@@ -346,6 +349,105 @@ that one-shot kits answered with a decoy.
   `primary_capture_id`; only the chain treats it as non-definitive. After
   deploy, watch how often an `http_404` capture is followed by a
   `live_login` re-capture.
+
+## Impersonation evidence and re-check capacity (2026-12-05, no migration)
+Prod 72 h after the 2026-12-03 precision fixes: of ~20 `live_login` /
+`password_field` captures, ~17 were genuine logins that CertStream's lure
+words had found (self-hosted WireGuard / NetBird / Pritunl VPN portals,
+Roundcube webmail, Zendesk tenant sign-ins, partner portals, a PureVPN
+affiliate redirect), and 495 re-captures sat queued (+6 h re-checks ~2 days
+late) because first captures always won the claim.
+
+- **A password field alone is not a live fake.** A page with a visible
+  password field (no anti-bot wall) is `live_login` / `password_field` only
+  when it ALSO shows impersonation evidence (`pageShowsImpersonation`,
+  `lib/page-capture-state.ts`, pure): it names one of the threat's
+  impersonation targets in its title, its visible text (brand targets only —
+  an IdP vendor named only in body text, e.g. a "Continue with Google"
+  button on a genuine login, is not evidence), or the host of a form
+  that posts OFF the page's own host (the target / final host never counts —
+  it is how the threat was found), and the final host is not that target's
+  own. Otherwise an IOK kit match still makes it `live_login` / `kit_match`;
+  else it is `other` / `login_page` — evidence-eligible (it may still be the
+  kit), main-capture rank 2 (just above `identity_field`), never ends the
+  re-capture chain. Matching is letter/digit-bounded plain `indexOf`
+  ("pure" is not in "PureVPN", "script" not in "JavaScript").
+- **Targets** (`lib/page-capture-impersonation.ts`, built at finalize time in
+  `runPageCapture` from ONE indexed read: threats PK → brands PK →
+  `idx_safe_domains_brand`, ≤ 20 rows; dynamically imported):
+  - the threat's target brand (`threats.target_brand_id`): its canonical
+    domain always; its name and canonical owner label when distinctive; a
+    short name (≤ 4 letters/digits: DHL, BBC) only in the TITLE; a
+    generic-word brand name (`isGenericBrandName`: Mail, Login, Line, Office
+    …) only by its canonical domain. The NRD matcher's `GENERIC_KEYWORDS`
+    (apple, amazon, dropbox, stripe, …) DO count by name: the threat is
+    already attributed to the brand and matching is word-bounded, so "Apple
+    ID" on a non-Apple host is evidence. Platform / product words common on
+    ordinary logins (`TITLE_ONLY_BRAND_WORDS`: windows, apache, android,
+    docker, unity, example) count only in the title. In body text a brand
+    name right after a federated sign-in phrase (`FEDERATED_SIGNIN_PHRASES`:
+    "sign in with", "log in with", "login with", "continue with", "sign up
+    with", "connect with", …) does not count — "Sign in with Apple" is a
+    button on a genuine page. A brand target that names the threat's own IdP
+    vendor (brandDetect credits a vendor-only lure such as
+    okta-login-secure.com to Okta) follows the IdP rule below: title or
+    off-site form host only (`noBody`). Its own hosts: the
+    canonical when trusted (`TRUSTED_BRAND_CANONICAL_SQL`) plus its trusted
+    (`manual` / `csv_upload`) safe domains;
+  - the IdP vendor of an IdP-family threat (technique in
+    `IDP_FAMILY_TECHNIQUES`, `impersonated_idp` a named vendor — never
+    `generic_sso`): Microsoft / Office 365 / Outlook / … for `entra`, Okta,
+    OneLogin, Auth0, Ping / PingOne / ForgeRock, Duo (title only for bare
+    "Duo"), Google / Gmail — counted only in the title or an off-site
+    form-action host, never body text. Its own hosts: `isOfficialIdpSignInHost` /
+    `isIdpVendorOfficialHost` (never a tenant such as acme.okta.com).
+  No monitored-brand scan: the capture job has no cached brand set, so a
+  threat with no target brand and no named vendor can only be live through a
+  kit match. A failed read means "no targets" (counted in
+  `impersonation_errors`), never a failed capture. The read is skipped for a
+  page with no visible password field (a kit match alone is live without
+  targets).
+- **Zoho's account service** (`accounts.zoho.com`, `.eu`, `.in`, `.com.au`,
+  `.jp`, `.com.cn`, `.sa`, `.uk`, `accounts.zohocloud.ca`) joins the
+  vendor-own sign-in hosts for `redirected_to_official_idp` (a Zoho-hosted
+  helpdesk bounced to it) AND the OAuth consent planes: a `client_id` URL
+  there (any Zoho user can register an OAuth client) stays consent-phishing
+  evidence and is classified normally.
+- **Legacy rows** stay as stored: `live_login` / `password_field` rows
+  classified before 2026-12-05 keep reading as strong live (no read-time
+  remap — the stored row has no record of the threat's brand at the time).
+- **Kit precedence unchanged.** The one prod `kit_match` to date
+  (supportcrypto5.pages.dev, "Premium Domain For Sale") matched IOK rule
+  `formspree-io` ("Exfiltration using formspree.io") — the for-sale page's
+  offer form posts to Formspree. The kit match still wins over the for-sale
+  text (rule order unchanged); a generic exfiltration-only rule making a
+  page live is a known false-positive source to revisit.
+- **Re-check capacity.** Every claim (`CLAIM_SQL`, one atomic `UPDATE …
+  WHERE id IN (ranked SELECT)`, so concurrent runs never share a row) takes,
+  in order: manual requests (newest first); up to
+  `RECAPTURE_RESERVED_SLOTS` (3) of the `CAPTURE_BATCH` (8) re-captures,
+  oldest-queued first (promotion is oldest-due first, so this is oldest-due
+  first); first captures (newest first); then any remaining re-captures
+  (oldest first). Unused reserved slots go to first captures and first
+  captures' unused slots go to re-captures — no slot idles. A smaller limit
+  reserves proportionally (`recaptureReservedSlots`: a non-cron run of 1
+  reserves none). Capacity ≈ 3 × 144 runs = 432 re-captures/day.
+- **Dead targets get one re-check.** A FIRST capture that failed as a dead
+  target (`unreachable` / `dead_target`) is re-checked once, at the first
+  capture + 24 h (`DEAD_TARGET_RECHECK_HOURS`), or 3 h after it finished
+  when that is later (a late first capture still gets its one re-check); a
+  re-capture that finds the target
+  dead ends the chain. A first capture showing Cloudflare's phishing
+  interstitial already ends the chain (definitive takedown).
+- **Uncapturable CertStream hosts are never enqueued.** A CertStream name
+  exactly one label under `workers.dev` is a Cloudflare account apex (from a
+  `*.<account>.workers.dev` wildcard certificate) with no A record; the
+  Worker's own name is not in the certificate, so no page can be rendered.
+  The threat is still written; no capture is enqueued or charged to a CT
+  tier quota (`isUncapturableCtHost`, `lib/ct-capture-priority.ts`;
+  `/api/certstream/stats` `stats.capturesSkippedUncapturable`). Other
+  shared-hosting suffixes checked against prod outcomes (pages.dev,
+  square.site, wasmer.app) serve their apex and are unchanged.
 
 ## Network evidence (2026-11-15, migration 0335)
 A capture also stores ONE compact JSON object, `captures/{yyyy}/{mm}/{id}/network.json`,
