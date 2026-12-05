@@ -1879,8 +1879,10 @@ page_captures             ← Phishing-page capture queue + evidence index (migr
                             only if the page names the threat's target brand or IdP vendor off that target's own
                             hosts (`lib/page-capture-impersonation.ts`), or a kit rule matched; otherwise
                             `other` / `login_page` (evidence-eligible, keeps the chain). A dead first capture
-                            gets one +24h re-check; a dead re-capture ends the chain. Vendor-own sign-in hosts
-                            include accounts.zoho.* (not a consent plane). CertStream's IdP-family tag
+                            gets one re-check at max(+24h, finish+3h); a dead re-capture ends the chain. IdP
+                            vendor names count only in the title or an off-site form host. Vendor-own sign-in
+                            hosts include accounts.zoho.* (also an OAuth consent plane: a `client_id` URL there
+                            stays evidence). CertStream's IdP-family tag
                             (`ctIdpTag`): "vpn" alone is not an IdP lure
 page_capture_kit_matches  ← IOK phishing-kit rule matches per capture (migration 0333; PK capture_id + rule_id),
                             replaced on re-evaluation, deleted when the capture expires. Staff-only context:
