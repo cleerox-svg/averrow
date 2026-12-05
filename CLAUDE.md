@@ -913,7 +913,9 @@ page_capture: */10 * * * *  (every 10 min — phishing page evidence capture, sp
                              fire as separate events at :00/:10/…, so neither double-runs.
                              Calls `executeAgent` on the `page_capture` AgentModule
                              (`agent_runs` + telemetry `agent_events` `pages_captured`).
-                             Batch of 8 captures/tick (`CAPTURE_BATCH`, ~1,150/day). Hour-only gate (UTC
+                             Batch of 8 captures/tick (`CAPTURE_BATCH`, ~1,150/day); each claim reserves up to
+                             3 of the 8 slots for queued re-captures, oldest first (`RECAPTURE_RESERVED_SLOTS`,
+                             one atomic `CLAIM_SQL`; manual first; unused slots go either way). Hour-only gate (UTC
                              hour 0) runs the daily 180-day expiry sweep, deduped by a KV
                              day stamp (`page_capture:sweep:<date>`) — no minute gate. No AI.
                              Needs R2 `PHISH_CAPTURES` + `[browser]` `BROWSER` (prod only;
@@ -1872,7 +1874,14 @@ page_captures             ← Phishing-page capture queue + evidence index (migr
                             (averrow.com/.ca, trustradar.ca, lrxradar.com), not all of workers.dev (the webhook
                             guard still does). CertStream capture enqueues use per-tier daily quotas (idp 250,
                             tenant 100, lure 40, other 10; non-IdP tiers paced over the UTC day;
-                            lib/ct-capture-priority.ts)
+                            lib/ct-capture-priority.ts); bare `<account>.workers.dev` apexes (wildcard certs,
+                            no A record) are never enqueued. A password field is `live_login` / `password_field`
+                            only if the page names the threat's target brand or IdP vendor off that target's own
+                            hosts (`lib/page-capture-impersonation.ts`), or a kit rule matched; otherwise
+                            `other` / `login_page` (evidence-eligible, keeps the chain). A dead first capture
+                            gets one +24h re-check; a dead re-capture ends the chain. Vendor-own sign-in hosts
+                            include accounts.zoho.* (not a consent plane). CertStream's IdP-family tag
+                            (`ctIdpTag`): "vpn" alone is not an IdP lure
 page_capture_kit_matches  ← IOK phishing-kit rule matches per capture (migration 0333; PK capture_id + rule_id),
                             replaced on re-evaluation, deleted when the capture expires. Staff-only context:
                             read only by `GET /api/intel/identity-threats/detections/:threatId`, never a
