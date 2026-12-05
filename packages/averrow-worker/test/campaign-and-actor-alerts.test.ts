@@ -424,7 +424,10 @@ function failingFirst(db: D1Database, fail: (sql: string, args: unknown[]) => Er
 describe.skipIf(!hasSqlite())("runThreatActorAlertSweep (real SQLite)", () => {
   let raw: SqliteDb;
   let env: Env;
-  const NOW = Date.now();
+  // Per test, not per file: the sweep's 30 s budget (ACTOR_ALERT_BUDGET_MS)
+  // runs from `nowMs`, so a file-level NOW let a slow CI runner reach the
+  // later tests with the deadline already past (budget stop, nothing scanned).
+  let NOW = 0;
   const actorAlerts = () =>
     raw.prepare("SELECT * FROM alerts WHERE alert_type = 'threat_actor_targeting_brand' ORDER BY org_id").all() as Array<Record<string, unknown>>;
 
@@ -441,6 +444,7 @@ describe.skipIf(!hasSqlite())("runThreatActorAlertSweep (real SQLite)", () => {
   }
 
   beforeEach(() => {
+    NOW = Date.now();
     raw = openMigratedDb();
     env = { DB: d1FromSqlite(raw), CACHE: fakeKv() } as unknown as Env;
     emitOrgEvent.mockClear();
