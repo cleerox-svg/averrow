@@ -84,7 +84,10 @@ export interface SingleFlightOptions {
    * SingleFlightBusyError instead. Use `throw` for a compute that is
    * expensive enough that a second concurrent run would hurt (e.g. a
    * whole-table walk that takes about as long as the wait): the caller
-   * degrades and retries later while the holder finishes. A crashed
+   * degrades and retries later while the holder finishes. Waiters poll for
+   * the entry, not the lock, so they also throw when the holder's compute
+   * failed (lock released, nothing written): under overload that is the
+   * intended back-off. A crashed
    * holder's lock still expires after `lockTtlSeconds`, after which the
    * next caller takes it and computes.
    */
