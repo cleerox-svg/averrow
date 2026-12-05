@@ -1,0 +1,9 @@
+{
+  "//": "Typechecks the app-store classifier v2 precision test and its labelled fixtures (the main tsconfig excludes test/; the rest of test/ is not type-clean yet). Run: npx tsc --noEmit -p tsconfig.test.json",
+  "extends": "./tsconfig.json",
+  "include": [
+    "src/**/*.ts",
+    "test/app-store-classifier-v2-precision.test.ts",
+    "test/fixtures/app-store-v2-*.ts"
+  ]
+}

@@ -33,6 +33,7 @@ import {
   type AppListingV2,
   type AppStoreBrandV2,
   type BrandListingStatsV2,
+  type PreparedAppStoreBrandV2,
 } from "../src/lib/app-store-classifier-v2";
 import {
   allowedAppStoreSearchTerms,
@@ -172,7 +173,7 @@ const L = (app_name: string, developer_name: string, over: Partial<AppListingV2>
 });
 const ctx = (over: Partial<AppClassifyV2Context> = {}): AppClassifyV2Context =>
   ({ publishers: new Map(), trustedSellerDomains: new Set(), nowMs: NOW, ...over });
-const v = (brand: AppStoreBrandV2, listing: AppListingV2, c: AppClassifyV2Context = ctx()) => {
+const v = (brand: AppStoreBrandV2 | PreparedAppStoreBrandV2, listing: AppListingV2, c: AppClassifyV2Context = ctx()) => {
   const r = classifyAppV2(brand, listing, c);
   return [r.classification, r.severity, r.rule].join(" ");
 };
@@ -588,16 +589,22 @@ describe("round 6: the analyst's 12 prod rows", () => {
   it("has the 12 rows (3 F, 6 U, 3 P), every one alert-tier before round 6", () => {
     const by: Record<string, number> = {};
     for (const r of PROD12_ROWS) by[r.label] = (by[r.label] ?? 0) + 1;
+    expect(PROD12_ROWS).toHaveLength(12);
     expect(by).toEqual({ F: 3, U: 6, P: 3 });
+    for (const r of PROD12_ROWS) expect(r.before, r.listing.app_name ?? "").toMatch(/^impersonation (HIGH|CRITICAL) S3/);
   });
 
-  it("alerts on 4: the 3 fakes and DZEN (a documented residual false positive)", () => {
+  it("alerts on 6: the 3 fakes and 3 documented residual false positives", () => {
     const alerts = PROD12_ROWS.filter((r) => alertTier.has(classifyProd12(r).classification));
     expect(alerts.map((r) => `${r.label} ${r.listing.app_name}`).sort()).toEqual([
       "F Aave Pro", "F NorthernTrust", "F new balance store",
       // The exact name from a new, unrated individual: indistinguishable
-      // from a squat without the language of the description.
-      "U DZEN",
+      // from a squat without the language of the description. The exact-name
+      // tier is never relaxed by "popular_lexical" (Gusto, a food app).
+      "U DZEN", "U Gusto",
+      // A crypto brand never gets "popular_lexical": a household-finance
+      // "Ledger:" tracker with finance context stays S3h.
+      "U Ledger: Net Worth Tracker",
     ]);
   });
 
@@ -605,7 +612,7 @@ describe("round 6: the analyst's 12 prod rows", () => {
     const want: Record<string, [string | undefined, string | null]> = {
       "Chubb Home Snap": ["vendor_namespace", null], "Gap Middle East": ["vendor_namespace", null],
       "Intesa Sanpaolo Bank mToken": ["regulated_publisher", null],
-      "Ledger: Net Worth Tracker": [undefined, "popular_lexical"], "Gusto": [undefined, "popular_lexical"],
+      "Ledger: Net Worth Tracker": [undefined, null], "Gusto": [undefined, "popular_lexical"],
     };
     for (const r of PROD12_ROWS) {
       const got = classifyProd12(r);
@@ -621,24 +628,48 @@ describe("round 6: the analyst's 12 prod rows", () => {
     expect(byName("DWP Global Summit 2025").evidence.individual_publisher).toBe(false);
     expect(byName("UBC Mobile").evidence.individual_publisher).toBe(false);
     expect(byName("Lido Fi").evidence.context).toBe(false);
+    // Gusto keeps "popular_lexical" but the exact name is judged as distinctive.
+    expect([byName("Gusto").rule, byName("Gusto").evidence.generic_brand]).toEqual(["S3c", false]);
   });
 });
 
 describe("round 6 rules", () => {
   const LEDGER = B("Ledger", "ledger.com", { sector: "crypto", tranco_rank: 7936 });
+  const GUSTO = B("Gusto", "gusto.com", { sector: "tech", tranco_rank: 16020 });
   const SPREAD = { ...EMPTY_LISTING_STATS, dispersionDevelopers: 39, dispersionCategories: 5 };
 
-  it("popular_lexical: a popular dictionary word with strong dispersion, rank 1,000–20,000", () => {
-    expect(genericnessV2(LEDGER, new Set(), SPREAD).reason).toBe("popular_lexical");
+  it("popular_lexical: a popular dictionary word with strong dispersion, rank 1,000–20,000, not money / crypto", () => {
+    expect(genericnessV2(GUSTO, new Set(), SPREAD).reason).toBe("popular_lexical");
     // Rank below the floor (Chase 900) stays dominant; weak dispersion too.
     expect(genericnessV2(B("Chase", "chase.com", { tranco_rank: 900 }), new Set(), SPREAD))
       .toMatchObject({ generic: false, dominant: true });
-    expect(genericnessV2(LEDGER, new Set(), { ...SPREAD, dispersionDevelopers: 7 })).toMatchObject({ generic: false, dominant: true });
-    expect(genericnessV2(LEDGER, new Set(), { ...SPREAD, dispersionCategories: 4 })).toMatchObject({ generic: false, dominant: true });
+    expect(genericnessV2(GUSTO, new Set(), { ...SPREAD, dispersionDevelopers: 7 })).toMatchObject({ generic: false, dominant: true });
+    expect(genericnessV2(GUSTO, new Set(), { ...SPREAD, dispersionCategories: 4 })).toMatchObject({ generic: false, dominant: true });
+    // Never in a money / crypto sector.
+    for (const sector of ["crypto", "banking", "finance", "fintech", "payments"]) {
+      expect(genericnessV2({ ...LEDGER, sector }, new Set(), SPREAD), sector).toMatchObject({ generic: false, dominant: true });
+    }
     // Not a dictionary word: rank wins.
     expect(genericnessV2(B("Kraken", "kraken.com", { tranco_rank: 5000 }), new Set(), SPREAD).generic).toBe(false);
     // Owned evidence still wins.
-    expect(genericnessV2({ ...LEDGER, official_apps: [{ platform: "ios", app_id: "1" }] }, new Set(), SPREAD).dominant).toBe(true);
+    expect(genericnessV2({ ...GUSTO, official_apps: [{ platform: "ios", app_id: "1" }] }, new Set(), SPREAD).dominant).toBe(true);
+  });
+
+  it("popular_lexical relaxes only a non-exact name: the exact-name tier, FN1 and ownership are untouched", () => {
+    const gusto = prepareAppStoreBrandV2(GUSTO, new Set(), SPREAD);
+    expect(gusto.genericReason).toBe("popular_lexical");
+    expect(v(gusto, L("Gusto", "Jane Doe"))).toBe("impersonation CRITICAL S3c"); // exact name, no context
+    expect(v(gusto, L("Gusto", "Acme Ltd", { bundle_id: "com.acme.foo", release_date: new Date(NOW - 200 * DAY).toISOString() })))
+      .toBe("impersonation HIGH S3c"); // FN1
+    expect(v(gusto, L("Gusto Kitchen", "Jane Doe"))).toBe("suspicious MEDIUM S3g"); // non-exact, no context
+    // A non-exact name needs the generic context bar (>= 3 "tech" sector
+    // terms): payroll words are not tech terms, so review …
+    expect(v(gusto, L("Gusto Payroll", "Jane Doe", { description: "Run payroll, HR and benefits for your small business employees." })))
+      .toBe("suspicious MEDIUM S3g");
+    // … and a lure in the name alerts whatever the context.
+    expect(v(gusto, L("Gusto Payroll Login", "Jane Doe"))).toBe("impersonation HIGH S2c");
+    expect(gusto.ownershipPhrases).toContain("gusto"); // "Gusto Inc" stays a strict match
+    expect(v(gusto, L("Gusto Wallet", "Gusto Inc"))).toBe("suspicious MEDIUM S1u");
   });
 
   it("popular_lexical never enables S1e: the brand-word developer goes on to S3e / S3u", () => {
@@ -656,17 +687,34 @@ describe("round 6 rules", () => {
   it("R8 vendor_namespace: org, not exact, no lure, the brand only after a namespace without it", () => {
     const chubb = B("Chubb", "chubb.com", { sector: "insurance", tranco_rank: 16594 });
     const desc = { description: "File an insurance claim, check your coverage and pay your premium." };
-    const at = (bundle_id: string, name = "Chubb Home Claims", dev = "Smart Picture Technologies Inc.") =>
-      classifyAppV2(chubb, L(name, dev, { ...desc, bundle_id }), ctx());
-    expect(at("ai.plnar.chubbsnap").evidence.precision_cap).toBe("vendor_namespace");
-    expect(at("ai.plnar.chubbsnap").classification).toBe("suspicious");
+    const aged = new Date(NOW - 200 * DAY).toISOString();
+    const at = (bundle_id: string, name = "Chubb Home Claims", dev = "Smart Picture Technologies Inc.", release_date = aged) =>
+      classifyAppV2(chubb, L(name, dev, { ...desc, bundle_id, release_date }), ctx());
+    expect(at("ai.plnar.ChubbSnap").evidence.precision_cap).toBe("vendor_namespace");
+    expect(at("ai.plnar.ChubbSnap").classification).toBe("suspicious");
+    expect(at("ai.plnar.chubb_snap").evidence.precision_cap).toBe("vendor_namespace");
+    expect(at("ai.plnar.chubb").evidence.precision_cap).toBe("vendor_namespace");
+    // Whole words only: "chubbhome" (one lowercase word) is not the brand.
+    expect(at("com.claimsapps.chubbhome").classification).toBe("impersonation");
+    // <= 90 days old: an own-account impostor build, not a vendor build.
+    expect(at("ai.plnar.ChubbSnap", undefined, undefined, new Date(NOW - 20 * DAY).toISOString()).classification).toBe("impersonation");
+    expect(at("ai.plnar.ChubbSnap", undefined, undefined, "").evidence.precision_cap).toBeUndefined();
     expect(at("com.chubb.homeclaims").classification).toBe("impersonation"); // namespace claims the brand
     expect(at("chubb.plnar.snap").classification).toBe("impersonation"); // brand before the namespace
     expect(at("com.plnar").classification).toBe("impersonation"); // < 3 parts
     expect(at("com.ab.chubbsnap").classification).toBe("impersonation"); // namespace < 3 characters
     expect(at("com.plnar.homeclaims").classification).toBe("impersonation"); // brand not in the bundle
-    expect(at("ai.plnar.chubbsnap", "Chubb Login").rule).toBe("S2c"); // a lure
-    expect(at("ai.plnar.chubbsnap", "Chubb Home Claims", "Jane Doe").classification).toBe("impersonation"); // individual
+    expect(at("ai.plnar.ChubbSnap", "Chubb Login").rule).toBe("S2c"); // a lure
+    expect(at("ai.plnar.ChubbSnap", "Chubb Home Claims", "Jane Doe").evidence.precision_cap).toBeUndefined(); // individual
+  });
+
+  it("the canonical domain is context only as a literal, dot-preserving token", () => {
+    const aave = B("Aave", "aave.com", { sector: "crypto" });
+    const ctxOf = (name: string, description: string) => classifyAppV2(aave, L(name, "Jane Doe", { description }), ctx()).evidence.context;
+    expect(ctxOf("Aave.com Lending", "Visit aave.com for more.")).toBe(true); // in the name too: still context
+    expect(ctxOf("Aave Lending", "Visit www.aave.com.")).toBe(true);
+    expect(ctxOf("Aave Lending", "Aave com is a recipe app.")).toBe(false);
+    expect(ctxOf("Aave Lending", "See myaave.com or aave.com-recipes.example.")).toBe(false);
   });
 
   it("banca / banco / banque count as a bank (R7); the wider organisation markers", () => {
