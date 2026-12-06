@@ -13,7 +13,7 @@ import { createRequire } from "node:module";
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { handlePauseFeed, handleTriggerAll, handleTriggerFeed, handleUnpauseFeed, handleUpdateFeed } from "../src/handlers/feeds";
-import { feedModules } from "../src/feeds";
+import { feedModules, isRunnableFeed } from "../src/feeds";
 import { runAllFeeds } from "../src/lib/feedRunner";
 import { resetTelemetryRouteCache } from "../src/lib/db-route";
 import { hasSqlite, d1FromSqlite, fakeKv, type SqliteDb } from "./sqlite-d1-harness";
@@ -100,21 +100,21 @@ describe.skipIf(!hasSqlite())("handleUnpauseFeed — audit + manual-pause guard"
     handleUnpauseFeed(new Request(`https://x/api/feeds/${name}/unpause${query}`, { method: "POST" }), env, name, "usr_admin");
 
   it("an auto-paused feed unpauses, resets feed_status and writes one feed_unpause audit row", async () => {
-    seedFeed(db, "f_auto", 0, "auto:consecutive_failures");
-    const res = await call("f_auto");
+    seedFeed(db, "urlhaus", 0, "auto:consecutive_failures");
+    const res = await call("urlhaus");
     expect(res.status).toBe(200);
-    expect(rowOf(db, "feed_configs", "f_auto")).toMatchObject({ enabled: 1, paused_reason: null });
-    expect(rowOf(db, "feed_status", "f_auto")).toMatchObject({ health_status: "healthy", consecutive_failures: 0, last_error: null });
+    expect(rowOf(db, "feed_configs", "urlhaus")).toMatchObject({ enabled: 1, paused_reason: null });
+    expect(rowOf(db, "feed_status", "urlhaus")).toMatchObject({ health_status: "healthy", consecutive_failures: 0, last_error: null });
     expect(audits).toEqual([{
-      userId: "usr_admin", action: "feed_unpause", resourceType: "feed", resourceId: "f_auto", outcome: "success",
-      details: { feed_name: "f_auto", prior_enabled: 0, prior_paused_reason: "auto:consecutive_failures", force: false },
+      userId: "usr_admin", action: "feed_unpause", resourceType: "feed", resourceId: "urlhaus", outcome: "success",
+      details: { feed_name: "urlhaus", prior_enabled: 0, prior_paused_reason: "auto:consecutive_failures", force: false },
     }]);
   });
 
   it("the bare 'manual' reason (Pause button) unpauses without force", async () => {
-    seedFeed(db, "f_btn", 0, "manual");
-    expect((await call("f_btn")).status).toBe(200);
-    expect(rowOf(db, "feed_configs", "f_btn")).toMatchObject({ enabled: 1, paused_reason: null });
+    seedFeed(db, "openphish", 0, "manual");
+    expect((await call("openphish")).status).toBe(200);
+    expect(rowOf(db, "feed_configs", "openphish")).toMatchObject({ enabled: 1, paused_reason: null });
     expect(audits.map((a) => a.action)).toEqual(["feed_unpause"]);
   });
 
@@ -143,9 +143,25 @@ describe.skipIf(!hasSqlite())("handleUnpauseFeed — audit + manual-pause guard"
   });
 
   it("force=true (not '1') does not count as force", async () => {
-    seedFeed(db, "f_m", 0, "manual:keep_off");
-    expect((await call("f_m", "?force=true")).status).toBe(409);
-    expect(rowOf(db, "feed_configs", "f_m")).toMatchObject({ enabled: 0, paused_reason: "manual:keep_off" });
+    seedFeed(db, "phishdestroy", 0, "manual:keep_off");
+    expect((await call("phishdestroy", "?force=true")).status).toBe(409);
+    expect(rowOf(db, "feed_configs", "phishdestroy")).toMatchObject({ enabled: 0, paused_reason: "manual:keep_off" });
+  });
+
+  it("a feed with no ingestion module → 409 even with ?force=1, nothing changed, refusal audited", async () => {
+    seedFeed(db, "phishtank", 0, "auto:consecutive_failures");
+    const before = rowOf(db, "feed_configs", "phishtank");
+    const res = await call("phishtank", "?force=1");
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toContain("no ingestion module");
+    expect(rowOf(db, "feed_configs", "phishtank")).toEqual(before);
+    expect(audits.map((a) => [a.action, a.outcome, a.details.reason])).toEqual([["feed_unpause_refused", "denied", "no_feed_module"]]);
+  });
+
+  it("certstream (no FeedModule, run by its Durable Object) still unpauses", async () => {
+    seedFeed(db, "certstream", 0, "auto:consecutive_failures");
+    expect((await call("certstream")).status).toBe(200);
+    expect(rowOf(db, "feed_configs", "certstream")).toMatchObject({ enabled: 1, paused_reason: null });
   });
 
   it("an unknown feed is 404 with no audit row", async () => {
@@ -154,7 +170,7 @@ describe.skipIf(!hasSqlite())("handleUnpauseFeed — audit + manual-pause guard"
   });
 
   it("a concurrent change between read and write → 409, feed_status untouched, audited as failure", async () => {
-    seedFeed(db, "f_race", 0, "auto:consecutive_failures");
+    seedFeed(db, "threatfox", 0, "auto:consecutive_failures");
     // Simulate a concurrent manual pause landing after the handler's read:
     // intercept the batch and flip the row first.
     const realDb = d1FromSqlite(db);
@@ -163,15 +179,15 @@ describe.skipIf(!hasSqlite())("handleUnpauseFeed — audit + manual-pause guard"
       DB: {
         prepare: realDb.prepare.bind(realDb),
         batch: async (stmts: D1PreparedStatement[]) => {
-          db.prepare("UPDATE feed_configs SET paused_reason = 'manual:licence' WHERE feed_name = 'f_race'").run();
+          db.prepare("UPDATE feed_configs SET paused_reason = 'manual:licence' WHERE feed_name = 'threatfox'").run();
           return realDb.batch(stmts);
         },
       } as unknown as D1Database,
     } as Env;
-    const res = await call("f_race");
+    const res = await call("threatfox");
     expect(res.status).toBe(409);
-    expect(rowOf(db, "feed_configs", "f_race")).toMatchObject({ enabled: 0, paused_reason: "manual:licence" });
-    expect(rowOf(db, "feed_status", "f_race")).toMatchObject({ health_status: "degraded", consecutive_failures: 7 });
+    expect(rowOf(db, "feed_configs", "threatfox")).toMatchObject({ enabled: 0, paused_reason: "manual:licence" });
+    expect(rowOf(db, "feed_status", "threatfox")).toMatchObject({ health_status: "degraded", consecutive_failures: 7 });
     expect(audits).toHaveLength(1);
     expect(audits[0]).toMatchObject({ action: "feed_unpause", outcome: "failure", details: { reason: "concurrent_change" } });
   });
@@ -196,13 +212,13 @@ describe.skipIf(!hasSqlite())("handleUpdateFeed (PATCH) — enabled changes guar
     );
 
   it("re-enabling an auto-paused feed works and writes one feed_update_enable row", async () => {
-    seedFeed(db, "f_auto", 0, "auto:consecutive_failures");
-    const res = await patch("f_auto", { enabled: true });
+    seedFeed(db, "urlhaus", 0, "auto:consecutive_failures");
+    const res = await patch("urlhaus", { enabled: true });
     expect(res.status).toBe(200);
-    expect(rowOf(db, "feed_configs", "f_auto")).toMatchObject({ enabled: 1, paused_reason: null });
+    expect(rowOf(db, "feed_configs", "urlhaus")).toMatchObject({ enabled: 1, paused_reason: null });
     expect(audits).toEqual([{
-      userId: "usr_admin", action: "feed_update_enable", resourceType: "feed", resourceId: "f_auto", outcome: "success",
-      details: { feed_name: "f_auto", prior_enabled: 0, prior_paused_reason: "auto:consecutive_failures", enabled: true, force: false, fields: [], changed: {} },
+      userId: "usr_admin", action: "feed_update_enable", resourceType: "feed", resourceId: "urlhaus", outcome: "success",
+      details: { feed_name: "urlhaus", prior_enabled: 0, prior_paused_reason: "auto:consecutive_failures", enabled: true, force: false, fields: [], changed: {} },
     }]);
   });
 
@@ -231,9 +247,9 @@ describe.skipIf(!hasSqlite())("handleUpdateFeed (PATCH) — enabled changes guar
   });
 
   it("disabling writes 'manual' and a feed_update_disable row", async () => {
-    seedFeed(db, "f_on", 1, null);
-    expect((await patch("f_on", { enabled: false })).status).toBe(200);
-    expect(rowOf(db, "feed_configs", "f_on")).toMatchObject({ enabled: 0, paused_reason: "manual" });
+    seedFeed(db, "sslbl", 1, null);
+    expect((await patch("sslbl", { enabled: false })).status).toBe(200);
+    expect(rowOf(db, "feed_configs", "sslbl")).toMatchObject({ enabled: 0, paused_reason: "manual" });
     expect(audits).toHaveLength(1);
     expect(audits[0]).toMatchObject({ action: "feed_update_disable", outcome: "success", details: { prior_enabled: 1, prior_paused_reason: null, enabled: false } });
   });
@@ -258,13 +274,24 @@ describe.skipIf(!hasSqlite())("handleUpdateFeed (PATCH) — enabled changes guar
     expect(audits[0]!.details).toEqual({ feed_name: "spamhaus_dbl", fields: ["display_name", "rate_limit"], changed: { display_name: "DBL", rate_limit: 9 } });
   });
 
+  it("enabling a feed with no ingestion module → 409 even with ?force=1; disabling it still works", async () => {
+    seedFeed(db, "c2_tracker", 0, "manual:retired");
+    const before = rowOf(db, "feed_configs", "c2_tracker");
+    const res = await patch("c2_tracker", { enabled: true }, "?force=1");
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toContain("no ingestion module");
+    expect(rowOf(db, "feed_configs", "c2_tracker")).toEqual(before);
+    expect(audits.map((a) => [a.action, a.details.reason])).toEqual([["feed_update_refused", "no_feed_module"]]);
+    expect((await patch("c2_tracker", { enabled: false })).status).toBe(200);
+  });
+
   it("an enabled change on an unknown feed is 404 with no audit row", async () => {
     expect((await patch("ghost", { enabled: true })).status).toBe(404);
     expect(audits).toEqual([]);
   });
 
   it("a concurrent change between read and write → 409, nothing changed, audited as failure", async () => {
-    seedFeed(db, "f_race", 0, "auto:consecutive_failures");
+    seedFeed(db, "threatfox", 0, "auto:consecutive_failures");
     const realDb = d1FromSqlite(db);
     let reads = 0;
     env = {
@@ -278,7 +305,7 @@ describe.skipIf(!hasSqlite())("handleUpdateFeed (PATCH) — enabled changes guar
               bind: (...a: unknown[]) => ({
                 first: async () => {
                   const r = await stmt.bind(...a).first();
-                  if (reads++ === 0) db.prepare("UPDATE feed_configs SET paused_reason = 'manual:licence' WHERE feed_name = 'f_race'").run();
+                  if (reads++ === 0) db.prepare("UPDATE feed_configs SET paused_reason = 'manual:licence' WHERE feed_name = 'threatfox'").run();
                   return r;
                 },
               }),
@@ -289,9 +316,9 @@ describe.skipIf(!hasSqlite())("handleUpdateFeed (PATCH) — enabled changes guar
         batch: realDb.batch.bind(realDb),
       } as unknown as D1Database,
     } as Env;
-    const res = await patch("f_race", { enabled: true });
+    const res = await patch("threatfox", { enabled: true });
     expect(res.status).toBe(409);
-    expect(rowOf(db, "feed_configs", "f_race")).toMatchObject({ enabled: 0, paused_reason: "manual:licence" });
+    expect(rowOf(db, "feed_configs", "threatfox")).toMatchObject({ enabled: 0, paused_reason: "manual:licence" });
     expect(audits).toHaveLength(1);
     expect(audits[0]).toMatchObject({ action: "feed_update_enable", outcome: "failure", details: { reason: "concurrent_change" } });
   });
@@ -378,56 +405,56 @@ describe.skipIf(!hasSqlite())("trigger / trigger-all / pause / PATCH audit + mas
   });
 
   it("pause writes a feed_pause row with the prior state", async () => {
-    seedFeed(db, "f_on", 1, null);
-    expect((await handlePauseFeed(post("/api/feeds/f_on/pause"), env, "f_on", "usr_admin")).status).toBe(200);
-    expect(rowOf(db, "feed_configs", "f_on")).toMatchObject({ enabled: 0, paused_reason: "manual" });
+    seedFeed(db, "sslbl", 1, null);
+    expect((await handlePauseFeed(post("/api/feeds/sslbl/pause"), env, "sslbl", "usr_admin")).status).toBe(200);
+    expect(rowOf(db, "feed_configs", "sslbl")).toMatchObject({ enabled: 0, paused_reason: "manual" });
     expect(audits).toEqual([{
-      userId: "usr_admin", action: "feed_pause", resourceType: "feed", resourceId: "f_on", outcome: "success",
-      details: { feed_name: "f_on", prior_enabled: 1, prior_paused_reason: null },
+      userId: "usr_admin", action: "feed_pause", resourceType: "feed", resourceId: "sslbl", outcome: "success",
+      details: { feed_name: "sslbl", prior_enabled: 1, prior_paused_reason: null },
     }]);
   });
 
   it("pause is pinned to the read state: a concurrent change → 409, row untouched, audited as failure", async () => {
-    seedFeed(db, "f_race", 1, null);
+    seedFeed(db, "threatfox", 1, null);
     const realDb = d1FromSqlite(db);
     env = {
       ...env,
       DB: {
         prepare: (sql: string) => {
           if (/^UPDATE feed_configs/.test(sql.trim())) {
-            db.prepare("UPDATE feed_configs SET enabled = 0, paused_reason = 'auto:consecutive_failures' WHERE feed_name = 'f_race'").run();
+            db.prepare("UPDATE feed_configs SET enabled = 0, paused_reason = 'auto:consecutive_failures' WHERE feed_name = 'threatfox'").run();
           }
           return realDb.prepare(sql);
         },
         batch: realDb.batch.bind(realDb),
       } as unknown as D1Database,
     } as Env;
-    const res = await handlePauseFeed(post("/api/feeds/f_race/pause"), env, "f_race", "usr_admin");
+    const res = await handlePauseFeed(post("/api/feeds/threatfox/pause"), env, "threatfox", "usr_admin");
     expect(res.status).toBe(409);
-    expect(rowOf(db, "feed_configs", "f_race")).toMatchObject({ enabled: 0, paused_reason: "auto:consecutive_failures" });
+    expect(rowOf(db, "feed_configs", "threatfox")).toMatchObject({ enabled: 0, paused_reason: "auto:consecutive_failures" });
     expect(audits[0]).toMatchObject({ action: "feed_pause", outcome: "failure", details: { reason: "concurrent_change" } });
   });
 
   it("PATCH without `enabled` writes a feed_update row; source_url's query is redacted", async () => {
-    seedFeed(db, "f_cfg", 1, null);
+    seedFeed(db, "blocklist_de", 1, null);
     const res = await handleUpdateFeed(
-      new Request("https://x/api/feeds/f_cfg", { method: "PATCH", body: JSON.stringify({ source_url: "https://feed.example/list.json?apikey=SECRET123", rate_limit: 3 }) }),
-      env, "f_cfg", "usr_admin",
+      new Request("https://x/api/feeds/blocklist_de", { method: "PATCH", body: JSON.stringify({ source_url: "https://feed.example/list.json?apikey=SECRET123", rate_limit: 3 }) }),
+      env, "blocklist_de", "usr_admin",
     );
     expect(res.status).toBe(200);
     expect(audits).toEqual([{
-      userId: "usr_admin", action: "feed_update", resourceType: "feed", resourceId: "f_cfg", outcome: "success",
-      details: { feed_name: "f_cfg", fields: ["source_url", "rate_limit"], changed: { source_url: "https://feed.example/list.json [query redacted]", rate_limit: 3 } },
+      userId: "usr_admin", action: "feed_update", resourceType: "feed", resourceId: "blocklist_de", outcome: "success",
+      details: { feed_name: "blocklist_de", fields: ["source_url", "rate_limit"], changed: { source_url: "https://feed.example/list.json [query redacted]", rate_limit: 3 } },
     }]);
     expect(JSON.stringify(audits)).not.toContain("SECRET123");
   });
 
   it("PATCH responses mask api_key_encrypted and taxii_username", async () => {
-    seedFeed(db, "f_cred", 0, "auto:consecutive_failures");
-    db.prepare("UPDATE feed_configs SET api_key_encrypted = 'enc-key-abcd1234', taxii_username = 'svc-user-9876' WHERE feed_name = 'f_cred'").run();
+    seedFeed(db, "feodo", 0, "auto:consecutive_failures");
+    db.prepare("UPDATE feed_configs SET api_key_encrypted = 'enc-key-abcd1234', taxii_username = 'svc-user-9876' WHERE feed_name = 'feodo'").run();
     for (const body of [{ rate_limit: 2 }, { enabled: true }]) {
       const res = await handleUpdateFeed(
-        new Request("https://x/api/feeds/f_cred", { method: "PATCH", body: JSON.stringify(body) }), env, "f_cred", "usr_admin",
+        new Request("https://x/api/feeds/feodo", { method: "PATCH", body: JSON.stringify(body) }), env, "feodo", "usr_admin",
       );
       expect(res.status).toBe(200);
       const data = ((await res.json()) as { data: Record<string, unknown> }).data;
@@ -446,21 +473,21 @@ describe.skipIf(!hasSqlite())("trigger / trigger-all / pause / PATCH audit + mas
   });
 
   it("unpause clears feed_status.next_retry_at", async () => {
-    seedFeed(db, "f_auto", 0, "auto:consecutive_failures");
-    expect(rowOf(db, "feed_status", "f_auto").next_retry_at).not.toBeNull();
-    expect((await handleUnpauseFeed(post("/api/feeds/f_auto/unpause"), env, "f_auto", "usr_admin")).status).toBe(200);
-    expect(rowOf(db, "feed_status", "f_auto").next_retry_at).toBeNull();
+    seedFeed(db, "urlhaus", 0, "auto:consecutive_failures");
+    expect(rowOf(db, "feed_status", "urlhaus").next_retry_at).not.toBeNull();
+    expect((await handleUnpauseFeed(post("/api/feeds/urlhaus/unpause"), env, "urlhaus", "usr_admin")).status).toBe(200);
+    expect(rowOf(db, "feed_status", "urlhaus").next_retry_at).toBeNull();
   });
 
   it("autoRecoverStalePausedFeeds (via runAllFeeds) clears next_retry_at and leaves manual: pauses alone", async () => {
     seedFeed(db, "f_stale", 0, "auto:consecutive_failures");
-    seedFeed(db, "f_manual", 0, SPAMHAUS_REASON);
+    seedFeed(db, "cins_army", 0, SPAMHAUS_REASON);
     db.prepare("UPDATE feed_status SET last_failure = datetime('now', '-5 hours')").run();
     await runAllFeeds(env, {});
     expect(rowOf(db, "feed_configs", "f_stale")).toMatchObject({ enabled: 1, paused_reason: null });
     expect(rowOf(db, "feed_status", "f_stale")).toMatchObject({ next_retry_at: null, consecutive_failures: 0 });
-    expect(rowOf(db, "feed_configs", "f_manual")).toMatchObject({ enabled: 0, paused_reason: SPAMHAUS_REASON });
-    expect(rowOf(db, "feed_status", "f_manual").next_retry_at).not.toBeNull();
+    expect(rowOf(db, "feed_configs", "cins_army")).toMatchObject({ enabled: 0, paused_reason: SPAMHAUS_REASON });
+    expect(rowOf(db, "feed_status", "cins_army").next_retry_at).not.toBeNull();
   });
 });
 
@@ -499,6 +526,26 @@ describe.skipIf(!hasSqlite())("feed repair migrations on a telemetry-schema DB",
       expect(countOf(db, "SELECT COUNT(*) AS n FROM feed_pull_history WHERE feed_name = 'urlscanio'")).toBe(1);
     }
     expect(readFileSync(resolve(TEL_DIR, "0004_remove_urlscanio_feed.sql"), "utf8")).toContain("mirrors migrations/0341_remove_urlscanio_feed.sql");
+  });
+
+  it("0349 (core) and its telemetry mirror 0006 switch the six retired feeds back off with a manual: reason", () => {
+    const retired = ["phishtank", "phishstats", "cryptoscamdb", "talos_ips", "c2_tracker", "hibp_stealer_logs"];
+    for (const [dir, file] of [[CORE_DIR, "0349_redisable_retired_feeds.sql"], [TEL_DIR, "0006_redisable_retired_feeds.sql"]] as const) {
+      const db = telemetryDb({ before: "0003_" });
+      // The 2026-11-09 state: enabled, reason cleared.
+      for (const name of retired) seedFeed(db, name, 1, null);
+      seedFeed(db, "urlhaus", 1, null);
+      applyFile(db, resolve(dir, file));
+      for (const name of retired) {
+        expect(isRunnableFeed(name)).toBe(false);
+        const cfg = rowOf(db, "feed_configs", name) as { enabled: number; paused_reason: string };
+        expect(cfg.enabled).toBe(0);
+        expect(cfg.paused_reason.startsWith("manual:retired-2026-10-30")).toBe(true);
+        expect(rowOf(db, "feed_status", name)).toMatchObject({ health_status: "disabled", consecutive_failures: 0, next_retry_at: null });
+      }
+      expect(rowOf(db, "feed_configs", "urlhaus")).toMatchObject({ enabled: 1, paused_reason: null });
+    }
+    expect(readFileSync(resolve(TEL_DIR, "0006_redisable_retired_feeds.sql"), "utf8")).toContain("mirrors migrations/0349_redisable_retired_feeds.sql");
   });
 });
 

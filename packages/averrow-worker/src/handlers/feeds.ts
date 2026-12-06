@@ -8,7 +8,7 @@
 import { json } from "../lib/cors";
 import { FeedTimeoutError, runAllFeeds, runFeedOnDemand } from "../lib/feedRunner";
 import type { FeedConfigRow } from "../lib/feedRunner";
-import { feedModules, findFeedModule } from "../feeds";
+import { feedModules, findFeedModule, isRunnableFeed } from "../feeds";
 import type { Env, UpdateFeedBody } from "../types";
 import { familyStore, resolveFamily } from "../lib/db-route";
 import { audit } from "../lib/audit";
@@ -337,6 +337,14 @@ export async function handleUpdateFeed(request: Request, env: Env, feedName: str
       fields: Object.keys(changed),
       changed,
     };
+
+    if (enabling && !isRunnableFeed(feedName)) {
+      await audit(env, {
+        action: "feed_update_refused", userId, resourceType: "feed", resourceId: feedName,
+        details: { ...details, reason: "no_feed_module" }, outcome: "denied", request,
+      });
+      return json({ success: false, error: NO_MODULE_ERROR(feedName) }, 409, origin);
+    }
 
     if (enabling && isManualDecisionPause(existing.paused_reason) && !force) {
       await audit(env, {
@@ -730,6 +738,14 @@ export async function handleFeedsOverview(request: Request, env: Env): Promise<R
 // and then looped through auto-pause / auto-recovery.
 export const MANUAL_PAUSE_PREFIX = "manual:";
 
+// A feed_configs row with no registered module (a retired feed whose code
+// was removed) can never run: enabling it only makes Flight Control's
+// silent-ingest watchdog fire. Refused outright, `?force=1` or not — on
+// 2026-11-09 the five feeds retired by migration 0311 were re-enabled and
+// raised "Ingest stalled" until migration 0349 switched them off again.
+const NO_MODULE_ERROR = (feedName: string): string =>
+  `Feed "${feedName}" has no ingestion module (retired or removed), so it cannot be enabled.`;
+
 export function isManualDecisionPause(pausedReason: string | null | undefined): boolean {
   return typeof pausedReason === "string" && pausedReason.startsWith(MANUAL_PAUSE_PREFIX);
 }
@@ -750,6 +766,19 @@ export async function handleUnpauseFeed(request: Request, env: Env, feedName: st
     if (!existing) return json({ success: false, error: "Feed not found" }, 404, origin);
 
     const prior = { prior_enabled: existing.enabled, prior_paused_reason: existing.paused_reason };
+
+    if (!isRunnableFeed(feedName)) {
+      await audit(env, {
+        action: "feed_unpause_refused",
+        userId,
+        resourceType: "feed",
+        resourceId: feedName,
+        details: { feed_name: feedName, ...prior, force, reason: "no_feed_module" },
+        outcome: "denied",
+        request,
+      });
+      return json({ success: false, error: NO_MODULE_ERROR(feedName) }, 409, origin);
+    }
 
     if (isManualDecisionPause(existing.paused_reason) && !force) {
       await audit(env, {

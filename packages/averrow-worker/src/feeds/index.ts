@@ -220,6 +220,18 @@ export const enrichmentModules: Record<string, FeedModule> = {
   pulsedive,
 };
 
+/**
+ * feed_configs rows that legitimately have no FeedModule: they are fed by
+ * something other than runAllFeeds. certstream is written by the
+ * CertStreamMonitor Durable Object (it updates feed_status itself).
+ */
+export const NON_MODULE_FEEDS: ReadonlySet<string> = new Set(["certstream"]);
+
+/** True when a feed_configs row has something that can run it (a module, or NON_MODULE_FEEDS). */
+export function isRunnableFeed(feedName: string): boolean {
+  return findFeedModule(feedName) !== null || NON_MODULE_FEEDS.has(feedName);
+}
+
 /** Which registry a feed module lives in — decides how it is run. */
 export type FeedModuleKind = "ingest" | "enrichment" | "social";
 

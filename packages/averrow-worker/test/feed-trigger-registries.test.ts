@@ -267,7 +267,10 @@ describe.skipIf(!hasSqlite())("feed state changes drop the page caches + reset i
     cache = fakeKv(Object.fromEntries(FEEDS_CACHE_KEYS.map((k) => [k, "stale"])));
     env = { DB: d1FromSqlite(db), CACHE: cache, AUDIT_DB: auditStub(audits) } as unknown as Env;
     seedFeed(db, "zz_f", "ingest", 0, "auto:consecutive_failures");
+    // Enabling needs a runnable module (migration 0349 guard): a throwaway stub.
+    (feedModules as Record<string, FeedModule>)["zz_f"] = { ingest: async () => ({ itemsFetched: 0, itemsNew: 0, itemsDuplicate: 0, itemsError: 0 }) };
   });
+  afterEach(() => { delete (feedModules as Record<string, FeedModule>)["zz_f"]; });
 
   const allDropped = () => FEEDS_CACHE_KEYS.every((k) => !cache.store.has(k));
   const reseed = () => { for (const k of FEEDS_CACHE_KEYS) cache.store.set(k, "stale"); };
