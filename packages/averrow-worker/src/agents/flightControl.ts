@@ -2213,6 +2213,12 @@ export interface AiFailingAgentRow {
  * recorded a failure, so a healthy row cannot win and blank the diagnosis. char(31) is the unit separator — it cannot occur in a
  * JSON-encoded payload.
  */
+/*
+ * `+agent_id` (SELECT and GROUP BY) keeps the planner on the created_at range
+ * of idx_agent_outputs_created_at: a bare `GROUP BY agent_id` walks the whole
+ * (agent_id, created_at) covering index to satisfy the grouping order — 64,670
+ * rows per FC tick on prod telemetry (2026-12-06) vs 155 with the hint.
+ */
 export async function readAiFailingAgents(
   env: Env | undefined,
   core: D1Database,
@@ -2223,7 +2229,7 @@ export async function readAiFailingAgents(
     await historyParts(env, 'agent_outputs', { core }),
     () => ({
       sql: `
-        SELECT agent_id,
+        SELECT +agent_id AS agent_id,
                SUM(COALESCE(CAST(json_extract(details, '$.aiCallsAttempted') AS INTEGER), 0)) AS attempted,
                SUM(COALESCE(CAST(json_extract(details, '$.aiCallsSucceeded') AS INTEGER), 0)) AS succeeded,
                MAX(CASE WHEN json_extract(details, '$.aiFirstError') IS NOT NULL
@@ -2236,7 +2242,7 @@ export async function readAiFailingAgents(
            AND (CASE WHEN json_valid(details)
                      THEN json_extract(details, '$.aiCallsAttempted')
                      ELSE NULL END) IS NOT NULL/*split*/
-         GROUP BY agent_id
+         GROUP BY +agent_id
       `,
       binds: [`-${windowHours} hours`],
     }),

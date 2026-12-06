@@ -24,6 +24,7 @@ const SRC = resolve(__dirname, "..", "src");
 const read = (f: string) => readFileSync(resolve(SRC, f), "utf8");
 const AGENTS = read("handlers/agents.ts");
 const WF = read("lib/workflow-agent-stats.ts");
+const FC = read("agents/flightControl.ts");
 
 type Case = { name: string; sql: string; table: "agent_runs" | "agent_outputs" | "agent_activity_log"; alias?: string; walkIndex: string };
 
@@ -35,6 +36,7 @@ const CASES: Case[] = [
   { name: "recentTickRows", sql: sqlContaining(AGENTS, ["AS bucket", "FROM agent_runs"]), table: "agent_runs", walkIndex: "idx_agent_runs_agent" },
   { name: "avgDurations", sql: sqlContaining(AGENTS, ["avg_duration_ms", "FROM agent_runs", "-1 day"]), table: "agent_runs", walkIndex: "idx_agent_runs_agent" },
   { name: "handleAgentStats todayRuns", sql: sqlContaining(AGENTS, ["'start of day'", "FROM agent_runs"]), table: "agent_runs", walkIndex: "idx_agent_runs_agent" },
+  { name: "flightControl readAiFailingAgents", sql: sqlContaining(FC, ["AS attempted", "FROM agent_outputs"]), table: "agent_outputs", walkIndex: "idx_agent_outputs_agent" },
   { name: "getWorkflowAgentStats", sql: sqlContaining(WF, ["FROM agent_activity_log a"]), table: "agent_activity_log", alias: "a", walkIndex: "idx_activity_agent" },
 ];
 
