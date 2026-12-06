@@ -175,7 +175,7 @@ describe("feed mutations bust feeds_aggregate_stats:v1", () => {
   });
 
   it("handleUnpauseFeed busts both feeds_overview:v2 and feeds_aggregate_stats:v1", async () => {
-    const res = await handleUnpauseFeed(mutateReq(), env, "some_feed", "usr_test");
+    const res = await handleUnpauseFeed(mutateReq(), env, "urlhaus", "usr_test");
     expect(res.status).toBe(200);
     expect(kv.store.has("feeds_overview:v2")).toBe(false);
     expect(kv.store.has("feeds_aggregate_stats:v1")).toBe(false);
