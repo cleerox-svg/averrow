@@ -68,7 +68,7 @@ import { noLayers, LENS_DEFS, type LayerToggles } from './lib/lenses';
 import { wallExitProjection, readProjBeforeWall, writeProjBeforeWall, type Projection } from './lib/projection';
 import { dataNeeds, relevantFailures } from './lib/mode-data';
 import { clearOverlayKind } from './lib/overlay-visibility';
-import { formatClock, oldestStaleAt, staleSinceForNeeds } from './lib/staleness';
+import { formatStaleTime, staleHintText, staleState, staleStateForNeeds } from './lib/staleness';
 import { selectionLngLat, type MapSelection } from './lib/selection';
 import { usePrefersReducedMotion } from './lib/use-motion';
 import { resolveDrill, isPending, drillToPatch, selPatch, type DrillTarget, type DrillData } from './lib/drill';
@@ -82,7 +82,7 @@ import { AnimationClock } from './lib/animation-clock';
 import { CYCLE_LENGTH, periodToMs } from './lib/trips';
 import { countryName } from './lib/country-name';
 import { TAKEDOWN_ROLE_NOTE, useCanSeeTakedowns, useTakedownAccess } from './lib/use-takedown-access';
-import { computeLayout, cameraInsets, chipPlacement, railMaxHeight, initialSheetPx, DOCK_WIDTH, RAIL_TOP, TIMELINE_H } from './lib/layout';
+import { CHIP_ROW_GAP, computeLayout, cameraInsets, chipPlacement, railMaxHeight, initialSheetPx, DOCK_WIDTH, RAIL_TOP, TIMELINE_H } from './lib/layout';
 import { useElementSize, useMeasuredHeight } from './lib/use-element-width';
 import { useViewportHeight } from './lib/use-viewport-height';
 import { useLayerShortcuts } from './lib/use-layer-shortcuts';
@@ -339,7 +339,7 @@ export function ObservatoryV3() {
   });
   const loadError = failures.length > 0 || (isBotMode && !!botError);
   // Refresh failed but the old data is still on screen: say how old it is (oldest of the queries this view uses).
-  const staleSince = staleSinceForNeeds(needs, {
+  const stale = staleStateForNeeds(needs, {
     nodes: threatsQ, arcs: arcsQ, heatmap: heatmapQ, stats: statsQ, bot: { data: botData, error: botRawError, dataUpdatedAt: botUpdatedAt },
     operations: L.operationsQ, movements: L.movementsQ, providers: L.providersQ, overindex: L.overindexQ, campaigns: L.campaignsQ,
     actors: L.actorsQ, timeline: L.timelineQ, velocity: L.velocityQ, takedownsCountry: L.takedownCountriesQ, takedownsProvider: L.takedownProvidersQ,
@@ -372,6 +372,8 @@ export function ObservatoryV3() {
   // must not flip to the new period until THAT data has arrived.
   const statsUpdating = needs.stats && statsQ.isUpdating;
   const isInitialLoading = activeQueries.some(q => q.isLoading);
+  const showUpdatingPill = !isBotMode && (isInitialLoading || isUpdating);
+  const staleText = stale ? staleHintText(stale, false) : null;
   const isFetching = activeQueries.some(q => q.isFetching) || (isBotMode && botLoading);
 
   // Refresh: invalidate every observatory query (lenses included) + the side panel's widgets.
@@ -626,7 +628,7 @@ export function ObservatoryV3() {
       ? { threats_mapped: stats.threats_mapped, threats_total: stats.threats_total }
       : null,
   });
-  const overlayStaleAt = overlayKind ? oldestStaleAt([threatsQ, statsQ]) : null;
+  const overlayStale = overlayKind ? staleState([threatsQ, statsQ]) : null;
 
   const periodLabel = PERIOD_LABELS[period];
   // While the new period loads, the numbers still belong to the previous one: keep
@@ -1038,7 +1040,8 @@ export function ObservatoryV3() {
             totalThreats={stats?.threats_total ?? 0}
             timeWindow={periodLabel}
             sourceLabel={source === 'all' ? null : SOURCE_LABELS[source]}
-            asOf={overlayStaleAt !== null ? formatClock(overlayStaleAt) : null}
+            refreshFailed={overlayStale !== null}
+            asOf={overlayStale?.at != null ? formatStaleTime(overlayStale.at) : null}
           />
         )}
       </div>
@@ -1046,43 +1049,41 @@ export function ObservatoryV3() {
       {/* New-threat announcements and control changes for screen readers. */}
       <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">{announcement}</div>
       <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">{announceToggle}</div>
+      {/* Persistent so the change is announced (a status element mounted with its text often is not). The full sentence,
+          whatever the viewport; the visible pill and the overlay qualifier are aria-hidden. */}
+      <div className="sr-only" role="status" aria-live="polite" aria-atomic="true" data-testid="observatory-stale-announcer">{staleText ?? ''}</div>
 
-      {/* Subtle loading / updating pill over the map (no skeleton). */}
-      {!isBotMode && (isInitialLoading || isUpdating) && (
+      {/* Status pills over the map (no skeleton): one centred column, under the filter chips when present, so neither can
+          cover the other. Non-interactive; the stale pill is aria-hidden (the announcer above says it). */}
+      {(showUpdatingPill || stale !== null) && (
         <div
-          role="status"
-          className={`absolute left-1/2 -translate-x-1/2 px-3 py-1 rounded-full pointer-events-none ${LABEL}`}
+          className="absolute left-1/2 -translate-x-1/2 flex flex-col items-center gap-1 pointer-events-none"
           style={{
-            top: layout.topInset,
-            zIndex: Z_CHROME,
-            background: 'var(--bg-card-deep)',
-            border: '1px solid var(--border-base)',
-            color: 'var(--primary-text)',
-          }}
-        >
-          {isUpdating ? `Updating to ${periodLabel}…` : 'Loading…'}
-        </div>
-      )}
-
-      {/* Refresh failed but the previous data is still drawn: say how old it is. Out of the way: small, non-interactive,
-          sits under the "Updating" pill when both show, short wording on a phone. */}
-      {staleSince !== null && (
-        <div
-          role="status"
-          aria-live="polite"
-          data-testid="observatory-stale-hint"
-          className={`absolute left-1/2 -translate-x-1/2 px-2.5 py-0.5 rounded-full pointer-events-none truncate ${BODY}`}
-          style={{
-            top: layout.topInset + (!isBotMode && (isInitialLoading || isUpdating) ? 30 : 0),
+            top: layout.topInset + (chipRowHeight > 0 ? chipRowHeight + CHIP_ROW_GAP : 0),
             maxWidth: 'calc(100% - 24px)',
-            zIndex: Z_CHROME,
-            background: 'var(--bg-card-deep)',
-            border: '1px solid var(--border-base)',
-            color: 'var(--text-tertiary)',
+            zIndex: Z_CHROME + 1,
           }}
         >
-          <span aria-hidden className="inline-block w-1.5 h-1.5 rounded-full mr-1.5 align-middle" style={{ background: 'var(--sev-medium)' }} />
-          {phone ? `Data from ${formatClock(staleSince)} · retrying` : `Showing data from ${formatClock(staleSince)} · refresh failed, retrying`}
+          {showUpdatingPill && (
+            <div
+              role="status"
+              className={`px-3 py-1 rounded-full ${LABEL}`}
+              style={{ background: 'var(--bg-card-deep)', border: '1px solid var(--border-base)', color: 'var(--primary-text)' }}
+            >
+              {isUpdating ? `Updating to ${periodLabel}…` : 'Loading…'}
+            </div>
+          )}
+          {stale !== null && (
+            <div
+              aria-hidden="true"
+              data-testid="observatory-stale-hint"
+              className={`px-2.5 py-0.5 rounded-full truncate max-w-full ${BODY}`}
+              style={{ background: 'var(--bg-card-deep)', border: '1px solid var(--border-base)', color: 'var(--text-tertiary)' }}
+            >
+              <span className="inline-block w-1.5 h-1.5 rounded-full mr-1.5 align-middle" style={{ background: 'var(--sev-medium)' }} />
+              {staleHintText(stale, phone)}
+            </div>
+          )}
         </div>
       )}
 

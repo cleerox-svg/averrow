@@ -11,11 +11,12 @@ interface ObservatoryOverlayProps {
   totalThreats: number;
   /** Optional source-filter label, e.g. "Spam Trap" (omit for all sources). */
   sourceLabel?: string | null;
-  /** Local time the claim was last confirmed ("13:05"); set only when the latest refresh failed, so the message is dated rather than asserted as current. */
+  /** The latest refresh failed and this claim comes from earlier data: `asOf` is when it was last confirmed ("13:05 UTC"), null if unknown. */
+  refreshFailed?: boolean;
   asOf?: string | null;
 }
 
-export function ObservatoryOverlay({ kind, timeWindow, totalThreats, sourceLabel, asOf }: ObservatoryOverlayProps) {
+export function ObservatoryOverlay({ kind, timeWindow, totalThreats, sourceLabel, refreshFailed, asOf }: ObservatoryOverlayProps) {
   const scope = sourceLabel ? ` from ${sourceLabel}` : '';
   const isClear = kind === 'clear';
 
@@ -52,9 +53,11 @@ export function ObservatoryOverlay({ kind, timeWindow, totalThreats, sourceLabel
             ? `No threats recorded${scope} in the ${timeWindow} window`
             : `${totalThreats.toLocaleString()} threat${totalThreats === 1 ? '' : 's'}${scope} in the ${timeWindow} window have no map position yet`}
         </p>
-        {asOf && (
-          <p className="text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
-            As of {asOf} &middot; latest refresh failed
+        {refreshFailed && (
+          // aria-hidden: the page's status region announces the same fact once.
+          <p aria-hidden="true" className="text-xs mt-1" style={{ color: 'var(--text-tertiary)' }}>
+            <span className="inline-block w-1.5 h-1.5 rounded-full mr-1.5 align-middle" style={{ background: 'var(--sev-medium)' }} />
+            {asOf ? `As of ${asOf} · latest refresh failed` : 'Latest refresh failed'}
           </p>
         )}
       </div>
