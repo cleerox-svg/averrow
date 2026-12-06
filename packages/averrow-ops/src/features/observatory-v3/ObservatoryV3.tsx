@@ -68,6 +68,7 @@ import { noLayers, LENS_DEFS, type LayerToggles } from './lib/lenses';
 import { wallExitProjection, readProjBeforeWall, writeProjBeforeWall, type Projection } from './lib/projection';
 import { dataNeeds, relevantFailures } from './lib/mode-data';
 import { clearOverlayKind } from './lib/overlay-visibility';
+import { formatClock, oldestStaleAt, staleSinceForNeeds } from './lib/staleness';
 import { selectionLngLat, type MapSelection } from './lib/selection';
 import { usePrefersReducedMotion } from './lib/use-motion';
 import { resolveDrill, isPending, drillToPatch, selPatch, type DrillTarget, type DrillData } from './lib/drill';
@@ -305,7 +306,9 @@ export function ObservatoryV3() {
 
   // Bot share: fetched only while that scene is active (days=7), painted on the country shapes.
   const isBotMode = needs.bot;
-  const { data: botData, isLoading: botLoading, error: botError, refetch: refetchBot } = useBotTraffic(7, { enabled: isBotMode });
+  const { data: botData, isLoading: botLoading, error: botRawError, dataUpdatedAt: botUpdatedAt, refetch: refetchBot } = useBotTraffic(7, { enabled: isBotMode });
+  // Same rule as every other query: a failed refetch over bot data already drawn is not a load failure.
+  const botError = failedWithoutData({ error: botRawError, data: botData });
   const botPoints = useMemo(() => buildBotDensityPoints(botData?.bot_density), [botData?.bot_density]);
   // Colour stops are tokens read from the DOM: re-resolved after any appearance attribute lands.
   const botStops = useMemo(() => resolveScaleStops(), [appearanceVersion]);
@@ -335,6 +338,12 @@ export function ObservatoryV3() {
     takedownsProvider: failedWithoutData(L.takedownProvidersQ),
   });
   const loadError = failures.length > 0 || (isBotMode && !!botError);
+  // Refresh failed but the old data is still on screen: say how old it is (oldest of the queries this view uses).
+  const staleSince = staleSinceForNeeds(needs, {
+    nodes: threatsQ, arcs: arcsQ, heatmap: heatmapQ, stats: statsQ, bot: { data: botData, error: botRawError, dataUpdatedAt: botUpdatedAt },
+    operations: L.operationsQ, movements: L.movementsQ, providers: L.providersQ, overindex: L.overindexQ, campaigns: L.campaignsQ,
+    actors: L.actorsQ, timeline: L.timelineQ, velocity: L.velocityQ, takedownsCountry: L.takedownCountriesQ, takedownsProvider: L.takedownProvidersQ,
+  });
   const retryFailed = useCallback(() => {
     if (failures.includes('nodes')) void threatsQ.refetch();
     if (failures.includes('stats')) void statsQ.refetch();
@@ -607,15 +616,17 @@ export function ObservatoryV3() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `settled` is derived from the listed query states
   }, [wall, drill, state.node, state.arc, state.shared, sel, threatsQ.isFetching, threatsQ.data, arcsQ.isFetching, arcsQ.data, L.operationsQ.isFetching, L.operationsQ.data, L.providersQ.isFetching, L.providersQ.data, L.campaignsQ.isFetching, L.campaignsQ.data, L.movementsQ.isFetching, L.movementsQ.data, update]);
 
-  // "Threat Landscape Clear" — only when verified for THIS view.
+  // "Threat Landscape Clear" — only when verified for THIS view. A failed refresh keeps the last verified data, so the
+  // claim stays but is dated (`overlayAsOf`); data that never loaded, or belongs to the previous selection, never counts.
   const overlayKind = mapFatal ? null : clearOverlayKind({
     mode: mapMode,
-    nodesReady: needs.nodes && layers.nodes && threatsQ.data !== undefined && !threatsQ.error && !threatsQ.isUpdating,
+    nodesReady: needs.nodes && layers.nodes && threatsQ.data !== undefined && !threatsQ.isUpdating,
     nodeCount: threats.length,
-    stats: stats && !statsQ.error && !statsQ.isUpdating
+    stats: stats && !statsQ.isUpdating
       ? { threats_mapped: stats.threats_mapped, threats_total: stats.threats_total }
       : null,
   });
+  const overlayStaleAt = overlayKind ? oldestStaleAt([threatsQ, statsQ]) : null;
 
   const periodLabel = PERIOD_LABELS[period];
   // While the new period loads, the numbers still belong to the previous one: keep
@@ -843,7 +854,7 @@ export function ObservatoryV3() {
       model: L.baselineModel, q: qState(L.overindexQ), measure,
       snapshotDate: L.overindexQ.data?.meta.radar_snapshot_date ?? null,
       geometryError: L.geometry.error, period: L.overindexQ.data?.meta.period ?? null,
-      bot: { model: botModel, q: { isLoading: botLoading, error: botError as Error | null, refetch: () => refetchBot() } },
+      bot: { model: botModel, q: { isLoading: botLoading, error: botError, refetch: () => refetchBot() } },
     },
     campaigns: { model: L.campaignsModel, q: qState(L.campaignsQ) },
     velocity: { model: L.velocityModel, q: qState(L.velocityQ) },
@@ -867,7 +878,7 @@ export function ObservatoryV3() {
     movement: { ...L.movementsQ, count: L.movementModel ? L.movementModel.hops.filter(h => !h.id.endsWith(':w')).length + L.movementModel.pulses.length : null, events: L.movements?.length ?? 0 },
     hosting: { ...L.providersQ, count: L.hostingModel ? L.hostingModel.rings.length : null },
     baseline: { ...L.overindexQ, count: L.baselineModel ? L.baselineModel.rows.size : null },
-    bot: { isLoading: botLoading, error: botError as Error | null, count: botModel ? botModel.rows.size : null },
+    bot: { isLoading: botLoading, error: botError, count: botModel ? botModel.rows.size : null },
     campaigns: { ...L.campaignsQ, count: L.campaignsModel ? L.campaignsModel.drawn.size : null },
     actors: { ...L.actorDetailQ, selected: !!actorId, countries: L.actorModel ? L.actorModel.countries.length : null, empty: !!L.actorModel && L.actorModel.empty },
   });
@@ -887,7 +898,7 @@ export function ObservatoryV3() {
   }, [lens, fast, L.velocityModel, measure, takedownsOn, tdWindow, L.takedownProviderModel, L.takedownCountryModel, L.providers, L.operationsQ.data, L.overindex, botPoints, L.campaigns, L.movements, L.actorList]);
   const panelQuery = lens === 'hosting' ? (takedownsOn ? L.takedownProvidersQ : L.providersQ)
     : lens === 'operations' ? L.operationsQ
-      : lens === 'baseline' ? (measure === 'bot' ? { isLoading: botLoading, error: botError as Error | null, refetch: () => refetchBot() } : takedownsOn ? L.takedownCountriesQ : L.overindexQ)
+      : lens === 'baseline' ? (measure === 'bot' ? { isLoading: botLoading, error: botError, refetch: () => refetchBot() } : takedownsOn ? L.takedownCountriesQ : L.overindexQ)
         : lens === 'campaigns' ? L.campaignsQ
           : lens === 'movement' ? L.movementsQ
             : lens === 'actors' ? L.actorsQ : fast ? L.velocityQ : null;
@@ -1027,6 +1038,7 @@ export function ObservatoryV3() {
             totalThreats={stats?.threats_total ?? 0}
             timeWindow={periodLabel}
             sourceLabel={source === 'all' ? null : SOURCE_LABELS[source]}
+            asOf={overlayStaleAt !== null ? formatClock(overlayStaleAt) : null}
           />
         )}
       </div>
@@ -1049,6 +1061,28 @@ export function ObservatoryV3() {
           }}
         >
           {isUpdating ? `Updating to ${periodLabel}…` : 'Loading…'}
+        </div>
+      )}
+
+      {/* Refresh failed but the previous data is still drawn: say how old it is. Out of the way: small, non-interactive,
+          sits under the "Updating" pill when both show, short wording on a phone. */}
+      {staleSince !== null && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="observatory-stale-hint"
+          className={`absolute left-1/2 -translate-x-1/2 px-2.5 py-0.5 rounded-full pointer-events-none truncate ${BODY}`}
+          style={{
+            top: layout.topInset + (!isBotMode && (isInitialLoading || isUpdating) ? 30 : 0),
+            maxWidth: 'calc(100% - 24px)',
+            zIndex: Z_CHROME,
+            background: 'var(--bg-card-deep)',
+            border: '1px solid var(--border-base)',
+            color: 'var(--text-tertiary)',
+          }}
+        >
+          <span aria-hidden className="inline-block w-1.5 h-1.5 rounded-full mr-1.5 align-middle" style={{ background: 'var(--sev-medium)' }} />
+          {phone ? `Data from ${formatClock(staleSince)} · retrying` : `Showing data from ${formatClock(staleSince)} · refresh failed, retrying`}
         </div>
       )}
 

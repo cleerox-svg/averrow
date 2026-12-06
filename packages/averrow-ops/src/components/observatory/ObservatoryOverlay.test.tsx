@@ -22,6 +22,13 @@ describe('ObservatoryOverlay', () => {
     expect(screen.getByText(/1,200 threats in the 30D window have no map position yet/)).toBeInTheDocument();
   });
 
+  it('dates the claim when the latest refresh failed, and says nothing extra otherwise', () => {
+    const { rerender } = render(<ObservatoryOverlay kind="clear" timeWindow="7D" totalThreats={0} />);
+    expect(screen.queryByText(/As of/)).not.toBeInTheDocument();
+    rerender(<ObservatoryOverlay kind="clear" timeWindow="7D" totalThreats={0} asOf="13:05" />);
+    expect(screen.getByText('As of 13:05 · latest refresh failed')).toBeInTheDocument();
+  });
+
   it('uses no hard-coded white/amber utility colours (light-theme safe)', () => {
     const { container } = render(<ObservatoryOverlay kind="clear" timeWindow="7D" totalThreats={0} />);
     expect(container.innerHTML).not.toMatch(/text-white|border-white|amber-[0-9]/);

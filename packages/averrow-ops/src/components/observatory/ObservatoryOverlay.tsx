@@ -11,9 +11,11 @@ interface ObservatoryOverlayProps {
   totalThreats: number;
   /** Optional source-filter label, e.g. "Spam Trap" (omit for all sources). */
   sourceLabel?: string | null;
+  /** Local time the claim was last confirmed ("13:05"); set only when the latest refresh failed, so the message is dated rather than asserted as current. */
+  asOf?: string | null;
 }
 
-export function ObservatoryOverlay({ kind, timeWindow, totalThreats, sourceLabel }: ObservatoryOverlayProps) {
+export function ObservatoryOverlay({ kind, timeWindow, totalThreats, sourceLabel, asOf }: ObservatoryOverlayProps) {
   const scope = sourceLabel ? ` from ${sourceLabel}` : '';
   const isClear = kind === 'clear';
 
@@ -50,6 +52,11 @@ export function ObservatoryOverlay({ kind, timeWindow, totalThreats, sourceLabel
             ? `No threats recorded${scope} in the ${timeWindow} window`
             : `${totalThreats.toLocaleString()} threat${totalThreats === 1 ? '' : 's'}${scope} in the ${timeWindow} window have no map position yet`}
         </p>
+        {asOf && (
+          <p className="text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
+            As of {asOf} &middot; latest refresh failed
+          </p>
+        )}
       </div>
     </div>
   );
