@@ -467,7 +467,7 @@ export async function threatAggregate(
     // Only when EVERY attempted read failed does compute throw (→ 500, and
     // nothing is cached).
     const sectionErrors: SectionErrors = {};
-    // A Set: the unfiltered headline is two reads (base + cube) in one section.
+    // A Set: a section can be attempted more than once (e.g. the base-fed sections).
     const attempted = new Set<string>();
     const soft = <T>(section: string, fallback: T, fn: () => Promise<T>): (() => Promise<T>) => {
       attempted.add(section);
