@@ -200,7 +200,7 @@ describe("daily briefing agent-run contract", () => {
 
     const event = {
       cron: "43 13 * * *",
-      scheduledTime: Date.parse("2026-07-12T13:13:00Z"),
+      scheduledTime: Date.parse("2026-07-12T13:43:00Z"),
       type: "scheduled",
     } as unknown as ScheduledEvent;
 

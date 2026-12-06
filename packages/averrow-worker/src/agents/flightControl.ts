@@ -1545,8 +1545,8 @@ export const flightControlAgent: AgentModule = {
     mark('feed_paused_emit');
 
     // ── N6c: briefing-silent self-monitor ────────────────────────
-    // The daily threat briefing is dispatched at hour 13:00 UTC by
-    // the orchestrator cron. If no successful row exists in
+    // The daily threat briefing is dispatched at 13:43 UTC by
+    // its dedicated `43 13 * * *` cron. If no successful row exists in
     // threat_briefings for the last 36h, fire a critical
     // platform_briefing_silent notification. group_key dedup keeps
     // this firing at most once per 12 hours.

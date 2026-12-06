@@ -106,7 +106,7 @@ not_found_handling = "404-page"
 #   :09 (hly)  cartographer
 #   :10 (6h)   strategist
 #   :11 (6h)   sparrow
-#   :13 (6h)   app_store_monitor  |  13:13 daily briefing
+#   :13 (6h)   app_store_monitor
 #   :14 (6h)   dark_web_monitor
 #   :15 (6h)   social discovery + monitor
 #   :16 (00:16) brand-score daily batch
@@ -121,6 +121,7 @@ not_found_handling = "404-page"
 #   :28 (00:28, 12:28) daily_snapshots (brand + provider, per-type repair)
 #   :29 (2h)   nrd_hagezi ingest feed (NRD list diff + R2 archive)
 #   :41 (00:41) observer daily briefing
+#   :43 (13:43) daily briefing (13:13 until 2026-12-06)
 #   :47 (6h)   cube-healer (00:47 = 14-day cold heal; moved off :12 2026-11-29)
 #   */10       page_capture          ← PHISH_PAGE_CAPTURE_SPEC_2026-10
 #   14:24 Mon  tenant weekly digest
