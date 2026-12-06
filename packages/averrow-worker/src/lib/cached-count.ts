@@ -205,9 +205,12 @@ export async function peekCountEntry(
  * The stored envelope shape + KV key prefix + padded `expirationTtl` are
  * IDENTICAL to the PUT path in `cachedCount`, so a subsequent
  * `cachedCount(env, key, ttlSeconds, …)` parses this as a fresh hit.
- * Keep the `ttlSeconds` passed here equal to the reader's TTL. Best-effort:
+ * Keep the `ttlSeconds` passed here equal to the reader's TTL. Never throws:
  * a missing `CACHE` binding or a KV failure is swallowed, exactly like
  * `cachedCount`'s own PUT — priming the cache must never break the caller.
+ * Resolves true only when the KV put resolved; false when `ttlSeconds <= 0`,
+ * CACHE is unbound, or the put threw (a caller whose job is the cached count,
+ * e.g. Navigator's DNS-drainable recount, reports that as a failed save).
  *
  * Typed against a minimal `{ CACHE?: KVNamespace }` (rather than the full
  * `Env`) so narrow Workflow env shapes with an optional CACHE binding can
@@ -218,15 +221,17 @@ export async function seedCount(
   key: string,
   value: number,
   ttlSeconds: number,
-): Promise<void> {
-  if (ttlSeconds <= 0 || !env.CACHE) return;
+): Promise<boolean> {
+  if (ttlSeconds <= 0 || !env.CACHE) return false;
   try {
     const entry: CachedEntry = { v: value, t: Date.now() };
     await env.CACHE.put(CACHE_PREFIX + key, JSON.stringify(entry), {
       expirationTtl: Math.max(ttlSeconds * 2, 60),
     });
+    return true;
   } catch {
     // Non-fatal — same contract as cachedCount's PUT.
+    return false;
   }
 }
 

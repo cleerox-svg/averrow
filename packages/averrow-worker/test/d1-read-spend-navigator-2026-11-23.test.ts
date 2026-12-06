@@ -412,6 +412,22 @@ describe("velocity diagnostics block", () => {
       expect(await runVelocityDiagRecount({ env, nowMs: Date.parse("2026-11-23T17:05:00Z") })).toEqual({ ran: false, reason: "claimed" });
     });
 
+    it("a failed KV save of the computed block is an error result, not ran:true", async () => {
+      const kv = fakeKv();
+      const failingKv = {
+        ...kv,
+        get: kv.get,
+        put: async (key: string, value: string) => {
+          if (key === `cv:${VELOCITY_DIAG_CACHE_KEY}`) throw new Error("kv put outage");
+          await kv.put(key, value);
+        },
+      } as unknown as KVNamespace;
+      const env = { DB: d1FromSqlite(raw), CACHE: failingKv } as unknown as Env;
+      const r = await runVelocityDiagRecount({ env, nowMs: Date.parse("2026-11-23T05:00:00Z"), pauseMs: 0, chunkRows: 300 });
+      expect(r).toEqual({ ran: false, reason: "error", error: "velocity diag computed but not saved to KV" });
+      expect(await readVelocityDiag(env)).toBeNull();
+    });
+
     it("a D1 error stores nothing and never throws", async () => {
       const kv = fakeKv();
       const env = {

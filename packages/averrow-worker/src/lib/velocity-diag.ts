@@ -262,7 +262,9 @@ export async function runVelocityDiagRecount(opts: {
     const start = Date.now();
     const rows = await computeVelocityGroupsChunked(store(env, "core"), { chunkRows: opts.chunkRows, pauseMs: opts.pauseMs });
     const block = foldVelocityDistribution(rows);
-    await seedValue(env, VELOCITY_DIAG_CACHE_KEY, block, VELOCITY_DIAG_TTL_S);
+    if (!(await seedValue(env, VELOCITY_DIAG_CACHE_KEY, block, VELOCITY_DIAG_TTL_S))) {
+      return { ran: false, reason: "error", error: "velocity diag computed but not saved to KV" };
+    }
     return { ran: true, total: block.total, durationMs: Date.now() - start };
   } catch (err) {
     return { ran: false, reason: "error", error: err instanceof Error ? err.message : String(err) };

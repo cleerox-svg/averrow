@@ -166,7 +166,7 @@ describe("seedCount", () => {
   });
 
   it("round-trip: a seeded value is served as a cachedCount hit without calling compute", async () => {
-    await seedCount(env, "test.seed.hit", 42, 3600);
+    expect(await seedCount(env, "test.seed.hit", 42, 3600)).toBe(true);
 
     const failCompute = vi.fn(() => {
       throw new Error("compute should not have been called — seeded value should hit");
@@ -204,11 +204,11 @@ describe("seedCount", () => {
   });
 
   it("no-ops without throwing when env has no CACHE binding", async () => {
-    await expect(seedCount({}, "test.seed.nocache", 1, 3600)).resolves.toBeUndefined();
+    await expect(seedCount({}, "test.seed.nocache", 1, 3600)).resolves.toBe(false);
   });
 
   it("does not write when ttlSeconds <= 0 (subsequent cachedCount misses and computes)", async () => {
-    await seedCount(env, "test.seed.zerottl", 42, 0);
+    expect(await seedCount(env, "test.seed.zerottl", 42, 0)).toBe(false);
     expect(kv.store.has("cc:test.seed.zerottl")).toBe(false);
 
     await seedCount(env, "test.seed.negttl", 42, -5);
@@ -229,7 +229,7 @@ describe("seedCount", () => {
 
     await expect(
       seedCount(throwingEnv, "test.seed.putthrows", 42, 3600),
-    ).resolves.toBeUndefined();
+    ).resolves.toBe(false);
     expect(throwingKv.put).toHaveBeenCalledOnce();
   });
 });

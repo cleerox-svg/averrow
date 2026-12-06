@@ -245,14 +245,19 @@ async function computeThreatAggregateBase(
 
 /**
  * Recompute the base and write it to KV (cube_healer, every 6h). Throws on a
- * failed scan and leaves the previous entry in place.
+ * failed scan and leaves the previous entry in place; also throws when the
+ * scan succeeded but the KV write did not land (no CACHE binding or a failed
+ * put), so cube_healer records it instead of reporting a refresh that saved
+ * nothing.
  */
 export async function refreshThreatAggregateBase(env: Env, db: AggregateReadDb): Promise<ThreatAggregateBase> {
   const base = await computeThreatAggregateBase(db, {
     pauseMs: THREAT_AGGREGATE_BASE_PAUSE_MS,
     retryDeadline: Date.now() + THREAT_AGGREGATE_BASE_REFRESH_BUDGET_MS,
   });
-  await seedValue(env, THREAT_AGGREGATE_BASE_KEY, base, THREAT_AGGREGATE_BASE_TTL_S);
+  if (!(await seedValue(env, THREAT_AGGREGATE_BASE_KEY, base, THREAT_AGGREGATE_BASE_TTL_S))) {
+    throw new Error("threat aggregate base computed but not saved to KV");
+  }
   return base;
 }
 
