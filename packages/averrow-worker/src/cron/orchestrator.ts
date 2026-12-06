@@ -89,7 +89,7 @@ async function runScheduled(event: ScheduledEvent, env: Env, ctx: ExecutionConte
     return;
   }
 
-  // ─── Daily briefing: dedicated trigger (13 13 * * *, once a day at 13:13 UTC) ───
+  // ─── Daily briefing: dedicated trigger (43 13 * * *, once a day at 13:43 UTC) ───
   // Runs in its own scheduled invocation so it gets a fresh CPU/wall
   // budget instead of competing with the hourly mesh. Previously the
   // briefing was gated at hour===13 inside runThreatFeedScan, but
@@ -98,7 +98,7 @@ async function runScheduled(event: ScheduledEvent, env: Env, ctx: ExecutionConte
   // as zero `cron:daily` entries despite the orchestrator firing
   // hourly. Manual `user:` triggers continued to work because they
   // came in via fetch with a fresh budget.
-  if (event.cron === '13 13 * * *') {
+  if (event.cron === '43 13 * * *') {
     try {
       const today = new Date(event.scheduledTime).toISOString().slice(0, 10);
       let existing: { count: number } | null = null;
@@ -916,7 +916,7 @@ async function runScheduled(event: ScheduledEvent, env: Env, ctx: ExecutionConte
   }
 
   // Daily at hour 13: per-user notification digest envelopes.
-  // The briefing email itself moved to a dedicated `13 13 * * *` cron
+  // The briefing email itself moved to a dedicated `43 13 * * *` cron
   // trigger (see handleScheduled above) — gating it inside the hourly
   // mesh exhausted the worker budget every day before the briefing
   // could run, leaving the threat_briefings table without a single

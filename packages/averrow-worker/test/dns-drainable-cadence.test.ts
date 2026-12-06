@@ -78,6 +78,18 @@ describe("runDnsDrainableRecount (Navigator)", () => {
     expect(compute).not.toHaveBeenCalled();
   });
 
+  it("a failed KV save of the count is an error result, not ran:true", async () => {
+    const { env, kv } = envWith();
+    const put = kv.put;
+    (kv as unknown as { put: typeof put }).put = async (key, value, opts) => {
+      if (key === KV_KEY) throw new Error("kv put outage");
+      return put(key, value, opts);
+    };
+    const r = await runDnsDrainableRecount({ env, nowMs: RECOUNT_AT, recount: async () => 5 });
+    expect(r).toEqual({ ran: false, reason: "error", error: "dns drainable count computed but not saved to KV" });
+    expect(kv.store.has(KV_KEY)).toBe(false);
+  });
+
   it("an entry < 1h old skips (later ticks in the hour, or diagnostics computed it)", async () => {
     const { env } = envWith({ [KV_KEY]: entry(10_000, 30 * 60) });
     const recount = vi.fn(async () => 1);

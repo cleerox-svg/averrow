@@ -68,6 +68,7 @@ import { noLayers, LENS_DEFS, type LayerToggles } from './lib/lenses';
 import { wallExitProjection, readProjBeforeWall, writeProjBeforeWall, type Projection } from './lib/projection';
 import { dataNeeds, relevantFailures } from './lib/mode-data';
 import { clearOverlayKind } from './lib/overlay-visibility';
+import { formatStaleTime, staleHintText, staleState, staleStateForNeeds } from './lib/staleness';
 import { selectionLngLat, type MapSelection } from './lib/selection';
 import { usePrefersReducedMotion } from './lib/use-motion';
 import { resolveDrill, isPending, drillToPatch, selPatch, type DrillTarget, type DrillData } from './lib/drill';
@@ -81,7 +82,7 @@ import { AnimationClock } from './lib/animation-clock';
 import { CYCLE_LENGTH, periodToMs } from './lib/trips';
 import { countryName } from './lib/country-name';
 import { TAKEDOWN_ROLE_NOTE, useCanSeeTakedowns, useTakedownAccess } from './lib/use-takedown-access';
-import { computeLayout, cameraInsets, chipPlacement, railMaxHeight, initialSheetPx, DOCK_WIDTH, RAIL_TOP, TIMELINE_H } from './lib/layout';
+import { CHIP_ROW_GAP, computeLayout, cameraInsets, chipPlacement, railMaxHeight, initialSheetPx, DOCK_WIDTH, RAIL_TOP, TIMELINE_H } from './lib/layout';
 import { useElementSize, useMeasuredHeight } from './lib/use-element-width';
 import { useViewportHeight } from './lib/use-viewport-height';
 import { useLayerShortcuts } from './lib/use-layer-shortcuts';
@@ -305,7 +306,9 @@ export function ObservatoryV3() {
 
   // Bot share: fetched only while that scene is active (days=7), painted on the country shapes.
   const isBotMode = needs.bot;
-  const { data: botData, isLoading: botLoading, error: botError, refetch: refetchBot } = useBotTraffic(7, { enabled: isBotMode });
+  const { data: botData, isLoading: botLoading, error: botRawError, dataUpdatedAt: botUpdatedAt, refetch: refetchBot } = useBotTraffic(7, { enabled: isBotMode });
+  // Same rule as every other query: a failed refetch over bot data already drawn is not a load failure.
+  const botError = failedWithoutData({ error: botRawError, data: botData });
   const botPoints = useMemo(() => buildBotDensityPoints(botData?.bot_density), [botData?.bot_density]);
   // Colour stops are tokens read from the DOM: re-resolved after any appearance attribute lands.
   const botStops = useMemo(() => resolveScaleStops(), [appearanceVersion]);
@@ -335,6 +338,12 @@ export function ObservatoryV3() {
     takedownsProvider: failedWithoutData(L.takedownProvidersQ),
   });
   const loadError = failures.length > 0 || (isBotMode && !!botError);
+  // Refresh failed but the old data is still on screen: say how old it is (oldest of the queries this view uses).
+  const stale = staleStateForNeeds(needs, {
+    nodes: threatsQ, arcs: arcsQ, heatmap: heatmapQ, stats: statsQ, bot: { data: botData, error: botRawError, dataUpdatedAt: botUpdatedAt },
+    operations: L.operationsQ, movements: L.movementsQ, providers: L.providersQ, overindex: L.overindexQ, campaigns: L.campaignsQ,
+    actors: L.actorsQ, timeline: L.timelineQ, velocity: L.velocityQ, takedownsCountry: L.takedownCountriesQ, takedownsProvider: L.takedownProvidersQ,
+  });
   const retryFailed = useCallback(() => {
     if (failures.includes('nodes')) void threatsQ.refetch();
     if (failures.includes('stats')) void statsQ.refetch();
@@ -363,6 +372,8 @@ export function ObservatoryV3() {
   // must not flip to the new period until THAT data has arrived.
   const statsUpdating = needs.stats && statsQ.isUpdating;
   const isInitialLoading = activeQueries.some(q => q.isLoading);
+  const showUpdatingPill = !isBotMode && (isInitialLoading || isUpdating);
+  const staleText = stale ? staleHintText(stale, false) : null;
   const isFetching = activeQueries.some(q => q.isFetching) || (isBotMode && botLoading);
 
   // Refresh: invalidate every observatory query (lenses included) + the side panel's widgets.
@@ -607,15 +618,17 @@ export function ObservatoryV3() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `settled` is derived from the listed query states
   }, [wall, drill, state.node, state.arc, state.shared, sel, threatsQ.isFetching, threatsQ.data, arcsQ.isFetching, arcsQ.data, L.operationsQ.isFetching, L.operationsQ.data, L.providersQ.isFetching, L.providersQ.data, L.campaignsQ.isFetching, L.campaignsQ.data, L.movementsQ.isFetching, L.movementsQ.data, update]);
 
-  // "Threat Landscape Clear" — only when verified for THIS view.
+  // "Threat Landscape Clear" — only when verified for THIS view. A failed refresh keeps the last verified data, so the
+  // claim stays but is dated (`overlayAsOf`); data that never loaded, or belongs to the previous selection, never counts.
   const overlayKind = mapFatal ? null : clearOverlayKind({
     mode: mapMode,
-    nodesReady: needs.nodes && layers.nodes && threatsQ.data !== undefined && !threatsQ.error && !threatsQ.isUpdating,
+    nodesReady: needs.nodes && layers.nodes && threatsQ.data !== undefined && !threatsQ.isUpdating,
     nodeCount: threats.length,
-    stats: stats && !statsQ.error && !statsQ.isUpdating
+    stats: stats && !statsQ.isUpdating
       ? { threats_mapped: stats.threats_mapped, threats_total: stats.threats_total }
       : null,
   });
+  const overlayStale = overlayKind ? staleState([threatsQ, statsQ]) : null;
 
   const periodLabel = PERIOD_LABELS[period];
   // While the new period loads, the numbers still belong to the previous one: keep
@@ -843,7 +856,7 @@ export function ObservatoryV3() {
       model: L.baselineModel, q: qState(L.overindexQ), measure,
       snapshotDate: L.overindexQ.data?.meta.radar_snapshot_date ?? null,
       geometryError: L.geometry.error, period: L.overindexQ.data?.meta.period ?? null,
-      bot: { model: botModel, q: { isLoading: botLoading, error: botError as Error | null, refetch: () => refetchBot() } },
+      bot: { model: botModel, q: { isLoading: botLoading, error: botError, refetch: () => refetchBot() } },
     },
     campaigns: { model: L.campaignsModel, q: qState(L.campaignsQ) },
     velocity: { model: L.velocityModel, q: qState(L.velocityQ) },
@@ -867,7 +880,7 @@ export function ObservatoryV3() {
     movement: { ...L.movementsQ, count: L.movementModel ? L.movementModel.hops.filter(h => !h.id.endsWith(':w')).length + L.movementModel.pulses.length : null, events: L.movements?.length ?? 0 },
     hosting: { ...L.providersQ, count: L.hostingModel ? L.hostingModel.rings.length : null },
     baseline: { ...L.overindexQ, count: L.baselineModel ? L.baselineModel.rows.size : null },
-    bot: { isLoading: botLoading, error: botError as Error | null, count: botModel ? botModel.rows.size : null },
+    bot: { isLoading: botLoading, error: botError, count: botModel ? botModel.rows.size : null },
     campaigns: { ...L.campaignsQ, count: L.campaignsModel ? L.campaignsModel.drawn.size : null },
     actors: { ...L.actorDetailQ, selected: !!actorId, countries: L.actorModel ? L.actorModel.countries.length : null, empty: !!L.actorModel && L.actorModel.empty },
   });
@@ -887,7 +900,7 @@ export function ObservatoryV3() {
   }, [lens, fast, L.velocityModel, measure, takedownsOn, tdWindow, L.takedownProviderModel, L.takedownCountryModel, L.providers, L.operationsQ.data, L.overindex, botPoints, L.campaigns, L.movements, L.actorList]);
   const panelQuery = lens === 'hosting' ? (takedownsOn ? L.takedownProvidersQ : L.providersQ)
     : lens === 'operations' ? L.operationsQ
-      : lens === 'baseline' ? (measure === 'bot' ? { isLoading: botLoading, error: botError as Error | null, refetch: () => refetchBot() } : takedownsOn ? L.takedownCountriesQ : L.overindexQ)
+      : lens === 'baseline' ? (measure === 'bot' ? { isLoading: botLoading, error: botError, refetch: () => refetchBot() } : takedownsOn ? L.takedownCountriesQ : L.overindexQ)
         : lens === 'campaigns' ? L.campaignsQ
           : lens === 'movement' ? L.movementsQ
             : lens === 'actors' ? L.actorsQ : fast ? L.velocityQ : null;
@@ -1027,6 +1040,8 @@ export function ObservatoryV3() {
             totalThreats={stats?.threats_total ?? 0}
             timeWindow={periodLabel}
             sourceLabel={source === 'all' ? null : SOURCE_LABELS[source]}
+            refreshFailed={overlayStale !== null}
+            asOf={overlayStale?.at != null ? formatStaleTime(overlayStale.at) : null}
           />
         )}
       </div>
@@ -1034,21 +1049,41 @@ export function ObservatoryV3() {
       {/* New-threat announcements and control changes for screen readers. */}
       <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">{announcement}</div>
       <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">{announceToggle}</div>
+      {/* Persistent so the change is announced (a status element mounted with its text often is not). The full sentence,
+          whatever the viewport; the visible pill and the overlay qualifier are aria-hidden. */}
+      <div className="sr-only" role="status" aria-live="polite" aria-atomic="true" data-testid="observatory-stale-announcer">{staleText ?? ''}</div>
 
-      {/* Subtle loading / updating pill over the map (no skeleton). */}
-      {!isBotMode && (isInitialLoading || isUpdating) && (
+      {/* Status pills over the map (no skeleton): one centred column, under the filter chips when present, so neither can
+          cover the other. Non-interactive; the stale pill is aria-hidden (the announcer above says it). */}
+      {(showUpdatingPill || stale !== null) && (
         <div
-          role="status"
-          className={`absolute left-1/2 -translate-x-1/2 px-3 py-1 rounded-full pointer-events-none ${LABEL}`}
+          className="absolute left-1/2 -translate-x-1/2 flex flex-col items-center gap-1 pointer-events-none"
           style={{
-            top: layout.topInset,
-            zIndex: Z_CHROME,
-            background: 'var(--bg-card-deep)',
-            border: '1px solid var(--border-base)',
-            color: 'var(--primary-text)',
+            top: layout.topInset + (chipRowHeight > 0 ? chipRowHeight + CHIP_ROW_GAP : 0),
+            maxWidth: 'calc(100% - 24px)',
+            zIndex: Z_CHROME + 1,
           }}
         >
-          {isUpdating ? `Updating to ${periodLabel}…` : 'Loading…'}
+          {showUpdatingPill && (
+            <div
+              role="status"
+              className={`px-3 py-1 rounded-full ${LABEL}`}
+              style={{ background: 'var(--bg-card-deep)', border: '1px solid var(--border-base)', color: 'var(--primary-text)' }}
+            >
+              {isUpdating ? `Updating to ${periodLabel}…` : 'Loading…'}
+            </div>
+          )}
+          {stale !== null && (
+            <div
+              aria-hidden="true"
+              data-testid="observatory-stale-hint"
+              className={`px-2.5 py-0.5 rounded-full truncate max-w-full ${BODY}`}
+              style={{ background: 'var(--bg-card-deep)', border: '1px solid var(--border-base)', color: 'var(--text-tertiary)' }}
+            >
+              <span className="inline-block w-1.5 h-1.5 rounded-full mr-1.5 align-middle" style={{ background: 'var(--sev-medium)' }} />
+              {staleHintText(stale, phone)}
+            </div>
+          )}
         </div>
       )}
 

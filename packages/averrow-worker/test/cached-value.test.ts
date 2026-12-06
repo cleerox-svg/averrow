@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { cachedValue, SINGLE_FLIGHT_MAX_WAIT_MS, SingleFlightBusyError } from "../src/lib/cached-value";
+import { cachedValue, seedValue, SINGLE_FLIGHT_MAX_WAIT_MS, SingleFlightBusyError } from "../src/lib/cached-value";
 import type { Env } from "../src/types";
 
 // Mirrors the MockKV from cached-count.test.ts. Kept inline so each
@@ -627,5 +627,34 @@ describe("cachedValue", () => {
       expect(v).toEqual({ n: "partial", degraded: true });
       expect(JSON.parse(kv.store.get("cv:plain.sf")!).v).toEqual({ n: "partial", degraded: true });
     });
+  });
+});
+
+describe("seedValue result", () => {
+  it("resolves true when the put landed, and the entry is a cachedValue hit", async () => {
+    const kv = new MockKV();
+    const env = makeEnv(kv);
+    expect(await seedValue(env, "test.seed.ok", { a: 1 }, 300)).toBe(true);
+    expect(kv.store.has("cv:test.seed.ok")).toBe(true);
+    const compute = vi.fn(async () => ({ a: 2 }));
+    expect(await cachedValue(env, "test.seed.ok", 300, compute)).toEqual({ a: 1 });
+    expect(compute).not.toHaveBeenCalled();
+  });
+
+  it("resolves false (never throws) when the KV put fails", async () => {
+    const put = vi.fn().mockRejectedValue(new Error("kv put outage"));
+    const env = { CACHE: { get: vi.fn().mockResolvedValue(null), put } } as unknown as { CACHE?: KVNamespace };
+    await expect(seedValue(env, "test.seed.putthrows", { a: 1 }, 300)).resolves.toBe(false);
+    expect(put).toHaveBeenCalledOnce();
+  });
+
+  it("resolves false without a CACHE binding", async () => {
+    await expect(seedValue({}, "test.seed.nocache", { a: 1 }, 300)).resolves.toBe(false);
+  });
+
+  it("resolves false and writes nothing when ttlSeconds <= 0", async () => {
+    const kv = new MockKV();
+    expect(await seedValue(makeEnv(kv), "test.seed.zero", 1, 0)).toBe(false);
+    expect(kv.store.size).toBe(0);
   });
 });

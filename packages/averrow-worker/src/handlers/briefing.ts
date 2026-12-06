@@ -12,7 +12,7 @@ import {
   withTimeout,
   type SectionErrors,
 } from "../lib/run-sequential";
-import { isTransientD1Error, withD1Retry } from "../lib/d1-retry";
+import { isD1OverloadError, isTransientD1Error, withD1Retry } from "../lib/d1-retry";
 import { cachedCount, THREATS_TOTAL_TTL_S } from "../lib/cached-count";
 import type { Env } from "../types";
 import { byDesc, historyParts, unionFirst, unionGrouped } from "../lib/telemetry-read";
@@ -20,7 +20,7 @@ import { familyStore } from "../lib/db-route";
 
 // ─── Agent-run contract wrapper ─────────────────────────────────
 // The daily briefing is dispatched by the orchestrator's dedicated
-// 13:13 UTC trigger (cron path: generateAndEmailBriefing) and on demand
+// 13:43 UTC trigger (cron path: generateAndEmailBriefing) and on demand
 // by handleGenerateBriefing. It is a handler, not an AgentModule, but it
 // still participates in the agent-run contract (CLAUDE.md §6) so operators
 // can see whether the daily assessment actually ran via agent_mesh /
@@ -51,6 +51,8 @@ export const BRIEFING_TIMING: {
   readBudgetMs: number;
   enrichmentChunkRows: number;
   enrichmentChunkPauseMs: number;
+  readOverloadRetries: number;
+  readOverloadWaitMs: number;
   writeTimeoutMs: number;
   writeBackoffMs: readonly number[];
   runBudgetMs: number;
@@ -65,10 +67,35 @@ export const BRIEFING_TIMING: {
   readTimeoutMs: 20_000,
   /** Once the read phase has used this much wall time, the remaining reads fall back. */
   readBudgetMs: 180_000,
-  /** threats rowid span per enrichment chunk (range seek on the table's rowid B-tree). */
-  enrichmentChunkRows: 200_000,
-  /** Pause between enrichment chunks so other requests interleave. */
-  enrichmentChunkPauseMs: 300,
+  /**
+   * threats rowid span per enrichment chunk (range seek on the table's rowid
+   * B-tree), and the pause between chunks so other requests interleave.
+   *
+   * 2026-12-06: 200K rows / 300 ms tripped D1's 10 s overload window on
+   * Nov 30 – Dec 5 whenever the :07 tick's tail (sentinel → analyst →
+   * attributor) was still running at 13:13 — the briefing's own walk then
+   * failed with the overload error and so did every core read after it.
+   * 100K / 750 ms roughly halves the walk's rows read per 10 s window (≤ ~10
+   * chunks per window ≈ 1M rows, was ≈ 2M+ at a ~0.5 s chunk) and keeps each
+   * statement short. Cost: with max(rowid) ≈ 3.3M that is 33 chunks and
+   * 32 × 750 ms = 24 s of pauses, plus ~0.3–1 s per chunk → ≈ 35–60 s, well
+   * inside readBudgetMs (180 s) with room for a few overload waits
+   * (readOverloadWaitMs) and the ~30 sections after it.
+   */
+  enrichmentChunkRows: 100_000,
+  enrichmentChunkPauseMs: 750,
+  /**
+   * A read (or enrichment chunk) rejected by D1's overload window ("Too many
+   * resources consumed within a 10 second window") waits readOverloadWaitMs —
+   * past the rolling window — and is retried, at most readOverloadRetries
+   * times per read, and never with a wait that would end past the read-phase
+   * deadline. Before 2026-12-06 the first overload failed the read at once and
+   * every following read landed in the same window and failed too (23
+   * fallback sections a day). Timeouts still end the read phase; other errors
+   * still fail the section at once.
+   */
+  readOverloadRetries: 2,
+  readOverloadWaitMs: 10_500,
   /** Ceiling per D1 write attempt (INSERT, UPDATE, agent_runs finalize, event). */
   writeTimeoutMs: 15_000,
   /** Backoff before each retry of a retry-safe briefing write; sums to > 10 s. */
@@ -124,6 +151,47 @@ export function degradingSectionErrors(errors: SectionErrors | undefined): strin
   return Object.entries(errors)
     .filter(([, msg]) => !/no such table/i.test(msg))
     .map(([key]) => key.replace(/_error$/, ""));
+}
+
+/** Max length of one section's error text in the event payload / run row. */
+export const SECTION_ERROR_MAX_CHARS = 160;
+/** Max length of agent_runs.error_message written by the briefing. */
+const RUN_ERROR_MAX_CHARS = 500;
+
+function truncate(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+/**
+ * The degrading sections' error texts (D1 / timeout / budget messages — no
+ * secrets), each truncated to SECTION_ERROR_MAX_CHARS, keyed by section name
+ * in read order. Persisted in the `briefing_generated` event payload so a
+ * fallback can be diagnosed after the fact (before 2026-12-06 only the names
+ * were kept).
+ */
+export function sectionErrorMessages(errors: SectionErrors | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!errors) return out;
+  for (const [key, msg] of Object.entries(errors)) {
+    if (/no such table/i.test(msg)) continue;
+    out[key.replace(/_error$/, "")] = truncate(msg, SECTION_ERROR_MAX_CHARS);
+  }
+  return out;
+}
+
+/**
+ * agent_runs.error_message for a partial run: the reasons (issues + the
+ * fallback-section list), then the FIRST failing section's error text — in
+ * read order that is the root cause; the sections after it usually fail as a
+ * consequence. The error text is kept whole (≤ SECTION_ERROR_MAX_CHARS); the
+ * list is shortened if the total would pass RUN_ERROR_MAX_CHARS.
+ */
+export function runErrorMessage(reasons: string[], errors: SectionErrors | undefined): string {
+  const head = reasons.join("; ");
+  const first = Object.entries(sectionErrorMessages(errors))[0];
+  if (!first) return truncate(head, RUN_ERROR_MAX_CHARS);
+  const tail = `; first error (${first[0]}): ${first[1]}`;
+  return `${truncate(head, RUN_ERROR_MAX_CHARS - tail.length)}${tail}`;
 }
 
 /**
@@ -194,7 +262,7 @@ async function withBriefingRun<T>(
               records_processed: 1,
               outputs_generated: output.briefingId > 0 ? 1 : 0,
               status: reasons.length > 0 ? "partial" : "success",
-              error_message: reasons.length > 0 ? reasons.join("; ").slice(0, 500) : null,
+              error_message: reasons.length > 0 ? runErrorMessage(reasons, output.sectionErrors) : null,
             },
           }
         : { kind: "failed", error_message: failure };
@@ -218,6 +286,7 @@ async function withBriefingRun<T>(
       briefing_id: output.briefingId > 0 ? output.briefingId : null,
       trigger,
       fallback_sections: degradingSectionErrors(output.sectionErrors),
+      section_errors: sectionErrorMessages(output.sectionErrors),
       issues: output.issues ?? [],
     });
     await withTimeout(
@@ -530,7 +599,31 @@ function endReadPhaseOnTimeout(rc: ReadCtx, err: unknown): void {
   if (isTimeoutError(err)) rc.deadline = 0;
 }
 
-/** Run one section read under the per-read timeout and the read budget. */
+/**
+ * One D1 read under the per-read timeout, riding out D1's overload window:
+ * an overload rejection waits BRIEFING_TIMING.readOverloadWaitMs (past the
+ * rolling 10 s window) and retries, at most readOverloadRetries times, and
+ * never starts a wait that would end past the read-phase deadline — then the
+ * overload error is re-thrown. A timeout or any other error re-throws at once
+ * (the caller ends the read phase on a timeout). Reads are idempotent.
+ */
+async function readWithOverloadRetry<T>(rc: ReadCtx, label: string, read: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await withTimeout(read, BRIEFING_TIMING.readTimeoutMs, label);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isTimeoutError(err) || !isD1OverloadError(msg)) throw err;
+      if (attempt >= BRIEFING_TIMING.readOverloadRetries) throw err;
+      const wait = BRIEFING_TIMING.readOverloadWaitMs;
+      if (Date.now() + wait > rc.deadline) throw err;
+      logger.warn("briefing_read_overload_retry", { read: label, attempt: attempt + 1, wait_ms: wait });
+      await sleep(wait);
+    }
+  }
+}
+
+/** Run one section read under the per-read timeout, overload retry and the read budget. */
 async function guardedRead<T>(
   rc: ReadCtx,
   section: string,
@@ -542,7 +635,7 @@ async function guardedRead<T>(
     return fallback;
   }
   try {
-    return await withTimeout(read, BRIEFING_TIMING.readTimeoutMs, `briefing ${section} read`);
+    return await readWithOverloadRetry(rc, `briefing ${section} read`, read);
   } catch (err) {
     endReadPhaseOnTimeout(rc, err);
     recordSectionError(rc, section, err instanceof Error ? err.message : String(err));
@@ -589,8 +682,9 @@ const EMPTY_ENRICHMENT: EnrichmentTotals = {
  * so this is the table's hidden rowid, whose B-tree supports the range seek
  * (EXPLAIN: `SEARCH threats USING INTEGER PRIMARY KEY (rowid>? AND
  * rowid<?)`) — with a pause between chunks, so no single statement holds
- * D1 for seconds and other requests interleave. Same rows, same sums. Any
- * chunk failing fails the whole section (a partial sum would be silently
+ * D1 for seconds and other requests interleave. Same rows, same sums. An
+ * overloaded chunk is retried in place (readWithOverloadRetry); any chunk
+ * that still fails fails the whole section (a partial sum would be silently
  * wrong); a chunk timing out also ends the read phase.
  */
 async function readEnrichmentTotals(rc: ReadCtx): Promise<EnrichmentTotals> {
@@ -600,10 +694,10 @@ async function readEnrichmentTotals(rc: ReadCtx): Promise<EnrichmentTotals> {
     return { ...EMPTY_ENRICHMENT };
   }
   try {
-    const top = await withTimeout(
-      () => rc.db.prepare("SELECT MAX(rowid) AS hi FROM threats").first<{ hi: number | null }>(),
-      BRIEFING_TIMING.readTimeoutMs,
+    const top = await readWithOverloadRetry(
+      rc,
       "briefing enrichment bounds read",
+      () => rc.db.prepare("SELECT MAX(rowid) AS hi FROM threats").first<{ hi: number | null }>(),
     );
     const hi = Number(top?.hi) || 0;
     const step = Math.max(1, BRIEFING_TIMING.enrichmentChunkRows);
@@ -611,7 +705,11 @@ async function readEnrichmentTotals(rc: ReadCtx): Promise<EnrichmentTotals> {
     for (let lo = 0; lo < hi; lo += step) {
       if (Date.now() > rc.deadline) throw new Error(READ_BUDGET_EXHAUSTED);
       if (lo > 0) await sleep(BRIEFING_TIMING.enrichmentChunkPauseMs);
-      const chunk = await withTimeout(
+      // An overloaded chunk is retried in place (readWithOverloadRetry), so
+      // the walk resumes at the failed chunk: nothing is re-summed or skipped.
+      const chunk = await readWithOverloadRetry(
+        rc,
+        "briefing enrichment chunk read",
         () => rc.db.prepare(
           `SELECT
             SUM(surbl_checked) as surbl_checked, SUM(surbl_listed) as surbl_hits,
@@ -623,8 +721,6 @@ async function readEnrichmentTotals(rc: ReadCtx): Promise<EnrichmentTotals> {
             SUM(seclookup_checked) as sec_checked
            FROM threats WHERE rowid > ? AND rowid <= ?`,
         ).bind(lo, lo + step).first<Record<keyof EnrichmentTotals, number | null>>(),
-        BRIEFING_TIMING.readTimeoutMs,
-        "briefing enrichment chunk read",
       );
       if (chunk) {
         for (const k of Object.keys(totals) as Array<keyof EnrichmentTotals>) {

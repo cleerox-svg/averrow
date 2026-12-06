@@ -100,6 +100,8 @@ export interface ObservatoryQueryResult<T> {
   isFetching: boolean;
   /** `data` belongs to the PREVIOUS key (period/source just changed) and the new one is loading. */
   isUpdating: boolean;
+  /** When `data` was last fetched successfully (ms epoch; 0 = never, e.g. placeholder data). Survives a failed refetch. */
+  dataUpdatedAt: number;
   refetch: () => Promise<unknown>;
 }
 
@@ -208,7 +210,7 @@ interface ListOptions extends CommonOptions {
 
 export function shape<T>(q: {
   data: T | undefined; error: Error | null; isLoading: boolean; isFetching: boolean;
-  isPlaceholderData: boolean; refetch: () => Promise<unknown>;
+  isPlaceholderData: boolean; dataUpdatedAt: number; refetch: () => Promise<unknown>;
 }): ObservatoryQueryResult<T> {
   return {
     data: q.data,
@@ -216,6 +218,7 @@ export function shape<T>(q: {
     isLoading: q.isLoading,
     isFetching: q.isFetching,
     isUpdating: q.isPlaceholderData,
+    dataUpdatedAt: q.dataUpdatedAt,
     refetch: q.refetch,
   };
 }

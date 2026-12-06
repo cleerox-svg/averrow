@@ -833,7 +833,9 @@ brand_scores: 16 0 * * *   (daily at 00:16 UTC — computeBrandScoresBatch over 
                              Was gated on `hour === 0` inside the orchestrator but
                              starved by analyst inline-await, so brand_score_snapshots
                              sat at 0 rows. Dedicated cron PR-T — same pattern as PR-E/F/Q.)
-daily_briefing: 13 13 * * * (once daily at 13:13 UTC — generates the 12-section
+daily_briefing: 43 13 * * * (once daily at 13:43 UTC — moved from 13:13 on 2026-12-06: it ran into
+                             the :07 tick's tail and tripped D1's overload window, so ~20 sections fell
+                             back every day 11-30..12-05 — generates the 12-section
                              Platform Operations Briefing (`fetchComprehensiveBriefing`
                              + `sendBriefingEmail`, pure SQL, no AI call) and writes
                              `threat_briefings`. Was previously gated at hour===13 inside
@@ -854,8 +856,14 @@ daily_briefing: 13 13 * * * (once daily at 13:13 UTC — generates the 12-sectio
                              (20 s) under a 180 s read budget and falls back per section,
                              and the FIRST read timeout ends the read phase (the abandoned
                              statement still runs; more reads would queue behind it); the
-                             all-time enrichment SUM walks threats in 200K hidden-rowid
-                             chunks with a pause between them; typosquat/certstream
+                             all-time enrichment SUM walks threats in 100K hidden-rowid
+                             chunks 750 ms apart (2026-12-06, was 200K / 300 ms); a read or
+                             chunk rejected as D1-overloaded waits 10.5 s and retries (≤ 2
+                             per read, no wait ending past the read budget; a chunk resumes
+                             in place) — Nov 30–Dec 5 the walk + the :07 tick's tail tripped
+                             the window and every core read after it failed fast (23
+                             fallback sections/day); other errors still fail the section at
+                             once; typosquat/certstream
                              totals read `threat_cube_status` (≤6% of the old reads; may
                              lag or slightly overcount the table). Writes: each attempt
                              15 s-capped, retried only on transient D1 errors or our own
@@ -866,7 +874,10 @@ daily_briefing: 13 13 * * * (once daily at 13:13 UTC — generates the 12-sectio
                              the INSERT never lands the email is still sent. Resend:
                              fetch aborts at 25 s, 30 s outer ceiling. Finalize in a
                              `finally`, 4 attempts × 15 s cap, 2/5/12 s backoff. The run
-                             is `partial` (`completed_at` set, error_message says why)
+                             is `partial` (`completed_at` set, error_message lists the
+                             fallback sections, then the first one's error text; the
+                             `briefing_generated` payload carries `section_errors`, each
+                             ≤160 chars)
                              when a section fell back (other than a missing table), the
                              row was not stored, or the email was not sent; `failed` only
                              if generation itself threw. Simulated worst case ≈ 8 min.
@@ -1058,7 +1069,7 @@ Observer briefing:    hour === 6 (inline await — Tranco import + Seed Strategi
 Narrator:             hour === 6 (executeAgent, after Observer briefing)
 Notification digest:  hour === 13 (executeAgent, agent 'notification_narrator' — per-user digest
                        envelopes; the daily platform-ops briefing itself moved OFF this hourly
-                       gate to its own dedicated `13 13 * * *` cron, see schedule above, because
+                       gate to its own dedicated `43 13 * * *` cron, see schedule above, because
                        fetchComprehensiveBriefing's ~40 parallel queries exhausted the tick budget)
 Social discovery:     NOT dispatched on this hourly tick — relocated (paired with
                        Social monitor) to dedicated `15 */6 * * *` cron in PR-Q

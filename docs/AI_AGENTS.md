@@ -505,7 +505,7 @@ unrelated beyond firing in the same hour.
 | Property | Value |
 |----------|-------|
 | **File** | `packages/averrow-worker/src/handlers/briefing.ts` |
-| **Trigger** | Scheduled — dedicated cron `13 13 * * *` (`generateAndEmailBriefing`, `cron/orchestrator.ts`), plus on-demand via `POST /api/briefings/generate` (`handleGenerateBriefing`) and `POST /api/internal/briefing/send` |
+| **Trigger** | Scheduled — dedicated cron `43 13 * * *` (`generateAndEmailBriefing`, `cron/orchestrator.ts`), plus on-demand via `POST /api/briefings/generate` (`handleGenerateBriefing`) and `POST /api/internal/briefing/send` |
 | **Purpose** | 12-section Platform Operations Briefing (feed health, enrichment pipeline, agent activity, new threats, spam trap, honeypot, brand coverage, geopolitical campaigns) |
 
 Not registered as an `AgentModule` (no entry in `src/agents/*.ts` or

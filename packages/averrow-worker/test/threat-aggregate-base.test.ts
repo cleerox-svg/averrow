@@ -39,6 +39,7 @@ import {
   threatAggregate,
   threatAggregateBase,
   reduceThreatAggregateBase,
+  refreshThreatAggregateBase,
   THREAT_AGGREGATE_BASE_KEY,
   THREAT_AGGREGATE_BASE_MAX_ROWID_SQL,
   THREAT_AGGREGATE_BASE_SQL,
@@ -345,6 +346,27 @@ describe.skipIf(!hasSqlite())("threatAggregate unfiltered base scan", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("refreshThreatAggregateBase stores the base, and throws when the KV save fails", async () => {
+    const kv = fakeKv();
+    const env = { DB: d1FromSqlite(seed()), CACHE: kv } as unknown as Env;
+    const base = await refreshThreatAggregateBase(env, env.DB);
+    expect(kv.store.has(`cv:${THREAT_AGGREGATE_BASE_KEY}`)).toBe(true);
+    expect(base).toBeDefined();
+
+    const failing = {
+      ...fakeKv(),
+      put: async () => { throw new Error("kv put outage"); },
+    } as unknown as KVNamespace;
+    const env2 = { DB: d1FromSqlite(seed()), CACHE: failing } as unknown as Env;
+    await expect(refreshThreatAggregateBase(env2, env2.DB)).rejects.toThrow(
+      "threat aggregate base computed but not saved to KV",
+    );
+    const env3 = { DB: d1FromSqlite(seed()) } as unknown as Env;
+    await expect(refreshThreatAggregateBase(env3, env3.DB)).rejects.toThrow(
+      "threat aggregate base computed but not saved to KV",
+    );
   });
 
   it("reduceThreatAggregateBase on no rows is all zeros / empty", () => {

@@ -38,8 +38,11 @@ vi.mock("../src/lib/briefing-email", () => ({
 import {
   BRIEFING_TIMING,
   INSERT_BRIEFING_SQL,
+  SECTION_ERROR_MAX_CHARS,
   SELECT_BRIEFING_BY_GENERATION_SQL,
   degradingSectionErrors,
+  runErrorMessage,
+  sectionErrorMessages,
   fetchComprehensiveBriefing,
   generateAndEmailBriefing,
   handleGenerateBriefing,
@@ -52,6 +55,7 @@ function zeroDelays(): void {
   BRIEFING_TIMING.writeBackoffMs = [0, 0, 0, 0];
   BRIEFING_TIMING.finalizeBackoffMs = [0, 0, 0];
   BRIEFING_TIMING.enrichmentChunkPauseMs = 0;
+  BRIEFING_TIMING.readOverloadWaitMs = 0;
 }
 
 beforeEach(() => {
@@ -296,6 +300,162 @@ describe("per-read timeout and read budget", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+// ─── 4b. overload-aware reads (2026-12-06) ─────────────────────
+//
+// Nov 30 – Dec 5: the enrichment walk plus the :07 tick's tail tripped D1's
+// 10 s overload window; the chunk failed fast with the overload error and
+// every core read after it landed in the same window and failed too (23
+// fallback sections a day, runs of 13–21 s — the 20 s timeout never fired).
+// Overloaded reads now wait past the window and retry, bounded by the
+// read-phase deadline and readOverloadRetries.
+
+const CHUNK_SQL = /rowid > \? AND rowid <= \?/;
+
+/** Drive fake timers until `p` settles; returns its value and elapsed ms. */
+async function drive<T>(p: Promise<T>): Promise<{ value: T; elapsedMs: number }> {
+  const start = Date.now();
+  let done = false;
+  const tracked = p.finally(() => { done = true; });
+  while (!done && Date.now() - start < 30 * 60_000) await vi.advanceTimersByTimeAsync(250);
+  return { value: await tracked, elapsedMs: Date.now() - start };
+}
+
+describe("overload-aware reads", () => {
+  beforeEach(() => {
+    BRIEFING_TIMING.readOverloadWaitMs = DEFAULT_TIMING.readOverloadWaitMs; // the real 10.5 s
+    BRIEFING_TIMING.enrichmentChunkRows = 100_000;
+    vi.useFakeTimers();
+  });
+
+  const chunkAnswer = (sql: string, args: unknown[]) => {
+    if (/MAX\(rowid\) AS hi FROM threats/.test(sql)) return { hi: 300_000 };
+    if (CHUNK_SQL.test(sql)) return { surbl_checked: Number(args[0]) / 100_000 + 1, vt_hits: 1 };
+    return null;
+  };
+
+  it("the production wait outlasts D1's 10 s window and the default chunking fits the read budget", () => {
+    expect(DEFAULT_TIMING.readOverloadWaitMs).toBeGreaterThan(10_000);
+    expect(DEFAULT_TIMING.readOverloadRetries).toBeGreaterThanOrEqual(1);
+    // ~3.3M rowids: pauses alone must leave most of the read budget.
+    const chunks = Math.ceil(3_300_000 / DEFAULT_TIMING.enrichmentChunkRows);
+    expect((chunks - 1) * DEFAULT_TIMING.enrichmentChunkPauseMs).toBeLessThan(DEFAULT_TIMING.readBudgetMs / 4);
+  });
+
+  it("an overloaded enrichment chunk waits past the window and resumes at that chunk: no fallback, exact sums", async () => {
+    // Call 2 of the chunk SQL = the second chunk's first attempt.
+    const f = fakeDb({ first: chunkAnswer, throwOn: (sql, n) => CHUNK_SQL.test(sql) && n === 2 && OVERLOADED });
+    const errors: Record<string, string> = {};
+    const { value: b, elapsedMs } = await drive(fetchComprehensiveBriefing(envFor(f.db), errors));
+
+    expect(errors.enrichment_error).toBeUndefined();
+    expect(Object.keys(errors)).toEqual([]);
+    const chunks = f.calls.filter((c) => CHUNK_SQL.test(c.sql)).map((c) => c.args);
+    expect(chunks).toEqual([[0, 100_000], [100_000, 200_000], [100_000, 200_000], [200_000, 300_000]]);
+    expect(b.enrichment.surbl_checked).toBe(1 + 2 + 3); // each chunk once
+    expect(b.enrichment.vt_hits).toBe(3);
+    expect(elapsedMs).toBeGreaterThanOrEqual(DEFAULT_TIMING.readOverloadWaitMs);
+    // Sections after it ran normally.
+    expect(f.calls.some((c) => /marketing_events/.test(c.sql))).toBe(true);
+  });
+
+  it("an overloaded section read is retried and lands; the sections after it are unaffected", async () => {
+    const f = fakeDb({ throwOn: (sql, n) => /FROM feed_pull_history/.test(sql) && n === 1 && OVERLOADED });
+    const errors: Record<string, string> = {};
+    await drive(fetchComprehensiveBriefing(envFor(f.db), errors));
+    expect(errors).toEqual({});
+    expect(f.calls.filter((c) => /FROM feed_pull_history/.test(c.sql))).toHaveLength(2);
+  });
+
+  it("retries are capped per read: a persistently overloaded read falls back after readOverloadRetries waits", async () => {
+    const f = fakeDb({ first: chunkAnswer, throwOn: (sql) => CHUNK_SQL.test(sql) && OVERLOADED });
+    const errors: Record<string, string> = {};
+    const { value: b } = await drive(fetchComprehensiveBriefing(envFor(f.db), errors));
+
+    expect(f.calls.filter((c) => CHUNK_SQL.test(c.sql))).toHaveLength(DEFAULT_TIMING.readOverloadRetries + 1);
+    expect(errors.enrichment_error).toMatch(/overloaded/);
+    expect(b.enrichment.surbl_checked).toBe(0); // never a partial sum
+    // Not a timeout: the reads after it still ran.
+    expect(errors.flight_controller_error).toBeUndefined();
+  });
+
+  it("never starts a wait that would end past the read-phase deadline", async () => {
+    BRIEFING_TIMING.readBudgetMs = 15_000; // room for one 10.5 s wait, not two
+    const f = fakeDb({ first: chunkAnswer, throwOn: (sql) => CHUNK_SQL.test(sql) && OVERLOADED });
+    const errors: Record<string, string> = {};
+    const { elapsedMs } = await drive(fetchComprehensiveBriefing(envFor(f.db), errors));
+
+    expect(f.calls.filter((c) => CHUNK_SQL.test(c.sql))).toHaveLength(2);
+    expect(errors.enrichment_error).toMatch(/overloaded/);
+    expect(elapsedMs).toBeLessThan(15_000 + 1_000);
+  });
+
+  it("a non-overload error still fails the section at once, without waiting", async () => {
+    const f = fakeDb({ first: chunkAnswer, throwOn: (sql) => CHUNK_SQL.test(sql) && "D1_ERROR: no such column: surbl_checked" });
+    const errors: Record<string, string> = {};
+    const { elapsedMs } = await drive(fetchComprehensiveBriefing(envFor(f.db), errors));
+
+    expect(f.calls.filter((c) => CHUNK_SQL.test(c.sql))).toHaveLength(1);
+    expect(errors.enrichment_error).toMatch(/no such column/);
+    expect(elapsedMs).toBeLessThan(DEFAULT_TIMING.readOverloadWaitMs);
+    expect(errors.flight_controller_error).toBeUndefined();
+  });
+
+  it("a timeout on the retry still ends the read phase", async () => {
+    BRIEFING_TIMING.readTimeoutMs = 1_000;
+    const f = fakeDb({
+      first: chunkAnswer,
+      throwOn: (sql, n) => CHUNK_SQL.test(sql) && n === 1 && OVERLOADED,
+      hangOn: (sql, n) => CHUNK_SQL.test(sql) && n === 2,
+    });
+    const errors: Record<string, string> = {};
+    await drive(fetchComprehensiveBriefing(envFor(f.db), errors));
+
+    expect(errors.enrichment_error).toMatch(/timed out/);
+    expect(errors.flight_controller_error).toMatch(/read budget exhausted/);
+    expect(f.calls.filter((c) => CHUNK_SQL.test(c.sql))).toHaveLength(2);
+  });
+
+  it("the briefing_generated payload carries section_errors and the run row names the first error", async () => {
+    const f = fakeDb({
+      first: chunkAnswer,
+      throwOn: (sql) => (CHUNK_SQL.test(sql) || /FROM honeypot_visits/.test(sql)) && `${OVERLOADED}. ${"x".repeat(300)}`,
+    });
+    const { value: r } = await drive(generateAndEmailBriefing(envFor(f.db), "cron:daily"));
+
+    expect(r.emailSent).toBe(true);
+    const payload = JSON.parse(String(f.events[0].args[2])) as {
+      fallback_sections: string[]; section_errors: Record<string, string>;
+    };
+    expect(payload.fallback_sections).toContain("enrichment");
+    expect(Object.keys(payload.section_errors)).toEqual(payload.fallback_sections);
+    expect(payload.section_errors.enrichment).toMatch(/^D1 DB is overloaded/);
+    expect(payload.section_errors.enrichment.length).toBeLessThanOrEqual(SECTION_ERROR_MAX_CHARS);
+    expect(payload.section_errors.honeypot_totals).toMatch(/overloaded/);
+
+    const [status, , , , errorMessage] = f.runUpdates[0].args as [string, number, number, unknown, string];
+    expect(status).toBe("partial");
+    expect(errorMessage).toMatch(/^fallback sections: enrichment, /);
+    expect(errorMessage).toMatch(/; first error \(enrichment\): D1 DB is overloaded/);
+    expect(errorMessage.length).toBeLessThanOrEqual(500);
+  });
+});
+
+describe("run error message / section error helpers", () => {
+  it("keeps the first error text whole and shortens the section list instead", () => {
+    const errors: Record<string, string> = {};
+    for (let i = 0; i < 40; i++) errors[`section_number_${i}_error`] = i === 0 ? "D1 DB is overloaded" : "skipped: briefing read budget exhausted";
+    const reasons = [`fallback sections: ${degradingSectionErrors(errors).join(", ")}`];
+    const msg = runErrorMessage(reasons, errors);
+    expect(msg.length).toBeLessThanOrEqual(500);
+    expect(msg).toMatch(/…; first error \(section_number_0\): D1 DB is overloaded$/);
+  });
+
+  it("missing-table errors are not reported; no section errors → the reasons only", () => {
+    expect(sectionErrorMessages({ geopolitical_campaigns_error: "no such table: x" })).toEqual({});
+    expect(runErrorMessage(["email not sent: boom"], {})).toBe("email not sent: boom");
   });
 });
 

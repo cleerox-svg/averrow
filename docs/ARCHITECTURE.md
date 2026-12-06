@@ -319,7 +319,7 @@ hour-only time gates, never minute gates (see the cron-audit rule in CLAUDE.md Â
 | `11 */6 * * *` | sparrow | Takedown automation (PR-Q) |
 | `47 */6 * * *` | cube-healer | Retroactive cube heal: 2-day hot, 14-day cold at 00:47 (moved from `:12` 2026-11-29) |
 | `13 */6 * * *` | app_store monitor | App-store impersonation scan (PR-Q) |
-| `13 13 * * *` | daily briefing | Own invocation so the ~40-query briefing doesn't compete with the hourly mesh |
+| `43 13 * * *` | daily briefing | Own invocation so the ~40-query briefing doesn't compete with the hourly mesh |
 | `14 */6 * * *` | dark_web monitor | Paste/ransomware-DLS scan (PR-Q) |
 | `15 */6 * * *` | social | social_discovery + social_monitor, discovery-first (PR-Q) |
 | `16 0 * * *` | brand_scores | Daily `computeBrandScoresBatch` over the brand catalog (PR-T) |

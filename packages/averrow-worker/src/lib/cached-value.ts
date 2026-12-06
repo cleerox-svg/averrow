@@ -435,23 +435,29 @@ export async function peekValue<T>(
  * so the next `cachedValue(env, key, ttlSeconds, …)` read is a hit. Sister
  * of `seedCount` (lib/cached-count.ts): same envelope, key prefix and padded
  * `expirationTtl` as cachedValue's own PUT. Keep `ttlSeconds` equal to the
- * reader's TTL. Best-effort — a missing CACHE binding or KV failure is
- * swallowed.
+ * reader's TTL. Never throws: a missing CACHE binding or KV failure is
+ * swallowed. Resolves true only when the KV put resolved; false when
+ * `ttlSeconds <= 0`, CACHE is unbound, or the put threw. Callers whose whole
+ * job is producing the cached value (cube_healer's Threats base, Navigator's
+ * velocity diag) must check it and report a failed save; best-effort primers
+ * may ignore it.
  */
 export async function seedValue<T>(
   env: { CACHE?: KVNamespace },
   key: string,
   value: T,
   ttlSeconds: number,
-): Promise<void> {
-  if (ttlSeconds <= 0 || !env.CACHE) return;
+): Promise<boolean> {
+  if (ttlSeconds <= 0 || !env.CACHE) return false;
   try {
     const entry: CachedEntry<T> = { v: value, t: Date.now() };
     await env.CACHE.put(CACHE_PREFIX + key, JSON.stringify(entry), {
       expirationTtl: Math.max(ttlSeconds * 2, 60),
     });
+    return true;
   } catch {
     // Non-fatal — same contract as cachedValue's PUT.
+    return false;
   }
 }
 

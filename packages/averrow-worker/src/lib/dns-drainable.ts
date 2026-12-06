@@ -120,7 +120,9 @@ export async function runDnsDrainableRecount(opts: {
     });
     const start = Date.now();
     const n = await opts.recount();
-    await seedCount(env, DNS_DRAINABLE_CACHE_KEY, n, DNS_DRAINABLE_TTL_S);
+    if (!(await seedCount(env, DNS_DRAINABLE_CACHE_KEY, n, DNS_DRAINABLE_TTL_S))) {
+      return { ran: false, reason: "error", error: "dns drainable count computed but not saved to KV" };
+    }
     return { ran: true, drainable: n, durationMs: Date.now() - start };
   } catch (err) {
     return { ran: false, reason: "error", error: err instanceof Error ? err.message : String(err) };

@@ -1663,7 +1663,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ]
     },
     {
-      "pattern": "13 13 * * *",
+      "pattern": "43 13 * * *",
       "handler_path": "packages/averrow-worker/src/index.ts",
       "agents_invoked": [
         "abuseMailboxClassifier",

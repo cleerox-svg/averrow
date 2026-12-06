@@ -11,8 +11,8 @@
 //   4. A failing section still degrades to its fallback without stopping the
 //      reads after it.
 
-import { describe, it, expect } from "vitest";
-import { fetchComprehensiveBriefing } from "../src/handlers/briefing";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { BRIEFING_TIMING, fetchComprehensiveBriefing } from "../src/handlers/briefing";
 import { cachedCount, THREATS_TOTAL_TTL_S } from "../src/lib/cached-count";
 import { fakeKv } from "./sqlite-d1-harness";
 import type { Env } from "../src/types";
@@ -56,6 +56,17 @@ function probeDb(answer: (sql: string) => Record<string, unknown> | null, throwO
   } as unknown as Env["DB"];
   return { db, sql, maxInFlight: () => peak };
 }
+
+const DEFAULT_TIMING = { ...BRIEFING_TIMING };
+// The probe's failures are overload errors, which the briefing now retries
+// after a 10.5 s wait (readOverloadWaitMs); zero the waits here.
+beforeEach(() => {
+  BRIEFING_TIMING.readOverloadWaitMs = 0;
+  BRIEFING_TIMING.enrichmentChunkPauseMs = 0;
+});
+afterEach(() => {
+  Object.assign(BRIEFING_TIMING, DEFAULT_TIMING);
+});
 
 describe("fetchComprehensiveBriefing D1 read shape", () => {
   it("runs its section reads one at a time", async () => {

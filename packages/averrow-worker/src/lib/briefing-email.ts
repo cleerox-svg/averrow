@@ -569,7 +569,7 @@ function buildBriefingHtml(b: ComprehensiveBriefing, title: string): string {
     tagline: "INTELLIGENCE BRIEFING",
     headerBadge: headerStatusBadge(b.statusBadge, ok ? "ok" : "warn"),
     body: buildBriefingBody(b),
-    footerNote: `Generated ${new Date(b.generatedAt).toLocaleString("en-US", { timeZone: "UTC", hour12: false })} UTC · Next briefing 08:00 ET`,
+    footerNote: `Generated ${new Date(b.generatedAt).toLocaleString("en-US", { timeZone: "UTC", hour12: false })} UTC · Next briefing 13:43 UTC`,
   });
 }
 

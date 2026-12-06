@@ -51,8 +51,9 @@ const dockPlacement = (panel: HTMLElement) => panel.closest('aside')?.dataset.pl
 let search = '';
 function Loc() { search = useLocation().search; return null; }
 
+let lastClient: QueryClient;
 function renderAt(path: string) {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+  const qc = lastClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
   return render(
     <QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={[path]}>
@@ -1642,5 +1643,191 @@ describe('failedWithoutData', () => {
     // A failed background refetch keeps its data: no banner, no "unavailable" over a drawn view.
     expect(failedWithoutData({ error: err, data: { data: [] } })).toBeNull();
     expect(failedWithoutData({ error: null, data: undefined })).toBeNull();
+  });
+});
+
+/** Fake only the clock's Date so staleness times are deterministic while waitFor / timers stay real. */
+const at = (h: number, m: number, day = 6) => vi.setSystemTime(new Date(Date.UTC(2026, 11, day, h, m)));
+
+describe('ObservatoryV3 stale data after a failed refresh', () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); at(13, 5); });
+  afterEach(() => { vi.useRealTimers(); });
+  const refreshBtn = () => screen.findByRole('button', { name: 'Refresh Observatory data' });
+
+  it('says how old the drawn data is while a refresh keeps failing, and clears once one succeeds', async () => {
+    let down = false;
+    fetchMock.mockImplementation((url: string) => {
+      if (down && (url.startsWith('/api/observatory/nodes') || url.startsWith('/api/observatory/stats'))) {
+        return Promise.resolve({ success: false, error: 'D1 DB is overloaded' });
+      }
+      if (url.startsWith('/api/observatory/nodes')) return Promise.resolve({ success: true, data: [node] });
+      if (url.startsWith('/api/observatory/stats')) return Promise.resolve({ success: true, data: { ...okStats, threats_mapped: 3, threats_total: 3 } });
+      return Promise.resolve({ success: true, data: [] });
+    });
+    renderAt('/observatory');
+    await waitFor(() => expect(mapProps.mock.calls.at(-1)![0].threats).toHaveLength(1));
+    expect(screen.queryByTestId('observatory-stale-hint')).not.toBeInTheDocument();
+
+    at(13, 20);
+    down = true;
+    await userEvent.click(await refreshBtn());
+    const hint = await screen.findByTestId('observatory-stale-hint');
+    expect(hint).toHaveTextContent('Showing data from 13:05 UTC · latest refresh failed');
+    // Visible pill is decorative; the persistent region announces the full sentence.
+    expect(hint).toHaveAttribute('aria-hidden', 'true');
+    expect(screen.getByTestId('observatory-stale-announcer')).toHaveTextContent('Showing data from 13:05 UTC · latest refresh failed');
+    expect(screen.getByTestId('observatory-stale-announcer')).toHaveAttribute('aria-live', 'polite');
+    // The data is still drawn and no error banner is raised over it.
+    expect(mapProps.mock.calls.at(-1)![0].threats).toHaveLength(1);
+    expect(screen.queryByTestId('observatory-load-error')).not.toBeInTheDocument();
+
+    at(13, 35);
+    down = false;
+    await userEvent.click(await refreshBtn());
+    await waitFor(() => expect(screen.queryByTestId('observatory-stale-hint')).not.toBeInTheDocument());
+  });
+
+  it('is absent while everything is healthy', async () => {
+    route({ '/api/observatory/nodes': [node], '/api/observatory/stats': { ...okStats, threats_mapped: 3, threats_total: 3 } });
+    renderAt('/observatory');
+    await waitFor(() => expect(mapProps.mock.calls.at(-1)![0].threats).toHaveLength(1));
+    expect(screen.queryByTestId('observatory-stale-hint')).not.toBeInTheDocument();
+    expect(screen.getByTestId('observatory-stale-announcer')).toBeEmptyDOMElement();
+  });
+
+  it('is absent for a query that failed with nothing drawn (that is the banner, not the hint)', async () => {
+    route({ '/api/observatory/nodes': [node], '/api/observatory/stats': new Error('stats down') });
+    renderAt('/observatory');
+    await screen.findByTestId('observatory-load-error');
+    expect(screen.queryByTestId('observatory-stale-hint')).not.toBeInTheDocument();
+  });
+
+  it('bot mode: a failed refetch over drawn bot data keeps the scene, hides the error, and shows the hint', async () => {
+    const botOk = {
+      success: true,
+      data: {
+        source: 'cloudflare_radar', latest: null, series: [], top_locations: [], top_asns: [], categories: [], bot_density_global_pct: 31.2,
+        bot_density: [{ code: 'US', name: 'United States', bot_pct: 20, traffic_pct: 30, rank: 1 }, { code: 'DE', name: 'Germany', bot_pct: 45, traffic_pct: 5, rank: 2 }],
+        last_fetch: { status: null, last_success_at: null, last_error: null },
+      },
+    };
+    getMock.mockResolvedValue(botOk);
+    renderAt('/observatory?lens=baseline&measure=bot');
+    await waitFor(() => expect(mapProps.mock.calls.at(-1)![0].lens?.bot).toBeTruthy());
+
+    at(13, 20);
+    getMock.mockResolvedValue({ success: false, error: 'Radar down' });
+    await act(async () => { await lastClient.refetchQueries({ queryKey: ['bot-traffic'] }); });
+    expect(await screen.findByTestId('observatory-stale-hint')).toHaveTextContent('Showing data from 13:05 UTC');
+    expect(screen.queryByText('Bot share failed to load')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('observatory-load-error')).not.toBeInTheDocument();
+    // The scene keeps its model (the map still paints the bot shares).
+    expect(mapProps.mock.calls.at(-1)![0].lens.bot).toBeTruthy();
+  });
+
+  it('bot mode: a failure with no data still raises the error, and Retry refetches', async () => {
+    getMock.mockResolvedValue({ success: false, error: 'Radar down' });
+    renderAt('/observatory?lens=baseline&measure=bot');
+    const failed = (await screen.findByText('Bot share failed to load')).closest('[role="alert"]') as HTMLElement;
+    const before = getMock.mock.calls.length;
+    await userEvent.click(within(failed).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(getMock.mock.calls.length).toBeGreaterThan(before));
+  });
+
+  it('"Threat Landscape Clear" stays, dated, when the refresh after a verified-clear view fails', async () => {
+    let down = false;
+    fetchMock.mockImplementation((url: string) => {
+      if (down && (url.startsWith('/api/observatory/nodes') || url.startsWith('/api/observatory/stats'))) {
+        return Promise.resolve({ success: false, error: 'overloaded' });
+      }
+      if (url.startsWith('/api/observatory/stats')) return Promise.resolve({ success: true, data: okStats });
+      return Promise.resolve({ success: true, data: [] });
+    });
+    renderAt('/observatory');
+    expect(await screen.findByText('Threat Landscape Clear')).toBeInTheDocument();
+    expect(screen.queryByText(/As of/)).not.toBeInTheDocument();
+
+    at(13, 20);
+    down = true;
+    await userEvent.click(await refreshBtn());
+    expect(await screen.findByText('As of 13:05 UTC · latest refresh failed')).toBeInTheDocument();
+    expect(screen.getByText('Threat Landscape Clear')).toBeInTheDocument();
+  });
+
+  it('never claims "clear" when the first load failed (no verified data)', async () => {
+    route({ '/api/observatory/nodes': new Error('down'), '/api/observatory/stats': okStats });
+    renderAt('/observatory');
+    await screen.findByTestId('observatory-load-error');
+    expect(screen.queryByText('Threat Landscape Clear')).not.toBeInTheDocument();
+  });
+
+  it('a stale lens query (Operations) produces the hint, and a day prefix once it is not today (UTC)', async () => {
+    let down = false;
+    fetchMock.mockImplementation((url: string) => {
+      if (url.startsWith('/api/observatory/operations-geo')) {
+        return Promise.resolve(down ? { success: false, error: 'overloaded' } : { success: true, data: { operations: [], components: [] } });
+      }
+      if (url.startsWith('/api/observatory/stats')) return Promise.resolve({ success: true, data: okStats });
+      return Promise.resolve({ success: true, data: [] });
+    });
+    renderAt('/observatory?lens=operations');
+    await waitFor(() => expect(called('/api/observatory/operations-geo')).toBe(true));
+    await waitFor(() => expect(mapProps.mock.calls.at(-1)![0].lens.layers).toMatchObject({ operations: true }));
+    at(1, 0, 7);
+    down = true;
+    await userEvent.click(await refreshBtn());
+    expect(await screen.findByTestId('observatory-stale-hint')).toHaveTextContent('Showing data from 06 Dec 13:05 UTC · latest refresh failed');
+    expect(screen.queryByTestId('observatory-load-error')).not.toBeInTheDocument();
+  });
+
+  it('heatmap mode: a failed refetch over drawn heat points shows the hint, not the banner', async () => {
+    let down = false;
+    fetchMock.mockImplementation((url: string) => {
+      if (url.startsWith('/api/observatory/heatmap')) {
+        return Promise.resolve(down ? { success: false, error: 'overloaded' } : { success: true, data: [{ lat: 1, lng: 2, intensity: 3 }] });
+      }
+      return Promise.resolve({ success: true, data: okStats });
+    });
+    renderAt('/observatory?mode=heatmap');
+    await waitFor(() => expect(called('/api/observatory/heatmap')).toBe(true));
+    await waitFor(() => expect(mapProps.mock.calls.at(-1)![0].heatmapData).toHaveLength(1));
+    at(13, 20);
+    down = true;
+    await userEvent.click(await refreshBtn());
+    expect(await screen.findByTestId('observatory-stale-hint')).toHaveTextContent('13:05 UTC');
+    expect(screen.queryByTestId('observatory-load-error')).not.toBeInTheDocument();
+  });
+
+  it('a failed PERIOD change (the new key errors, nothing to show for it) raises the banner, not the hint', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.startsWith('/api/observatory/nodes')) {
+        return Promise.resolve(url.includes('period=30d') ? { success: false, error: 'overloaded' } : { success: true, data: [node] });
+      }
+      if (url.startsWith('/api/observatory/stats')) return Promise.resolve({ success: true, data: { ...okStats, threats_mapped: 3, threats_total: 3 } });
+      return Promise.resolve({ success: true, data: [] });
+    });
+    renderAt('/observatory');
+    await waitFor(() => expect(mapProps.mock.calls.at(-1)![0].threats).toHaveLength(1));
+    await userEvent.click(screen.getAllByRole('radio', { name: '30D' })[0]);
+    expect(await screen.findByTestId('observatory-load-error')).toBeInTheDocument();
+    expect(screen.queryByTestId('observatory-stale-hint')).not.toBeInTheDocument();
+  });
+
+  it('phone: the pill is the short string while the announcer keeps the full sentence', async () => {
+    window.innerWidth = 400;
+    let down = false;
+    fetchMock.mockImplementation((url: string) => {
+      if (down && url.startsWith('/api/observatory/nodes')) return Promise.resolve({ success: false, error: 'overloaded' });
+      if (url.startsWith('/api/observatory/nodes')) return Promise.resolve({ success: true, data: [node] });
+      if (url.startsWith('/api/observatory/stats')) return Promise.resolve({ success: true, data: { ...okStats, threats_mapped: 3, threats_total: 3 } });
+      return Promise.resolve({ success: true, data: [] });
+    });
+    renderAt('/observatory');
+    await waitFor(() => expect(mapProps.mock.calls.at(-1)![0].threats).toHaveLength(1));
+    at(13, 20);
+    down = true;
+    await userEvent.click(await refreshBtn());
+    expect(await screen.findByTestId('observatory-stale-hint')).toHaveTextContent('Refresh failed · 13:05 UTC');
+    expect(screen.getByTestId('observatory-stale-announcer')).toHaveTextContent('Showing data from 13:05 UTC · latest refresh failed');
   });
 });

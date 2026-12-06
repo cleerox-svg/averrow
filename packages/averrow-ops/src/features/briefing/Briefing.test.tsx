@@ -281,7 +281,7 @@ describe('Briefing shell — ops source', () => {
     expect(await screen.findByText('No briefing generated yet.')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /run briefing now/i })).toBeInTheDocument();
     expect(screen.getByText(/run one to populate this widget/i)).toBeInTheDocument();
-    expect(screen.queryByText(/runs automatically at 13:13 UTC/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/runs automatically at 13:43 UTC/i)).not.toBeInTheDocument();
   });
 
   it('shows the loading state while fetching', () => {
@@ -335,7 +335,7 @@ describe('Briefing shell — ops source, Run Briefing Now role gating', () => {
     get.mockResolvedValue({ success: true, data: null });
     renderWithProviders(<Briefing source="ops" />);
     expect(await screen.findByText('No briefing generated yet.')).toBeInTheDocument();
-    expect(screen.getByText(/runs automatically at 13:13 UTC/i)).toBeInTheDocument();
+    expect(screen.getByText(/runs automatically at 13:43 UTC/i)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /run briefing now/i })).not.toBeInTheDocument();
   });
 });
