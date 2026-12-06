@@ -113,9 +113,39 @@ function recentTickOrder(a: { agent_id: string; bucket: string; status: string }
 
 type RunListRow = { id: string; started_at: string; completed_at: string | null };
 
+type LastOutputRow = { agent_id: string; last_output_at: string | null };
+
+/**
+ * Folds the per-agent last-output point lookups of every part (telemetry ∪
+ * core) into one row per agent holding the newest `last_output_at`. An
+ * agent with no output in the window yields a NULL MAX row; those are
+ * dropped, as the old GROUP BY never produced a group for them. Exported
+ * for tests.
+ */
+export function mergeLastOutputs(
+  batched: Array<{ results?: LastOutputRow[]; meta?: { rows_read?: number; rows_written?: number } }>,
+): { results: Array<{ agent_id: string; last_output_at: string }>; meta: { rows_read: number; rows_written: number } } {
+  const newest = new Map<string, string>();
+  let rowsRead = 0;
+  let rowsWritten = 0;
+  for (const r of batched) {
+    rowsRead += r.meta?.rows_read ?? 0;
+    rowsWritten += r.meta?.rows_written ?? 0;
+    for (const row of r.results ?? []) {
+      if (row.last_output_at === null || row.last_output_at === undefined) continue;
+      const cur = newest.get(row.agent_id);
+      if (cur === undefined || row.last_output_at > cur) newest.set(row.agent_id, row.last_output_at);
+    }
+  }
+  return {
+    results: [...newest].map(([agent_id, last_output_at]) => ({ agent_id, last_output_at })),
+    meta: { rows_read: rowsRead, rows_written: rowsWritten },
+  };
+}
+
 // ─── List all agent definitions + their latest run ──────────────
 export const handleListAgents = handler(async (_request, env, ctx) => {
-  // KV cache: 8 parallel queries — cached 900s (see the put below). v5 prefix
+  // KV cache: 10 parallel reads — cached 900s (see the put below). v5 prefix
   // invalidates prior shapes:
   //   v1 — pre-recent_ticks (no new field at all)
   //   v2 — recent_ticks present but emitted with `trigger` GROUP BY
@@ -193,22 +223,34 @@ export const handleListAgents = handler(async (_request, env, ctx) => {
       return { results, meta };
     })(),
 
+    // WINDOWED GROUP BY (2026-12-06). Every time-window aggregate below
+    // selects and groups by `+agent_id`, never bare `agent_id`. With a bare
+    // agent_id SQLite satisfies the GROUP BY order from the covering
+    // (agent_id, started_at|created_at) index and walks it WHOLE instead of
+    // seeking the time index: on prod telemetry agent_runs 34,507 rows vs
+    // 1,780, agent_outputs 64,520 vs ~3.9K, per query, every refill. The
+    // unary plus makes the key an expression, so the started_at /
+    // created_at range (idx_agent_runs_started, idx_agent_outputs_created_at)
+    // drives the read. GROUP BY must spell `+agent_id` too: SQLite binds a
+    // GROUP BY name to the table column before the result alias. The output
+    // column stays named `agent_id` for unionGroupedResult's merge.
+    // Pinned by test/agents-windowed-groupby.test.ts.
     unionGroupedResult<{ agent_id: string; jobs_24h: number; error_count_24h: number }>(runParts, (p) => ({
-      sql: `SELECT agent_id,
+      sql: `SELECT +agent_id AS agent_id,
               COUNT(*) as jobs_24h,
               SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as error_count_24h
        FROM agent_runs
        WHERE started_at >= datetime('now', '-1 day')/*split*/
-       GROUP BY agent_id`,
+       GROUP BY +agent_id`,
       binds: [],
     }), { groupBy: ["agent_id"], sum: ["jobs_24h", "error_count_24h"] }),
 
     unionGroupedResult<{ agent_id: string; outputs_24h: number }>(outParts, () => ({
-      sql: `SELECT agent_id,
+      sql: `SELECT +agent_id AS agent_id,
               COUNT(*) as outputs_24h
        FROM agent_outputs
        WHERE created_at >= datetime('now', '-1 day')/*split*/
-       GROUP BY agent_id`,
+       GROUP BY +agent_id`,
       binds: [],
     }), { groupBy: ["agent_id"], sum: ["outputs_24h"] }),
 
@@ -217,27 +259,26 @@ export const handleListAgents = handler(async (_request, env, ctx) => {
     // here so cards don't have to fire a separate handleAgentHealth
     // call per agent (~40 D1 reads avoided per page load).
     unionGroupedResult<{ agent_id: string; hour: number; cnt: number; errors: number }>(runParts, (p) => ({
-      sql: `SELECT agent_id,
+      sql: `SELECT +agent_id AS agent_id,
               CAST(strftime('%H', started_at) AS INTEGER) AS hour,
               COUNT(*) AS cnt,
               SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS errors
        FROM agent_runs
        WHERE started_at >= datetime('now', '-1 day')/*split*/
-       GROUP BY agent_id, hour`,
+       GROUP BY +agent_id, hour`,
       binds: [],
     }), { groupBy: ["agent_id", "hour"], sum: ["cnt", "errors"] }),
 
     // hourlyOutputs — outputs per (agent, hour) bucket. Separate
     // table so it can't be folded into hourlyActivity. Same 24h
-    // window + bounded-index pattern as the existing aggregation
-    // against agent_outputs.
+    // window + `+agent_id` range-seek pattern as outputStats24h.
     unionGroupedResult<{ agent_id: string; hour: number; cnt: number }>(outParts, () => ({
-      sql: `SELECT agent_id,
+      sql: `SELECT +agent_id AS agent_id,
               CAST(strftime('%H', created_at) AS INTEGER) AS hour,
               COUNT(*) AS cnt
        FROM agent_outputs
        WHERE created_at >= datetime('now', '-1 day')/*split*/
-       GROUP BY agent_id, hour`,
+       GROUP BY +agent_id, hour`,
       binds: [],
     }), { groupBy: ["agent_id", "hour"], sum: ["cnt"] }),
 
@@ -261,7 +302,7 @@ export const handleListAgents = handler(async (_request, env, ctx) => {
       avg_duration_ms: number | null;
       n_dur?: number;
     }>(runParts, (p) => ({
-      sql: `SELECT agent_id,
+      sql: `SELECT +agent_id AS agent_id,
               strftime('%Y-%m-%d %H:00:00', started_at) AS bucket,
               status,
               COUNT(*) AS n,
@@ -269,7 +310,7 @@ export const handleListAgents = handler(async (_request, env, ctx) => {
               COUNT(duration_ms) AS n_dur
          FROM agent_runs
         WHERE started_at >= datetime('now', '-5 hours')/*split*/
-        GROUP BY agent_id, bucket, status
+        GROUP BY +agent_id, bucket, status
         ORDER BY agent_id, bucket DESC,
                  CASE status
                    WHEN 'running' THEN 1
@@ -287,35 +328,51 @@ export const handleListAgents = handler(async (_request, env, ctx) => {
       drop: ["n_dur"],
     }),
 
-    // Bound to the last 30 days so the index range scan stays cheap
-    // as agent_outputs grows. Operationally, an agent that hasn't
-    // produced any output in 30 days is either disabled or broken —
-    // showing a stale "last seen" timestamp from months ago doesn't
-    // help triage. Phase 3 of the D1 spend-reduction track:
-    // pre-bounded the query was reading ~143K rows/call (full table
-    // scan); with the time filter idx_agent_outputs_agent
-    // (agent_id, created_at DESC) becomes index-only over a bounded
-    // window.
-    unionGroupedResult<{ agent_id: string; last_output_at: string }>(outParts, () => ({
-      sql: `SELECT agent_id, MAX(created_at) as last_output_at
-       FROM agent_outputs
-       WHERE created_at >= datetime('now', '-30 days')
-       GROUP BY agent_id`,
-      binds: [],
-    }), { groupBy: ["agent_id"], max: ["last_output_at"] }),
+    // Last output per KNOWN agent within 30 days. An agent that hasn't
+    // produced any output in 30 days is either disabled or broken, so the
+    // bound stays (a stale months-old "last seen" doesn't help triage).
+    //
+    // Was one `MAX(created_at) … WHERE created_at >= -30d GROUP BY agent_id`.
+    // The GROUP BY made SQLite walk ALL of idx_agent_outputs_agent
+    // (agent_id, created_at DESC) for its ordering — 64,520 rows read on
+    // prod telemetry (2026-12-06) to return ~20. Now one point lookup per
+    // agent id (the same set as latestRuns above), each a single-row seek
+    // on idx_agent_outputs_agent; merged across parts by max. Ids outside
+    // the set were never read from lastOutputMap.
+    (async (): Promise<{ results: Array<{ agent_id: string; last_output_at: string }>; meta: { rows_read: number; rows_written: number } }> => {
+      const agentIds = [...new Set<string>([...getAgentDefinitions().map((d) => d.name), ...NAVIGATOR_IDS])];
+      // One batch per part (a D1 batch is single-database). A MAX needs no
+      // split: a backfilled duplicate carries the same created_at.
+      const perPart = await Promise.all(outParts.map((part) => {
+        const partDb = part.writeDb ?? env.DB;
+        return partDb.batch<LastOutputRow>(
+          agentIds.map((id) =>
+            partDb.prepare(
+              `SELECT ? AS agent_id, MAX(created_at) AS last_output_at
+             FROM agent_outputs WHERE agent_id = ? AND created_at >= datetime('now', '-30 days')`
+            ).bind(id, id)
+          )
+        );
+      }));
+      return mergeLastOutputs(perPart.flat());
+    })(),
 
     // Scope to last 24h so this doesn't scan all-time agent_runs history —
     // the table grows unboundedly (~288 Navigator runs/day alone) and this
-    // aggregation was reading ~107K rows per call as of Apr 2026. With the
-    // 24h scope the existing idx_agent_runs_agent composite (agent_id,
-    // started_at DESC) + idx_agent_runs_success_duration partial index
-    // make this an index-only scan over a bounded window.
+    // aggregation was reading ~107K rows per call as of Apr 2026. The 24h
+    // scope alone was not enough: `status = 'success'` let the planner seek
+    // idx_agent_runs_status (every success row, all time) and the GROUP BY
+    // let it walk idx_agent_runs_agent whole. `+status` and `+agent_id`
+    // (see WINDOWED GROUP BY below) leave the started_at range as the only
+    // indexable term, so it seeks idx_agent_runs_started over 24h. The
+    // partial idx_agent_runs_success_duration can't bound by time (no
+    // started_at column) and is deliberately not used here.
     unionGroupedResult<{ agent_id: string; avg_duration_ms: number; n_dur?: number }>(runParts, (p) => ({
-      sql: `SELECT agent_id, AVG(duration_ms) as avg_duration_ms, COUNT(duration_ms) AS n_dur
+      sql: `SELECT +agent_id AS agent_id, AVG(duration_ms) as avg_duration_ms, COUNT(duration_ms) AS n_dur
        FROM agent_runs
-       WHERE status = 'success'
+       WHERE +status = 'success'
          AND started_at >= datetime('now', '-1 day')/*split*/
-       GROUP BY agent_id`,
+       GROUP BY +agent_id`,
       binds: [],
     }), { groupBy: ["agent_id"], sum: ["n_dur"], avg: [{ col: "avg_duration_ms", weight: "n_dur" }], drop: ["n_dur"] }),
 
@@ -1097,9 +1154,11 @@ export const handleAgentStats = handler(async (_request, env, ctx) => {
   });
 
   const todayRuns = { results: await unionGrouped<{ agent_id: string; runs: number; successes: number }>(runParts, (p) => ({
-    sql: `SELECT agent_id, COUNT(*) as runs, SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as successes
+    // `+agent_id`: range-seek idx_agent_runs_started, not a whole walk of
+    // idx_agent_runs_agent (see WINDOWED GROUP BY in handleListAgents).
+    sql: `SELECT +agent_id AS agent_id, COUNT(*) as runs, SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as successes
      FROM agent_runs WHERE started_at >= datetime('now', 'start of day')/*split*/
-     GROUP BY agent_id`,
+     GROUP BY +agent_id`,
     binds: [],
   }), { groupBy: ["agent_id"], sum: ["runs", "successes"] }) };
 
