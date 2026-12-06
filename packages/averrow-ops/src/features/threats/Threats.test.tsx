@@ -116,6 +116,13 @@ describe('Threats aggregate panels — failure is never empty or zero', () => {
     expect(screen.queryByText(/% attributed/)).not.toBeInTheDocument();
   });
 
+  it('a degraded new_24h section keeps every hero tile and says only the 24h count is unavailable', () => {
+    agg.mockReturnValue({ data: { ...EMPTY_AGG, degraded_sections: ['new_24h'] }, isError: false, refetch: vi.fn() });
+    renderWithProviders(<Threats />);
+    expect(screen.queryByText("Couldn't load")).not.toBeInTheDocument();
+    expect(screen.getByText('new in 24h unavailable')).toBeInTheDocument();
+  });
+
   it('a degraded multi_brand_* section says multi-brand unavailable and that it retries automatically', () => {
     agg.mockReturnValue({ data: { ...EMPTY_AGG, degraded_sections: ['multi_brand_campaigns'] }, isError: false, refetch: vi.fn() });
     renderWithProviders(<Threats />);
