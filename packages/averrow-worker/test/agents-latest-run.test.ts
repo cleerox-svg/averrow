@@ -47,6 +47,8 @@ interface Captured {
 
 interface Rows {
   latestRuns?: Array<Record<string, unknown>>;
+  /** Seeded agent_outputs MAX rows: { agent_id, last_output_at } per agent. */
+  lastOutputs?: Array<Record<string, unknown>>;
   agentConfigs?: Array<Record<string, unknown>>;
 }
 
@@ -86,6 +88,12 @@ function makeEnv(rows: Rows = {}): { env: Env; calls: Captured[]; batchCalls: Ca
       // exactly what the indexed per-agent lookup yields in prod.
       const agentId = binds[0];
       data = (rows.latestRuns ?? []).filter((r) => r.agent_id === agentId).slice(0, 1);
+    } else if (kind === "lastOutputTimes") {
+      // Point-lookup semantics: SELECT ? AS agent_id, MAX(created_at) …
+      // WHERE agent_id = ? — always ONE row, NULL MAX when none.
+      const agentId = binds[0];
+      const hit = (rows.lastOutputs ?? []).find((r) => r.agent_id === agentId);
+      data = [{ agent_id: agentId, last_output_at: hit?.last_output_at ?? null }];
     } else if (kind === "agentConfigs") {
       data = rows.agentConfigs ?? [];
     } else {
@@ -144,9 +152,11 @@ describe("handleListAgents — latest-run query shape", () => {
     const { env, batchCalls } = makeEnv();
     await handleListAgents(req(), env);
 
-    // The latest-run reads go through exactly one env.DB.batch() call.
-    expect(batchCalls.length).toBe(1);
-    const batch = batchCalls[0];
+    // The latest-run reads go through exactly one env.DB.batch() call
+    // (the other batch is the last-output point lookups).
+    const runBatches = batchCalls.filter((b) => b.some((st) => /FROM agent_runs/.test(st.sql)));
+    expect(runBatches.length).toBe(1);
+    const batch = runBatches[0]!;
     expect(batch.length).toBeGreaterThan(0);
 
     for (const stmt of batch) {
@@ -169,7 +179,7 @@ describe("handleListAgents — latest-run query shape", () => {
     const { env, batchCalls } = makeEnv();
     await handleListAgents(req(), env);
 
-    const ids = batchCalls[0].map((s) => s.binds[0] as string);
+    const ids = batchCalls.find((b) => b.some((st) => /FROM agent_runs/.test(st.sql)))!.map((s) => s.binds[0] as string);
     // No duplicates — the handler dedupes via a Set before batching.
     expect(new Set(ids).size).toBe(ids.length);
     // Navigator's current + legacy ids are both looked up so its
@@ -318,5 +328,39 @@ describe("handleListAgents — Network view fields (2026-11-15)", () => {
     }
     expect(body.data.find((a) => a.agent_id === "brand_report")!.lifecycle).toBe("retired");
     expect(body.data.find((a) => a.agent_id === "navigator")!.lifecycle).toBe("active");
+  });
+});
+
+describe("handleListAgents — last output per agent (2026-12-06)", () => {
+  it("runs as a batch of per-agent point lookups bounded to 30 days, not a GROUP BY walk", async () => {
+    const { env, batchCalls, calls } = makeEnv();
+    await handleListAgents(req(), env);
+    const outBatches = batchCalls.filter((b) => b.some((st) => /FROM agent_outputs/.test(st.sql)));
+    expect(outBatches.length).toBe(1);
+    const runIds = batchCalls.find((b) => b.some((st) => /FROM agent_runs/.test(st.sql)))!.map((s) => s.binds[0]);
+    const outIds = outBatches[0]!.map((s) => s.binds[0]);
+    // Same agent set as the latest-run lookups.
+    expect(outIds).toEqual(runIds);
+    for (const st of outBatches[0]!) {
+      expect(st.sql).toMatch(/SELECT \? AS agent_id, MAX\(created_at\) AS last_output_at\s+FROM agent_outputs WHERE agent_id = \? AND created_at >= datetime\('now', '-30 days'\)/);
+      expect(st.sql).not.toMatch(/GROUP BY/);
+      expect(st.binds).toEqual([st.binds[0], st.binds[0]]);
+    }
+    // No non-batched last_output_at GROUP BY read remains.
+    expect(calls.some((c) => /last_output_at/.test(c.sql) && /GROUP BY/.test(c.sql))).toBe(false);
+  });
+
+  it("maps each agent's MAX into last_output_at; an agent with no output reads null; navigator takes the newer of its ids", async () => {
+    const { env } = makeEnv({
+      lastOutputs: [
+        { agent_id: "sentinel", last_output_at: "2026-12-06 10:00:00" },
+        { agent_id: "navigator", last_output_at: "2026-12-06 09:00:00" },
+        { agent_id: "fast_tick", last_output_at: "2026-12-06 11:00:00" },
+      ],
+    });
+    const body = await bodyOf(await handleListAgents(req(), env));
+    expect(body.data.find((a) => a.agent_id === "sentinel")!.last_output_at).toBe("2026-12-06 10:00:00");
+    expect(body.data.find((a) => a.agent_id === "cartographer")!.last_output_at).toBeNull();
+    expect(body.data.find((a) => a.agent_id === "navigator")!.last_output_at).toBe("2026-12-06 11:00:00");
   });
 });

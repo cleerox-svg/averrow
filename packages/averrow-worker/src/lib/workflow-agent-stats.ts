@@ -22,9 +22,9 @@
  *                                                  inlines the same shape)
  *
  * Usage: call once per request and pass the resulting Map down to
- * row-builders / status-derivers. The query is bounded by the 24h
- * window so it stays cheap (agent_activity_log is small + indexed
- * on (agent_id, created_at DESC)).
+ * row-builders / status-derivers. The query is bounded by the window:
+ * grouping on `+agent_id` keeps the planner on the created_at range
+ * (idx_activity_recent) instead of walking idx_activity_agent whole.
  */
 
 import type { Env } from "../types";
@@ -82,7 +82,13 @@ export async function getWorkflowAgentStats(
   try {
     const parts = await historyParts(env, "agent_activity_log", { core: db, alias: "a" });
     const lists = await Promise.all(parts.map(async (part) => {
-      const q = applySplit(part, { sql: `SELECT agent_id,
+      // `+agent_id` (select AND group key): with a bare agent_id the planner
+      // satisfies the GROUP BY from idx_activity_agent (agent_id, created_at
+      // DESC) and walks it whole — 22,286 rows on prod telemetry 2026-12-06
+      // vs 546 when the created_at range (idx_activity_recent) drives the
+      // read. The correlated last_error lookup still binds to the column
+      // (a.agent_id) and stays an idx_activity_agent point seek.
+      const q = applySplit(part, { sql: `SELECT +agent_id AS agent_id,
               SUM(CASE WHEN event_type = 'workflow_dispatched' THEN 1 ELSE 0 END) AS dispatched,
               SUM(CASE WHEN event_type = 'batch_complete' THEN 1 ELSE 0 END) AS completed,
               SUM(CASE WHEN event_type = 'workflow_dispatch_failed' THEN 1 ELSE 0 END) AS dispatch_failed,
@@ -105,7 +111,7 @@ export async function getWorkflowAgentStats(
        FROM agent_activity_log a
        WHERE created_at >= datetime('now', '-' || ? || ' hours')
          AND event_type IN ('workflow_dispatched','batch_complete','workflow_dispatch_failed','workflow_cooldown_skip','workflow_failed')/*split*/
-       GROUP BY agent_id`, binds: [windowHours, windowHours] });
+       GROUP BY +agent_id`, binds: [windowHours, windowHours] });
       return (await part.db.prepare(q.sql).bind(...q.binds).all<WorkflowAgentStats>()).results ?? [];
     }));
     if (lists.length === 1) return new Map((lists[0] ?? []).map((r) => [r.agent_id, r]));
