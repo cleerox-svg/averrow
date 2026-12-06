@@ -83,6 +83,12 @@ export function useThreatAggregate(filters: ThreatAggregateFilters) {
     // each poll past the back-off re-runs the aggregate's reads, so a 60s poll
     // per open tab fed the overload it was waiting out (D1 spike 2026-11-09).
     staleTime: (query) => (query.state.data?.degraded_sections?.length ? 0 : 5 * 60_000),
-    refetchInterval: (query) => (query.state.data?.degraded_sections?.length ? DEGRADED_POLL_MS : false),
+    // A failed first load (5xx, edge timeout, network) also re-polls: this is a
+    // polling query, so it never retries (applyPollingNoRetry), and with no data
+    // the hero tiles had no way back short of a remount (2026-12-06).
+    refetchInterval: (query) =>
+      (query.state.data?.degraded_sections?.length || (query.state.error && !query.state.data))
+        ? DEGRADED_POLL_MS
+        : false,
   });
 }

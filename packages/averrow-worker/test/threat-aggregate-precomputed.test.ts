@@ -180,6 +180,23 @@ describe.skipIf(!hasSqlite())("threatAggregate fail-soft sections", () => {
     expect(cachedAgeSeconds(kv)).toBeLessThan(5);
   });
 
+  it("unfiltered: a failed new_24h cube read degrades only new_24h — the headline the base answered stays", async () => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    try {
+      const env = {
+        DB: failingDb(d1FromSqlite(seed()), (sql) => sql.includes("FROM threat_cube_status")),
+        CACHE: fakeKv(),
+      } as unknown as Env;
+      const agg = await threatAggregate(env, {});
+      expect(agg.degraded_sections).toEqual(["new_24h"]);
+      expect(agg.total).toBe(3);
+      expect(agg.active).toBe(2);
+      expect(agg.new_24h).toBe(0);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("one failing section → partial result, degraded_sections names it, cached for the short TTL", async () => {
     const kv = fakeKv();
     const env = { DB: failingDb(d1FromSqlite(seed()), isSurgeTypes), CACHE: kv } as unknown as Env;

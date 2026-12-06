@@ -42,4 +42,15 @@ describe('useThreatAggregate self-heal', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(180_000); });
     expect(get).toHaveBeenCalledTimes(1);
   });
+
+  it('a failed first load re-polls every 5 min until it loads, then stops', async () => {
+    get.mockRejectedValueOnce(new Error('Request failed: 524')).mockResolvedValue(body([]));
+    const { result } = renderHook(() => useThreatAggregate({}), { wrapper: wrapper() });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    await act(async () => { await vi.advanceTimersByTimeAsync(301_000); });
+    await waitFor(() => expect(result.current.data?.total).toBe(1));
+    expect(get).toHaveBeenCalledTimes(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(900_000); });
+    expect(get).toHaveBeenCalledTimes(2);
+  });
 });

@@ -128,6 +128,7 @@ export function Threats() {
   const multiBrandFailed = aggFailed || [...degraded].some((n) => n.startsWith('multi_brand_'));
   const surgingFailed = aggFailed || [...degraded].some((n) => n.startsWith('surging_'));
   const attributedFailed = degraded.has('attributed');
+  const new24Failed = degraded.has('new_24h');
   // While a degraded body is on screen the hook re-polls every 5 min; Try again may
   // return the same server-cached body, so say it retries on its own.
   const retrying = degraded.size > 0;
@@ -190,7 +191,7 @@ export function Threats() {
 
       <SliceSummaryStrip agg={headlineFailed ? null : agg} hasFilters={hasAnyFilter} attributedFailed={attributedFailed} />
 
-      <HeroStrip agg={agg} failed={headlineFailed} attributedFailed={attributedFailed} multiBrandFailed={multiBrandFailed && !aggFailed} />
+      <HeroStrip agg={agg} failed={headlineFailed} attributedFailed={attributedFailed} new24Failed={new24Failed} multiBrandFailed={multiBrandFailed && !aggFailed} />
 
       <ThreatInflowChart />
 
@@ -315,8 +316,8 @@ function Stat({ label, value, tone }: {
 // ══════════════════════════════════════════════════════════════════
 // HeroStrip — 4 Card hero tiles condensing the 6 narrative axes
 // ══════════════════════════════════════════════════════════════════
-function HeroStrip({ agg, failed, attributedFailed, multiBrandFailed }: {
-  agg: ThreatAggregate | null | undefined; failed: boolean; attributedFailed: boolean; multiBrandFailed: boolean;
+function HeroStrip({ agg, failed, attributedFailed, new24Failed = false, multiBrandFailed }: {
+  agg: ThreatAggregate | null | undefined; failed: boolean; attributedFailed: boolean; new24Failed?: boolean; multiBrandFailed: boolean;
 }) {
   const total = agg?.total ?? 0;
   const confirmedPct = total > 0 ? Math.round(((agg?.confirmed ?? 0) / total) * 100) : 0;
@@ -333,7 +334,7 @@ function HeroStrip({ agg, failed, attributedFailed, multiBrandFailed }: {
       icon: Activity,
       label: 'Active',
       value: (agg?.active ?? 0).toLocaleString(),
-      sub: agg ? `${(agg.new_24h ?? 0).toLocaleString()} new in 24h` : '',
+      sub: agg ? (new24Failed ? 'new in 24h unavailable' : `${(agg.new_24h ?? 0).toLocaleString()} new in 24h`) : '',
       accent: 'var(--red)',
       failed,
     },

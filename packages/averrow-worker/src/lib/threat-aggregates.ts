@@ -467,7 +467,7 @@ export async function threatAggregate(
     // Only when EVERY attempted read failed does compute throw (→ 500, and
     // nothing is cached).
     const sectionErrors: SectionErrors = {};
-    // A Set: the unfiltered headline is two reads (base + cube) in one section.
+    // A Set: a section can be attempted more than once (e.g. the base-fed sections).
     const attempted = new Set<string>();
     const soft = <T>(section: string, fallback: T, fn: () => Promise<T>): (() => Promise<T>) => {
       attempted.add(section);
@@ -494,7 +494,10 @@ export async function threatAggregate(
         attempted.add(section);
         if (!base) sectionErrors[`${section}_error`] = sectionErrors.headline_error ?? 'base scan failed';
       }
-      const new24 = await soft('headline', null, () =>
+      // Its own section: a failed cube read must not take down the headline
+      // the base already answered (2026-12-06: the four hero tiles read
+      // "Couldn't load" with a fresh base in KV).
+      const new24 = await soft('new_24h', null, () =>
         db.prepare(THREAT_AGGREGATE_NEW_24H_CUBE_SQL).first<{ n: number }>())();
       headline = base ? { ...base, new_24h: new24?.n ?? 0 } : null;
     } else {
