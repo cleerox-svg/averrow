@@ -278,7 +278,7 @@ Cron `13 */6 * * *` (PR-Q)  → app_store_monitor  (health check only: degraded 
 Cron `14 */6 * * *` (PR-Q)  → dark_web_monitor
 Cron `15 */6 * * *` (PR-Q)  → social_discovery + social_monitor (paired)
 Cron `*/5 * * * *`          → navigator          (DNS resolution, cube refresh, cache warming)
-Cron `13 13 * * *`          → daily briefing
+Cron `43 13 * * *`          → daily briefing
 ```
 
 **Cross-cutting dependencies:**
