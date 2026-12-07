@@ -72,13 +72,19 @@ import {
   type TelemetryRouteSource,
 } from "./db-route";
 import {
+  BACKFILL_CURSOR_CACHE_MS,
   backfillCursorKey,
+  coreSplitPredicate,
   FAMILY_HISTORY_TABLES,
   forgetBackfillCursor,
+  fullBackfillCursorKey,
   HISTORY_TABLE_FAMILY,
   HISTORY_TIME_COLUMN,
   parseBackfillCursor,
+  parseFullBackfillCursor,
+  telemetrySplitPredicate,
   type BackfillCursor,
+  type FullBackfillCursor,
   type TelemetryHistoryTable,
 } from "./telemetry-read";
 
@@ -540,12 +546,16 @@ export const BACKFILL_MAX_DAYS = 90;
 /** Rows younger than this are never copied (may still be finalized on core). */
 export const BACKFILL_HORIZON_HOURS = 24;
 
-const ALL_HISTORY_TABLES: readonly TelemetryHistoryTable[] = TELEMETRY_FAMILIES.flatMap((f) => [...FAMILY_HISTORY_TABLES[f]]);
+export const ALL_HISTORY_TABLES: readonly TelemetryHistoryTable[] = TELEMETRY_FAMILIES.flatMap((f) => [...FAMILY_HISTORY_TABLES[f]]);
+
+export type BackfillScope = "window" | "all";
 
 export interface BackfillParams {
   table: TelemetryHistoryTable;
   days: number;
   dryRun: boolean;
+  /** window (default): the fixed recent window; all: every remaining core row (backfillTelemetryHistoryAll). */
+  scope?: BackfillScope;
 }
 
 export function parseBackfillParams(sp: URLSearchParams): { ok: true; params: BackfillParams } | { ok: false; error: string } {
@@ -561,14 +571,18 @@ export function parseBackfillParams(sp: URLSearchParams): { ok: true; params: Ba
       return { ok: false, error: `table ${table} belongs to family ${HISTORY_TABLE_FAMILY[table as TelemetryHistoryTable]}` };
     }
   }
+  const rawScope = sp.get("scope");
+  const scope: BackfillScope = rawScope === null ? "window" : (rawScope.trim().toLowerCase() as BackfillScope);
+  if (scope !== "window" && scope !== "all") return { ok: false, error: "scope must be window or all" };
   const rawDays = sp.get("days");
+  if (scope === "all" && rawDays !== null) return { ok: false, error: "days does not apply to scope=all (it copies every remaining core row)" };
   const days = rawDays === null ? BACKFILL_DEFAULT_DAYS : Number(rawDays);
   if (!Number.isInteger(days) || days < 1 || days > BACKFILL_MAX_DAYS) {
     return { ok: false, error: `days must be an integer 1..${BACKFILL_MAX_DAYS}` };
   }
   // Default is a dry run; only dry_run=0 writes.
   const dryRun = sp.get("dry_run") !== "0";
-  return { ok: true, params: { table: table as TelemetryHistoryTable, days, dryRun } };
+  return { ok: true, params: { table: table as TelemetryHistoryTable, days, dryRun, scope } };
 }
 
 /** SQLite `datetime()` text for `ms` (UTC, 'YYYY-MM-DD HH:MM:SS'). */
@@ -776,6 +790,452 @@ export async function backfillTelemetryHistory(
   };
 }
 
+// ─── full-history backfill (scope=all) ───────────────────────────
+//
+// POST /api/internal/telemetry/backfill?table=…&scope=all[&dry_run=0]
+//
+// Copies EVERY remaining core row of one history table to telemetry, so the
+// core copies can be dropped (step 2b: stop reading core; step 3: delete).
+// Separate KV cursor (telemetry_backfill_all:<table>) from the windowed one.
+//
+//   1st applied call  ARMS the copy and copies nothing: fixes the region
+//                     (core rowid <= core_max_rowid AND COALESCE(time,'') <=
+//                     tc_max), records telemetry's MAX(rowid), and sets
+//                     copy_not_before = now + BACKFILL_ALL_SETTLE_MS.
+//   later calls       before copy_not_before: return state 'armed' + wait_ms;
+//                     after: ≤ 500 rows per call, chunks of 100 with a pause,
+//                     keyset on core rowid, INSERT … ON CONFLICT DO NOTHING.
+//                     A row already on telemetry must be identical (the
+//                     windowed backfill copied it verbatim); any difference
+//                     stops the call (409) before the chunk is written.
+//   last chunk        done = true: the union's core part now excludes the
+//                     region (lib/telemetry-read.ts FullBackfillCursor).
+//
+// Exactly-once at every moment: until done the region is read from CORE (the
+// telemetry part hides the copied rows: rowid > telemetry_max_rowid AND time
+// <= tc_max — no live writer inserts a row that old), after done from
+// TELEMETRY. Neither rule depends on how far the copy got, so a reader with
+// a stale cursor is still exact; the settle wait makes sure no reader still
+// has NO cursor when the first row lands.
+//
+// agent_budget_rollups: the region is the closed months before overlap_from
+// (the windowed backfill's `until` — the oldest month telemetry wrote itself —
+// or, without one, the same clamp initialWindow applies). The months from
+// overlap_from on (the cut-over month 2026-11) are NOT copied or merged: they
+// stay a per-key SUM across both DBs and are reported as rollup_overlap.
+
+/** Wait between arming a full backfill and its first copied row: KV propagation (~60 s) + the readers' cursor cache. */
+export const BACKFILL_ALL_SETTLE_MS = 60_000 + BACKFILL_CURSOR_CACHE_MS;
+
+/** D1's per-database size limit (bytes). */
+export const D1_DATABASE_LIMIT_BYTES = 10_000_000_000;
+
+/**
+ * Bytes on disk per byte of column data in the status estimate: the table's
+ * secondary indexes (2-4 per history table) plus B-tree page slack. A
+ * deliberately generous allowance — the estimate should overshoot.
+ */
+export const BACKFILL_SIZE_OVERHEAD_FACTOR = 2;
+
+/** One full-backfill chunk: a rowid seek bounded by the armed region (plan pinned by test). */
+export function backfillAllSelectSql(table: TelemetryHistoryTable): string {
+  const tc = HISTORY_TIME_COLUMN[table];
+  return `SELECT rowid AS _rowid, ${COPY_COLUMNS[table].join(", ")} FROM ${table} NOT INDEXED
+     WHERE rowid > ? AND rowid <= ? AND COALESCE(+${tc}, '') <= ?
+     ORDER BY rowid
+     LIMIT ?`;
+}
+
+export type FullBackfillState = "not_started" | "armed" | "copying" | "done";
+
+export interface RollupOverlapMonth {
+  year_month: string;
+  core_rows: number;
+  core_cost_usd: number;
+  core_calls: number;
+  telemetry_rows: number;
+}
+
+export interface FullBackfillResult {
+  table: TelemetryHistoryTable;
+  family: TelemetryFamily;
+  scope: "all";
+  dry_run: boolean;
+  state: FullBackfillState;
+  /** This call armed the copy (a dry run: would arm it). */
+  armed_now: boolean;
+  core_max_rowid: number | null;
+  telemetry_max_rowid: number;
+  tc_max: string | null;
+  overlap_from?: string | null;
+  copy_not_before: string;
+  /** > 0 while armed: wait this long before the next call copies anything. */
+  wait_ms: number;
+  /** Rows read from core this call. */
+  scanned: number;
+  /** Rows newly written to telemetry this call (0 on a dry run). */
+  inserted: number;
+  /** Rows of this call already on telemetry with identical content. */
+  already_present: number;
+  /** Dry run only: keys of scanned rows on telemetry with DIFFERENT content (an applied call would stop on them). ≤ 20. */
+  differing?: string[];
+  cursor_rowid: number | null;
+  copied_total: number;
+  already_present_total: number;
+  done: boolean;
+  /** agent_budget_rollups: months left on both DBs (per-key SUM) for step 3. */
+  rollup_overlap?: RollupOverlapMonth[];
+}
+
+const fullState = (c: FullBackfillCursor | null, nowMs: number): FullBackfillState =>
+  !c ? "not_started" : c.done ? "done" : nowMs < Date.parse(c.copy_not_before) ? "armed" : "copying";
+
+async function maxRowid(db: D1Database, table: string, fn: "MAX" | "MIN" = "MAX"): Promise<{ r: number | null; sizeAfter: number | null }> {
+  const res = await db.prepare(`SELECT ${fn}(rowid) AS r FROM ${table}`).all<{ r: number | null }>();
+  const r = res.results?.[0]?.r ?? null;
+  const size = (res.meta as { size_after?: number } | undefined)?.size_after;
+  return { r: r === null ? null : Number(r), sizeAfter: typeof size === "number" ? size : null };
+}
+
+/**
+ * Rows of a chunk that already exist on telemetry: how many, and the keys
+ * whose content differs from core's (compared on every copied column; for
+ * agent_budget_rollups on its counters, as the windowed backfill does).
+ */
+async function classifyExisting(
+  telemetry: D1Database,
+  table: TelemetryHistoryTable,
+  rows: Array<Record<string, unknown>>,
+): Promise<{ present: number; differing: string[] }> {
+  let present = 0;
+  const differing: string[] = [];
+  if (table === "agent_budget_rollups") {
+    for (const r of rows) {
+      const t = await telemetry.prepare(
+        `SELECT ${ROLLUP_COMPARE_COLUMNS.join(", ")} FROM agent_budget_rollups WHERE agent_id = ? AND year_month = ?`,
+      ).bind(r.agent_id, r.year_month).first<Record<string, unknown>>();
+      if (!t) continue;
+      present++;
+      if (ROLLUP_COMPARE_COLUMNS.some((c) => !sameValue(t[c], r[c]))) differing.push(`${String(r.agent_id)}|${String(r.year_month)}`);
+    }
+    return { present, differing };
+  }
+  const cols = COPY_COLUMNS[table];
+  const byId = new Map(rows.map((r) => [String(r.id), r]));
+  const ids = [...byId.keys()];
+  for (let i = 0; i < ids.length; i += 90) {
+    const slice = ids.slice(i, i + 90);
+    const found = (await telemetry.prepare(
+      `SELECT ${cols.join(", ")} FROM ${table} WHERE id IN (${slice.map(() => "?").join(", ")})`,
+    ).bind(...slice).all<Record<string, unknown>>()).results ?? [];
+    for (const t of found) {
+      const src = byId.get(String(t.id));
+      if (!src) continue;
+      present++;
+      if (cols.some((c) => !sameValue(t[c], src[c]))) differing.push(String(t.id));
+    }
+  }
+  return { present, differing };
+}
+
+/** Core vs telemetry rows of the rollup months the full backfill leaves on both DBs. */
+async function rollupOverlap(core: D1Database, telemetry: D1Database, tcMax: string | null): Promise<RollupOverlapMonth[]> {
+  const bound = tcMax ?? "";
+  const coreRows = (await core.prepare(
+    `SELECT year_month, COUNT(*) AS n, SUM(total_cost_usd) AS cost, SUM(call_count) AS calls
+       FROM agent_budget_rollups WHERE COALESCE(year_month, '') > ? GROUP BY year_month ORDER BY year_month`,
+  ).bind(bound).all<{ year_month: string; n: number; cost: number | null; calls: number | null }>()).results ?? [];
+  const telRows = (await telemetry.prepare(
+    `SELECT year_month, COUNT(*) AS n FROM agent_budget_rollups WHERE COALESCE(year_month, '') > ? GROUP BY year_month`,
+  ).bind(bound).all<{ year_month: string; n: number }>()).results ?? [];
+  const tel = new Map(telRows.map((r) => [r.year_month, Number(r.n)]));
+  return coreRows.map((r) => ({
+    year_month: r.year_month,
+    core_rows: Number(r.n),
+    core_cost_usd: Number(r.cost ?? 0),
+    core_calls: Number(r.calls ?? 0),
+    telemetry_rows: tel.get(r.year_month) ?? 0,
+  }));
+}
+
+/** The region and bounds a first applied scope=all call fixes (nothing is written here). */
+async function planFullBackfill(
+  env: Env,
+  core: D1Database,
+  telemetry: D1Database,
+  table: TelemetryHistoryTable,
+  nowMs: number,
+): Promise<FullBackfillCursor> {
+  const window = parseBackfillCursor(await env.CACHE.get(backfillCursorKey(table)));
+  if (window && !window.done) {
+    throw new BackfillPrerequisiteError(
+      `${table}: the windowed backfill (telemetry_backfill:${table}) is still running — loop POST /api/internal/telemetry/backfill?table=${table}&dry_run=0 until done before scope=all`,
+    );
+  }
+  const tc = HISTORY_TIME_COLUMN[table];
+  const coreMax = (await maxRowid(core, table)).r;
+  const coreMin = coreMax === null ? null : (await maxRowid(core, table, "MIN")).r;
+  const telMax = (await maxRowid(telemetry, table)).r ?? 0;
+  let tcMax: string | null = null;
+  let overlapFrom: string | null | undefined;
+  if (table === "agent_budget_rollups") {
+    if (window) {
+      overlapFrom = window.until;
+    } else {
+      overlapFrom = yearMonth(nowMs - BACKFILL_HORIZON_HOURS * 3_600_000);
+      const oldest = await telemetry.prepare(`SELECT MIN(year_month) AS m FROM agent_budget_rollups`).first<{ m: string | null }>();
+      if (oldest?.m && oldest.m < overlapFrom) overlapFrom = oldest.m;
+    }
+    if (coreMax !== null) {
+      const r = await core.prepare(`SELECT MAX(year_month) AS m FROM agent_budget_rollups WHERE year_month < ?`)
+        .bind(overlapFrom).first<{ m: string | null }>();
+      tcMax = r?.m ?? null;
+    }
+  } else if (coreMax !== null) {
+    // The newest time value on core (MAX uses the same comparison as the
+    // region predicate, so every core row satisfies COALESCE(tc,'') <= it).
+    const r = await core.prepare(`SELECT MAX(${tc}) AS m FROM ${table}`).first<{ m: string | null }>();
+    tcMax = r?.m ?? "";
+    const newest = timestampMs(tcMax);
+    if (newest !== null && newest > nowMs - BACKFILL_HORIZON_HOURS * 3_600_000) {
+      throw new BackfillPrerequisiteError(
+        `${table}: core's newest ${tc} is ${tcMax} (< ${BACKFILL_HORIZON_HOURS} h ago) — core is still being written, so its rows cannot be moved yet`,
+      );
+    }
+  }
+  const nothing = coreMax === null || tcMax === null;
+  return {
+    scope: "all",
+    armed_at: new Date(nowMs).toISOString(),
+    copy_not_before: new Date(nowMs + (nothing ? 0 : BACKFILL_ALL_SETTLE_MS)).toISOString(),
+    core_max_rowid: coreMax,
+    telemetry_max_rowid: telMax,
+    tc_max: tcMax,
+    ...(overlapFrom !== undefined ? { overlap_from: overlapFrom } : {}),
+    rowid: coreMin === null ? null : coreMin - 1,
+    done: nothing,
+    copied: 0,
+    already_present: 0,
+    updated_at: new Date(nowMs).toISOString(),
+  };
+}
+
+export async function backfillTelemetryHistoryAll(
+  env: Env,
+  params: Pick<BackfillParams, "table" | "dryRun">,
+  opts: { nowMs?: number; pauseMs?: number; maxRows?: number; chunkRows?: number } = {},
+): Promise<FullBackfillResult> {
+  const telemetry = await telemetryOrThrow(env);
+  const core = telemetryDbFor(env, "core");
+  const nowMs = opts.nowMs ?? Date.now();
+  const pauseMs = opts.pauseMs ?? BACKFILL_CHUNK_PAUSE_MS;
+  const maxRows = Math.min(opts.maxRows ?? BACKFILL_MAX_ROWS_PER_CALL, BACKFILL_MAX_ROWS_PER_CALL);
+  const chunkRows = Math.max(1, Math.min(opts.chunkRows ?? BACKFILL_CHUNK_ROWS, maxRows));
+  const { table, dryRun } = params;
+  const family = HISTORY_TABLE_FAMILY[table];
+  const key = fullBackfillCursorKey(table);
+
+  const stored = parseFullBackfillCursor(await env.CACHE.get(key));
+  const cursor = stored ?? (await planFullBackfill(env, core, telemetry, table, nowMs));
+  const armedNow = stored === null;
+  if (armedNow && !dryRun) {
+    await env.CACHE.put(key, JSON.stringify(cursor));
+    forgetBackfillCursor(table);
+  }
+
+  const result = async (c: FullBackfillCursor, extra: Partial<FullBackfillResult>): Promise<FullBackfillResult> => ({
+    table, family, scope: "all", dry_run: dryRun,
+    state: armedNow && dryRun ? "not_started" : fullState(c, nowMs),
+    armed_now: armedNow,
+    core_max_rowid: c.core_max_rowid,
+    telemetry_max_rowid: c.telemetry_max_rowid,
+    tc_max: c.tc_max,
+    ...(c.overlap_from !== undefined ? { overlap_from: c.overlap_from } : {}),
+    copy_not_before: c.copy_not_before,
+    wait_ms: c.done ? 0 : Math.max(0, Date.parse(c.copy_not_before) - nowMs),
+    scanned: 0, inserted: 0, already_present: 0,
+    cursor_rowid: c.rowid,
+    copied_total: c.copied,
+    already_present_total: c.already_present,
+    done: c.done,
+    ...(table === "agent_budget_rollups" && c.done ? { rollup_overlap: await rollupOverlap(core, telemetry, c.tc_max) } : {}),
+    ...extra,
+  });
+
+  // Arming copies nothing; nor does any call before the settle time.
+  if (armedNow || cursor.done || nowMs < Date.parse(cursor.copy_not_before)) return result(cursor, {});
+  const coreMax = cursor.core_max_rowid!;
+  const tcMax = cursor.tc_max!;
+
+  const select = backfillAllSelectSql(table);
+  const insert = insertSql(table, HISTORY_CONFLICT_KEY[table]);
+  let scanned = 0;
+  let inserted = 0;
+  let present = 0;
+  const differing: string[] = [];
+  let done = false;
+  let last = cursor.rowid ?? 0;
+  let live = cursor;
+  while (scanned < maxRows) {
+    if (scanned > 0 && pauseMs > 0) await sleep(pauseMs);
+    const want = Math.min(chunkRows, maxRows - scanned);
+    const rows = (await core.prepare(select).bind(last, coreMax, tcMax, want)
+      .all<Record<string, unknown> & { _rowid: number }>()).results ?? [];
+    if (rows.length === 0) {
+      done = true;
+      break;
+    }
+    scanned += rows.length;
+    const existing = await classifyExisting(telemetry, table, rows);
+    if (dryRun) {
+      present += existing.present;
+      differing.push(...existing.differing);
+    } else {
+      if (existing.differing.length > 0) {
+        throw new BackfillConflictError(
+          `${table}: ${existing.differing.length} row(s) already on TELEMETRY_DB with different content (${existing.differing.slice(0, 10).join(", ")}${existing.differing.length > 10 ? ", …" : ""}) — not copied; the cursor was not advanced past them`,
+        );
+      }
+      if (table === "feed_pull_history") await assertPullFeedsCopied(telemetry, rows);
+      const res = await telemetry.batch(rows.map((r) => telemetry.prepare(insert).bind(...rowValues(table, r))));
+      const n = res.reduce((acc, r) => acc + Number(r.meta?.changes ?? 0), 0);
+      inserted += n;
+      present += rows.length - n;
+      last = Number(rows[rows.length - 1]!._rowid);
+      // Copy first, cursor after: a crash in between re-copies the chunk (ON
+      // CONFLICT DO NOTHING; its rows then count as already present).
+      live = { ...live, rowid: last, copied: live.copied + n, already_present: live.already_present + rows.length - n, updated_at: new Date(nowMs).toISOString() };
+      await env.CACHE.put(key, JSON.stringify(live));
+    }
+    if (dryRun) last = Number(rows[rows.length - 1]!._rowid);
+    if (rows.length < want) {
+      done = true;
+      break;
+    }
+  }
+  if (!dryRun) {
+    live = { ...live, done, updated_at: new Date(nowMs).toISOString() };
+    await env.CACHE.put(key, JSON.stringify(live));
+    forgetBackfillCursor(table);
+  }
+  return result(live, {
+    state: dryRun ? "copying" : fullState(live, nowMs),
+    scanned,
+    inserted,
+    already_present: present,
+    ...(dryRun ? { differing: differing.slice(0, 20), done: false } : {}),
+  });
+}
+
+// ─── backfill status ─────────────────────────────────────────────
+
+export interface BackfillTableStatus {
+  table: TelemetryHistoryTable;
+  family: TelemetryFamily;
+  /** The route this isolate serves for the family. */
+  route: TelemetryRoute;
+  core_min_rowid: number | null;
+  core_max_rowid: number | null;
+  telemetry_max_rowid: number | null;
+  window: BackfillCursor | null;
+  full: FullBackfillCursor | null;
+  state: FullBackfillState;
+  /** Core rowids still to walk (upper bound on rows left; exact when rowids are dense). */
+  remaining_rowid_span: number | null;
+  /** Column bytes per row over the newest ≤ 500 core rows (sample). */
+  avg_row_bytes: number | null;
+  /** avg_row_bytes × remaining span × BACKFILL_SIZE_OVERHEAD_FACTOR — an overestimate (rows already copied by the windowed backfill are inside the span). */
+  est_bytes_remaining: number | null;
+  /** verify=1: exact counts (full scans) of the rows each union part contributes right now. */
+  core_rows_in_union?: number;
+  telemetry_rows_in_union?: number;
+  /** agent_budget_rollups: months that stay on both DBs (per-key SUM) once the copy is done. */
+  rollup_overlap?: RollupOverlapMonth[];
+}
+
+export interface BackfillStatus {
+  /** Every listed table's full-history backfill is done. */
+  all_done: boolean;
+  telemetry_db_bytes: number | null;
+  core_db_bytes: number | null;
+  est_bytes_remaining_total: number;
+  /** telemetry_db_bytes + est_bytes_remaining_total, against D1's limit. */
+  est_telemetry_bytes_after: number | null;
+  d1_limit_bytes: number;
+  tables: BackfillTableStatus[];
+}
+
+const SAMPLE_ROWS = 500;
+
+/** GET /api/internal/telemetry/backfill-status — per history table: cursors, rowid span, size estimate. */
+export async function telemetryBackfillStatus(
+  env: Env,
+  opts: { tables?: readonly TelemetryHistoryTable[]; verify?: boolean; nowMs?: number } = {},
+): Promise<BackfillStatus> {
+  const telemetry = await telemetryOrThrow(env);
+  const core = telemetryDbFor(env, "core");
+  const nowMs = opts.nowMs ?? Date.now();
+  const tables = opts.tables ?? ALL_HISTORY_TABLES;
+  const out: BackfillTableStatus[] = [];
+  let telBytes: number | null = null;
+  let coreBytes: number | null = null;
+  for (const table of tables) {
+    const family = HISTORY_TABLE_FAMILY[table];
+    const { route } = await familyRouteState(env, family, nowMs);
+    const window = parseBackfillCursor(await env.CACHE.get(backfillCursorKey(table)));
+    const full = parseFullBackfillCursor(await env.CACHE.get(fullBackfillCursorKey(table)));
+    const cmax = await maxRowid(core, table);
+    coreBytes = cmax.sizeAfter ?? coreBytes;
+    const cmin = cmax.r === null ? null : (await maxRowid(core, table, "MIN")).r;
+    const tmax = await maxRowid(telemetry, table);
+    telBytes = tmax.sizeAfter ?? telBytes;
+    const span = cmax.r === null
+      ? 0
+      : full?.done ? 0
+      : full ? Math.max(0, (full.core_max_rowid ?? 0) - (full.rowid ?? 0))
+      : cmax.r - ((cmin ?? 1) - 1);
+    let avgBytes: number | null = null;
+    if (cmax.r !== null) {
+      const expr = COPY_COLUMNS[table].map((c) => `COALESCE(LENGTH(CAST(${c} AS BLOB)), 0)`).join(" + ");
+      const s = await core.prepare(`SELECT AVG(${expr}) AS b FROM ${table} WHERE rowid > ?`)
+        .bind(cmax.r - SAMPLE_ROWS).first<{ b: number | null }>();
+      avgBytes = s?.b === null || s?.b === undefined ? null : Math.round(Number(s.b));
+    }
+    const row: BackfillTableStatus = {
+      table, family, route,
+      core_min_rowid: cmin, core_max_rowid: cmax.r, telemetry_max_rowid: tmax.r,
+      window, full, state: fullState(full, nowMs),
+      remaining_rowid_span: span,
+      avg_row_bytes: avgBytes,
+      est_bytes_remaining: avgBytes === null ? (span === 0 ? 0 : null) : Math.round(avgBytes * span * BACKFILL_SIZE_OVERHEAD_FACTOR),
+    };
+    if (opts.verify) {
+      const cs = coreSplitPredicate(table, window, "", full);
+      const coreStmt = core.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE 1 = 1${cs.split}`);
+      const coreN = await (cs.splitBinds.length > 0 ? coreStmt.bind(...cs.splitBinds) : coreStmt).first<{ n: number }>();
+      row.core_rows_in_union = Number(coreN?.n ?? 0);
+      const ts = telemetrySplitPredicate(table, full);
+      const telStmt = telemetry.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE 1 = 1${ts.split}`);
+      const telN = await (ts.splitBinds.length > 0 ? telStmt.bind(...ts.splitBinds) : telStmt).first<{ n: number }>();
+      row.telemetry_rows_in_union = Number(telN?.n ?? 0);
+    }
+    if (table === "agent_budget_rollups") {
+      row.rollup_overlap = await rollupOverlap(core, telemetry, full?.tc_max ?? null);
+    }
+    out.push(row);
+  }
+  const remaining = out.reduce((n, t) => n + (t.est_bytes_remaining ?? 0), 0);
+  return {
+    all_done: out.every((t) => t.state === "done"),
+    telemetry_db_bytes: telBytes,
+    core_db_bytes: coreBytes,
+    est_bytes_remaining_total: remaining,
+    est_telemetry_bytes_after: telBytes === null ? null : telBytes + remaining,
+    d1_limit_bytes: D1_DATABASE_LIMIT_BYTES,
+    tables: out,
+  };
+}
+
 // ─── preflight ───────────────────────────────────────────────────
 
 interface ColumnInfo {
@@ -814,7 +1274,7 @@ export interface TelemetryPreflight {
   tables: TablePreflight[];
   config: ConfigPreflight[];
   /** Telemetry-side counts only: a COUNT(*) over core's history tables is a full scan. */
-  history: Array<{ table: TelemetryHistoryTable; telemetry_rows: number | null; backfill: BackfillCursor | null }>;
+  history: Array<{ table: TelemetryHistoryTable; telemetry_rows: number | null; backfill: BackfillCursor | null; backfill_all: FullBackfillCursor | null }>;
 }
 
 /**
@@ -972,9 +1432,11 @@ export async function telemetryPreflight(env: Env, family: TelemetryFamily = "ag
   // History: informational (the union reads cover anything not backfilled).
   for (const table of FAMILY_HISTORY_TABLES[family]) {
     let backfill: BackfillCursor | null = null;
+    let backfillAll: FullBackfillCursor | null = null;
     try { backfill = parseBackfillCursor(await env.CACHE.get(backfillCursorKey(table))); } catch { backfill = null; }
+    try { backfillAll = parseFullBackfillCursor(await env.CACHE.get(fullBackfillCursorKey(table))); } catch { backfillAll = null; }
     const telRows = await countRows(telemetry, table);
-    result.history.push({ table, telemetry_rows: telRows, backfill });
+    result.history.push({ table, telemetry_rows: telRows, backfill, backfill_all: backfillAll });
   }
 
   result.ok = blocking.length === 0;
