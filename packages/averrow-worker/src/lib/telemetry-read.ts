@@ -35,6 +35,10 @@
 // the rows it inserted (core still serves them); once it is done, the core
 // part excludes its whole region. Both states are exact whatever the copy's
 // progress — no double count, not even for a minute.
+// Exception (until step 2b drops core reads): a COLD isolate whose KV cursor
+// read fails has no cursor and applies no split, so it double-counts the
+// copied region until a later read succeeds; warm isolates keep the last
+// known cursor.
 //
 // agent_configs / agent_approvals are small config tables: they are copied
 // before the flip (POST /api/internal/telemetry/copy-config) and then read
@@ -179,6 +183,12 @@ export interface FullBackfillCursor {
   telemetry_max_rowid: number;
   /** Inclusive bound on COALESCE(time column, '') of the copied region; null = nothing to copy. */
   tc_max: string | null;
+  /**
+   * Whether core held NULL-time rows at arming. false → the telemetry split
+   * compares the raw time column, so a live row with a NULL time is never
+   * hidden; absent/true → COALESCE(time, '') (the copied NULL rows are hidden too).
+   */
+  null_time_rows?: boolean;
   /** agent_budget_rollups only: months >= this stay on both DBs (per-key SUM). */
   overlap_from?: string | null;
   /** Last core rowid handled by the copy. */
@@ -206,6 +216,7 @@ export function parseFullBackfillCursor(raw: string | null): FullBackfillCursor 
       telemetry_max_rowid: num(v.telemetry_max_rowid)!,
       tc_max: typeof v.tc_max === "string" ? v.tc_max : null,
       ...(v.overlap_from !== undefined ? { overlap_from: typeof v.overlap_from === "string" ? v.overlap_from : null } : {}),
+      ...(typeof v.null_time_rows === "boolean" ? { null_time_rows: v.null_time_rows } : {}),
       rowid: num(v.rowid),
       done: v.done === true,
       copied: num(v.copied) ?? 0,
@@ -245,8 +256,12 @@ async function readCursors(env: Env, table: TelemetryHistoryTable, nowMs: number
   let full: FullBackfillCursor | null = hit?.full ?? null;
   // Each kind keeps its last known value on a KV blip. Unknown → no split
   // for that kind — at worst copied rows are double-counted, never lost.
-  try { window = parseBackfillCursor(await env.CACHE.get(backfillCursorKey(table))); } catch { /* keep last known */ }
-  try { full = parseFullBackfillCursor(await env.CACHE.get(fullBackfillCursorKey(table))); } catch { /* keep last known */ }
+  const [w, f] = await Promise.all([
+    env.CACHE.get(backfillCursorKey(table)).then((raw) => ({ ok: true as const, raw }), () => ({ ok: false as const, raw: null })),
+    env.CACHE.get(fullBackfillCursorKey(table)).then((raw) => ({ ok: true as const, raw }), () => ({ ok: false as const, raw: null })),
+  ]);
+  if (w.ok) window = parseBackfillCursor(w.raw);
+  if (f.ok) full = parseFullBackfillCursor(f.raw);
   const entry = { window, full, expiresAt: nowMs + CURSOR_CACHE_MS };
   cursorCache.set(table, entry);
   return entry;
@@ -294,8 +309,13 @@ export function telemetrySplitPredicate(
 ): { split: string; splitBinds: unknown[] } {
   if (!full || full.done || full.tc_max === null) return { split: "", splitBinds: [] };
   const a = alias ? `${alias}.` : "";
-  const tc = `COALESCE(${a}${HISTORY_TIME_COLUMN[table]}, '')`;
-  return { split: ` AND NOT (${a}rowid > ? AND ${tc} <= ?)`, splitBinds: [full.telemetry_max_rowid, full.tc_max] };
+  const col = `${a}${HISTORY_TIME_COLUMN[table]}`;
+  // Without NULL-time rows in the region a NULL is never hidden: the IS NOT
+  // NULL keeps the NOT (…) from evaluating to NULL (which would drop the row).
+  const cond = full.null_time_rows === false
+    ? `${col} IS NOT NULL AND ${col} <= ?`
+    : `COALESCE(${col}, '') <= ?`;
+  return { split: ` AND NOT (${a}rowid > ? AND ${cond})`, splitBinds: [full.telemetry_max_rowid, full.tc_max] };
 }
 
 /** The core and telemetry split of one history table, from the current KV cursors (cached ≤ 60 s). */

@@ -43,7 +43,9 @@ import {
   BACKFILL_ALL_SETTLE_MS,
   BackfillConflictError,
   BackfillPrerequisiteError,
+  assertTcMaxSafe,
   backfillAllSelectSql,
+  sqliteTs,
   backfillTelemetryHistory,
   backfillTelemetryHistoryAll,
   parseBackfillParams,
@@ -273,6 +275,92 @@ describe.skipIf(!hasSqlite())("full-history backfill: guards", () => {
     w.kv.store.set(backfillCursorKey("agent_runs"), JSON.stringify({ from: "2026-01-01 00:00:00", until: "2026-02-01 00:00:00", rowid: 1, done: false, copied: 1, updated_at: "x" }));
     await expect(backfillTelemetryHistoryAll(w.env, { table: "agent_runs", dryRun: false }))
       .rejects.toThrow(/windowed backfill .* still running/);
+  });
+
+  it("M1: the windowed backfill is refused while a full backfill is armed / copying", async () => {
+    const w = world();
+    insertRun(w.core, "a", 100, 1);
+    const t0 = Date.now();
+    await backfillTelemetryHistoryAll(w.env, { table: "agent_runs", dryRun: false }, { nowMs: t0 });
+    await expect(backfillTelemetryHistory(w.env, { table: "agent_runs", days: 30, dryRun: false }, { pauseMs: 0 }))
+      .rejects.toThrow(/full-history backfill .* in progress/);
+    expect(w.kv.store.has(backfillCursorKey("agent_runs"))).toBe(false);
+    expect(countOf(w.tel, "agent_runs")).toBe(0);
+    // Once the full backfill is done the windowed path may run again (it copies nothing new).
+    let r = await backfillTelemetryHistoryAll(w.env, { table: "agent_runs", dryRun: false }, { nowMs: t0 + BACKFILL_ALL_SETTLE_MS + 1, pauseMs: 0 });
+    while (!r.done) r = await backfillTelemetryHistoryAll(w.env, { table: "agent_runs", dryRun: false }, { nowMs: t0 + BACKFILL_ALL_SETTLE_MS + 1, pauseMs: 0 });
+    const win = await backfillTelemetryHistory(w.env, { table: "agent_runs", days: 30, dryRun: false }, { pauseMs: 0 });
+    expect(win.inserted).toBe(0);
+  });
+
+  it("M2: arming refuses an unparseable MAX(time) and a recent one in either stored format", async () => {
+    const w = world();
+    insertRun(w.core, "a", 100, 1);
+    w.core.prepare("INSERT INTO agent_activity_log (id, agent_id, event_type, created_at) VALUES ('g', 'x', 'y', 'garbage')").run();
+    await expect(backfillTelemetryHistoryAll(w.env, { table: "agent_activity_log", dryRun: false }))
+      .rejects.toThrow(/not a timestamp/);
+    expect(w.kv.store.has(fullBackfillCursorKey("agent_activity_log"))).toBe(false);
+    const nowMs = Date.now();
+    // ISO 'T' format 23 h old (sorts after the space-format horizon of the same day).
+    expect(() => assertTcMaxSafe("agent_runs", new Date(nowMs - 23 * 3_600_000).toISOString(), nowMs)).toThrow(BackfillPrerequisiteError);
+    expect(() => assertTcMaxSafe("agent_runs", sqliteTs(nowMs - 23 * 3_600_000), nowMs)).toThrow(BackfillPrerequisiteError);
+    expect(() => assertTcMaxSafe("agent_runs", "9999-01-01 00:00:00", nowMs)).toThrow(BackfillPrerequisiteError);
+    expect(() => assertTcMaxSafe("agent_runs", sqliteTs(nowMs - 48 * 3_600_000), nowMs)).not.toThrow();
+    expect(() => assertTcMaxSafe("agent_runs", new Date(nowMs - 48 * 3_600_000).toISOString(), nowMs)).not.toThrow();
+    expect(() => assertTcMaxSafe("agent_runs", "", nowMs)).not.toThrow();
+  });
+
+  it("L4: a done cursor is sticky — a slower concurrent call never un-finishes it", async () => {
+    const w = world();
+    for (let i = 0; i < 4; i++) insertRun(w.core, `r${i}`, 100 + i, 1);
+    const t0 = Date.now();
+    await backfillTelemetryHistoryAll(w.env, { table: "agent_runs", dryRun: false }, { nowMs: t0 });
+    const key = fullBackfillCursorKey("agent_runs");
+    const armed = parseFullBackfillCursor(w.kv.store.get(key) ?? null)!;
+    // After this call's first chunk lands, "another call" finishes the table.
+    const tel = w.env.TELEMETRY_DB;
+    const finished = JSON.stringify({ ...armed, rowid: armed.core_max_rowid, done: true, copied: 4 });
+    const env = {
+      ...w.env,
+      TELEMETRY_DB: { prepare: tel.prepare.bind(tel), batch: async (st: D1PreparedStatement[]) => { const r = await tel.batch(st); w.kv.store.set(key, finished); return r; } },
+    } as unknown as Env;
+    const r = await backfillTelemetryHistoryAll(env, { table: "agent_runs", dryRun: false }, { nowMs: t0 + BACKFILL_ALL_SETTLE_MS + 1, pauseMs: 0, maxRows: 4, chunkRows: 1 });
+    expect(r.done).toBe(true);
+    expect(w.kv.store.get(key)).toBe(finished);
+    // Arming again never replaces it either.
+    expect(await backfillTelemetryHistoryAll(w.env, { table: "agent_runs", dryRun: false })).toMatchObject({ done: true, armed_now: false });
+    expect(w.kv.store.get(key)).toBe(finished);
+  });
+
+  it("a live NULL-time telemetry row stays visible while copying when core had none", async () => {
+    const w = world();
+    w.core.prepare("INSERT INTO agent_activity_log (id, agent_id, event_type, created_at) VALUES ('c1', 'nexus', 'x', ?)").run(sqliteTimestampHoursAgo(100));
+    const t0 = Date.now();
+    const armed = await backfillTelemetryHistoryAll(w.env, { table: "agent_activity_log", dryRun: false }, { nowMs: t0 });
+    expect(parseFullBackfillCursor(w.kv.store.get(fullBackfillCursorKey("agent_activity_log")) ?? null)?.null_time_rows).toBe(false);
+    expect(armed.state).toBe("armed");
+    w.tel.prepare("INSERT INTO agent_activity_log (id, agent_id, event_type, created_at) VALUES ('live_null', 'nexus', 'x', NULL)").run();
+    const ids = async () => (await unionRows<{ id: string }>(await fresh(w, "agent_activity_log"),
+      () => ({ sql: "SELECT id FROM agent_activity_log WHERE 1 = 1/*split*/", binds: [] }))).map((r) => r.id).sort();
+    expect(await ids()).toEqual(["c1", "live_null"]);
+    await backfillTelemetryHistoryAll(w.env, { table: "agent_activity_log", dryRun: false }, { nowMs: t0 + BACKFILL_ALL_SETTLE_MS + 1, pauseMs: 0 });
+    expect(await ids()).toEqual(["c1", "live_null"]);
+  });
+
+  it("L5: status counts core rows written outside the armed region; all_done stays false", async () => {
+    const w = world();
+    insertRun(w.core, "a", 100, 1);
+    const t0 = Date.now();
+    await backfillTelemetryHistoryAll(w.env, { table: "agent_runs", dryRun: false }, { nowMs: t0 });
+    let r = await backfillTelemetryHistoryAll(w.env, { table: "agent_runs", dryRun: false }, { nowMs: t0 + BACKFILL_ALL_SETTLE_MS + 1, pauseMs: 0 });
+    while (!r.done) r = await backfillTelemetryHistoryAll(w.env, { table: "agent_runs", dryRun: false }, { nowMs: t0 + BACKFILL_ALL_SETTLE_MS + 1, pauseMs: 0 });
+    const clean = await telemetryBackfillStatus(w.env, { tables: ["agent_runs"] });
+    expect(clean.all_done).toBe(true);
+    expect(clean.tables[0]!.core_rows_outside_region).toEqual({ above_max_rowid: 0, after_tc_max: 0 });
+    insertRun(w.core, "late", 1, 1); // a stray core write after arming
+    const dirty = await telemetryBackfillStatus(w.env, { tables: ["agent_runs"] });
+    expect(dirty.tables[0]!.core_rows_outside_region).toEqual({ above_max_rowid: 1, after_tc_max: 0 });
+    expect(dirty.all_done).toBe(false);
   });
 
   it("an empty core table is done at once", async () => {

@@ -709,6 +709,17 @@ export async function backfillTelemetryHistory(
     return { ...base, scanned: 0, inserted: 0, cursor_rowid: cursor.rowid, copied_total: cursor.copied, done: true };
   }
 
+  // A full-history backfill in progress owns the region (lib/telemetry-read.ts
+  // FullBackfillCursor): a row this path copied now would land above its
+  // telemetry_max_rowid — hidden by the telemetry split — while the window
+  // clause hid it on core, so it would vanish from the union until done.
+  const full = parseFullBackfillCursor(await env.CACHE.get(fullBackfillCursorKey(table)));
+  if (full && !full.done) {
+    throw new BackfillPrerequisiteError(
+      `${table}: a full-history backfill (scope=all, armed ${full.armed_at}) is in progress — the windowed backfill is refused until it is done (it copies these rows too)`,
+    );
+  }
+
   // First call: start at the first rowid inside the window (one indexed
   // MIN for every table but agent_events, which has no index on created_at
   // alone, so that one MIN is a single scan).
@@ -824,8 +835,12 @@ export async function backfillTelemetryHistory(
 // overlap_from on (the cut-over month 2026-11) are NOT copied or merged: they
 // stay a per-key SUM across both DBs and are reported as rollup_overlap.
 
-/** Wait between arming a full backfill and its first copied row: KV propagation (~60 s) + the readers' cursor cache. */
-export const BACKFILL_ALL_SETTLE_MS = 60_000 + BACKFILL_CURSOR_CACHE_MS;
+/**
+ * Wait between arming a full backfill and its first copied row: KV
+ * propagation (~60 s) + the readers' cursor cache (BACKFILL_CURSOR_CACHE_MS,
+ * 60 s) + a 60 s margin for a slow KV edge.
+ */
+export const BACKFILL_ALL_SETTLE_MS = 120_000 + BACKFILL_CURSOR_CACHE_MS;
 
 /** D1's per-database size limit (bytes). */
 export const D1_DATABASE_LIMIT_BYTES = 10_000_000_000;
@@ -910,13 +925,21 @@ async function classifyExisting(
   let present = 0;
   const differing: string[] = [];
   if (table === "agent_budget_rollups") {
-    for (const r of rows) {
-      const t = await telemetry.prepare(
-        `SELECT ${ROLLUP_COMPARE_COLUMNS.join(", ")} FROM agent_budget_rollups WHERE agent_id = ? AND year_month = ?`,
-      ).bind(r.agent_id, r.year_month).first<Record<string, unknown>>();
-      if (!t) continue;
-      present++;
-      if (ROLLUP_COMPARE_COLUMNS.some((c) => !sameValue(t[c], r[c]))) differing.push(`${String(r.agent_id)}|${String(r.year_month)}`);
+    // One row-value IN per ≤ 45 keys (90 binds, under D1's 100-bind cap).
+    const rk = (r: Record<string, unknown>): string => `${String(r.agent_id)}|${String(r.year_month)}`;
+    const byKey = new Map(rows.map((r) => [rk(r), r]));
+    for (let i = 0; i < rows.length; i += 45) {
+      const slice = rows.slice(i, i + 45);
+      const found = (await telemetry.prepare(
+        `SELECT agent_id, year_month, ${ROLLUP_COMPARE_COLUMNS.join(", ")} FROM agent_budget_rollups
+          WHERE (agent_id, year_month) IN (VALUES ${slice.map(() => "(?, ?)").join(", ")})`,
+      ).bind(...slice.flatMap((r) => [r.agent_id, r.year_month])).all<Record<string, unknown>>()).results ?? [];
+      for (const t of found) {
+        const src = byKey.get(rk(t));
+        if (!src) continue;
+        present++;
+        if (ROLLUP_COMPARE_COLUMNS.some((c) => !sameValue(t[c], src[c]))) differing.push(rk(t));
+      }
     }
     return { present, differing };
   }
@@ -958,6 +981,33 @@ async function rollupOverlap(core: D1Database, telemetry: D1Database, tcMax: str
   }));
 }
 
+/**
+ * The telemetry split hides every telemetry row above telemetry_max_rowid
+ * whose time sorts <= tc_max, so tc_max must sort below anything a live
+ * writer produces. Refused: a non-empty value that is not a timestamp (a
+ * garbage TEXT row would sort above every date), one less than 24 h old, or
+ * one that sorts >= (now - 24 h) in either stored format ('YYYY-MM-DD HH:MM:SS'
+ * or ISO 'YYYY-MM-DDTHH:MM:SS…' — live rows may use either).
+ */
+export function assertTcMaxSafe(table: TelemetryHistoryTable, tcMax: string, nowMs: number): void {
+  if (tcMax === "") return;
+  const tc = HISTORY_TIME_COLUMN[table];
+  const newest = timestampMs(tcMax);
+  if (newest === null) {
+    throw new BackfillPrerequisiteError(
+      `${table}: core's MAX(${tc}) is ${JSON.stringify(tcMax.slice(0, 40))}, which is not a timestamp — it would sort above live rows and hide them; fix or remove that row before scope=all`,
+    );
+  }
+  const horizonMs = nowMs - BACKFILL_HORIZON_HOURS * 3_600_000;
+  const spaced = sqliteTs(horizonMs);
+  const iso = spaced.replace(" ", "T");
+  if (newest > horizonMs || tcMax >= spaced || tcMax >= iso) {
+    throw new BackfillPrerequisiteError(
+      `${table}: core's newest ${tc} is ${tcMax} (not older than ${BACKFILL_HORIZON_HOURS} h, or sorts at/after ${spaced}) — core is still being written, so its rows cannot be moved yet`,
+    );
+  }
+}
+
 /** The region and bounds a first applied scope=all call fixes (nothing is written here). */
 async function planFullBackfill(
   env: Env,
@@ -977,6 +1027,7 @@ async function planFullBackfill(
   const coreMin = coreMax === null ? null : (await maxRowid(core, table, "MIN")).r;
   const telMax = (await maxRowid(telemetry, table)).r ?? 0;
   let tcMax: string | null = null;
+  let nullTime = false;
   let overlapFrom: string | null | undefined;
   if (table === "agent_budget_rollups") {
     if (window) {
@@ -996,12 +1047,11 @@ async function planFullBackfill(
     // region predicate, so every core row satisfies COALESCE(tc,'') <= it).
     const r = await core.prepare(`SELECT MAX(${tc}) AS m FROM ${table}`).first<{ m: string | null }>();
     tcMax = r?.m ?? "";
-    const newest = timestampMs(tcMax);
-    if (newest !== null && newest > nowMs - BACKFILL_HORIZON_HOURS * 3_600_000) {
-      throw new BackfillPrerequisiteError(
-        `${table}: core's newest ${tc} is ${tcMax} (< ${BACKFILL_HORIZON_HOURS} h ago) — core is still being written, so its rows cannot be moved yet`,
-      );
-    }
+    assertTcMaxSafe(table, tcMax, nowMs);
+    // Does the region hold NULL-time rows? If not, the telemetry split
+    // compares the raw column, so a live NULL-time row is never hidden.
+    const nul = await core.prepare(`SELECT 1 AS x FROM ${table} WHERE ${tc} IS NULL LIMIT 1`).first<{ x: number }>();
+    nullTime = nul !== null;
   }
   const nothing = coreMax === null || tcMax === null;
   return {
@@ -1012,12 +1062,26 @@ async function planFullBackfill(
     telemetry_max_rowid: telMax,
     tc_max: tcMax,
     ...(overlapFrom !== undefined ? { overlap_from: overlapFrom } : {}),
+    null_time_rows: nullTime,
     rowid: coreMin === null ? null : coreMin - 1,
     done: nothing,
     copied: 0,
     already_present: 0,
     updated_at: new Date(nowMs).toISOString(),
   };
+}
+
+/**
+ * Write a full cursor unless KV already holds one that must not be replaced:
+ * a done cursor is sticky (a slow concurrent call can never un-finish a
+ * table), and arming never replaces an existing cursor. Returns the cursor
+ * that is stored afterwards.
+ */
+async function putFullCursor(env: Env, key: string, next: FullBackfillCursor, arming: boolean): Promise<FullBackfillCursor> {
+  const current = parseFullBackfillCursor(await env.CACHE.get(key));
+  if (current && (current.done || arming)) return current;
+  await env.CACHE.put(key, JSON.stringify(next));
+  return next;
 }
 
 export async function backfillTelemetryHistoryAll(
@@ -1036,10 +1100,10 @@ export async function backfillTelemetryHistoryAll(
   const key = fullBackfillCursorKey(table);
 
   const stored = parseFullBackfillCursor(await env.CACHE.get(key));
-  const cursor = stored ?? (await planFullBackfill(env, core, telemetry, table, nowMs));
+  let cursor = stored ?? (await planFullBackfill(env, core, telemetry, table, nowMs));
   const armedNow = stored === null;
   if (armedNow && !dryRun) {
-    await env.CACHE.put(key, JSON.stringify(cursor));
+    cursor = await putFullCursor(env, key, cursor, true);
     forgetBackfillCursor(table);
   }
 
@@ -1104,8 +1168,8 @@ export async function backfillTelemetryHistoryAll(
       last = Number(rows[rows.length - 1]!._rowid);
       // Copy first, cursor after: a crash in between re-copies the chunk (ON
       // CONFLICT DO NOTHING; its rows then count as already present).
-      live = { ...live, rowid: last, copied: live.copied + n, already_present: live.already_present + rows.length - n, updated_at: new Date(nowMs).toISOString() };
-      await env.CACHE.put(key, JSON.stringify(live));
+      live = await putFullCursor(env, key, { ...live, rowid: last, copied: live.copied + n, already_present: live.already_present + rows.length - n, updated_at: new Date(nowMs).toISOString() }, false);
+      if (live.done) break; // another call finished the table meanwhile: its done cursor stands
     }
     if (dryRun) last = Number(rows[rows.length - 1]!._rowid);
     if (rows.length < want) {
@@ -1114,8 +1178,7 @@ export async function backfillTelemetryHistoryAll(
     }
   }
   if (!dryRun) {
-    live = { ...live, done, updated_at: new Date(nowMs).toISOString() };
-    await env.CACHE.put(key, JSON.stringify(live));
+    if (!live.done) live = await putFullCursor(env, key, { ...live, done, updated_at: new Date(nowMs).toISOString() }, false);
     forgetBackfillCursor(table);
   }
   return result(live, {
@@ -1151,10 +1214,19 @@ export interface BackfillTableStatus {
   telemetry_rows_in_union?: number;
   /** agent_budget_rollups: months that stay on both DBs (per-key SUM) once the copy is done. */
   rollup_overlap?: RollupOverlapMonth[];
+  /**
+   * Full backfill armed: core rows OUTSIDE its fixed region, i.e. rows the
+   * copy never takes and the done split never excludes — written to core
+   * after arming. above_max_rowid: rowid > core_max_rowid; after_tc_max:
+   * rowid <= core_max_rowid but time > tc_max (not for agent_budget_rollups,
+   * whose rows after tc_max are the reported overlap). Must be 0 before core's
+   * copy is deleted; any > 0 keeps all_done false.
+   */
+  core_rows_outside_region?: { above_max_rowid: number; after_tc_max: number | null };
 }
 
 export interface BackfillStatus {
-  /** Every listed table's full-history backfill is done. */
+  /** Every listed table's full-history backfill is done AND no core row lies outside its region. */
   all_done: boolean;
   telemetry_db_bytes: number | null;
   core_db_bytes: number | null;
@@ -1222,11 +1294,26 @@ export async function telemetryBackfillStatus(
     if (table === "agent_budget_rollups") {
       row.rollup_overlap = await rollupOverlap(core, telemetry, full?.tc_max ?? null);
     }
+    if (full) {
+      // One rowid seek, plus one range read on the time column (indexed on
+      // every table but agent_events, ~31K rows).
+      const above = await core.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE rowid > ?`)
+        .bind(full.core_max_rowid ?? Number.MIN_SAFE_INTEGER).first<{ n: number }>();
+      let after: number | null = null;
+      if (table !== "agent_budget_rollups" && full.core_max_rowid !== null && full.tc_max !== null) {
+        const tc = HISTORY_TIME_COLUMN[table];
+        const r = await core.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${tc} > ? AND rowid <= ?`)
+          .bind(full.tc_max, full.core_max_rowid).first<{ n: number }>();
+        after = Number(r?.n ?? 0);
+      }
+      row.core_rows_outside_region = { above_max_rowid: Number(above?.n ?? 0), after_tc_max: after };
+    }
     out.push(row);
   }
   const remaining = out.reduce((n, t) => n + (t.est_bytes_remaining ?? 0), 0);
   return {
-    all_done: out.every((t) => t.state === "done"),
+    all_done: out.every((t) =>
+      t.state === "done" && (t.core_rows_outside_region?.above_max_rowid ?? 0) === 0 && (t.core_rows_outside_region?.after_tc_max ?? 0) === 0),
     telemetry_db_bytes: telBytes,
     core_db_bytes: coreBytes,
     est_bytes_remaining_total: remaining,
