@@ -115,8 +115,11 @@ describe.skipIf(!hasSqlite())("admin dashboard composite — threat_health witho
   it("system health and the dashboard overview share one last-24h counter (same SQL, same key)", () => {
     expect(THREATS_LAST_24H_KEY).toBe("count.threats.last_24h");
     const dash = read("handlers/dashboard.ts");
-    expect(dash).toContain("cachedCount(env, 'count.threats.last_24h', 1800,");
-    expect(dash.replace(/\s+/g, " ")).toContain(THREATS_LAST_24H_SQL.replace(/\s+/g, " "));
+    // The overview imports the key, SQL and TTL from admin/health.ts, so
+    // the two callers cannot drift apart.
+    expect(dash).toContain("cachedCount(env, THREATS_LAST_24H_KEY, DASHBOARD_LAST_24H_TTL_S,");
+    expect(dash).toContain("session.prepare(THREATS_LAST_24H_SQL)");
+    expect(dash).not.toContain("'count.threats.last_24h'");
     expect(read("handlers/admin/health.ts")).not.toContain('"count.threats.today"');
   });
 });

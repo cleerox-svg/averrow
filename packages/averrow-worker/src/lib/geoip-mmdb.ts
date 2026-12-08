@@ -47,8 +47,9 @@ export const GEOIP_RANGES_COUNT_KEY = 'count.geo_ip_ranges.total';
  * locked to the same 15-min warm each day (the 02:00 UTC
  * `agent:navigator:warm_B:admin_dashboard` spike, 7.75M / 8.2M rows on
  * 12-07 / 12-08, together with the 6h `count.threats.total` lapse). 8 days
- * > the weekly refresh cadence, so a working refresh always re-seeds before
- * expiry. Trade-off: a refresh that changes rows but fails before its seed
+ * > the weekly refresh cadence, so a refresh that imports rows re-seeds before
+ * expiry; a no-op refresh (unchanged MaxMind sha) does not seed, so after one
+ * the key can lapse and cost one extra COUNT(*) per 8 days. Trade-off: a refresh that changes rows but fails before its seed
  * leaves the count stale for up to 8 days (was 24h).
  */
 export const GEOIP_RANGES_COUNT_TTL_S = 8 * 24 * 60 * 60;

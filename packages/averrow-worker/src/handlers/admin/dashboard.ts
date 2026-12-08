@@ -230,8 +230,8 @@ export async function handleAdminDashboard(
 ): Promise<Response> {
   const origin = request.headers.get("Origin");
 
-  // RBAC boundary: the `threat_health` slice reuses handleSystemHealth,
-  // whose own route (/api/admin/system-health) is requireSuperAdmin. This
+  // RBAC boundary: the `threat_health` slice (systemHealthThreatSlice)
+  // mirrors /api/admin/system-health, whose own route (/api/admin/system-health) is requireSuperAdmin. This
   // composite is only requireAdmin, so including threat_health for a plain
   // admin would widen that boundary. Gate the slice to super_admin; plain
   // admins get threat_health: null (the contract makes every slice

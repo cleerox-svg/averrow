@@ -8,6 +8,7 @@ import { familyReadDb } from '../lib/db-route';
 import { newTally, addToTally, recordD1Reads } from "../lib/analytics";
 import { cachedCount, THREATS_ACTIVE_TTL_S, THREATS_TOTAL_TTL_S } from "../lib/cached-count";
 import { cachedValue } from "../lib/cached-value";
+import { THREATS_LAST_24H_KEY, THREATS_LAST_24H_SQL, DASHBOARD_LAST_24H_TTL_S } from "./admin/health";
 import { scopeCacheSegment } from "../lib/scope-cache-key";
 import type { Env } from "../types";
 import type { OrgScope } from "../middleware/auth";
@@ -87,8 +88,9 @@ export async function handleDashboardOverview(request: Request, env: Env, scope?
 
     // D1 spend-reduction: TTLs on these shared keys must match every other
     // caller's. `count.threats.total` uses THREATS_TOTAL_TTL_S (6h,
-    // lib/cached-count.ts), shared by all its callers; active is 21600s
-    // (matching admin/stats.ts) and last_24h 1800s.
+    // lib/cached-count.ts), shared by all its callers; active uses
+    // THREATS_ACTIVE_TTL_S (11h, shared with admin/stats.ts) and last_24h
+    // DASHBOARD_LAST_24H_TTL_S (admin/health.ts).
     // cachedCount checks freshness against the CALLER's TTL, so a shorter
     // window here rejected entries admin had just populated and
     // recomputed them. Aligned TTLs let dashboard accept admin's value.
@@ -131,8 +133,8 @@ export async function handleDashboardOverview(request: Request, env: Env, scope?
           .catch(() => ({ n: 0 }));
 
     const threat24hP = useGlobalCache
-      ? cachedCount(env, 'count.threats.last_24h', 1800, async () => {
-          const r = await session.prepare(`SELECT COUNT(*) AS n FROM threats WHERE created_at >= datetime('now', '-1 day')`).first<{ n: number }>();
+      ? cachedCount(env, THREATS_LAST_24H_KEY, DASHBOARD_LAST_24H_TTL_S, async () => {
+          const r = await session.prepare(THREATS_LAST_24H_SQL).first<{ n: number }>();
           return r?.n ?? 0;
         }).then((n) => ({ n }))
       : session.prepare(`SELECT COUNT(*) AS n FROM threats WHERE created_at >= datetime('now', '-1 day') ${threatScopeAnd.clause}`)
