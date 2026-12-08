@@ -180,13 +180,15 @@ geoip refresh stall supervisor ───────► platform_geoip_refresh_s
 dns-queue parity drift supervisor ────► platform_dns_queue_drift            ► notifications inbox
   reads: dns_queue COUNT (DNS_QUEUE_DB), threats drainable count (KV peek)
   the threats count is a full-table scan (1.5–2.7M rows) → computed ONCE
-  PER DAY by Navigator (own `*/5` invocation, waitUntil tail) on UTC hour 3
-  (DNS_DRAINABLE_RECOUNT_HOUR_UTC, hour-only gate; KV claim
+  PER DAY by Navigator (own `*/5` invocation, waitUntil tail) on the 03:45
+  UTC tick only (DNS_DRAINABLE_RECOUNT_HOUR_UTC + _MINUTE_UTC — off
+  page_capture's `*/10` grid, warm phase A2 only; was hour-only → 03:00
+  until 2026-12-08, which overloaded D1 under page_capture; KV claim
   `dns_drainable:recount_claim` 20 min; skipped when < 1h old or the D1
   budget is over its soft-cap) into KV `cc:count.threats.dns_drainable`
   (26h TTL). Flight Control only peeks — it never scans.
   fires when |queue_size - drainable| > 500, evaluated only on a count
-  computed within the last 90 min (FC's 03:07 / 04:07 ticks)
+  computed within the last 90 min (FC's 04:07 / 05:07 ticks)
 
 dns-queue reconciler-stalled supervisor ► platform_dns_queue_stalled         ► notifications inbox
   reads: dns_queue COUNT, latest agent_outputs row

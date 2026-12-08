@@ -31,7 +31,7 @@ import { isRubricOnlyGradeChange, resolveScanGradeChange } from "../lib/email-gr
 import { createNotification } from "../lib/notifications";
 import { emitIntelNotification, renderIntelRecommendedAction } from "../lib/intel-templates";
 import { PRIVATE_IP_SQL_FILTER } from "../lib/geoip";
-import { cachedCount, peekCount } from "../lib/cached-count";
+import { cachedCount, peekCount, THREATS_ACTIVE_TTL_S } from "../lib/cached-count";
 import { cachedValue } from "../lib/cached-value";
 import { withIndexHintFallback } from "../lib/indexed-by-fallback";
 import { THREATS_WITHOUT_PROVIDER_COUNT_SQL } from "../lib/threat-rescan-predicates";
@@ -985,14 +985,16 @@ export const cartographerAgent: AgentModule = {
         : await peekCount(env, 'count.threats.without_provider', DIAG_COUNT_TTL);
 
     // count.threats.active is a SHARED key — handlers/dashboard.ts and
-    // handlers/admin/stats.ts both read AND write it at the same 21600s
-    // TTL, and navigator pre-warms the dashboard every 5 min. Those are
+    // handlers/admin/stats.ts both read AND write it at the same
+    // THREATS_ACTIVE_TTL_S (11h), and navigator pre-warms the dashboard
+    // every 15 min (Phase B). The peek accepts the same age, so it sees
+    // whatever value the owners currently serve. Those are
     // the callers that own it. Cartographer now only PEEKS: it never
     // computes, so it can never add a 1.1M-row scan of its own, and the
     // owners' behaviour is untouched (same key, same envelope, same
     // TTL — peekCount only reads). When nothing has warmed it the log
     // line shows `null`, which is honest; it is a log line.
-    threatsTotal.n = await peekCount(env, 'count.threats.active', DIAG_COUNT_TTL);
+    threatsTotal.n = await peekCount(env, 'count.threats.active', THREATS_ACTIVE_TTL_S);
 
     // Campaign counts — an input to the score, so needed for every scored
     // provider. Per-provider KV cache (24h) + a row budget on the misses

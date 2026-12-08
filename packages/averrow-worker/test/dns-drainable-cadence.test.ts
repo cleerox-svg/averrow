@@ -6,7 +6,8 @@
 // before feed ingestion (2026-11-07).
 //
 // Pins:
-//   - Navigator recount: hour-only gate; one scan per day; KV claim stops
+//   - Navigator recount: single 03:45 UTC tick (off page_capture's */10
+//     grid, A2-only warm tick — 2026-12-08); one scan per day; KV claim stops
 //     overlapping ticks; an entry < 1h old skips; over-budget skips; never
 //     throws; seeds the shared key diagnostics reads.
 //   - Flight Control: KV peek only; freshness from the entry's write time.
@@ -20,9 +21,10 @@ import {
   DNS_DRAINABLE_CLAIM_KEY,
   DNS_DRAINABLE_FRESH_S,
   DNS_DRAINABLE_RECOUNT_HOUR_UTC,
+  DNS_DRAINABLE_RECOUNT_MINUTE_UTC,
   DNS_DRAINABLE_TTL_S,
   classifyDnsQueueStall,
-  isDnsDrainableRecountHour,
+  isDnsDrainableRecountTick,
   readDnsDrainableForTick,
   runDnsDrainableRecount,
   shouldEmitDnsQueueDrift,
@@ -32,11 +34,12 @@ import { RECONCILER_READ_LIMIT } from "../src/lib/dns-queue-reconciler";
 import { cachedCount } from "../src/lib/cached-count";
 import { renderPlatformDnsQueueStalled } from "../src/lib/platform-templates";
 import { fakeKv } from "./sqlite-d1-harness";
+import { navigatorWarmPhases } from "../src/cron/navigator";
 import type { Env } from "../src/types";
 
 const KV_KEY = `cc:${DNS_DRAINABLE_CACHE_KEY}`;
 const atHour = (h: number, minute = 0): number => Date.UTC(2026, 10, 7, h, minute, 0);
-const RECOUNT_AT = atHour(DNS_DRAINABLE_RECOUNT_HOUR_UTC);
+const RECOUNT_AT = atHour(DNS_DRAINABLE_RECOUNT_HOUR_UTC, DNS_DRAINABLE_RECOUNT_MINUTE_UTC);
 const OFF_HOUR = atHour((DNS_DRAINABLE_RECOUNT_HOUR_UTC + 5) % 24);
 
 function envWith(seed: Record<string, string> = {}) {
@@ -46,26 +49,40 @@ function envWith(seed: Record<string, string> = {}) {
 /** Entry written `ageS` seconds before real now (peek checks against Date.now()). */
 const entry = (v: number, ageS: number) => JSON.stringify({ v, t: Date.now() - ageS * 1000 });
 
-describe("isDnsDrainableRecountHour — hour-only gate", () => {
-  it("true for every minute of the recount hour, false for every other hour", () => {
-    for (const m of [0, 5, 7, 55, 59]) expect(isDnsDrainableRecountHour(atHour(DNS_DRAINABLE_RECOUNT_HOUR_UTC, m))).toBe(true);
+describe("isDnsDrainableRecountTick — one Navigator tick a day (03:45 UTC)", () => {
+  it("true only on the 03:45 tick of the 288 daily Navigator ticks", () => {
+    const hits: string[] = [];
     for (let h = 0; h < 24; h++) {
-      if (h === DNS_DRAINABLE_RECOUNT_HOUR_UTC) continue;
-      expect(isDnsDrainableRecountHour(atHour(h))).toBe(false);
+      for (let m = 0; m < 60; m += 5) if (isDnsDrainableRecountTick(atHour(h, m))) hits.push(`${h}:${m}`);
     }
+    expect(hits).toEqual([`${DNS_DRAINABLE_RECOUNT_HOUR_UTC}:${DNS_DRAINABLE_RECOUNT_MINUTE_UTC}`]);
+    expect(isDnsDrainableRecountTick(atHour(3, 45))).toBe(true);
+  });
+
+  it("never 03:00 — the tick page_capture failed on 2026-12-03/04/06/08", () => {
+    expect(isDnsDrainableRecountTick(atHour(3, 0))).toBe(false);
+  });
+
+  it("the slot is off page_capture's */10 grid and on a tick with no heavy warm phase", () => {
+    const m = DNS_DRAINABLE_RECOUNT_MINUTE_UTC;
+    expect(m % 5).toBe(0); // on Navigator's */5 grid, or the gate never fires
+    expect(m % 10).not.toBe(0); // page_capture (*/10) never fires on it
+    expect(navigatorWarmPhases(m)).toEqual({ A: false, A2: true, B: false, C: false, D: false });
   });
 });
 
 describe("runDnsDrainableRecount (Navigator)", () => {
-  it("off the recount hour: never scans, even with a cold key", async () => {
+  it("off the recount tick: never scans, even with a cold key", async () => {
     const { env, kv } = envWith();
     const recount = vi.fn(async () => 1);
-    expect(await runDnsDrainableRecount({ env, nowMs: OFF_HOUR, recount })).toEqual({ ran: false, reason: "not_recount_hour" });
+    for (const nowMs of [OFF_HOUR, atHour(DNS_DRAINABLE_RECOUNT_HOUR_UTC, 0), atHour(DNS_DRAINABLE_RECOUNT_HOUR_UTC, 15)]) {
+      expect(await runDnsDrainableRecount({ env, nowMs, recount })).toEqual({ ran: false, reason: "not_recount_tick" });
+    }
     expect(recount).not.toHaveBeenCalled();
     expect(kv.store.size).toBe(0);
   });
 
-  it("recount hour, day-old entry: scans once, seeds the shared key, takes the claim", async () => {
+  it("recount tick, day-old entry: scans once, seeds the shared key, takes the claim", async () => {
     const { env, kv } = envWith({ [KV_KEY]: entry(12_000, 23 * 3600) });
     const recount = vi.fn(async () => 10_050);
     const r = await runDnsDrainableRecount({ env, nowMs: RECOUNT_AT, recount });
@@ -90,28 +107,28 @@ describe("runDnsDrainableRecount (Navigator)", () => {
     expect(kv.store.has(KV_KEY)).toBe(false);
   });
 
-  it("an entry < 1h old skips (later ticks in the hour, or diagnostics computed it)", async () => {
+  it("an entry < 1h old skips (a re-delivered tick, or diagnostics computed it)", async () => {
     const { env } = envWith({ [KV_KEY]: entry(10_000, 30 * 60) });
     const recount = vi.fn(async () => 1);
     expect(await runDnsDrainableRecount({ env, nowMs: RECOUNT_AT, recount })).toEqual({ ran: false, reason: "fresh" });
     expect(recount).not.toHaveBeenCalled();
   });
 
-  it("a held claim (scan in flight on an overlapping tick) skips", async () => {
-    const { env } = envWith({ [DNS_DRAINABLE_CLAIM_KEY]: "2026-11-07T03:00:00.000Z" });
+  it("a held claim (scan in flight on a re-delivered tick) skips", async () => {
+    const { env } = envWith({ [DNS_DRAINABLE_CLAIM_KEY]: "2026-11-07T03:45:00.000Z" });
     const recount = vi.fn(async () => 1);
-    expect(await runDnsDrainableRecount({ env, nowMs: atHour(DNS_DRAINABLE_RECOUNT_HOUR_UTC, 5), recount }))
+    expect(await runDnsDrainableRecount({ env, nowMs: RECOUNT_AT, recount }))
       .toEqual({ ran: false, reason: "claimed" });
     expect(recount).not.toHaveBeenCalled();
   });
 
-  it("overlapping ticks: the second sees the first's claim while its scan is still running", async () => {
+  it("a duplicate delivery of the tick sees the first's claim while its scan is still running", async () => {
     const { env } = envWith();
     let release: (n: number) => void = () => undefined;
     const slow = vi.fn(() => new Promise<number>((res) => { release = res; }));
     const first = runDnsDrainableRecount({ env, nowMs: RECOUNT_AT, recount: slow });
     await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
-    const second = await runDnsDrainableRecount({ env, nowMs: atHour(DNS_DRAINABLE_RECOUNT_HOUR_UTC, 5), recount: slow });
+    const second = await runDnsDrainableRecount({ env, nowMs: RECOUNT_AT, recount: slow });
     expect(second).toEqual({ ran: false, reason: "claimed" });
     release(9_000);
     expect(await first).toMatchObject({ ran: true, drainable: 9_000 });
@@ -172,12 +189,14 @@ describe("readDnsDrainableForTick (Flight Control — peek only)", () => {
     expect((await readDnsDrainableForTick({ env, queueSize: 10_000 })).drainable).toBeNull();
   });
 
-  it("FC's 03:07 and 04:07 ticks both see a fresh count after a 03:00 recount; 05:07 does not", () => {
-    const recountAt = atHour(DNS_DRAINABLE_RECOUNT_HOUR_UTC, 0);
-    const ageMin = (h: number) => (atHour(h, 7) - recountAt) / 60_000;
-    expect(ageMin(DNS_DRAINABLE_RECOUNT_HOUR_UTC) * 60).toBeLessThanOrEqual(DNS_DRAINABLE_FRESH_S);
-    expect(ageMin(DNS_DRAINABLE_RECOUNT_HOUR_UTC + 1) * 60).toBeLessThanOrEqual(DNS_DRAINABLE_FRESH_S);
-    expect(ageMin(DNS_DRAINABLE_RECOUNT_HOUR_UTC + 2) * 60).toBeGreaterThan(DNS_DRAINABLE_FRESH_S);
+  it("FC's 04:07 and 05:07 ticks both see a fresh count after a 03:45 recount; 03:07 and 06:07 do not", () => {
+    const recountAt = RECOUNT_AT;
+    const ageS = (h: number) => (atHour(h, 7) - recountAt) / 1000;
+    const H = DNS_DRAINABLE_RECOUNT_HOUR_UTC;
+    expect(ageS(H)).toBeLessThan(0); // 03:07 precedes the recount: it reads yesterday's (stale) count
+    expect(ageS(H + 1)).toBeLessThanOrEqual(DNS_DRAINABLE_FRESH_S);
+    expect(ageS(H + 2)).toBeLessThanOrEqual(DNS_DRAINABLE_FRESH_S);
+    expect(ageS(H + 3)).toBeGreaterThan(DNS_DRAINABLE_FRESH_S);
   });
 });
 

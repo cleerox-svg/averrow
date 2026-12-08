@@ -12,7 +12,7 @@ import { estimateCost } from "../../lib/budgetManager";
 import { HOT_PATH_HAIKU } from "../../lib/ai-models";
 import { enrichThreatsGeo, PRIVATE_IP_SQL_FILTER } from "../../lib/geoip";
 import { fuzzyMatchBrand } from "../../lib/brandDetect";
-import { cachedCount, THREATS_TOTAL_TTL_S } from "../../lib/cached-count";
+import { cachedCount, THREATS_ACTIVE_TTL_S, THREATS_TOTAL_TTL_S } from "../../lib/cached-count";
 import { cachedValue } from "../../lib/cached-value";
 import { historyParts, unionAggregateFirst } from "../../lib/telemetry-read";
 import { getReadSession, getDbContext } from "../../lib/db";
@@ -73,13 +73,13 @@ export async function handleAdminStats(request: Request, env: Env): Promise<Resp
     // admin dashboard whichever value is freshest across all callers
     // and eliminates one compute path per TTL window.
     adminCachedCount('count.threats.total', THREATS_TOTAL_TTL_S, "SELECT COUNT(*) AS n FROM threats"),
-    // TTL aligned to 21600s (6h) to match every other frequent caller of
-    // this shared key (dashboard.ts, cartographer.ts). A shorter TTL here
-    // rejected entries the 6h callers had warmed, forcing a ~801K-row
-    // recompute on each admin load and re-stamping the key at 1h — which
-    // is what kept diagnostics attributing ~41.6M rows/24h to this count.
-    // `active` is slow-moving; a 6h-stale headline is acceptable.
-    adminCachedCount('count.threats.active', 21600, "SELECT COUNT(*) AS n FROM threats WHERE status = 'active'"),
+    // TTL = THREATS_ACTIVE_TTL_S (11h), shared with every other caller of
+    // this key (dashboard.ts, cartographer.ts). A shorter TTL here
+    // rejected entries the other callers had warmed, forcing a ~1.85M-row
+    // recompute on each admin load — which is what once kept diagnostics
+    // attributing ~41.6M rows/24h to this count. `active` is slow-moving;
+    // an 11h-stale headline is acceptable.
+    adminCachedCount('count.threats.active', THREATS_ACTIVE_TTL_S, "SELECT COUNT(*) AS n FROM threats WHERE status = 'active'"),
     env.DB.prepare(
       "SELECT COUNT(*) AS active_sessions FROM sessions WHERE expires_at > datetime('now') AND revoked_at IS NULL",
     ).first<{ active_sessions: number }>(),

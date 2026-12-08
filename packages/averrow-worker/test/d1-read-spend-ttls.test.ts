@@ -48,11 +48,11 @@ describe("fix 9 — shared dns_drainable cache contract (daily cadence)", () => 
     expect(diag).toMatch(/cachedCount\(\s*env,\s*DNS_DRAINABLE_CACHE_KEY,\s*DNS_DRAINABLE_TTL_S,/);
   });
 
-  it("Navigator is the scheduled writer: hour-gated waitUntil tail, budget-aware", () => {
+  it("Navigator is the scheduled writer: 03:45-tick-gated waitUntil tail, budget-aware", () => {
     const nav = read("cron/navigator.ts");
     expect([...nav.matchAll(/countDnsCandidatesInThreats\(env\.DB\)/g)].length).toBe(1);
     expect(nav).toMatch(
-      /if \(isDnsDrainableRecountHour\(scheduledTime\.getTime\(\)\)\) \{\s*_ctx\.waitUntil\(\s*runDnsDrainableRecount\(\{[\s\S]{0,160}overBudget: skipNonEssential,\s*recount: \(\) => countDnsCandidatesInThreats\(env\.DB\),/,
+      /if \(isDnsDrainableRecountTick\(scheduledTime\.getTime\(\)\)\) \{\s*_ctx\.waitUntil\(\s*runDnsDrainableRecount\(\{[\s\S]{0,160}overBudget: skipNonEssential,\s*recount: \(\) => countDnsCandidatesInThreats\(env\.DB\),/,
     );
   });
 

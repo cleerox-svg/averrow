@@ -48,6 +48,20 @@ const STATS_RING_SIZE = 50;
  */
 export const THREATS_TOTAL_TTL_S = 21600;
 
+/**
+ * Shared TTL of `count.threats.active` (11h). Every computing caller
+ * (handlers/dashboard.ts overview, handlers/admin/stats.ts) and the
+ * peek-only Cartographer log line pass this constant, for the same reason
+ * as THREATS_TOTAL_TTL_S. Each recompute is a ~1.85M-row index walk (prod,
+ * 2026-12-08), and Navigator's 15-min Phase B dashboard-overview warm is
+ * the reader that pays it: at 6h that was ~7.4M rows/day. At 11h it is
+ * ~4M. 11h is deliberately not a multiple of THREATS_TOTAL_TTL_S (6h), so
+ * the two ~1.9M-row counters stop lapsing on the same warm every time.
+ * Trade-off: the active-threat headline can lag by up to 11h (was 6h); it
+ * moves by a few % per day and gates no work.
+ */
+export const THREATS_ACTIVE_TTL_S = 39_600;
+
 interface CachedEntry {
   /** Integer value being cached. */
   v: number;

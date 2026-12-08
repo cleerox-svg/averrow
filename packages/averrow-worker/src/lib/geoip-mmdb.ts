@@ -33,6 +33,27 @@
 import type { Env } from '../types';
 import { cachedCount } from './cached-count';
 
+/** Shared cachedCount key for the live `geo_ip_ranges` row count. */
+export const GEOIP_RANGES_COUNT_KEY = 'count.geo_ip_ranges.total';
+
+/**
+ * TTL of `count.geo_ip_ranges.total` (8 days). The table changes ONLY in the
+ * GeoipRefresh workflow, which seeds this key with the authoritative live
+ * count after every completed import (workflows/geoipRefresh.ts), so between
+ * refreshes the cached value is exact and a recompute buys nothing.
+ * 2026-12-08: at 24h the key lapsed once a day and the next reader — in
+ * practice Navigator's Phase B admin-dashboard warm (pipeline slice →
+ * getGeoMmdbStatus) — re-ran COUNT(*) over the ~3.8–5M-row table, phase-
+ * locked to the same 15-min warm each day (the 02:00 UTC
+ * `agent:navigator:warm_B:admin_dashboard` spike, 7.75M / 8.2M rows on
+ * 12-07 / 12-08, together with the 6h `count.threats.total` lapse). 8 days
+ * > the weekly refresh cadence, so a refresh that imports rows re-seeds before
+ * expiry; a no-op refresh (unchanged MaxMind sha) does not seed, so after one
+ * the key can lapse and cost one extra COUNT(*) per 8 days. Trade-off: a refresh that changes rows but fails before its seed
+ * leaves the count stale for up to 8 days (was 24h).
+ */
+export const GEOIP_RANGES_COUNT_TTL_S = 8 * 24 * 60 * 60;
+
 // KV cache TTL — geographic data for a given IP changes on the order of
 // weeks/months. 24h is a good balance of freshness and cache hit rate.
 const KV_TTL_S = 24 * 60 * 60;
@@ -250,11 +271,11 @@ export async function getGeoMmdbStatus(env: Env): Promise<{
     // PR-AM: COUNT(*) over geo_ip_ranges scans the full 5M-row reference
     // table. Pre-fix it ran 27 times/day from admin diagnostics surfaces,
     // burning ~100M D1 reads/day (#1 query on the platform's billing).
-    // Wrapped with a 1-day TTL since the row count only changes on the
-    // weekly GeoIP refresh — operator sees fresh values within a day of
-    // each refresh, plenty for a status panel.
+    // Cached GEOIP_RANGES_COUNT_TTL_S (8 days): the row count only changes
+    // on a GeoIP refresh, and the refresh workflow seeds the exact count
+    // when it completes.
     const [count, lastRefresh, recentAttempts, runningStats] = await Promise.all([
-      cachedCount(env, 'count.geo_ip_ranges.total', 24 * 60 * 60, async () => {
+      cachedCount(env, GEOIP_RANGES_COUNT_KEY, GEOIP_RANGES_COUNT_TTL_S, async () => {
         const r = await db.prepare(`SELECT COUNT(*) AS n FROM geo_ip_ranges`).first<{ n: number }>();
         return r?.n ?? 0;
       }).then((n) => ({ n })),

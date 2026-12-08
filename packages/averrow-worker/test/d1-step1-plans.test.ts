@@ -30,7 +30,7 @@ import {
   CfScannerAuthError,
   resolveScannerToken,
 } from "../src/feeds/cloudflare_scanner";
-import { threatTrend14d, threatTrendBounds } from "../src/handlers/admin/health";
+import { threatTrend14d, threatTrendBounds, threatsWeekCount, threatsWeekBounds } from "../src/handlers/admin/health";
 import { pressureAggregate, TOP_TYPOSQUAT_BRANDS_SQL, BRAND_AGGREGATE_TTL_S } from "../src/lib/brand-aggregates";
 import type { Env } from "../src/types";
 
@@ -168,6 +168,49 @@ describe.skipIf(!hasSqlite())("D1 step 1 — query plans on the migrated schema"
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("threatsWeekCount equals the old 7-day COUNT(*) at many instants, caches the closed days, and re-reads ≤ ~1 day", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      // Several instants incl. just after / before UTC midnight.
+      // (The seed spans [NOW − 40d, NOW]; an instant before NOW also has
+      // "future" rows, which the old query counts too.)
+      const instants = [NOW, Date.parse("2026-11-23T00:00:01Z"), Date.parse("2026-11-22T23:59:59Z"),
+        Date.parse("2026-11-22T00:00:01Z"), NOW - 3 * DAY + 7_777_000];
+      for (const at of instants) {
+        vi.setSystemTime(at);
+        const log: StatementLogEntry[] = [];
+        const db = d1FromSqlite(raw, { log });
+        const env = { DB: db, CACHE: fakeKv() } as unknown as Env;
+        const { edge, firstFullDay, today } = threatsWeekBounds(at);
+        // The bound `edge` is exactly what datetime('now','-7 days') yields.
+        expect(edge).toBe(sqliteUtc(at - 7 * DAY));
+        const want = (raw.prepare("SELECT COUNT(*) AS n FROM threats WHERE created_at >= ?").get(edge) as { n: number }).n;
+        expect(await threatsWeekCount(env, db, at)).toBe(want);
+        const reads = log.length;
+        expect(await threatsWeekCount(env, db, at)).toBe(want);
+        // Second call: closed days from KV, only the edge day + today re-read.
+        expect(log.length - reads).toBe(2);
+        const openRows = (raw.prepare("SELECT COUNT(*) AS n FROM threats WHERE created_at >= ? AND created_at < ?").get(edge, firstFullDay) as { n: number }).n
+          + (raw.prepare("SELECT COUNT(*) AS n FROM threats WHERE created_at >= ?").get(today) as { n: number }).n;
+        // Edge day + today span exactly 24h: ~1/7 of the window (only
+        // checked where the seed has no rows after the instant).
+        if (at >= NOW) expect(openRows * 3).toBeLessThan(want);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("each threatsWeekCount read is a created_at index range", () => {
+    const { edge, firstFullDay, today } = threatsWeekBounds(NOW);
+    const two = /SEARCH threats USING (COVERING )?INDEX idx_threats_created\w* \(created_at>\? AND created_at<\?\)/;
+    const range = "SELECT COUNT(*) AS n FROM threats WHERE created_at >= ? AND created_at < ?";
+    expect(plan(raw, range, [firstFullDay, today])).toMatch(two);
+    expect(plan(raw, range, [edge, firstFullDay])).toMatch(two);
+    expect(plan(raw, "SELECT COUNT(*) AS n FROM threats WHERE created_at >= ?", [today]))
+      .toMatch(/SEARCH threats USING (COVERING )?INDEX idx_threats_created\w* \(created_at>\?\)/);
   });
 
   it("pressure aggregate: a Navigator refresh of the 1h aggregate reuses the 6h typosquat ranking", async () => {

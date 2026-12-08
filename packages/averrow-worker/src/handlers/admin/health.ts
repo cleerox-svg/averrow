@@ -122,6 +122,69 @@ export async function threatTrend14d(
     .sort((a, b) => (a.day === b.day ? 0 : a.day === null ? -1 : b.day === null ? 1 : a.day < b.day ? -1 : 1));
 }
 
+/** COUNT(*) of threats with `created_at` in [lo, hi) — an idx_threats_created range seek. */
+const THREATS_RANGE_COUNT_SQL = `
+  SELECT COUNT(*) AS n
+    FROM threats
+   WHERE created_at >= ? AND created_at < ?`;
+/** COUNT(*) of threats with `created_at` >= lo — an idx_threats_created range seek. */
+const THREATS_SINCE_COUNT_SQL = `
+  SELECT COUNT(*) AS n
+    FROM threats
+   WHERE created_at >= ?`;
+
+/**
+ * The bounds the 7-day threat count is split on, for `nowMs`: `edge` is the
+ * original rolling window start (`datetime('now','-7 days')`), the days
+ * strictly between edge's day and today are complete UTC days. Same scheme
+ * as threatTrendBounds, with a 7-day window.
+ */
+export function threatsWeekBounds(nowMs: number): { edge: string; firstFullDay: string; today: string } {
+  const edge = sqliteUtc(nowMs - 7 * 86_400_000);
+  const edgeDayMs = Date.parse(`${edge.slice(0, 10)}T00:00:00Z`);
+  return {
+    edge,
+    firstFullDay: sqliteUtc(edgeDayMs + 86_400_000).slice(0, 10),
+    today: sqliteUtc(nowMs).slice(0, 10),
+  };
+}
+
+/**
+ * TTL of the CLOSED-days part of the 7-day count (25h; the key embeds the
+ * UTC dates, so it rolls over daily and the TTL only bounds KV GC).
+ */
+export const THREATS_WEEK_CLOSED_TTL_S = 90_000;
+
+/**
+ * 7-day threat count, the same number as
+ *   SELECT COUNT(*) FROM threats WHERE created_at >= datetime('now','-7 days')
+ * but split into three disjoint created_at ranges like threatTrend14d:
+ *   - the partial edge day [edge, firstFullDay)   — ≤ 1 day of rows
+ *   - the 6 complete days  [firstFullDay, today)  — cached per UTC date
+ *   - today and later      [today, ∞)             — ≤ 1 day of rows
+ * Threats are never deleted and created_at is the insert time, so a
+ * complete day's count cannot change and caching it for the day is exact;
+ * the date-only bounds sort before every time of their day in both stored
+ * formats, so every row lands in exactly one range. 2026-12-08: the single
+ * statement read the whole window (~149K rows in prod) on every refill
+ * (every other Phase B admin-dashboard warm, ~7M rows/day); a refill now
+ * reads ~1 day of rows, plus the 6 closed days once per UTC day.
+ */
+export async function threatsWeekCount(
+  env: Env,
+  db: Pick<D1Database, "prepare">,
+  nowMs: number = Date.now(),
+): Promise<number> {
+  const { edge, firstFullDay, today } = threatsWeekBounds(nowMs);
+  const closed = await cachedCount(
+    env, `count.threats.week.closed:${firstFullDay}:${today}`, THREATS_WEEK_CLOSED_TTL_S,
+    async () => (await db.prepare(THREATS_RANGE_COUNT_SQL).bind(firstFullDay, today).first<{ n: number }>())?.n ?? 0,
+  );
+  const edgeDay = (await db.prepare(THREATS_RANGE_COUNT_SQL).bind(edge, firstFullDay).first<{ n: number }>())?.n ?? 0;
+  const recent = (await db.prepare(THREATS_SINCE_COUNT_SQL).bind(today).first<{ n: number }>())?.n ?? 0;
+  return edgeDay + closed + recent;
+}
+
 // Every agentId the canonical Anthropic wrapper is supposed to attribute
 // to. Used by handleBudgetLedgerHealth to surface "this call site has
 // not landed a ledger row in the last N hours" gaps. Add new entries
@@ -360,34 +423,54 @@ export async function handleAdminHealth(request: Request, env: Env): Promise<Res
 /** TTL of handleSystemHealth's `count.threats.week` counter (7-day range count). */
 export const THREATS_WEEK_TTL_S = 1800;
 
-export async function handleSystemHealth(request: Request, env: Env): Promise<Response> {
-  const origin = request.headers.get("Origin");
+/**
+ * Shared counter for "threats created in the last 24h" — the exact
+ * statement handlers/dashboard.ts caches under the same key, so the
+ * dashboard overview and system health share one value instead of the old
+ * duplicate `count.threats.today` (same SQL, separate key). cachedCount
+ * checks freshness against each caller's TTL.
+ */
+export const THREATS_LAST_24H_KEY = "count.threats.last_24h";
+export const THREATS_LAST_24H_SQL = "SELECT COUNT(*) AS n FROM threats WHERE created_at >= datetime('now', '-1 day')";
 
-  // Outer KV wrap. /admin polls this every 60s from two mounted
-  // components, per open tab, so the whole payload was recomputing every
-  // minute per tab. A short outer cache makes repeat polls within the
-  // window free — same pattern as handleAdminStats. 120s TTL guarantees
-  // the second component's poll (and every other open tab) is a cache
-  // hit while keeping health data fresh enough for a status dashboard.
-  const cacheKey = "system_health";
-  const cached = await env.CACHE.get(cacheKey);
-  if (cached) return json(JSON.parse(cached), 200, origin);
+/** /api/admin/system-health accepts a last-24h count up to 5 min old (unchanged). */
+export const SYSTEM_HEALTH_LAST_24H_TTL_S = 300;
 
-  // Read replica for all env.DB reads — this handler is read-only (no
-  // writes), so it must not sit on the primary. §8.
-  const session = getReadSession(env, getDbContext(request));
+/**
+ * The admin-dashboard composite accepts a last-24h count up to 30 min old
+ * (= the dashboard overview's TTL on the same key). Its Navigator Phase B
+ * warm runs every 15 min, so at 300s every warm re-read ~1 day of threats
+ * (~26.5K rows in prod, ~2.5M rows/day); at 1800s the overview and the
+ * composite share one recompute per 30 min. The snapshot's
+ * `threat_health.threats.today` may lag by up to 30 min (it is itself
+ * served up to 20 min old).
+ */
+export const DASHBOARD_LAST_24H_TTL_S = 1800;
 
-  const [
-    threatsTotal,
-    threatsToday,
-    threatsWeek,
-    agentStats,
-    feedStats,
-    sessionCount,
-    migrationInfo,
-    auditCount,
-    threatTrend,
-  ] = await Promise.all([
+type SystemHealthThreatSlice = {
+  threats: { total: number; today: number; week: number };
+  agents: { total: number; successes: number; errors: number } | null;
+  feeds: { pulls: number; ingested: number } | null;
+  sessions: { count: number } | null;
+  trend: TrendRow[];
+};
+
+/**
+ * The threat-health part of /api/admin/system-health — threats
+ * total/today/week, 24h agent and feed rollups, active sessions, 14-day
+ * trend — shared by handleSystemHealth and the admin-dashboard composite
+ * (handlers/admin/dashboard.ts), which needs only these fields. Before
+ * 2026-12-08 the composite called handleSystemHealth itself, so every
+ * Phase B warm (every 15 min; the 120s outer key never survives that) also
+ * paid for the fields it drops: COUNT(*) over the whole audit_log (~14K
+ * rows), d1_migrations and the infrastructure block.
+ */
+export async function systemHealthThreatSlice(
+  env: Env,
+  session: ReturnType<typeof getReadSession>,
+  opts: { last24hTtlS: number },
+): Promise<SystemHealthThreatSlice> {
+  const [threatsTotal, threatsToday, threatsWeek, agentStats, feedStats, sessionCount, threatTrend] = await Promise.all([
     // total/today/week previously came from ONE bare COUNT/SUM(CASE…)
     // over ~694K raw threats on every uncached call. Split into three
     // cachedCount reads so the full-table scan isn't re-run per poll.
@@ -399,21 +482,13 @@ export async function handleSystemHealth(request: Request, env: Env): Promise<Re
       const r = await session.prepare("SELECT COUNT(*) AS n FROM threats").first<{ n: number }>();
       return r?.n ?? 0;
     }),
-    cachedCount(env, "count.threats.today", 300, async () => {
-      const r = await session
-        .prepare("SELECT COUNT(*) AS n FROM threats WHERE created_at >= datetime('now','-1 day')")
-        .first<{ n: number }>();
+    cachedCount(env, THREATS_LAST_24H_KEY, opts.last24hTtlS, async () => {
+      const r = await session.prepare(THREATS_LAST_24H_SQL).first<{ n: number }>();
       return r?.n ?? 0;
     }),
-    // 7-day window: ~57K-row range count. At 300s every admin-dashboard
-    // compute (Navigator's 15-min Phase B warm) missed it; THREATS_WEEK_TTL_S
-    // (30 min) halves that, and the 7-day total may lag by up to 30 min.
-    cachedCount(env, "count.threats.week", THREATS_WEEK_TTL_S, async () => {
-      const r = await session
-        .prepare("SELECT COUNT(*) AS n FROM threats WHERE created_at >= datetime('now','-7 days')")
-        .first<{ n: number }>();
-      return r?.n ?? 0;
-    }),
+    // 7-day window. THREATS_WEEK_TTL_S (30 min): the 7-day total may lag by
+    // up to 30 min; a refill reads ~1 day of rows (threatsWeekCount).
+    cachedCount(env, "count.threats.week", THREATS_WEEK_TTL_S, () => threatsWeekCount(env, session)),
     // Track B1c: agent_runs spans telemetry ∪ core during the cut-over.
     historyParts(env, "agent_runs", { core: session }).then((parts) => unionAggregateFirst<{ total: number; successes: number; errors: number }>(parts, (p) => ({
       sql: `
@@ -438,16 +513,6 @@ export async function handleSystemHealth(request: Request, env: Env): Promise<Re
       SELECT COUNT(*) as count FROM sessions
       WHERE expires_at > datetime('now') AND revoked_at IS NULL
     `).first<{ count: number }>(),
-    session.prepare(`
-      SELECT COUNT(*) as total, MAX(applied_at) as last_run,
-        (SELECT name FROM d1_migrations ORDER BY applied_at DESC LIMIT 1) as last_name
-      FROM d1_migrations
-    `).first<{ total: number; last_run: string | null; last_name: string | null }>(),
-    // Audit DB is a separate binding (no read-replica session helper);
-    // keep it on its own connection. Read-only.
-    env.AUDIT_DB.prepare(
-      `SELECT COUNT(*) as count FROM audit_log`
-    ).first<{ count: number }>(),
     // 14-day daily trend. Same rows as the original GROUP BY over raw
     // threats (not threat_cube_status: the cube is hour-bucketed, so it
     // cannot reproduce the rolling `datetime('now','-14 days')` sub-hour
@@ -458,28 +523,67 @@ export async function handleSystemHealth(request: Request, env: Env): Promise<Re
   ]);
 
   // Monotonicity guard for the three independently-cached counts. Each
-  // cachedCount entry (total 3600s, today 300s, week THREATS_WEEK_TTL_S) is sampled at a
-  // different time and expires independently. Since threats only grow, a
-  // freshly-recomputed `today` can transiently exceed a still-stale `week`
-  // (the newest ~300s of threats counted in today but not yet in the
-  // staler week) — the single-pass scan this split replaced guaranteed
-  // today <= week <= total. Clamp in that order to restore it; no-op in
-  // the consistent case, and it changes neither the reads nor the shape.
+  // cachedCount entry is sampled at a different time and expires
+  // independently. Since threats only grow, a freshly-recomputed `today`
+  // can transiently exceed a still-stale `week` — the single-pass scan this
+  // split replaced guaranteed today <= week <= total. Clamp in that order
+  // to restore it; no-op in the consistent case, and it changes neither
+  // the reads nor the shape.
   const week = Math.min(threatsWeek, threatsTotal);
   const today = Math.min(threatsToday, week);
+
+  return {
+    threats: { total: threatsTotal, today, week },
+    agents: agentStats,
+    feeds: feedStats,
+    sessions: sessionCount,
+    trend: threatTrend,
+  };
+}
+
+export async function handleSystemHealth(request: Request, env: Env): Promise<Response> {
+  const origin = request.headers.get("Origin");
+
+  // Outer KV wrap. /admin polls this every 60s from two mounted
+  // components, per open tab, so the whole payload was recomputing every
+  // minute per tab. A short outer cache makes repeat polls within the
+  // window free — same pattern as handleAdminStats. 120s TTL guarantees
+  // the second component's poll (and every other open tab) is a cache
+  // hit while keeping health data fresh enough for a status dashboard.
+  const cacheKey = "system_health";
+  const cached = await env.CACHE.get(cacheKey);
+  if (cached) return json(JSON.parse(cached), 200, origin);
+
+  // Read replica for all env.DB reads — this handler is read-only (no
+  // writes), so it must not sit on the primary. §8.
+  const session = getReadSession(env, getDbContext(request));
+
+  const [threatSlice, migrationInfo, auditCount] = await Promise.all([
+    systemHealthThreatSlice(env, session, { last24hTtlS: SYSTEM_HEALTH_LAST_24H_TTL_S }),
+    session.prepare(`
+      SELECT COUNT(*) as total, MAX(applied_at) as last_run,
+        (SELECT name FROM d1_migrations ORDER BY applied_at DESC LIMIT 1) as last_name
+      FROM d1_migrations
+    `).first<{ total: number; last_run: string | null; last_name: string | null }>(),
+    // Audit DB is a separate binding (no read-replica session helper);
+    // keep it on its own connection. Read-only.
+    env.AUDIT_DB.prepare(
+      `SELECT COUNT(*) as count FROM audit_log`
+    ).first<{ count: number }>(),
+  ]);
 
   // Frozen response contract: threats.{total,today,week} reconstructed to
   // the exact shape the single-row query produced before the split.
   const data = {
     success: true,
     data: {
-      threats: { total: threatsTotal, today, week },
-      agents: agentStats,
-      feeds: feedStats,
-      sessions: sessionCount,
+      threats: threatSlice.threats,
+      agents: threatSlice.agents,
+      feeds: threatSlice.feeds,
+      sessions: threatSlice.sessions,
       migrations: migrationInfo,
       audit: auditCount,
-      trend: threatTrend,
+      trend: threatSlice.trend,
       // Measured, not literal — lib/db-sizes.ts (own 1h KV block, never throws).
       infrastructure: await systemHealthInfrastructure(env),
     },

@@ -15,13 +15,27 @@
 //
 // Now:
 //   - The ONLY writer is `runDnsDrainableRecount`, called by Navigator
-//     (`*/5`, its own invocation, via ctx.waitUntil) on the UTC hour
-//     `DNS_DRAINABLE_RECOUNT_HOUR_UTC` (hour-only gate — no minute gate,
-//     per the CLAUDE.md cron-audit rule). A KV claim keeps overlapping
-//     5-min ticks from scanning concurrently; an entry < 1h old skips.
+//     (`*/5`, its own invocation, via ctx.waitUntil) on ONE Navigator tick
+//     a day: UTC `DNS_DRAINABLE_RECOUNT_HOUR_UTC`:`DNS_DRAINABLE_RECOUNT_MINUTE_UTC`
+//     (03:45). Navigator is the sub-hourly scheduler, so a minute gate on
+//     its `*/5` tick is allowed (the minute is always a multiple of 5 and
+//     is read from event.scheduledTime exactly as navigatorWarmPhases does).
+//     A KV claim keeps overlapping ticks from scanning concurrently; an
+//     entry < 1h old skips.
+//   - Why 03:45 (2026-12-08): the gate used to be hour-only, so the scan
+//     started on the 03:00 tick — beside the Navigator warm phases A+A2 and
+//     page_capture's `*/10` tick, which failed "D1 DB is overloaded" at
+//     03:00:08 on 12-03/04/06/08. :45 is not a multiple of 10 (no
+//     page_capture tick), runs only warm phase A2 (no A/B/C/D), and in UTC
+//     hour 3 no other cron fires after :23 (the hourly :07 mesh, :08, :09,
+//     :17, :18, :21, :22, :23 are done; no `*/6`, `*/4` or `*/2` cron
+//     lands in hour 3). :15 (the other A2-only minute) sits inside the :07
+//     orchestrator's feed loops and the :17-:23 hourly crons. One slot per
+//     day: a failed scan is not retried until the next day — FC then has no
+//     fresh count, so drift goes unevaluated (never false-alerts).
 //   - Flight Control only PEEKS (`readDnsDrainableForTick`). It never
 //     scans. A count is "fresh" when computed within
-//     `DNS_DRAINABLE_FRESH_S` (90 min), so FC's 03:07 and 04:07 ticks see
+//     `DNS_DRAINABLE_FRESH_S` (90 min), so FC's 04:07 and 05:07 ticks see
 //     a fresh value each day.
 //   - `platform_dns_queue_drift` acts only on a fresh count — a stale
 //     count vs a draining queue would read as phantom drift.
@@ -43,6 +57,13 @@ export const DNS_DRAINABLE_TTL_S = 93_600;
  *  hourly-orchestrator gate and no Navigator hour-0 maintenance. */
 export const DNS_DRAINABLE_RECOUNT_HOUR_UTC = 3;
 
+/** UTC minute of the one Navigator tick (in the recount hour) that may start
+ *  the scan. Must be a multiple of 5 (Navigator's grid), NOT a multiple of 10
+ *  (page_capture's `*\/10` tick) and a minute whose navigatorWarmPhases
+ *  runs no A/B/C/D — i.e. 15 or 45; 45 is clear of the :07-:23 hourly crons.
+ *  Pinned by test/dns-drainable-cadence.test.ts. */
+export const DNS_DRAINABLE_RECOUNT_MINUTE_UTC = 45;
+
 /** An entry younger than this is not recounted (a prior Navigator tick in
  *  the recount hour already did it, or diagnostics computed it). */
 export const DNS_DRAINABLE_SKIP_IF_YOUNGER_S = 3_600;
@@ -51,8 +72,8 @@ export const DNS_DRAINABLE_SKIP_IF_YOUNGER_S = 3_600;
 export const DNS_DRAINABLE_FRESH_S = 5_400;
 
 /** KV lease taken before the scan so overlapping Navigator ticks don't both
- *  run it. Left in place after success or failure: a failure (D1
- *  overloaded) is retried at most every lease period, ≤3× in the hour. */
+ *  run it. Left in place after success or failure. With the single 03:45
+ *  slot a failure (D1 overloaded) is retried on the next day's slot. */
 export const DNS_DRAINABLE_CLAIM_KEY = "dns_drainable:recount_claim";
 export const DNS_DRAINABLE_CLAIM_TTL_S = 1_200;
 
@@ -80,24 +101,27 @@ export async function countDnsCandidatesInThreats(db: D1Database): Promise<numbe
   return row?.n ?? 0;
 }
 
-/** True on the UTC hour Navigator is allowed to run the full count. */
-export function isDnsDrainableRecountHour(nowMs: number): boolean {
-  return new Date(nowMs).getUTCHours() === DNS_DRAINABLE_RECOUNT_HOUR_UTC;
+/** True only on the Navigator tick (UTC hour + minute of the scheduled
+ *  time) allowed to run the full count: 03:45 UTC. */
+export function isDnsDrainableRecountTick(nowMs: number): boolean {
+  const d = new Date(nowMs);
+  return d.getUTCHours() === DNS_DRAINABLE_RECOUNT_HOUR_UTC
+    && d.getUTCMinutes() === DNS_DRAINABLE_RECOUNT_MINUTE_UTC;
 }
 
 export type DnsDrainableRecountResult =
   | { ran: true; drainable: number; durationMs: number }
-  | { ran: false; reason: "not_recount_hour" | "over_budget" | "fresh" | "claimed" | "error"; error?: string };
+  | { ran: false; reason: "not_recount_tick" | "over_budget" | "fresh" | "claimed" | "error"; error?: string };
 
 /**
- * Navigator's daily recount. Hour-only gate, then: skip when the budget
+ * Navigator's daily recount. Tick gate (03:45 UTC), then: skip when the budget
  * says so, skip when the entry is < 1h old, skip when another tick holds
  * the claim; otherwise take the claim, scan once, seed the shared key.
  * Never throws (runs in a waitUntil tail).
  *
- * The claim is best-effort (KV is eventually consistent): two ticks 5 min
- * apart see each other's claim; truly simultaneous invocations don't
- * exist for a single `*\/5` cron.
+ * The claim is best-effort (KV is eventually consistent); it guards a
+ * duplicate delivery of the 03:45 tick (cron_tick_claims normally stops
+ * those first) and a manual re-run.
  */
 export async function runDnsDrainableRecount(opts: {
   env: { CACHE?: KVNamespace };
@@ -106,7 +130,7 @@ export async function runDnsDrainableRecount(opts: {
   /** True when the D1 read budget is over its soft-cap — skip the scan. */
   overBudget?: boolean;
 }): Promise<DnsDrainableRecountResult> {
-  if (!isDnsDrainableRecountHour(opts.nowMs)) return { ran: false, reason: "not_recount_hour" };
+  if (!isDnsDrainableRecountTick(opts.nowMs)) return { ran: false, reason: "not_recount_tick" };
   if (opts.overBudget) return { ran: false, reason: "over_budget" };
   const { env } = opts;
   if (!env.CACHE) return { ran: false, reason: "error", error: "CACHE binding unset" };
