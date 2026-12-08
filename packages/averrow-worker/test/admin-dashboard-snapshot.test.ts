@@ -87,6 +87,54 @@ function makeThrowingEnv(kv: MockKV): Env {
   } as unknown as Env;
 }
 
+/**
+ * threat_health is computed by systemHealthThreatSlice (not by calling
+ * handleSystemHealth, 2026-12-08), so there is no `system_health` KV body
+ * to warm. Warm its counters in KV instead (cachedCount `cc:` / cachedValue
+ * `cv:` envelopes) and answer its three uncached reads (agent_runs /
+ * feed_pull_history / sessions) from a routed session; everything else
+ * still rejects like makeThrowingEnv.
+ */
+function warmThreatHealth(
+  kv: MockKV,
+  v: {
+    threats: { total: number; today: number; week: number };
+    agents: { total: number; successes: number; errors: number };
+    feeds: { pulls: number; ingested: number };
+    sessions: number;
+    trend: Array<{ day: string; count: number }>;
+  },
+): Env {
+  const t = Date.now() - 5_000;
+  kv.store.set("cc:count.threats.total", JSON.stringify({ v: v.threats.total, t }));
+  kv.store.set("cc:count.threats.last_24h", JSON.stringify({ v: v.threats.today, t }));
+  kv.store.set("cc:count.threats.week", JSON.stringify({ v: v.threats.week, t }));
+  kv.store.set("cv:threats.trend_14d", JSON.stringify({ v: v.trend, t }));
+  const answer = (sql: string): unknown => {
+    if (sql.includes("FROM agent_runs")) return v.agents;
+    if (sql.includes("FROM feed_pull_history")) return v.feeds;
+    if (sql.includes("FROM sessions")) return { count: v.sessions };
+    return undefined;
+  };
+  const routed = {
+    prepare: (sql: string) => {
+      const a = answer(sql);
+      if (a === undefined) return rejectingStmt();
+      const stmt = {
+        bind: () => stmt,
+        first: () => Promise.resolve(a),
+        all: () => Promise.resolve({ results: [a], meta: {} }),
+      };
+      return stmt;
+    },
+  };
+  return {
+    DB: { prepare: () => rejectingStmt(), withSession: () => routed },
+    CACHE: kv,
+    AUDIT_DB: { prepare: () => rejectingStmt() },
+  } as unknown as Env;
+}
+
 function req(): Request {
   return new Request("https://averrow.com/api/admin/dashboard", {
     headers: { Origin: "https://averrow.com" },
@@ -225,25 +273,17 @@ describe("handleAdminDashboard — independent nullability: warm slices populate
   it("shapes threat_health/feeds/pipeline from warm sub-caches while budget/email null-degrade", async () => {
     const kv = new MockKV();
 
-    // Pre-warm the three sub-handler caches the composite reads. Each
+    // Pre-warm the sub-handler caches the composite reads. Each
     // sub-handler returns json(JSON.parse(cached)) on a hit and never
     // touches D1 — so a throwing env.DB is safe for these slices.
-    kv.store.set(
-      "system_health",
-      JSON.stringify({
-        success: true,
-        data: {
-          threats: { total: 694_321, today: 40, week: 900 },
-          agents: { total: 229, successes: 220, errors: 9 },
-          feeds: { pulls: 266, ingested: 6245 },
-          sessions: { count: 94 },
-          migrations: { total: 45, last_run: null, last_name: null },
-          audit: { count: 283 },
-          trend: [{ day: "2026-07-10", count: 100 }],
-          infrastructure: {},
-        },
-      }),
-    );
+    // threat_health: its counters in KV + the three uncached reads routed.
+    const env = warmThreatHealth(kv, {
+      threats: { total: 694_321, today: 40, week: 900 },
+      agents: { total: 229, successes: 220, errors: 9 },
+      feeds: { pulls: 266, ingested: 6245 },
+      sessions: 94,
+      trend: [{ day: "2026-07-10", count: 100 }],
+    });
 
     kv.store.set(
       "pipeline_status_v4",
@@ -280,8 +320,7 @@ describe("handleAdminDashboard — independent nullability: warm slices populate
       }),
     );
 
-    const env = makeThrowingEnv(kv); // budget + email fall through to throwing D1
-
+    // budget + email fall through to the rejecting D1 (env above)
     const res = await handleAdminDashboard(req(), env, superAdminCtx());
     expect(res.status).toBe(200);
     const body = await bodyOf(res);
@@ -428,23 +467,17 @@ describe("handleBudgetConfigPatch — busts both dashboard snapshot cache keys",
 
 describe("handleAdminDashboard — RBAC: threat_health is super_admin-only", () => {
   /** Pre-warm the three sub-caches that the composite reads on a hit
-   *  (system_health / pipeline / feeds). Budget + email fall through to
+   *  (threat-health counters / pipeline / feeds). Budget + email fall through to
    *  the throwing D1 in both role cases, so they null-degrade identically
    *  and don't confound the role comparison. */
-  function warmSlices(kv: MockKV): void {
-    kv.store.set(
-      "system_health",
-      JSON.stringify({
-        success: true,
-        data: {
-          threats: { total: 100, today: 5, week: 20 },
-          agents: { total: 10, successes: 9, errors: 1 },
-          feeds: { pulls: 12, ingested: 300 },
-          sessions: { count: 3 },
-          trend: [{ day: "2026-07-10", count: 7 }],
-        },
-      }),
-    );
+  function warmSlices(kv: MockKV): Env {
+    const env = warmThreatHealth(kv, {
+      threats: { total: 100, today: 5, week: 20 },
+      agents: { total: 10, successes: 9, errors: 1 },
+      feeds: { pulls: 12, ingested: 300 },
+      sessions: 3,
+      trend: [{ day: "2026-07-10", count: 7 }],
+    });
     kv.store.set(
       "pipeline_status_v4",
       JSON.stringify({
@@ -466,12 +499,12 @@ describe("handleAdminDashboard — RBAC: threat_health is super_admin-only", () 
         },
       }),
     );
+    return env;
   }
 
   it("super_admin: threat_health is populated (and cached under :sa)", async () => {
     const kv = new MockKV();
-    warmSlices(kv);
-    const env = makeThrowingEnv(kv);
+    const env = warmSlices(kv);
 
     const res = await handleAdminDashboard(req(), env, superAdminCtx());
     expect(res.status).toBe(200);
@@ -500,16 +533,14 @@ describe("handleAdminDashboard — RBAC: threat_health is super_admin-only", () 
 
   it("a plain admin served from the super_admin-written variant never sees threat_health", async () => {
     const kv = new MockKV();
-    warmSlices(kv);
-    await handleAdminDashboard(req(), makeThrowingEnv(kv), superAdminCtx());
+    await handleAdminDashboard(req(), warmSlices(kv), superAdminCtx());
     const res = await handleAdminDashboard(req(), makeThrowingEnv(kv), adminCtx());
     expect((await bodyOf(res)).data.threat_health).toBeNull();
   });
 
-  it("plain admin: threat_health is null even with a warm system_health cache; other slices still populate", async () => {
+  it("plain admin: threat_health is null even with warm threat-health counters; other slices still populate", async () => {
     const kv = new MockKV();
-    warmSlices(kv);
-    const env = makeThrowingEnv(kv);
+    const env = warmSlices(kv);
 
     const res = await handleAdminDashboard(req(), env, adminCtx());
     expect(res.status).toBe(200);

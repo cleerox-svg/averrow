@@ -135,7 +135,7 @@ describe("brand aggregate / counter TTLs", () => {
 
   it("system health's 7-day threat count lives 30 min", () => {
     expect(THREATS_WEEK_TTL_S).toBe(1800);
-    expect(read("handlers/admin/health.ts")).toContain('cachedCount(env, "count.threats.week", THREATS_WEEK_TTL_S,');
+    expect(read("handlers/admin/health.ts")).toContain('cachedCount(env, "count.threats.week", THREATS_WEEK_TTL_S, () => threatsWeekCount(env, session))');
   });
 
   it("platform_totals reads brands from the shared count.brands.total counter", () => {

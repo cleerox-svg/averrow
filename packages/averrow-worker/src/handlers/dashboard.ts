@@ -6,10 +6,24 @@ import { json } from "../lib/cors";
 import { getDbContext, getReadSession, attachBookmark } from '../lib/db';
 import { familyReadDb } from '../lib/db-route';
 import { newTally, addToTally, recordD1Reads } from "../lib/analytics";
-import { cachedCount, THREATS_TOTAL_TTL_S } from "../lib/cached-count";
+import { cachedCount, THREATS_ACTIVE_TTL_S, THREATS_TOTAL_TTL_S } from "../lib/cached-count";
+import { cachedValue } from "../lib/cached-value";
 import { scopeCacheSegment } from "../lib/scope-cache-key";
 import type { Env } from "../types";
 import type { OrgScope } from "../middleware/auth";
+
+/** Shared counter: distinct hosting providers across all threats (global). */
+export const DASHBOARD_DISTINCT_PROVIDERS_KEY = "count.threats.distinct_providers";
+export const DASHBOARD_DISTINCT_PROVIDERS_TTL_S = 3600;
+
+/** Global campaign tile counts (cachedValue). */
+export const DASHBOARD_CAMPAIGN_COUNTS_KEY = "dashboard.campaign_counts";
+export const DASHBOARD_CAMPAIGN_COUNTS_TTL_S = 1800;
+export const DASHBOARD_CAMPAIGN_COUNTS_SQL = `
+        SELECT SUM(CASE WHEN status = 'active' AND last_seen >= datetime('now', '-7 days') THEN 1 ELSE 0 END) AS active,
+               SUM(CASE WHEN first_seen >= datetime('now', '-7 days') THEN 1 ELSE 0 END) AS new_7d
+        FROM campaigns
+      `;
 
 // GET /api/dashboard/overview
 export async function handleDashboardOverview(request: Request, env: Env, scope?: OrgScope | null): Promise<Response> {
@@ -100,14 +114,14 @@ export async function handleDashboardOverview(request: Request, env: Env, scope?
           .bind(...threatScope.params)
           .first<{ n: number }>();
 
-    // TTL 21600 (6h): shared `count.threats.active` key. Diagnostics
-    // attributed ~41.6M rows/24h to this normalized count — the fleet was
-    // recomputing it ~hourly because callers disagreed on TTL (cartographer
-    // already at 6h). Aligning every frequent caller to 6h collapses the
-    // recompute cadence to ~4/day. `active` (~801K, slow-moving) tolerates
-    // 6h staleness on a staff headline stat; `total` above stays at 1h.
+    // Shared `count.threats.active` key, THREATS_ACTIVE_TTL_S (11h since
+    // 2026-12-08; was 6h). Diagnostics once attributed ~41.6M rows/24h to
+    // this count because callers disagreed on TTL; every caller now passes
+    // the shared constant. A recompute walks ~1.85M active rows, so the
+    // 11h TTL is ~2.2 recomputes/day instead of 4. `active` is slow-moving;
+    // the headline may lag by up to 11h.
     const threatActiveP = useGlobalCache
-      ? cachedCount(env, 'count.threats.active', 21600, async () => {
+      ? cachedCount(env, 'count.threats.active', THREATS_ACTIVE_TTL_S, async () => {
           const r = await session.prepare(`SELECT COUNT(*) AS n FROM threats WHERE status = 'active'`).first<{ n: number }>();
           return r?.n ?? 0;
         }).then((n) => ({ n }))
@@ -154,20 +168,46 @@ export async function handleDashboardOverview(request: Request, env: Env, scope?
           .then((r) => ({ tracked: r?.tracked ?? 0, new_7d: r?.new_7d ?? 0 }))
           .catch(() => ({ tracked: 0, new_7d: 0 }));
 
+    // Providers tile. The outer key (300s) never survives Navigator's 15-min
+    // Phase B warm, so every warm re-ran this DISTINCT (~14.2K index rows in
+    // prod, 2026-12-08; ~1.4M rows/day). Global path: the shared
+    // DASHBOARD_DISTINCT_PROVIDERS_KEY counter, 1h — the count of distinct
+    // providers moves by a handful per hour, so the tile may lag ≤ 1h.
+    // (Not hosting_providers.total_threat_count > 0: that column is
+    // maintained every 4h and disagreed by ~2% in prod.) Scoped: raw.
+    const providersSql = `
+        SELECT COUNT(DISTINCT hosting_provider_id) AS tracked
+        FROM threats WHERE hosting_provider_id IS NOT NULL ${threatScopeAnd.clause}
+      `;
+    const providersP: Promise<{ tracked: number }> = (useGlobalCache
+      ? cachedCount(env, DASHBOARD_DISTINCT_PROVIDERS_KEY, DASHBOARD_DISTINCT_PROVIDERS_TTL_S, async () => {
+          const r = await session.prepare(providersSql).first<{ tracked: number }>();
+          return r?.tracked ?? 0;
+        }).then((tracked) => ({ tracked }))
+      : session.prepare(providersSql).bind(...threatScopeAnd.params).first<{ tracked: number }>()
+          .then((r) => r ?? { tracked: 0 })
+    ).catch(() => ({ tracked: 0 }));
+
+    // Campaign tiles (unscoped in both paths — campaigns carry no brand).
+    // A full scan of `campaigns` (~6.7K rows in prod) on every warm; cached
+    // DASHBOARD_CAMPAIGN_COUNTS_TTL_S (30 min) — the 7-day active / new
+    // campaign counts may lag ≤ 30 min. On error the tiles read 0, as
+    // before, and nothing is cached.
+    const campaignsP = cachedValue<{ active: number; new_7d: number }>(
+      env, DASHBOARD_CAMPAIGN_COUNTS_KEY, DASHBOARD_CAMPAIGN_COUNTS_TTL_S,
+      async () => {
+        const r = await session.prepare(DASHBOARD_CAMPAIGN_COUNTS_SQL).first<{ active: number | null; new_7d: number | null }>();
+        return { active: r?.active ?? 0, new_7d: r?.new_7d ?? 0 };
+      },
+    ).catch(() => ({ active: 0, new_7d: 0 }));
+
     const [threatCount, threatActive, threat24h, brands, providers, campaigns, feeds] = await Promise.all([
       threatCountP,
       threatActiveP,
       threat24hP,
       brandsP,
-      session.prepare(`
-        SELECT COUNT(DISTINCT hosting_provider_id) AS tracked
-        FROM threats WHERE hosting_provider_id IS NOT NULL ${threatScopeAnd.clause}
-      `).bind(...threatScopeAnd.params).first<{ tracked: number }>().catch(() => ({ tracked: 0 })),
-      session.prepare(`
-        SELECT SUM(CASE WHEN status = 'active' AND last_seen >= datetime('now', '-7 days') THEN 1 ELSE 0 END) AS active,
-               SUM(CASE WHEN first_seen >= datetime('now', '-7 days') THEN 1 ELSE 0 END) AS new_7d
-        FROM campaigns
-      `).first<{ active: number; new_7d: number }>().catch(() => ({ active: 0, new_7d: 0 })),
+      providersP,
+      campaignsP,
       // feeds family (Track B1d): the core session while feeds are on core.
       familyReadDb(env, 'feeds', session).then((fdb) => fdb.prepare(`
         SELECT COUNT(*) AS total,

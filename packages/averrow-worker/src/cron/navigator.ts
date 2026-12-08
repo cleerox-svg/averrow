@@ -31,7 +31,7 @@ import {
 import { runDomainGeoBackfillBatch, type DnsBackfillResult } from '../lib/dns-backfill';
 import { reconcileDnsQueue, backfillDnsQueueHistory, type ReconcileResult } from '../lib/dns-queue-reconciler';
 import { reapDnsQueue, type ReaperResult } from '../lib/dns-queue-reaper';
-import { countDnsCandidatesInThreats, isDnsDrainableRecountHour, runDnsDrainableRecount } from '../lib/dns-drainable';
+import { countDnsCandidatesInThreats, isDnsDrainableRecountTick, runDnsDrainableRecount } from '../lib/dns-drainable';
 import { isDbInventoryHour, runDbInventory } from '../lib/db-inventory';
 import { isVelocityDiagHour, runVelocityDiagRecount } from '../lib/velocity-diag';
 import {
@@ -1451,19 +1451,22 @@ async function runNavigatorImpl(
     }
   }
 
-  // ── 4b. Threats-side DNS candidate count (daily, UTC hour 3) ──
+  // ── 4b. Threats-side DNS candidate count (daily, 03:45 UTC tick) ──
   // The full-table COUNT(DISTINCT malicious_domain) behind FC's
   // platform_dns_queue_drift / diagnostics dns_queue_parity
   // (lib/dns-drainable.ts). It reads 1.5–2.7M rows, so it runs here — in
   // Navigator's own invocation, as a waitUntil tail after every other
   // stage — instead of inside the hourly orchestrator tick whose FC run
   // used to carry it (2026-11-07: those ticks were killed before feed
-  // ingestion). Hour-only gate (cron-audit rule, no minute check); a KV
-  // claim stops overlapping 5-min ticks from both scanning, an entry
-  // < 1h old skips, and it is skipped while the D1 read budget is over
-  // its soft-cap (FC then simply has no fresh count — drift goes
-  // unevaluated, never false-alerts). Never throws.
-  if (isDnsDrainableRecountHour(scheduledTime.getTime())) {
+  // ingestion). Gated to the single 03:45 UTC tick (hour + minute of
+  // scheduledTime, like navigatorWarmPhases): off page_capture's */10
+  // grid and on an A2-only warm tick. Until 2026-12-08 it was hour-only,
+  // so it started at 03:00 beside warm A+A2 and page_capture, which then
+  // failed "D1 DB is overloaded". A KV claim stops a re-delivered tick
+  // from scanning twice, an entry < 1h old skips, and it is skipped while
+  // the D1 read budget is over its soft-cap (FC then simply has no fresh
+  // count — drift goes unevaluated, never false-alerts). Never throws.
+  if (isDnsDrainableRecountTick(scheduledTime.getTime())) {
     _ctx.waitUntil(
       runDnsDrainableRecount({
         env,

@@ -898,7 +898,7 @@ runs write `agent_id='navigator'`. Not an AI agent — pure SQL. Responsibilitie
    reduction). Skips cleanly when `DNS_QUEUE_DB` is unbound. Drift between
    queue and threats is surfaced by FC via `platform_dns_queue_drift`
    (checked once per day — the threats-side count is a full-table scan that
-   Navigator computes on UTC hour 3, `lib/dns-drainable.ts`; FC only peeks KV);
+   Navigator computes on its 03:45 UTC tick, `lib/dns-drainable.ts`; FC only peeks KV);
    reconciler cursor lag is surfaced hourly via `platform_dns_queue_stalled`.
 3. **DNS-queue reap (daily, hour===0)** — `lib/dns-queue-reaper.ts` sweeps
    stale rows whose underlying threat flipped to inactive after enqueue.

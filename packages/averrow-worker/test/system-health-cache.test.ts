@@ -57,8 +57,11 @@ function makeSession(log: QueryLog[]) {
           return stmt;
         },
         async first<T>(): Promise<T> {
-          if (sql.includes("-7 days")) {
-            return { n: 900 } as unknown as T; // threats.week
+          if (sql.includes("created_at >= ?") && !sql.includes("GROUP BY")) {
+            // threatsWeekCount splits the 7-day window into three range
+            // counts; only the complete-days read (two date-only binds)
+            // carries the fixture, so the sum equals it.
+            return { n: isClosedDaysRead(binds) ? 900 : 0 } as unknown as T; // threats.week
           }
           if (sql.includes("-1 day") && sql.includes("FROM threats")) {
             return { n: 40 } as unknown as T; // threats.today
@@ -125,8 +128,8 @@ function makeSessionWithCounts(
           return stmt;
         },
         async first<T>(): Promise<T> {
-          if (sql.includes("-7 days")) {
-            return { n: counts.week } as unknown as T;
+          if (sql.includes("created_at >= ?") && !sql.includes("GROUP BY")) {
+            return { n: isClosedDaysRead(binds) ? counts.week : 0 } as unknown as T;
           }
           if (sql.includes("-1 day") && sql.includes("FROM threats")) {
             return { n: counts.today } as unknown as T;
@@ -361,9 +364,11 @@ describe("handleSystemHealth — cached read path preserves the frozen response 
     const threatCountQueries = log.filter(
       (l) => l.sql.includes("FROM threats") && l.sql.includes("COUNT(*)") && !l.sql.includes("GROUP BY"),
     );
-    // total, today, week — three separate SELECT COUNT(*) statements
-    // (distinct from the 14-day trend's GROUP BY date(created_at) query).
-    expect(threatCountQueries.length).toBe(3);
+    // total, today, and the week's three range counts (edge day, closed
+    // days, today — threatsWeekCount) — separate SELECT COUNT(*)
+    // statements (distinct from the 14-day trend's GROUP BY query).
+    expect(threatCountQueries.length).toBe(5);
+    expect(threatCountQueries.filter((l) => l.sql.includes("-7 days"))).toHaveLength(0);
   });
 });
 

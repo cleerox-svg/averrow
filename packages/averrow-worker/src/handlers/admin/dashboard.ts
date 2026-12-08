@@ -31,7 +31,7 @@ import {
   countStatusCubeForHour,
   countArcsCubeForHour,
 } from "../../lib/cube-builder";
-import { handleSystemHealth } from "./health";
+import { DASHBOARD_LAST_24H_TTL_S, systemHealthThreatSlice } from "./health";
 import { handlePipelineStatus } from "./pipeline";
 import { handleMetricsFeedFailures } from "./metrics";
 import { isCacheRefresh } from "../../lib/cache-refresh";
@@ -56,13 +56,17 @@ import { isCacheRefresh } from "../../lib/cache-refresh";
 //   - The composite does no direct D1 — it only calls sub-handlers
 //     that read replicas / cubes / pre-computed columns / KV per §8.
 
-/** Threat totals + 24h agent/feed health + 14d trend. Source: handleSystemHealth. */
+/** Threat totals + 24h agent/feed health + 14d trend. Source: systemHealthThreatSlice
+ *  (the threat-health part of handleSystemHealth). */
 export interface DashboardThreatHealthSlice {
   threats: { total: number; today: number; week: number };
-  agents_24h: { total: number; successes: number; errors: number };
-  feeds_24h: { pulls: number; ingested: number };
+  // Nullable / null `day` exactly as system health has always passed them
+  // through (an aggregate that returned no row; a created_at date() can't
+  // parse) — the types say so since the slice stopped round-tripping JSON.
+  agents_24h: { total: number; successes: number; errors: number } | null;
+  feeds_24h: { pulls: number; ingested: number } | null;
   active_sessions: number;
-  trend_14d: Array<{ day: string; count: number }>;
+  trend_14d: Array<{ day: string | null; count: number }>;
 }
 
 /** Budget status + top spenders. Source: handleBudgetStatus + handleBudgetBreakdown. */
@@ -294,13 +298,6 @@ async function computeDashboardSnapshot(env: Env, includeThreatHealth: boolean):
   const { handleBudgetStatus, handleBudgetBreakdown } = await import("../budget");
   const { handleEmailSecurityStats } = await import("../emailSecurity");
 
-  type SystemHealthRaw = {
-    threats: { total: number; today: number; week: number };
-    agents: { total: number; successes: number; errors: number };
-    feeds: { pulls: number; ingested: number };
-    sessions: { count: number };
-    trend: Array<{ day: string; count: number }>;
-  };
   type FeedFailuresRaw = {
     totals_24h: { total_pulls: number; total_success: number; total_failed: number; feeds_active: number };
     per_feed: Array<{
@@ -335,18 +332,32 @@ async function computeDashboardSnapshot(env: Env, includeThreatHealth: boolean):
   type BreakdownRaw = Array<{ agent_id: string; cost_usd: number; calls: number }>;
 
   // Super_admin only: skip the work entirely for plain admins — don't
-  // compute-then-null, just never call handleSystemHealth.
+  // compute-then-null, just never compute the slice.
+  //
+  // Computed directly from systemHealthThreatSlice (2026-12-08), not by
+  // calling handleSystemHealth: the composite drops system health's audit /
+  // migrations / infrastructure fields, and since its 120s outer key never
+  // survives the 15-min Phase B warm, every warm paid for them (a full
+  // COUNT(*) over audit_log among them). The fields this slice reads are
+  // the same values from the same cached counters, except `today`, which
+  // accepts the shared last-24h counter up to DASHBOARD_LAST_24H_TTL_S
+  // (30 min) old instead of 5 min. Any throw → null, as before.
   const threatHealthPromise: Promise<DashboardThreatHealthSlice | null> = includeThreatHealth
-    ? snapshotSlice<SystemHealthRaw, DashboardThreatHealthSlice>(
-        () => handleSystemHealth(syntheticReq(), env),
-        (sh) => ({
-          threats: sh.threats,
-          agents_24h: sh.agents,
-          feeds_24h: sh.feeds,
-          active_sessions: sh.sessions?.count ?? 0,
-          trend_14d: sh.trend ?? [],
-        }),
-      )
+    ? (async () => {
+        try {
+          const session = getReadSession(env, getDbContext(syntheticReq()));
+          const sh = await systemHealthThreatSlice(env, session, { last24hTtlS: DASHBOARD_LAST_24H_TTL_S });
+          return {
+            threats: sh.threats,
+            agents_24h: sh.agents,
+            feeds_24h: sh.feeds,
+            active_sessions: sh.sessions?.count ?? 0,
+            trend_14d: sh.trend ?? [],
+          };
+        } catch {
+          return null;
+        }
+      })()
     : Promise.resolve(null);
 
   const [threatHealth, budgetStatus, budgetBreakdown, feeds, pipeline, emailSecurity] = await Promise.all([
