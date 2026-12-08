@@ -15,16 +15,20 @@ import {
   BackfillConflictError,
   BackfillPrerequisiteError,
   TelemetryUnboundError,
+  ALL_HISTORY_TABLES,
   backfillTelemetryHistory,
+  backfillTelemetryHistoryAll,
   copyTelemetryConfig,
   parseBackfillParams,
   parseCopyConfigParams,
   parseFamily,
   parseSetRouteParams,
   setTelemetryRoute,
+  telemetryBackfillStatus,
   telemetryPreflight,
   telemetryRoutes,
 } from "../lib/telemetry-cutover";
+import { FAMILY_HISTORY_TABLES, HISTORY_TABLE_FAMILY, type TelemetryHistoryTable } from "../lib/telemetry-read";
 
 const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err)).slice(0, 500);
 
@@ -141,9 +145,74 @@ export async function handleTelemetryCutover(request: Request, env: Env, url: UR
     }
   }
 
+  if (url.pathname === "/api/internal/telemetry/backfill-status") {
+    // ?table=… (one table) or ?family=… (its history tables); default every table.
+    let tables: readonly TelemetryHistoryTable[] = ALL_HISTORY_TABLES;
+    const rawTable = sp.get("table");
+    if (rawTable !== null) {
+      if (!(ALL_HISTORY_TABLES as readonly string[]).includes(rawTable)) {
+        return Response.json({ success: false, error: `table must be one of ${ALL_HISTORY_TABLES.join(", ")}` }, { status: 400 });
+      }
+      tables = [rawTable as TelemetryHistoryTable];
+    }
+    if (sp.get("family") !== null) {
+      const fam = parseFamily(sp);
+      if (!fam.ok) return Response.json({ success: false, error: fam.error }, { status: 400 });
+      if (rawTable !== null && HISTORY_TABLE_FAMILY[rawTable as TelemetryHistoryTable] !== fam.family) {
+        return Response.json({ success: false, error: `table ${rawTable} belongs to family ${HISTORY_TABLE_FAMILY[rawTable as TelemetryHistoryTable]}` }, { status: 400 });
+      }
+      if (rawTable === null) tables = FAMILY_HISTORY_TABLES[fam.family];
+    }
+    try {
+      return Response.json({ success: true, data: await telemetryBackfillStatus(env, { tables, verify: sp.get("verify") === "1" }) });
+    } catch (err) {
+      if (isKnownConflict(err)) return conflict(err);
+      throw err;
+    }
+  }
+
   // /api/internal/telemetry/backfill
   const parsed = parseBackfillParams(sp);
   if (!parsed.ok) return Response.json({ success: false, error: parsed.error }, { status: 400 });
+
+  if (parsed.params.scope === "all") {
+    const baseAll = { actor: "internal", table: parsed.params.table, scope: "all", dry_run: parsed.params.dryRun };
+    try {
+      const result = await backfillTelemetryHistoryAll(env, parsed.params);
+      if (!parsed.params.dryRun) {
+        await audit(env, {
+          action: "telemetry_backfill",
+          userId: null,
+          resourceType: "telemetry_history",
+          resourceId: parsed.params.table,
+          outcome: "success",
+          details: {
+            ...baseAll,
+            family: result.family,
+            state: result.state,
+            armed_now: result.armed_now,
+            core_max_rowid: result.core_max_rowid,
+            telemetry_max_rowid: result.telemetry_max_rowid,
+            tc_max: result.tc_max,
+            scanned: result.scanned,
+            inserted: result.inserted,
+            already_present: result.already_present,
+            cursor_rowid: result.cursor_rowid,
+            copied_total: result.copied_total,
+            done: result.done,
+          },
+          request,
+        });
+      }
+      return Response.json({ success: true, data: result });
+    } catch (err) {
+      if (!parsed.params.dryRun) {
+        await audit(env, { action: "telemetry_backfill", userId: null, resourceType: "telemetry_history", resourceId: parsed.params.table, outcome: "failure", details: { ...baseAll, error: errMsg(err) }, request });
+      }
+      if (isKnownConflict(err)) return conflict(err);
+      throw err;
+    }
+  }
   const base = { actor: "internal", table: parsed.params.table, days: parsed.params.days, dry_run: parsed.params.dryRun };
   try {
     const result = await backfillTelemetryHistory(env, parsed.params);

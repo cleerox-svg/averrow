@@ -571,6 +571,9 @@ async function handleFetch(request: Request, env: Env, ctx: ExecutionContext): P
       //        the family's config tables; DRY RUN unless dry_run=0.
       //   POST /api/internal/telemetry/backfill?table=<history table>&days=30[&dry_run=0]
       //        one bounded, resumable history-copy batch (≤500 rows); DRY RUN unless dry_run=0.
+      //   POST /api/internal/telemetry/backfill?table=<history table>&scope=all[&dry_run=0]
+      //        full-history copy: first call arms (copies nothing), later calls copy ≤500 rows each.
+      //   GET  /api/internal/telemetry/backfill-status[?table=…|family=…][&verify=1] — per-table cursors / size estimate.
       //   GET  /api/internal/telemetry/preflight[?family=…] — the flip gate (ok + blocking reasons).
       //   GET  /api/internal/telemetry/route — every family's flag / route / used marker.
       //   POST /api/internal/telemetry/route?family=…&to=core|telemetry[&expect_from=core|telemetry|unset][&force=1][&dry_run=0]
@@ -580,6 +583,7 @@ async function handleFetch(request: Request, env: Env, ctx: ExecutionContext): P
         (url.pathname === '/api/internal/telemetry/copy-config' && request.method === 'POST') ||
         (url.pathname === '/api/internal/telemetry/backfill' && request.method === 'POST') ||
         (url.pathname === '/api/internal/telemetry/preflight' && request.method === 'GET') ||
+        (url.pathname === '/api/internal/telemetry/backfill-status' && request.method === 'GET') ||
         (url.pathname === '/api/internal/telemetry/route' && (request.method === 'GET' || request.method === 'POST'))
       ) {
         const internalSecret = (env as unknown as Record<string, unknown>).AVERROW_INTERNAL_SECRET as string | undefined;

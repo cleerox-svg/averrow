@@ -17,7 +17,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { hasSqlite, openMigratedDb, sqlContaining, type SqliteDb } from "./sqlite-d1-harness";
 import { splitStatements } from "./migration-schema";
-import { coreSplitPredicate, SPLIT_MARKER } from "../src/lib/telemetry-read";
+import { coreSplitPredicate, telemetrySplitPredicate, SPLIT_MARKER, type FullBackfillCursor } from "../src/lib/telemetry-read";
 import { mergeLastOutputs } from "../src/handlers/agents";
 
 const SRC = resolve(__dirname, "..", "src");
@@ -81,11 +81,24 @@ function telemetryDb(): SqliteDb {
   return db;
 }
 
-/** The part's SQL: no split (single part / telemetry) or the core backfill split. */
-function partSql(c: Case, withSplit: boolean): string {
-  const split = withSplit
-    ? coreSplitPredicate(c.table, { rowid: 1, from: "2026-01-01", until: "2026-02-01", done: false, copied: 1, updated_at: "2026-02-01" }, c.alias).split
-    : "";
+const FULL: FullBackfillCursor = {
+  scope: "all", armed_at: "2026-12-01T00:00:00.000Z", copy_not_before: "2026-12-01T00:02:00.000Z",
+  core_max_rowid: 900, telemetry_max_rowid: 50, tc_max: "2026-11-22 19:55:00", rowid: 10, done: false,
+  copied: 1, already_present: 0, updated_at: "2026-12-01",
+};
+const WINDOW = { rowid: 1, from: "2026-01-01", until: "2026-02-01", done: false, copied: 1, updated_at: "2026-02-01" };
+
+type SplitMode = "none" | "core" | "core_full_done" | "telemetry_full_copying";
+
+/** The part's SQL: no split (single part), a core split (window; window + finished full backfill) or the telemetry split of a full backfill in progress. */
+function partSql(c: Case, mode: SplitMode): string {
+  const split = mode === "core"
+    ? coreSplitPredicate(c.table, WINDOW, c.alias).split
+    : mode === "core_full_done"
+      ? coreSplitPredicate(c.table, WINDOW, c.alias, { ...FULL, done: true }).split
+      : mode === "telemetry_full_copying"
+        ? telemetrySplitPredicate(c.table, FULL, c.alias).split
+        : "";
   return c.sql.split(SPLIT_MARKER).join(split);
 }
 
@@ -94,9 +107,9 @@ describe.skipIf(!hasSqlite())("windowed GROUP BY plans range-seek the time index
   for (const [label, open] of dbs) {
     const db = open();
     for (const c of CASES) {
-      for (const withSplit of [false, true]) {
-        it(`${label} · ${c.name}${withSplit ? " · core split" : ""}`, () => {
-          const p = plan(db, partSql(c, withSplit));
+      for (const mode of ["none", "core", "core_full_done", "telemetry_full_copying"] as const) {
+        it(`${label} · ${c.name}${mode === "none" ? "" : ` · ${mode} split`}`, () => {
+          const p = plan(db, partSql(c, mode));
           // The outer read seeks the time index; the covering (agent_id, time)
           // index is never walked for the GROUP BY. (The workflow helper's
           // correlated last_error point seek on idx_activity_agent is fine.)
@@ -109,7 +122,7 @@ describe.skipIf(!hasSqlite())("windowed GROUP BY plans range-seek the time index
 
     it(`${label} · negative control: a bare GROUP BY agent_id walks the covering index`, () => {
       const c = CASES[0]!;
-      const bare = partSql(c, false).replace("SELECT +agent_id AS agent_id", "SELECT agent_id").replace("GROUP BY +agent_id", "GROUP BY agent_id");
+      const bare = partSql(c, "none").replace("SELECT +agent_id AS agent_id", "SELECT agent_id").replace("GROUP BY +agent_id", "GROUP BY agent_id");
       expect(plan(db, bare)).toMatch(/SCAN agent_runs USING (COVERING )?INDEX idx_agent_runs_agent/);
     });
 
