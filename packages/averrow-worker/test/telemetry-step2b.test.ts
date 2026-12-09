@@ -4,23 +4,23 @@
  *
  * Real SQLite core (every migrations/ file) + TELEMETRY_DB (every
  * migrations-telemetry/ file), a done full-history backfill, then:
- *   1. prod + route telemetry → ONE telemetry part, no split, no KV cursor
- *      read; totals exact; a cold isolate whose cursor reads fail cannot
- *      double-count (the old union did).
- *   2. a table / environment not in step 2b (staging, unknown ENVIRONMENT)
- *      keeps the KV-split union.
- *   3. route core + the 'used' marker (rollback) keeps the union incl.
- *      telemetry, in prod too.
- *   4. agent_budget_rollups: telemetry + core's overlap months only — the
- *      overlap is still summed, also on a cold isolate; spend gates
+ *   1. prod + a listed table → telemetry (no split) + core rows above the
+ *      frozen rowid bound, no KV cursor read; totals exact; a cold isolate
+ *      whose cursor reads fail cannot double-count (the old union did).
+ *   2. M1: a row written on core after the copy (a rollback) is visible on
+ *      EVERY isolate — still serving a stale 'telemetry' flag, cold with KV
+ *      down (prod cold default 'telemetry'), or on route core + marker.
+ *   3. a table / environment not in step 2b keeps the KV-split union.
+ *   4. agent_budget_rollups: rowid bound OR the 2026-11 overlap — summed, also
+ *      on a cold isolate; rollback upserts stay visible; spend gates
  *      (getMonthlySpend / getStatus throttle) read the same totals.
- *   5. backfill-status reports the plan; preflight blocks a flip to telemetry
- *      while core holds rows the plan would hide.
- *   6. isSingleCoreRead / historyPartsIfUnion treat a lone telemetry part as
- *      not-core.
+ *   5. backfill-status / preflight check the constant against the done
+ *      cursor: a mismatch or a row hidden inside the bound blocks; a
+ *      rollback row does not.
+ *   6. isSingleCoreRead.
  */
 
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { createRequire } from "node:module";
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
@@ -33,14 +33,15 @@ import {
   backfillCursorKey,
   fullBackfillCursorKey,
   historyParts,
-  historyPartsIfUnion,
   isSingleCoreRead,
+  parseFullBackfillCursor,
   resetBackfillCursorCache,
   step2bCorePlan,
   unionAggregateFirst,
   unionGrouped,
   unionRows,
   type ReadPart,
+  type Step2bCorePlan,
   type TelemetryHistoryTable,
 } from "../src/lib/telemetry-read";
 import {
@@ -62,7 +63,7 @@ function openTelemetryDb(): SqliteDb {
   return db;
 }
 
-type Kv = ReturnType<typeof fakeKv> & { gets: string[]; failCursorReads: boolean };
+type Kv = ReturnType<typeof fakeKv> & { gets: string[]; failCursorReads: boolean; failRouteReads: boolean };
 
 interface World {
   core: SqliteDb;
@@ -79,10 +80,12 @@ function spyKv(): Kv {
   const kv = base as Kv;
   kv.gets = [];
   kv.failCursorReads = false;
+  kv.failRouteReads = false;
   const get = base.get.bind(base) as (k: string) => Promise<string | null>;
   (kv as unknown as { get: (k: string) => Promise<string | null> }).get = async (key: string) => {
     kv.gets.push(key);
     if (kv.failCursorReads && key.startsWith("telemetry_backfill")) throw new Error("kv down");
+    if (kv.failRouteReads && key.startsWith("db_route:")) throw new Error("kv down");
     return get(key);
   };
   return kv;
@@ -114,10 +117,33 @@ function insertRun(db: SqliteDb, id: string, hoursAgo: number, records: number):
   ).run(id, ts, ts, records);
 }
 
+// The prod constant's bounds are prod's rowids; tests freeze each table at
+// its own done cursor and restore the constant afterwards.
+const prodPlans = { ...STEP2B_CORE_HISTORY.prod };
 beforeEach(() => {
   resetTelemetryRouteCache();
   resetBackfillCursorCache();
 });
+afterEach(() => {
+  for (const k of Object.keys(STEP2B_CORE_HISTORY.prod)) delete STEP2B_CORE_HISTORY.prod[k as TelemetryHistoryTable];
+  Object.assign(STEP2B_CORE_HISTORY.prod, prodPlans);
+});
+
+/** Set prod's plan for `table` from its done full-backfill cursor (± `skew`). */
+function freeze(w: World, table: TelemetryHistoryTable, extra: Partial<Step2bCorePlan> = {}, skew = 0): Step2bCorePlan {
+  const full = parseFullBackfillCursor(w.kv.store.get(fullBackfillCursorKey(table)) ?? null);
+  expect(full?.done).toBe(true);
+  const plan = { coreRowidAbove: (full!.core_max_rowid ?? 0) + skew, ...extra };
+  STEP2B_CORE_HISTORY.prod[table] = plan;
+  return plan;
+}
+
+async function fullBackfill(w: World, table: TelemetryHistoryTable): Promise<void> {
+  const t0 = Date.now();
+  await backfillTelemetryHistoryAll(w.env, { table, dryRun: false }, { nowMs: t0 });
+  let r = await backfillTelemetryHistoryAll(w.env, { table, dryRun: false }, { nowMs: t0 + BACKFILL_ALL_SETTLE_MS + 1, pauseMs: 0 });
+  while (!r.done) r = await backfillTelemetryHistoryAll(w.env, { table, dryRun: false }, { nowMs: t0 + BACKFILL_ALL_SETTLE_MS + 1, pauseMs: 0 });
+}
 
 const fresh = async (w: World, table: TelemetryHistoryTable = "agent_runs"): Promise<ReadPart[]> => {
   resetBackfillCursorCache();
@@ -140,131 +166,196 @@ async function seedDoneRuns(w: World): Promise<{ n: number; s: number; ids: stri
   for (let i = 0; i < 4; i++) insertRun(w.core, `old${i}`, 100 + i * 10, 1);
   insertRun(w.tel, "nat1", 30, 100);
   insertRun(w.tel, "nat2", 2, 100);
-  const t0 = Date.now();
-  await backfillTelemetryHistoryAll(w.env, { table: "agent_runs", dryRun: false }, { nowMs: t0 });
-  let r = await backfillTelemetryHistoryAll(w.env, { table: "agent_runs", dryRun: false }, { nowMs: t0 + BACKFILL_ALL_SETTLE_MS + 1, pauseMs: 0 });
-  while (!r.done) r = await backfillTelemetryHistoryAll(w.env, { table: "agent_runs", dryRun: false }, { nowMs: t0 + BACKFILL_ALL_SETTLE_MS + 1, pauseMs: 0 });
+  await fullBackfill(w, "agent_runs");
   return { n: 6, s: 204, ids: ["nat1", "nat2", "old0", "old1", "old2", "old3"] };
 }
 
 describe("step 2b: the plan constant", () => {
-  it("prod lists every history table; staging, dev and an unknown ENVIRONMENT list none", () => {
-    expect(Object.keys(STEP2B_CORE_HISTORY.prod).sort()).toEqual([
-      "agent_activity_log", "agent_budget_rollups", "agent_events", "agent_outputs", "agent_runs", "budget_ledger", "feed_pull_history",
-    ]);
-    expect(STEP2B_CORE_HISTORY.prod.agent_budget_rollups).toEqual({ from: "2026-11" });
+  it("prod freezes every history table at its done cursor's core_max_rowid; staging, dev, unknown list none", () => {
+    expect(prodPlans).toEqual({
+      agent_runs: { coreRowidAbove: 143490 },
+      agent_events: { coreRowidAbove: 30930 },
+      agent_activity_log: { coreRowidAbove: 133287 },
+      agent_outputs: { coreRowidAbove: 540418 },
+      feed_pull_history: { coreRowidAbove: 100087 },
+      budget_ledger: { coreRowidAbove: 269758 },
+      agent_budget_rollups: { coreRowidAbove: 66, from: "2026-11" },
+    });
     expect(STEP2B_CORE_HISTORY.staging).toEqual({});
     expect(STEP2B_CORE_HISTORY.dev).toEqual({});
-    expect(step2bCorePlan({ ENVIRONMENT: "production" } as Env, "agent_runs")).toBe("none");
+    expect(step2bCorePlan({ ENVIRONMENT: "production" } as Env, "agent_runs")).toEqual({ coreRowidAbove: 143490 });
     expect(step2bCorePlan({ ENVIRONMENT: "staging" } as Env, "agent_runs")).toBeNull();
     expect(step2bCorePlan({} as Env, "agent_runs")).toBeNull();
   });
+
+  it("every history table is a rowid table on both schemas (the bound needs a real rowid)", () => {
+    const core = openMigratedDb();
+    const tel = openTelemetryDb();
+    for (const t of Object.keys(prodPlans)) {
+      for (const db of [core, tel]) {
+        const sql = String((db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").all(t)[0] as { sql: string }).sql);
+        expect(sql.toUpperCase()).not.toContain("WITHOUT ROWID");
+        expect(() => db.prepare(`SELECT rowid FROM ${t} LIMIT 1`).all()).not.toThrow();
+      }
+    }
+  });
 });
 
-describe.skipIf(!hasSqlite())("step 2b: route telemetry + done", () => {
-  it("reads one telemetry part with no split and no KV cursor read; totals exact", async () => {
+describe.skipIf(!hasSqlite())("step 2b: listed table, done backfill", () => {
+  it("telemetry (no split) + core above the bound; no KV cursor read; totals exact", async () => {
     const w = world();
     const expected = await seedDoneRuns(w);
+    const plan = freeze(w, "agent_runs");
     w.kv.gets.length = 0;
     const parts = await fresh(w);
-    expect(parts).toHaveLength(1);
-    expect(parts[0]).toMatchObject({ source: "telemetry", split: "", splitBinds: [] });
-    expect(parts[0]!.writeDb).toBe(w.env.TELEMETRY_DB);
+    expect(parts.map((p) => p.source)).toEqual(["telemetry", "core"]);
+    expect(parts[0]).toMatchObject({ split: "", splitBinds: [] });
+    expect(parts[1]).toMatchObject({ split: " AND rowid > ?", splitBinds: [plan.coreRowidAbove] });
     expect(w.kv.gets.filter((k) => k.startsWith("telemetry_backfill"))).toEqual([]);
     expect(await totals(parts)).toEqual(expected);
+    expect(await totals([parts[1]!])).toEqual({ n: 0, s: 0, ids: [] });
     expect(isSingleCoreRead(parts)).toBe(false);
-    expect(await historyPartsIfUnion(w.env, "agent_runs")).toHaveLength(1);
+  });
+
+  it("an alias qualifies the rowid", async () => {
+    const w = world();
+    await seedDoneRuns(w);
+    const plan = freeze(w, "agent_runs");
+    resetTelemetryRouteCache();
+    const parts = await historyParts(w.env, "agent_runs", { alias: "ar" });
+    expect(parts[1]).toMatchObject({ split: " AND ar.rowid > ?", splitBinds: [plan.coreRowidAbove] });
   });
 
   it("a cold isolate whose cursor reads fail cannot double-count (the KV-split union did)", async () => {
     const w = world();
     const expected = await seedDoneRuns(w);
+    freeze(w, "agent_runs");
     w.kv.failCursorReads = true;
     expect(await totals(await fresh(w))).toEqual(expected);
-    // The same cold isolate outside step 2b (staging) shows the documented gap.
     (w.env as unknown as { ENVIRONMENT: string }).ENVIRONMENT = "staging";
-    const legacy = await fresh(w);
-    expect(legacy).toHaveLength(2);
-    expect((await totals(legacy)).n).toBe(expected.n + 4);
+    expect((await totals(await fresh(w))).n).toBe(expected.n + 4);
+  });
+});
+
+describe.skipIf(!hasSqlite())("step 2b: M1 — rows written on core after the copy are never lost", () => {
+  async function rolledBack(): Promise<{ w: World; expected: { n: number; s: number; ids: string[] } }> {
+    const w = world();
+    const base = await seedDoneRuns(w);
+    freeze(w, "agent_runs");
+    await fresh(w); // route telemetry once → the 'used' marker
+    insertRun(w.core, "rb1", 1, 1000); // written on core during a rollback
+    insertRun(w.tel, "nat3", 1, 7); // telemetry rows stay visible too
+    return { w, expected: { n: base.n + 2, s: base.s + 1007, ids: [...base.ids, "nat3", "rb1"].sort() } };
+  }
+
+  it("an isolate still serving its cached 'telemetry' flag sees the rollback rows", async () => {
+    const { w, expected } = await rolledBack();
+    w.kv.store.set(FAMILY_ROUTE_KV_KEYS.agents, "core"); // flag flipped, isolate not yet refreshed
+    resetBackfillCursorCache();
+    const parts = await historyParts(w.env, "agent_runs"); // route cache still 'telemetry'
+    expect(await totals(parts)).toEqual(expected);
   });
 
-  it("feeds / budget_ledger / agent_events read one telemetry part too", async () => {
+  it("a cold isolate with KV down (prod cold default 'telemetry') sees them", async () => {
+    const { w, expected } = await rolledBack();
+    w.kv.store.set(FAMILY_ROUTE_KV_KEYS.agents, "core");
+    w.kv.failRouteReads = true;
+    w.kv.failCursorReads = true;
+    expect(await totals(await fresh(w))).toEqual(expected);
+  });
+
+  it("route core + marker reads the same set, also without KV cursors", async () => {
+    const { w, expected } = await rolledBack();
+    w.kv.store.set(FAMILY_ROUTE_KV_KEYS.agents, "core");
+    const parts = await fresh(w);
+    expect(parts.map((p) => p.source)).toEqual(["telemetry", "core"]);
+    expect(parts[1]!.split).toBe(" AND rowid > ?");
+    expect(await totals(parts)).toEqual(expected);
+    w.kv.failCursorReads = true;
+    expect(await totals(await fresh(w))).toEqual(expected);
+  });
+
+  it("route core without the marker → the single core read", async () => {
     const w = world();
-    w.kv.store.set(FAMILY_ROUTE_KV_KEYS.feeds, "telemetry");
-    for (const t of ["feed_pull_history", "budget_ledger", "agent_events", "agent_activity_log", "agent_outputs"] as const) {
-      const parts = await fresh(w, t);
-      expect(parts.map((p) => p.source)).toEqual(["telemetry"]);
-    }
+    w.kv.store.set(FAMILY_ROUTE_KV_KEYS.agents, "core");
+    const parts = await fresh(w);
+    expect(parts.map((p) => p.source)).toEqual(["core"]);
+    expect(isSingleCoreRead(parts)).toBe(true);
+    expect(w.kv.store.has(FAMILY_USED_KV_KEYS.agents)).toBe(false);
   });
 });
 
 describe.skipIf(!hasSqlite())("step 2b: tables / environments outside it keep the union", () => {
   for (const environment of ["staging", null]) {
-    it(`route telemetry in ${environment ?? "an unknown ENVIRONMENT"} → telemetry + core with the KV splits`, async () => {
+    it(`${environment ?? "an unknown ENVIRONMENT"} → telemetry + core with the KV splits`, async () => {
       const w = world(environment);
       const expected = await seedDoneRuns(w);
       const parts = await fresh(w);
       expect(parts.map((p) => p.source)).toEqual(["telemetry", "core"]);
       expect(parts[1]!.split).toContain("NOT (");
       expect(await totals(parts)).toEqual(expected);
-      expect(await totals([parts[1]!])).toEqual({ n: 0, s: 0, ids: [] });
     });
   }
 
-  it("route telemetry, full backfill not done, outside step 2b → the union (core rows visible)", async () => {
+  it("not done, outside step 2b → the union (core rows visible)", async () => {
     const w = world("staging");
     insertRun(w.core, "c1", 100, 1);
     insertRun(w.tel, "t1", 2, 10);
-    const parts = await fresh(w);
-    expect(parts.map((p) => p.source)).toEqual(["telemetry", "core"]);
-    expect(await totals(parts)).toEqual({ n: 2, s: 11, ids: ["c1", "t1"] });
+    expect(await totals(await fresh(w))).toEqual({ n: 2, s: 11, ids: ["c1", "t1"] });
   });
 });
 
-describe.skipIf(!hasSqlite())("step 2b: rollback (route core + used marker)", () => {
-  it("prod route core with the marker → union incl. telemetry rows and new core rows", async () => {
-    const w = world();
-    const expected = await seedDoneRuns(w);
-    await fresh(w); // route telemetry once → the marker is written
-    expect(w.kv.store.has(FAMILY_USED_KV_KEYS.agents)).toBe(true);
-    w.kv.store.set(FAMILY_ROUTE_KV_KEYS.agents, "core");
-    insertRun(w.core, "rollback1", 1, 1000); // written on core after the flip back
-    const parts = await fresh(w);
-    expect(parts.map((p) => p.source)).toEqual(["telemetry", "core"]);
-    expect(await totals(parts)).toEqual({ n: expected.n + 1, s: expected.s + 1000, ids: [...expected.ids, "rollback1"].sort() });
-  });
+describe.skipIf(!hasSqlite())("step 2b: the constant is checked against the done cursor", () => {
+  // Only agent_runs is backfilled here; the other agents-family tables keep
+  // prod's bounds (no cursor → reported as a problem), so look at agent_runs.
+  const step2bBlock = (b: string[]) => b.filter((x) => x.startsWith("agent_runs:") && x.includes("STEP2B_CORE_HISTORY"));
 
-  it("prod route core without the marker → the single core read", async () => {
-    const w = world();
-    w.kv.store.set(FAMILY_ROUTE_KV_KEYS.agents, "core");
-    const parts = await fresh(w);
-    expect(parts.map((p) => p.source)).toEqual(["core"]);
-    expect(isSingleCoreRead(parts)).toBe(true);
-    expect(await historyPartsIfUnion(w.env, "agent_runs")).toBeNull();
-  });
-
-  it("re-flipping to telemetry is blocked while core holds rows step 2b would hide", async () => {
+  it("matching constant: preflight passes the check; a rollback row does not block", async () => {
     const w = world();
     await seedDoneRuns(w);
+    freeze(w, "agent_runs");
     const clean = await telemetryPreflight(w.env, "agents");
-    expect(clean.blocking.some((b) => b.includes("STEP2B_CORE_HISTORY"))).toBe(false);
-    expect(clean.history.find((h) => h.table === "agent_runs")?.step2b_core_rows_hidden).toBe(0);
-    insertRun(w.core, "rollback1", 1, 1);
-    const dirty = await telemetryPreflight(w.env, "agents");
-    expect(dirty.history.find((h) => h.table === "agent_runs")?.step2b_core_rows_hidden).toBe(1);
-    expect(dirty.ok).toBe(false);
-    expect(dirty.blocking.some((b) => b.startsWith("agent_runs: 1 core row(s)") && b.includes("STEP2B_CORE_HISTORY"))).toBe(true);
-    // Not in step 2b (staging): no such check.
-    (w.env as unknown as { ENVIRONMENT: string }).ENVIRONMENT = "staging";
-    const staging = await telemetryPreflight(w.env, "agents");
-    expect(staging.blocking.some((b) => b.includes("STEP2B_CORE_HISTORY"))).toBe(false);
+    expect(step2bBlock(clean.blocking)).toEqual([]);
+    expect(clean.history.find((h) => h.table === "agent_runs")?.step2b).toEqual({ matches_cursor: true, core_rows_hidden: 0, problem: null });
+    insertRun(w.core, "rb1", 1, 1);
+    expect(step2bBlock((await telemetryPreflight(w.env, "agents")).blocking)).toEqual([]);
+    const status = await telemetryBackfillStatus(w.env, { tables: ["agent_runs"], verify: true });
+    expect(status.tables[0]!.step2b).toMatchObject({ matches_cursor: true, core_rows_hidden: 0, problem: null, core_rows_read: 1 });
   });
 
-  it("a table whose full backfill never ran counts every core row as hidden", async () => {
+  for (const skew of [1, -1]) {
+    it(`a bound ${skew > 0 ? "above" : "below"} the cursor blocks`, async () => {
+      const w = world();
+      await seedDoneRuns(w);
+      freeze(w, "agent_runs", {}, skew);
+      const pf = await telemetryPreflight(w.env, "agents");
+      expect(pf.ok).toBe(false);
+      expect(step2bBlock(pf.blocking)[0]).toMatch(skew > 0 ? /would be hidden/ : /counted twice/);
+      expect(step2bBlock(pf.blocking)[0]).toContain("cannot re-copy");
+    });
+  }
+
+  it("a row inside the bound but outside the region (a reused rowid) is reported hidden", async () => {
+    const w = world();
+    await seedDoneRuns(w);
+    freeze(w, "agent_runs");
+    const r = rowsOf(w.core, "SELECT rowid AS r FROM agent_runs WHERE id = 'old1'")[0]!.r;
+    w.core.exec("DELETE FROM agent_runs WHERE id = 'old1'");
+    const ts = sqliteTimestampHoursAgo(1);
+    w.core.prepare(`INSERT INTO agent_runs (rowid, id, agent_id, started_at, completed_at, status) VALUES (?, 'reused', 'sentinel', ?, ?, 'success')`).run(r, ts, ts);
+    const pf = await telemetryPreflight(w.env, "agents");
+    expect(pf.history.find((h) => h.table === "agent_runs")?.step2b).toMatchObject({ matches_cursor: true, core_rows_hidden: 1 });
+    expect(step2bBlock(pf.blocking)).toHaveLength(1);
+    const status = await telemetryBackfillStatus(w.env, { tables: ["agent_runs"] });
+    expect(status.tables[0]!.step2b?.core_rows_hidden).toBe(1);
+  });
+
+  it("a listed table whose full backfill never ran is a problem", async () => {
     const w = world();
     insertRun(w.core, "c1", 100, 1);
+    STEP2B_CORE_HISTORY.prod.agent_runs = { coreRowidAbove: 1 };
     const status = await telemetryBackfillStatus(w.env, { tables: ["agent_runs"] });
-    expect(status.tables[0]!.step2b).toEqual({ core_plan: "none", core_rows_hidden: 1 });
+    expect(status.tables[0]!.step2b).toMatchObject({ matches_cursor: false, core_rows_hidden: null, problem: "the full-history backfill is not started" });
   });
 });
 
@@ -274,30 +365,33 @@ describe.skipIf(!hasSqlite())("step 2b: agent_budget_rollups keeps the overlap S
   function rollup(db: SqliteDb, agent: string, ym: string, cost: number, calls: number): void {
     db.prepare(
       `INSERT INTO agent_budget_rollups (agent_id, year_month, total_input_tokens, total_output_tokens, total_cost_usd, call_count, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, '2026-11-01 00:00:00')`,
+       VALUES (?, ?, ?, ?, ?, ?, '2026-11-01 00:00:00')
+       ON CONFLICT(agent_id, year_month) DO UPDATE SET
+         total_input_tokens = total_input_tokens + excluded.total_input_tokens,
+         total_output_tokens = total_output_tokens + excluded.total_output_tokens,
+         total_cost_usd = total_cost_usd + excluded.total_cost_usd,
+         call_count = call_count + excluded.call_count`,
     ).run(agent, ym, calls * 10, calls, cost, calls);
   }
 
   async function monthTotals(parts: ReadPart[]): Promise<Array<{ year_month: string; cost: number; calls: number }>> {
-    return unionGrouped<{ year_month: string; cost: number; calls: number }>(
+    const rows = await unionGrouped<{ year_month: string; cost: number; calls: number }>(
       parts,
       () => ({ sql: "SELECT year_month, SUM(total_cost_usd) AS cost, SUM(call_count) AS calls FROM agent_budget_rollups WHERE 1 = 1/*split*/ GROUP BY year_month", binds: [] }),
       { groupBy: ["year_month"], sum: ["cost", "calls"], sort: (a, b) => a.year_month.localeCompare(b.year_month) },
     );
+    return rows.map((g) => ({ ...g, cost: Math.round(g.cost * 1000) / 1000 }));
   }
 
   /** The prod shape: closed months copied, 2026-11 on both DBs, the current month on telemetry. */
-  async function seed(w: World): Promise<void> {
+  async function seed(w: World): Promise<Step2bCorePlan> {
     rollup(w.core, "observer", "2026-09", 2, 20);
     rollup(w.core, "observer", "2026-10", 3, 30);
     rollup(w.core, "observer", "2026-11", 0.366, 75); // pre-flip increments
     rollup(w.tel, "observer", "2026-11", 5, 50); // post-flip increments
     rollup(w.tel, "observer", thisMonth, 6, 60);
-    const t0 = Date.now();
-    await backfillTelemetryHistoryAll(w.env, { table: "agent_budget_rollups", dryRun: false }, { nowMs: t0 });
-    let r = await backfillTelemetryHistoryAll(w.env, { table: "agent_budget_rollups", dryRun: false }, { nowMs: t0 + BACKFILL_ALL_SETTLE_MS + 1, pauseMs: 0 });
-    while (!r.done) r = await backfillTelemetryHistoryAll(w.env, { table: "agent_budget_rollups", dryRun: false }, { nowMs: t0 + BACKFILL_ALL_SETTLE_MS + 1, pauseMs: 0 });
-    expect(r.rollup_overlap?.map((o) => o.year_month)).toEqual(["2026-11"]);
+    await fullBackfill(w, "agent_budget_rollups");
+    return freeze(w, "agent_budget_rollups", { from: "2026-11" });
   }
 
   const expected = (): Array<{ year_month: string; cost: number; calls: number }> => [
@@ -307,28 +401,35 @@ describe.skipIf(!hasSqlite())("step 2b: agent_budget_rollups keeps the overlap S
     ...(thisMonth === "2026-11" ? [] : [{ year_month: thisMonth, cost: 6, calls: 60 }]),
   ];
 
-  it("telemetry + core's months >= 2026-11, no KV cursor read; the overlap is summed, also on a cold isolate", async () => {
+  it("core part = rowid above the bound OR the overlap month; summed, also on a cold isolate", async () => {
     const w = world();
-    await seed(w);
+    const plan = await seed(w);
     w.kv.gets.length = 0;
     const parts = await fresh(w, "agent_budget_rollups");
-    expect(parts.map((p) => p.source)).toEqual(["telemetry", "core"]);
-    expect(parts[0]!.split).toBe("");
-    expect(parts[1]).toMatchObject({ split: " AND COALESCE(year_month, '') >= ?", splitBinds: ["2026-11"] });
+    expect(parts[1]).toMatchObject({ split: " AND (rowid > ? OR COALESCE(year_month, '') >= ?)", splitBinds: [plan.coreRowidAbove, "2026-11"] });
     expect(w.kv.gets.filter((k) => k.startsWith("telemetry_backfill"))).toEqual([]);
-    const got = await monthTotals(parts);
-    expect(got.map((g) => ({ ...g, cost: Math.round(g.cost * 1000) / 1000 }))).toEqual(expected());
+    expect(await monthTotals(parts)).toEqual(expected());
     expect((await monthTotals([parts[1]!])).map((g) => g.year_month)).toEqual(["2026-11"]);
-
     w.kv.failCursorReads = true;
-    const cold = await monthTotals(await fresh(w, "agent_budget_rollups"));
-    expect(cold.map((g) => ({ ...g, cost: Math.round(g.cost * 1000) / 1000 }))).toEqual(expected());
-
-    // Status: the plan, nothing hidden, the core rows it reads = the overlap = core's union rows.
+    expect(await monthTotals(await fresh(w, "agent_budget_rollups"))).toEqual(expected());
     w.kv.failCursorReads = false;
     const status = await telemetryBackfillStatus(w.env, { tables: ["agent_budget_rollups"], verify: true });
-    expect(status.tables[0]!.step2b).toEqual({ core_plan: { from: "2026-11" }, core_rows_hidden: 0, core_rows_read: 1 });
+    expect(status.tables[0]!.step2b).toMatchObject({ matches_cursor: true, core_rows_hidden: 0, problem: null, core_rows_read: 1 });
     expect(status.tables[0]!.core_rows_in_union).toBe(1);
+  });
+
+  it("rollback upserts on core stay visible: a new current-month key (new rowid) and an existing overlap key", async () => {
+    const w = world();
+    await seed(w);
+    rollup(w.core, "analyst", thisMonth, 1, 1); // new key → rowid above the bound
+    rollup(w.core, "observer", "2026-11", 1, 5); // existing key: same rowid (<= bound), kept by `from`
+    w.kv.failRouteReads = true; // cold isolate, prod default 'telemetry'
+    w.kv.failCursorReads = true;
+    const got = await monthTotals(await fresh(w, "agent_budget_rollups"));
+    const want = expected().map((e) =>
+      e.year_month === "2026-11" ? { ...e, cost: 6.366, calls: 130 }
+      : e.year_month === thisMonth ? { ...e, cost: e.cost + 1, calls: e.calls + 1 } : e);
+    expect(got).toEqual(want);
   });
 
   it("spend gates read the same totals: current month from telemetry plus any core row of it", async () => {
@@ -342,7 +443,6 @@ describe.skipIf(!hasSqlite())("step 2b: agent_budget_rollups keeps the overlap S
     const status = await budget.getStatus();
     expect(status.throttle_level).toBe("emergency");
     expect(status.partial_spend).toBeUndefined();
-    // A current-month core row (e.g. written during a rollback) still counts: gates never loosen.
     rollup(w.core, "analyst", thisMonth, 1, 1);
     const again = await BudgetManager.forEnv(w.env);
     expect(await again.getMonthlySpend()).toBe(7);
