@@ -8,7 +8,7 @@
  * Pins: the walk state is persisted after every chunk and continued on the
  * next allowed tick; the block is stored only when the walk finishes; an
  * overloaded chunk is retried in place after the overload wait, never past
- * the tick budget; ticks are 05:15/05:45/17:15/17:45 UTC (A2-only, off :x0).
+ * the tick budget; ticks are 05:45/09:45/17:45/21:45 UTC (A2-only, off :x0).
  */
 
 import { describe, it, expect } from "vitest";
