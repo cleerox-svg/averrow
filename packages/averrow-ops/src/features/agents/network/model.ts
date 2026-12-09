@@ -150,7 +150,7 @@ export const STAGE_LABEL: Record<Stage, string> = {
  *  wrangler.toml). Four characters or fewer. Event-driven agents read 'evt'. */
 export const CRON_LABEL: Record<string, string> = {
   navigator: '/5m', page_capture: '/10m', site_script_watch: '/10m', enricher: ':08', cartographer: ':09',
-  analyst: ':07', strategist: ':10', sparrow: ':11', cube_healer: ':47',
+  analyst: ':07', strategist: ':12', sparrow: ':11', cube_healer: ':47',
   app_store_monitor: ':13', dark_web_monitor: ':14', social_discovery: ':15', social_monitor: ':15',
   ct_monitor: ':18', lookalike_scanner: ':22', trademark_monitor: ':23', executive_monitor: ':26',
   observer: ':41', nexus: '4h', attributor: '4h', news_watcher: '6h',
