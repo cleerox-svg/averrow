@@ -499,7 +499,10 @@ export async function historyParts(
   // union path — telemetry owns the frozen region, core serves only rows
   // written after it (+ the rollups overlap). Same set as the done KV split.
   const plan = step2bCorePlan(env, table);
-  if (plan !== null && plan.from === undefined && !(await step2bCoreHasRows(core, table, plan))) {
+  // Only on route 'telemetry': after a flip back to core, core is the routed
+  // store and a routedFirst JOIN must read its config even before any new
+  // history row lands there, so both parts stay.
+  if (route === "telemetry" && plan !== null && plan.from === undefined && !(await step2bCoreHasRows(core, table, plan))) {
     // Nothing on core above the frozen bound (the normal case): telemetry
     // holds the whole history — one part, and no core read beyond the probe.
     return [{ source: "telemetry", db: telemetry, writeDb: telemetry, split: "", splitBinds: [] }];

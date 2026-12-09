@@ -390,7 +390,17 @@ describe.skipIf(!hasSqlite())("step 2b: the constant is checked against the done
     expect(await check("2026-12")).toMatch(/would be hidden|overlap_from/);
   });
 
-  it("withRoutedFeedConfig overlays the routed (core) config on a single telemetry part after a flip back", async () => {
+  it("after a flip back to core the core part stays even with nothing above the bound (routedFirst config comes from core)", async () => {
+    const w = world();
+    STEP2B_CORE_HISTORY.prod.feed_pull_history = { coreRowidAbove: Number.MAX_SAFE_INTEGER };
+    w.kv.store.set(FAMILY_ROUTE_KV_KEYS.feeds, "core");
+    w.kv.store.set(FAMILY_USED_KV_KEYS.feeds, "2026-11-23T00:00:00Z");
+    const parts = await (resetTelemetryRouteCache(), historyParts(w.env, "feed_pull_history", { routedFirst: true }));
+    expect(parts.map((p) => p.source)).toEqual(["core", "telemetry"]);
+    expect(parts[0]!.split).toBe(" AND rowid > ?");
+  });
+
+  it("withRoutedFeedConfig overlays the routed (core) config after a flip back", async () => {
     const w = world();
     STEP2B_CORE_HISTORY.prod.feed_pull_history = { coreRowidAbove: Number.MAX_SAFE_INTEGER };
     const feed = String((rowsOf(w.core, "SELECT feed_name FROM feed_configs ORDER BY feed_name LIMIT 1")[0] as { feed_name: string }).feed_name);
@@ -398,7 +408,7 @@ describe.skipIf(!hasSqlite())("step 2b: the constant is checked against the done
     w.kv.store.set(FAMILY_ROUTE_KV_KEYS.feeds, "core");
     w.kv.store.set(FAMILY_USED_KV_KEYS.feeds, "2026-11-23T00:00:00Z");
     const parts = await fresh(w, "feed_pull_history");
-    expect(parts.map((p) => p.source)).toEqual(["telemetry"]);
+    expect(parts.map((p) => p.source)).toEqual(["telemetry", "core"]);
     const out = await withRoutedFeedConfig(w.env, { results: [{ feed_name: feed, display_name: "tel name", enabled: 1, paused_reason: null }], meta: { rows_read: 0, rows_written: 0 } });
     expect(out.results[0]!.display_name).toBe("core name");
   });
