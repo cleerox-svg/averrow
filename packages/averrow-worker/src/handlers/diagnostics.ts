@@ -31,14 +31,15 @@ import { labelPerDatabase } from "../lib/db-registry";
 import { getDatabasesPayload, type DatabasesPayload } from "../lib/db-health";
 import { getWorkflowAgentStats } from "../lib/workflow-agent-stats";
 import { familyStore, telemetryStore } from "../lib/db-route";
-import { byDesc, byId, historyParts, unionAggregateFirst, unionFirst, unionGroupedResult, unionRowsResult } from "../lib/telemetry-read";
+import { byDesc, byId, historyParts, isSingleCoreRead, unionAggregateFirst, unionFirst, unionGroupedResult, unionRowsResult } from "../lib/telemetry-read";
 
 /**
  * Track B1d: on the feeds union path, the per-feed rollup's config columns
  * (display_name, enabled, paused_reason) come from the ROUTED store's
  * feed_configs — not the per-part LEFT JOIN, which for a feed whose in-window
  * pulls all sit on core would show core's stale pause state. One part (feeds
- * never on telemetry): the rows are returned untouched.
+ * never on telemetry, or step 2b's telemetry-only read, whose JOIN already
+ * runs on the routed store): the rows are returned untouched.
  */
 export async function withRoutedFeedConfig<T extends { feed_name: string; display_name: string | null; enabled: number | null; paused_reason: string | null }>(
   env: Env,
@@ -2148,7 +2149,10 @@ export async function handlePlatformDiagnostics(request: Request, env: Env): Pro
       // Track B1c: during the cut-over the activity log spans telemetry ∪
       // core; the shared rollup (lib/workflow-agent-stats.ts) merges the
       // parts (last_error from the part holding the newest failure).
-      if ((await historyParts(env, 'agent_activity_log')).length > 1) {
+      // Not the single-CORE read (union, or step 2b's telemetry-only part):
+      // the shared rollup reads the right DB(s); only the pre-cut-over plan
+      // may take the env.DB statement below.
+      if (!isSingleCoreRead(await historyParts(env, 'agent_activity_log'))) {
         const merged = await getWorkflowAgentStats(env.DB, hoursBack, env);
         return { results: [...merged.values()].map((w): WorkflowMeshRow => ({
           agent_id: w.agent_id, dispatched: w.dispatched, completed: w.completed,

@@ -82,9 +82,12 @@ import {
   HISTORY_TIME_COLUMN,
   parseBackfillCursor,
   parseFullBackfillCursor,
+  step2bCorePlan,
+  step2bCoreSplit,
   telemetrySplitPredicate,
   type BackfillCursor,
   type FullBackfillCursor,
+  type Step2bCorePlan,
   type TelemetryHistoryTable,
 } from "./telemetry-read";
 
@@ -1223,6 +1226,14 @@ export interface BackfillTableStatus {
    * copy is deleted; any > 0 keeps all_done false.
    */
   core_rows_outside_region?: { above_max_rowid: number; after_tc_max: number | null };
+  /**
+   * Step 2b (lib/telemetry-read.ts STEP2B_CORE_HISTORY): this environment's
+   * plan for the table's core part on route 'telemetry' (null = not in step
+   * 2b), and the core rows that plan hides although they are not on
+   * telemetry (must be 0). With verify=1 also the rows the plan still reads
+   * from core (agent_budget_rollups: the overlap; compare core_rows_in_union).
+   */
+  step2b?: { core_plan: Step2bCorePlan; core_rows_hidden: number; core_rows_read?: number };
 }
 
 export interface BackfillStatus {
@@ -1238,6 +1249,34 @@ export interface BackfillStatus {
 }
 
 const SAMPLE_ROWS = 500;
+
+/**
+ * Core rows a step-2b plan hides that are NOT in a done full backfill's
+ * region (so not on telemetry): rows written to core after arming (e.g.
+ * while the family was rolled back) that the plan does not keep. Without a
+ * done cursor every row the plan hides counts. Two indexed counts (rowid
+ * seek + time range) — an operator-tool read, never on the read path.
+ */
+export async function step2bHiddenCoreRows(
+  core: D1Database,
+  table: TelemetryHistoryTable,
+  full: FullBackfillCursor | null,
+  plan: Step2bCorePlan,
+): Promise<number> {
+  const tc = `COALESCE(${HISTORY_TIME_COLUMN[table]}, '')`;
+  // Rows the plan hides: every row ('none'), or rows before `from`.
+  const hidden = plan === "none" ? "" : ` AND ${tc} < ?`;
+  const hiddenBinds: unknown[] = plan === "none" ? [] : [plan.from];
+  const count = async (where: string, binds: unknown[]): Promise<number> => {
+    const stmt = core.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where}${hidden}`);
+    const all = [...binds, ...hiddenBinds];
+    const r = await (all.length > 0 ? stmt.bind(...all) : stmt).first<{ n: number }>();
+    return Number(r?.n ?? 0);
+  };
+  if (!full?.done || full.core_max_rowid === null || full.tc_max === null) return count("1 = 1", []);
+  return (await count("rowid > ?", [full.core_max_rowid]))
+    + (await count(`rowid <= ? AND ${tc} > ?`, [full.core_max_rowid, full.tc_max]));
+}
 
 /** GET /api/internal/telemetry/backfill-status — per history table: cursors, rowid span, size estimate. */
 export async function telemetryBackfillStatus(
@@ -1293,6 +1332,18 @@ export async function telemetryBackfillStatus(
     }
     if (table === "agent_budget_rollups") {
       row.rollup_overlap = await rollupOverlap(core, telemetry, full?.tc_max ?? null);
+    }
+    const plan = step2bCorePlan(env, table);
+    if (plan !== null) {
+      row.step2b = { core_plan: plan, core_rows_hidden: await step2bHiddenCoreRows(core, table, full, plan) };
+      if (opts.verify) {
+        if (plan === "none") row.step2b.core_rows_read = 0;
+        else {
+          const sp = step2bCoreSplit(table, plan.from);
+          const r = await core.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE 1 = 1${sp.split}`).bind(...sp.splitBinds).first<{ n: number }>();
+          row.step2b.core_rows_read = Number(r?.n ?? 0);
+        }
+      }
     }
     if (full) {
       // One rowid seek, plus one range read on the time column (indexed on
@@ -1361,7 +1412,14 @@ export interface TelemetryPreflight {
   tables: TablePreflight[];
   config: ConfigPreflight[];
   /** Telemetry-side counts only: a COUNT(*) over core's history tables is a full scan. */
-  history: Array<{ table: TelemetryHistoryTable; telemetry_rows: number | null; backfill: BackfillCursor | null; backfill_all: FullBackfillCursor | null }>;
+  history: Array<{
+    table: TelemetryHistoryTable;
+    telemetry_rows: number | null;
+    backfill: BackfillCursor | null;
+    backfill_all: FullBackfillCursor | null;
+    /** Step 2b only: core rows its plan would hide on route 'telemetry' (blocks when > 0). */
+    step2b_core_rows_hidden?: number;
+  }>;
 }
 
 /**
@@ -1523,7 +1581,19 @@ export async function telemetryPreflight(env: Env, family: TelemetryFamily = "ag
     try { backfill = parseBackfillCursor(await env.CACHE.get(backfillCursorKey(table))); } catch { backfill = null; }
     try { backfillAll = parseFullBackfillCursor(await env.CACHE.get(fullBackfillCursorKey(table))); } catch { backfillAll = null; }
     const telRows = await countRows(telemetry, table);
-    result.history.push({ table, telemetry_rows: telRows, backfill, backfill_all: backfillAll });
+    const entry: TelemetryPreflight["history"][number] = { table, telemetry_rows: telRows, backfill, backfill_all: backfillAll };
+    // Step 2b: on route 'telemetry' this table's reads skip core (or keep only
+    // its overlap), so a core row outside the done backfill's region — e.g.
+    // written while the family was rolled back — would vanish. Block the flip.
+    const plan = step2bCorePlan(env, table);
+    if (plan !== null) {
+      const hidden = await step2bHiddenCoreRows(telemetryDbFor(env, "core"), table, backfillAll, plan);
+      entry.step2b_core_rows_hidden = hidden;
+      if (hidden > 0) {
+        blocking.push(`${table}: ${hidden} core row(s) are not on TELEMETRY_DB but step 2b (STEP2B_CORE_HISTORY in lib/telemetry-read.ts) would stop reading them on route telemetry — remove the table from STEP2B_CORE_HISTORY for this environment and deploy before flipping (then re-backfill)`);
+      }
+    }
+    result.history.push(entry);
   }
 
   result.ok = blocking.length === 0;
