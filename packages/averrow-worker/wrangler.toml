@@ -49,7 +49,7 @@ not_found_handling = "404-page"
 # cube-healer all fired simultaneously, saturating the D1 writer and blocking
 # user reads for 3-10s every hour.
 #
-# Schedule:     :00 Navigator | :07 hourly mesh | :12/:18/... cube-healer (6-hourly)
+# Schedule:     :00 Navigator | :07 hourly mesh | :47 cube-healer (6-hourly; was :12 until 2026-11-29)
 # Eliminated:   parity-checker dedicated cron (demoted to daily in Wave 6)
 #
 # NOTE: weekly auto-seeder (PR #875) is dispatched from inside the
@@ -76,7 +76,7 @@ not_found_handling = "404-page"
 # worker past its wall-clock budget, the worker was killed, and the
 # in-flight pull was reaped — silently, so the breaker never advanced and
 # the feed sat overdue for 11h+ while still enabled. Same escape-hatch
-# pattern as enricher (:08) / cartographer (:09) / strategist (:10): own
+# pattern as enricher (:08) / cartographer (:09) / strategist (:12): own
 # cron = fresh per-invocation budget. Minutes 19/21 are off the */5
 # Navigator grid and distinct from the other dedicated crons. greynoise at
 # every-4h matches its 45/day community cap (8/run × 6 = 48); seclookup
@@ -104,8 +104,8 @@ not_found_handling = "404-page"
 #   :07 (hly)  orchestrator hourly mesh
 #   :08 (hly)  enricher
 #   :09 (hly)  cartographer
-#   :10 (6h)   strategist
 #   :11 (6h)   sparrow
+#   :12 (6h)   strategist (moved off :10 2026-12-09)
 #   :13 (6h)   app_store_monitor
 #   :14 (6h)   dark_web_monitor
 #   :15 (6h)   social discovery + monitor
@@ -165,13 +165,21 @@ not_found_handling = "404-page"
 # no minute/hour gates — cron-audit-safe.
 # `47 */6 * * *` is cube_healer (moved from `12 */6 * * *` on 2026-11-29):
 # at :12 it stacked on the hour%4==0 NEXUS dispatch (:07+, ~2M reads) and,
-# at 00/12, strategist (:10) + sparrow (:11) — 4M reads at 12:12 tripped
+# at 00/12, strategist (then :10) + sparrow (:11) — 4M reads at 12:12 tripped
 # D1's overload window. :47 is off the */5 and */10 grids, used by no other
 # trigger, after observer (00:41) and daily_snapshots (00:28 + 8-min budget).
 # The 00:47 run is still the 14-day cold heal: pickHealScope gates on UTC
 # HOUR 0 only (agents/cube-healer.ts) — no minute gate, cron-audit-safe.
+# `12 */6 * * *` is strategist (moved from `10 */6 * * *` on 2026-12-09): at
+# :10 it shared the minute with page_capture (`*/10`) and Navigator's :10
+# warm phases A + C, and on 2026-12-09 12:10 it lost all 20 count-sweep
+# clusters to D1 overload. :12 is off the */5 and */10 grids and used by no
+# other trigger (cube_healer left it 2026-11-29). STRATEGIST_CRON
+# (cron/orchestrator.ts) is the exact event.cron match; strategist's gates
+# are hour-only (isFullCountRefreshHour) and its deadlines run from run
+# start — cron-audit-safe.
 # 25 cron triggers on this Worker (account limit 250).
-crons = ["7 * * * *", "8 * * * *", "9 * * * *", "10 */6 * * *", "11 */6 * * *", "13 */6 * * *", "14 */6 * * *", "15 */6 * * *", "16 0 * * *", "*/5 * * * *", "47 */6 * * *", "43 13 * * *", "17 * * * *", "18 * * * *", "19 */4 * * *", "21 * * * *", "22 * * * *", "23 * * * *", "26 */6 * * *", "24 14 * * 1", "27 */4 * * *", "*/10 * * * *", "28 0,12 * * *", "29 */2 * * *", "41 0 * * *"]
+crons = ["7 * * * *", "8 * * * *", "9 * * * *", "11 */6 * * *", "12 */6 * * *", "13 */6 * * *", "14 */6 * * *", "15 */6 * * *", "16 0 * * *", "*/5 * * * *", "47 */6 * * *", "43 13 * * *", "17 * * * *", "18 * * * *", "19 */4 * * *", "21 * * * *", "22 * * * *", "23 * * * *", "26 */6 * * *", "24 14 * * 1", "27 */4 * * *", "*/10 * * * *", "28 0,12 * * *", "29 */2 * * *", "41 0 * * *"]
 
 # ─── Workflows (durable multi-step processing) ──────────────
 [[workflows]]

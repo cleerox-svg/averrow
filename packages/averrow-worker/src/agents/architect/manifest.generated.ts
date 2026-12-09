@@ -22,7 +22,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 95,
-      "last_modified": "2026-12-03T22:05:17.139Z"
+      "last_modified": "2026-11-19T04:29:58.297Z"
     },
     {
       "name": "admin-classify",
@@ -35,7 +35,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 208,
-      "last_modified": "2026-12-03T22:05:17.139Z"
+      "last_modified": "2026-11-19T04:29:58.297Z"
     },
     {
       "name": "analyst",
@@ -64,7 +64,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 1256,
-      "last_modified": "2026-12-03T22:05:17.139Z"
+      "last_modified": "2026-11-23T01:23:50.434Z"
     },
     {
       "name": "appStoreMonitor",
@@ -78,7 +78,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 225,
-      "last_modified": "2026-12-03T22:05:17.139Z"
+      "last_modified": "2026-12-07T15:20:28.248Z"
     },
     {
       "name": "attributor",
@@ -95,8 +95,8 @@ export const REPO_MANIFEST: RepoInventory = {
         "infrastructure_clusters"
       ],
       "ai_models_referenced": [],
-      "loc": 209,
-      "last_modified": "2026-12-04T00:29:47.282Z"
+      "loc": 213,
+      "last_modified": "2026-12-07T15:20:28.248Z"
     },
     {
       "name": "auto-seeder",
@@ -112,7 +112,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 162,
-      "last_modified": "2026-12-03T22:05:17.140Z"
+      "last_modified": "2026-12-07T15:20:28.248Z"
     },
     {
       "name": "brand-analysis",
@@ -125,7 +125,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 247,
-      "last_modified": "2026-12-03T22:05:17.140Z"
+      "last_modified": "2026-11-19T04:29:58.297Z"
     },
     {
       "name": "brand-deep-scan",
@@ -138,7 +138,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 246,
-      "last_modified": "2026-12-03T22:05:17.140Z"
+      "last_modified": "2026-11-19T04:29:58.297Z"
     },
     {
       "name": "brand-enricher",
@@ -151,7 +151,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 143,
-      "last_modified": "2026-12-03T22:05:17.140Z"
+      "last_modified": "2026-11-19T04:29:58.297Z"
     },
     {
       "name": "brand-report",
@@ -164,7 +164,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 245,
-      "last_modified": "2026-12-03T22:05:17.140Z"
+      "last_modified": "2026-11-19T04:29:58.297Z"
     },
     {
       "name": "campaign-hunter",
@@ -180,7 +180,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 331,
-      "last_modified": "2026-12-03T22:05:17.140Z"
+      "last_modified": "2026-11-19T04:29:58.297Z"
     },
     {
       "name": "cartographer",
@@ -211,8 +211,8 @@ export const REPO_MANIFEST: RepoInventory = {
         "threats"
       ],
       "ai_models_referenced": [],
-      "loc": 1905,
-      "last_modified": "2026-12-03T22:05:17.140Z"
+      "loc": 1907,
+      "last_modified": "2026-12-08T21:00:58.399Z"
     },
     {
       "name": "ct-monitor",
@@ -225,7 +225,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 71,
-      "last_modified": "2026-12-03T22:05:17.140Z"
+      "last_modified": "2026-11-19T04:29:58.297Z"
     },
     {
       "name": "cube-healer",
@@ -250,8 +250,8 @@ export const REPO_MANIFEST: RepoInventory = {
         "threat_cube_velocity"
       ],
       "ai_models_referenced": [],
-      "loc": 690,
-      "last_modified": "2026-12-03T22:05:17.140Z"
+      "loc": 691,
+      "last_modified": "2026-12-07T15:20:28.248Z"
     },
     {
       "name": "curator",
@@ -272,7 +272,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 232,
-      "last_modified": "2026-12-03T22:05:17.140Z"
+      "last_modified": "2026-11-19T04:29:58.297Z"
     },
     {
       "name": "darkWebMonitor",
@@ -285,7 +285,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 98,
-      "last_modified": "2026-12-03T22:05:17.140Z"
+      "last_modified": "2026-11-19T04:29:58.297Z"
     },
     {
       "name": "evidence-assembler",
@@ -298,7 +298,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 313,
-      "last_modified": "2026-12-03T22:05:17.140Z"
+      "last_modified": "2026-11-19T04:29:58.297Z"
     },
     {
       "name": "executiveMonitor",
@@ -311,7 +311,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 82,
-      "last_modified": "2026-12-03T22:05:17.140Z"
+      "last_modified": "2026-11-19T04:29:58.297Z"
     },
     {
       "name": "flightControl",
@@ -356,8 +356,8 @@ export const REPO_MANIFEST: RepoInventory = {
         "push_subscriptions"
       ],
       "ai_models_referenced": [],
-      "loc": 3888,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "loc": 3894,
+      "last_modified": "2026-12-09T13:27:10.052Z"
     },
     {
       "name": "geo-campaign-assessment",
@@ -370,7 +370,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 254,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-11-19T04:29:58.298Z"
     },
     {
       "name": "geoip-refresh",
@@ -388,7 +388,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 671,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-11-19T04:29:58.298Z"
     },
     {
       "name": "honeypot-generator",
@@ -401,7 +401,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 206,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-11-19T04:29:58.298Z"
     },
     {
       "name": "lookalike-scanner",
@@ -414,7 +414,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 248,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-11-19T04:29:58.298Z"
     },
     {
       "name": "narrator",
@@ -440,7 +440,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 869,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-11-19T04:29:58.298Z"
     },
     {
       "name": "news-watcher",
@@ -460,7 +460,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 340,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-11-19T04:29:58.298Z"
     },
     {
       "name": "nexus",
@@ -482,7 +482,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 649,
-      "last_modified": "2026-12-03T23:12:17.562Z"
+      "last_modified": "2026-12-07T15:20:28.251Z"
     },
     {
       "name": "notification_narrator",
@@ -502,7 +502,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 209,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-12-07T15:20:28.251Z"
     },
     {
       "name": "observer",
@@ -543,7 +543,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 1267,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-11-23T01:24:19.238Z"
     },
     {
       "name": "pageCapture",
@@ -557,7 +557,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 100,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-11-19T04:29:58.298Z"
     },
     {
       "name": "pathfinder",
@@ -583,7 +583,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 833,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-11-19T04:29:58.298Z"
     },
     {
       "name": "phantomEnumerator",
@@ -605,7 +605,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 398,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-11-22T17:31:08.931Z"
     },
     {
       "name": "public-trust-check",
@@ -618,7 +618,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 302,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-11-19T04:29:58.298Z"
     },
     {
       "name": "qualified-report",
@@ -631,7 +631,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 326,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-11-19T04:29:58.298Z"
     },
     {
       "name": "scan-report",
@@ -644,7 +644,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 218,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-11-19T04:29:58.298Z"
     },
     {
       "name": "seed-strategist",
@@ -665,7 +665,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 329,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-11-19T04:29:58.298Z"
     },
     {
       "name": "sentinel",
@@ -692,7 +692,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 858,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-12-07T15:20:28.251Z"
     },
     {
       "name": "siteScriptWatch",
@@ -706,7 +706,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 114,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-11-19T04:29:58.298Z"
     },
     {
       "name": "social-ai-assessor",
@@ -719,7 +719,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 402,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-11-19T04:29:58.298Z"
     },
     {
       "name": "socialDiscovery",
@@ -732,7 +732,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 64,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-11-19T04:29:58.298Z"
     },
     {
       "name": "socialMonitor",
@@ -745,7 +745,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 66,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-11-19T04:29:58.298Z"
     },
     {
       "name": "sparrow",
@@ -782,7 +782,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 1863,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-12-07T15:20:28.251Z"
     },
     {
       "name": "strategist",
@@ -805,7 +805,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 1300,
-      "last_modified": "2026-12-04T00:57:28.175Z"
+      "last_modified": "2026-12-07T15:20:28.251Z"
     },
     {
       "name": "trademarkMonitor",
@@ -818,7 +818,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 56,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-11-19T04:29:58.298Z"
     },
     {
       "name": "trustbot",
@@ -836,7 +836,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "writes": [],
       "ai_models_referenced": [],
       "loc": 181,
-      "last_modified": "2026-12-03T22:05:17.142Z"
+      "last_modified": "2026-11-19T04:29:58.298Z"
     },
     {
       "name": "watchdog",
@@ -856,7 +856,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 376,
-      "last_modified": "2026-12-03T22:05:17.146Z"
+      "last_modified": "2026-11-19T04:29:58.298Z"
     }
   ],
   "feeds": [
@@ -866,7 +866,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 265,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "actorReference",
@@ -874,7 +874,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 214,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "advisories",
@@ -882,7 +882,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "rss",
       "schedule": null,
       "loc": 336,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-23T01:25:36.215Z"
     },
     {
       "name": "blocklistde",
@@ -890,7 +890,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 98,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "c2intelfeeds",
@@ -898,7 +898,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 169,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "certPolska",
@@ -906,7 +906,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 455,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "certstream",
@@ -914,7 +914,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 312,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-12-07T15:20:28.255Z"
     },
     {
       "name": "cf_email_routing",
@@ -922,7 +922,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "api",
       "schedule": null,
       "loc": 611,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-12-07T15:20:28.255Z"
     },
     {
       "name": "cf_radar_bots",
@@ -930,7 +930,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "api",
       "schedule": null,
       "loc": 677,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "cins_army",
@@ -938,7 +938,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "unknown",
       "schedule": null,
       "loc": 104,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-23T01:25:36.214Z"
     },
     {
       "name": "circl_osint",
@@ -946,7 +946,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 245,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "circlPassiveDns",
@@ -954,7 +954,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 192,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "cisa_iran_iocs",
@@ -962,7 +962,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "unknown",
       "schedule": null,
       "loc": 194,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-23T01:25:36.213Z"
     },
     {
       "name": "cisa_kev",
@@ -970,7 +970,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "unknown",
       "schedule": null,
       "loc": 98,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-23T01:25:36.213Z"
     },
     {
       "name": "cloudflare_email",
@@ -978,7 +978,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "api",
       "schedule": null,
       "loc": 135,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-23T01:25:01.556Z"
     },
     {
       "name": "cloudflare_scanner",
@@ -986,7 +986,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "api",
       "schedule": null,
       "loc": 631,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-23T08:42:29.887Z"
     },
     {
       "name": "dataplane",
@@ -994,7 +994,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 228,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "digitalside_osint",
@@ -1002,7 +1002,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 164,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "disposableEmail",
@@ -1010,7 +1010,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 103,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "dshield",
@@ -1018,7 +1018,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 67,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "emergingThreats",
@@ -1026,7 +1026,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 90,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "epss",
@@ -1034,7 +1034,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "unknown",
       "schedule": null,
       "loc": 98,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-23T01:25:36.218Z"
     },
     {
       "name": "feodo",
@@ -1042,7 +1042,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 100,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "github",
@@ -1050,7 +1050,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "api",
       "schedule": null,
       "loc": 438,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "googleSafeBrowsing",
@@ -1058,7 +1058,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "unknown",
       "schedule": null,
       "loc": 314,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-12-07T15:20:28.255Z"
     },
     {
       "name": "greynoise",
@@ -1066,7 +1066,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 277,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "infobloxReference",
@@ -1074,7 +1074,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 470,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "ipsum",
@@ -1082,7 +1082,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 75,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "itunes",
@@ -1090,7 +1090,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "unknown",
       "schedule": null,
       "loc": 213,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-12-07T15:20:28.255Z"
     },
     {
       "name": "malwarebazaar",
@@ -1098,7 +1098,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "unknown",
       "schedule": null,
       "loc": 99,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-23T01:25:36.216Z"
     },
     {
       "name": "mastodon",
@@ -1106,7 +1106,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 350,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "nrd_hagezi",
@@ -1114,7 +1114,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 971,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "nvd_cve",
@@ -1122,7 +1122,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "api",
       "schedule": null,
       "loc": 1066,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-23T01:25:36.216Z"
     },
     {
       "name": "openphish",
@@ -1130,7 +1130,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 38,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "otx_alienvault",
@@ -1138,7 +1138,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "unknown",
       "schedule": null,
       "loc": 162,
-      "last_modified": "2026-12-03T22:05:17.152Z"
+      "last_modified": "2026-11-23T01:25:36.217Z"
     },
     {
       "name": "phishdestroy",
@@ -1146,7 +1146,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 332,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-22T21:09:34.406Z"
     },
     {
       "name": "phishing_database",
@@ -1154,7 +1154,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 67,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "phishunt",
@@ -1162,7 +1162,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 180,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "psbdmp",
@@ -1170,7 +1170,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 180,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "pulsedive",
@@ -1178,7 +1178,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 473,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "reddit",
@@ -1186,7 +1186,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "api",
       "schedule": null,
       "loc": 353,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "scam_blocklist",
@@ -1194,7 +1194,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 68,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "seclookup",
@@ -1202,7 +1202,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "api",
       "schedule": null,
       "loc": 290,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "spamhausAsnDrop",
@@ -1210,7 +1210,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 150,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "spamhausDbl",
@@ -1218,7 +1218,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "unknown",
       "schedule": null,
       "loc": 346,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "spamhausDrop",
@@ -1226,7 +1226,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 173,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-23T01:25:01.555Z"
     },
     {
       "name": "sslbl",
@@ -1234,7 +1234,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 107,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "surbl",
@@ -1242,7 +1242,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "unknown",
       "schedule": null,
       "loc": 302,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "taxii",
@@ -1250,7 +1250,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "api",
       "schedule": null,
       "loc": 395,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-22T21:09:34.406Z"
     },
     {
       "name": "telegram",
@@ -1258,7 +1258,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 492,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "threatfox",
@@ -1266,7 +1266,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "unknown",
       "schedule": null,
       "loc": 128,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-23T01:25:36.213Z"
     },
     {
       "name": "torExitNodes",
@@ -1274,7 +1274,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 89,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-23T01:25:01.555Z"
     },
     {
       "name": "tweetfeed",
@@ -1282,7 +1282,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 144,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "typosquat_scanner",
@@ -1290,7 +1290,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "http",
       "schedule": null,
       "loc": 234,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     },
     {
       "name": "urlhaus",
@@ -1298,7 +1298,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "unknown",
       "schedule": null,
       "loc": 83,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-23T01:25:36.214Z"
     },
     {
       "name": "virustotal",
@@ -1306,7 +1306,7 @@ export const REPO_MANIFEST: RepoInventory = {
       "source_type": "api",
       "schedule": null,
       "loc": 268,
-      "last_modified": "2026-12-03T22:05:17.154Z"
+      "last_modified": "2026-11-19T04:29:58.307Z"
     }
   ],
   "crons": [
@@ -1407,7 +1407,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ]
     },
     {
-      "pattern": "10 */6 * * *",
+      "pattern": "11 */6 * * *",
       "handler_path": "packages/averrow-worker/src/index.ts",
       "agents_invoked": [
         "abuseMailboxClassifier",
@@ -1439,7 +1439,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ]
     },
     {
-      "pattern": "11 */6 * * *",
+      "pattern": "12 */6 * * *",
       "handler_path": "packages/averrow-worker/src/index.ts",
       "agents_invoked": [
         "abuseMailboxClassifier",

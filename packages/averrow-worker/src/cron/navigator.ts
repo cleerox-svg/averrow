@@ -33,7 +33,7 @@ import { reconcileDnsQueue, backfillDnsQueueHistory, type ReconcileResult } from
 import { reapDnsQueue, type ReaperResult } from '../lib/dns-queue-reaper';
 import { countDnsCandidatesInThreats, isDnsDrainableRecountTick, runDnsDrainableRecount } from '../lib/dns-drainable';
 import { isDbInventoryHour, runDbInventory } from '../lib/db-inventory';
-import { isVelocityDiagHour, runVelocityDiagRecount } from '../lib/velocity-diag';
+import { isVelocityDiagTick, runVelocityDiagRecount } from '../lib/velocity-diag';
 import {
   purgeNrdDomains,
   parseNrdRetentionLastResult,
@@ -1483,19 +1483,24 @@ async function runNavigatorImpl(
     );
   }
 
-  // ── 4b-2. Diagnostics `velocity` block (UTC hours 5 and 17) ──
+  // ── 4b-2. Diagnostics `velocity` block (05:15/05:45/17:15/17:45 UTC) ──
   // The (weaponization_flag, has_reg) distribution over every threats row
-  // (lib/velocity-diag.ts). As one in-request statement it read ~3.3M rows
-  // and tripped D1's overload window for the diagnostics sections after it;
-  // here it walks threats in bounded rowid chunks with pauses and stores the
-  // block in KV for diagnostics to read. Hour-only gate (cron-audit rule),
-  // KV claim + freshness skip so it runs once per window, skipped over the
-  // D1 read-budget soft-cap. waitUntil tail; never throws.
-  if (isVelocityDiagHour(scheduledTime.getTime())) {
+  // (lib/velocity-diag.ts), as a RESUMABLE walk: each allowed tick advances a
+  // KV-persisted rowid cursor for ≤ 60 s (100K-rowid chunks, 2 s apart, an
+  // overloaded chunk retried in place after 10.5 s), and the block is stored
+  // only when the walk reaches the end (~2 ticks). Gated on hour AND minute of
+  // scheduledTime (like the 03:45 dns-drainable recount): :15/:45 are A2-only
+  // warm ticks, off page_capture's 10-minute grid. Until 2026-12-09 it was an
+  // hour-only gate (the :00 tick beside page_capture and warm A+A2) running an
+  // all-or-nothing walk that never stored a block. KV claim per tick, skipped
+  // over the D1 read-budget soft-cap. waitUntil tail; never throws.
+  if (isVelocityDiagTick(scheduledTime.getTime())) {
     _ctx.waitUntil(
       runVelocityDiagRecount({ env, nowMs: scheduledTime.getTime(), overBudget: skipNonEssential }).then((r) => {
-        if (r.ran) {
-          console.log(`[navigator] velocity-diag recount: total=${r.total} duration=${r.durationMs}ms`);
+        if (r.ran && r.completed) {
+          console.log(`[navigator] velocity-diag walk complete: total=${r.total} chunks=${r.chunks} ticks=${r.ticks}`);
+        } else if (r.ran) {
+          console.log(`[navigator] velocity-diag walk advanced: cursor=${r.cursor}/${r.hi} chunks=${r.chunksThisTick} stop=${r.stop}`);
         } else if (r.reason === 'error' || r.reason === 'over_budget') {
           console.warn(`[navigator] velocity-diag recount skipped: ${r.reason}${r.error ? ` (${r.error})` : ''}`);
         }

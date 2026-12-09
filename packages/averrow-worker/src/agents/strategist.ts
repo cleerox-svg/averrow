@@ -201,11 +201,12 @@ export async function refreshCampaignCounts(
 // consecutive attempts is skipped (cursor moved past it, recorded in the run
 // output) so one bad chunk can't stall the sweep.
 //
-// Schedule: only the 06:10 and 18:10 UTC runs advance it (hour-only gate on
+// Schedule: only the 06:12 and 18:12 UTC runs advance it (06:10 / 18:10
+// until the cron moved to minute 12 on 2026-12-09) (hour-only gate on
 // the run's UTC hour; 6 % 4 and 18 % 4 ≠ 0, so neither overlaps NEXUS's
 // hour % 4 === 0 workflow; no minute gate), and only while no sweep completed
 // within COUNT_SWEEP_MIN_INTERVAL_MS — so a sweep finished at 06:1x is not
-// redone at 18:10, while the next day's 06:10 starts a new one. The old
+// redone at 18:12, while the next day's 06:12 starts a new one. The old
 // day-keyed keys (`strategist:campaign_counts_full:<day>`,
 // `strategist:campaign_counts_cursor:<day>`) are ignored and expire on their
 // 2-day TTL.

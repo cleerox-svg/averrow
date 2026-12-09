@@ -3396,7 +3396,7 @@ export const SCHEDULE_OWNED_AGENTS: ReadonlySet<string> = new Set([
   'navigator',             // */5 * * * *
   'enricher',              // 8 * * * *
   'cartographer',          // 9 * * * *  (FC scaleAgents defers to it inside the :07 cron)
-  'strategist',            // 10 */6 * * *
+  'strategist',            // 12 */6 * * *  (was :10 until 2026-12-09)
   'sparrow',               // 11 */6 * * *
   'cube_healer',           // 47 */6 * * *
   'app_store_monitor',     // 13 */6 * * *
