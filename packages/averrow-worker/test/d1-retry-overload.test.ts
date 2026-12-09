@@ -27,6 +27,8 @@ import {
   withD1Retry,
   isD1OverloadError,
   D1_OVERLOAD_RETRY_BASE_MS,
+  D1_OVERLOAD_WINDOW_WAIT_MS,
+  isD1RetryDeadlineGiveUp,
 } from "../src/lib/d1-retry";
 import { executeAgent, finalizeOverloadBaseMs } from "../src/lib/agentRunner";
 import type { AgentModule } from "../src/lib/agentRunner";
@@ -215,5 +217,30 @@ describe("executeAgent finalize under D1 overload", () => {
     expect(finalizeCalls()).toBe(4);
     const row = runs.get(res.runId);
     expect(row).toEqual({ status: "success", completed_at: "now" });
+  });
+});
+
+describe("withD1Retry — injectable clock and sleep", () => {
+  it("sleeps through the injected sleep and checks the deadline on the injected clock", async () => {
+    let t = 0;
+    const sleeps: number[] = [];
+    let calls = 0;
+    const v = await withD1Retry(
+      async () => {
+        calls++;
+        if (calls < 2) throw new Error("D1_ERROR: D1 DB is overloaded.");
+        return "ok";
+      },
+      { delaysMs: [D1_OVERLOAD_WINDOW_WAIT_MS], now: () => t, sleep: async (ms) => { sleeps.push(ms); t += ms; } },
+    );
+    expect(v).toBe("ok");
+    expect(sleeps).toEqual([10_500]);
+
+    t = 0;
+    const err = await withD1Retry(
+      async () => { throw new Error("D1_ERROR: D1 DB is overloaded."); },
+      { delaysMs: [D1_OVERLOAD_WINDOW_WAIT_MS], deadline: 5_000, now: () => t, sleep: async () => { throw new Error("must not sleep"); } },
+    ).catch((e: unknown) => e);
+    expect(isD1RetryDeadlineGiveUp(err)).toBe(true);
   });
 });

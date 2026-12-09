@@ -41,6 +41,13 @@ const TRANSIENT_D1_PATTERNS: RegExp[] = [
  */
 export const D1_OVERLOAD_RETRY_BASE_MS = 3_000;
 
+/**
+ * One wait that is sure to outlast D1's rolling 10 s overload window. For
+ * callers that retry an overloaded READ exactly once per window (a fixed
+ * `delaysMs` schedule) rather than with the 3/6/12 s backoff.
+ */
+export const D1_OVERLOAD_WINDOW_WAIT_MS = 10_500;
+
 const OVERLOAD_PATTERN = /\boverloaded\b/i;
 
 /** True for D1's 10-second-window overload rejection. */
@@ -86,6 +93,10 @@ export interface D1RetryOptions {
    * (the pre-2026-11-10 behaviour; keep it for latency-sensitive paths).
    */
   overloadBaseMs?: number;
+  /** Clock for the deadline check (default Date.now). Injectable for tests. */
+  now?: () => number;
+  /** Sleep between attempts (default setTimeout). Injectable for tests. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 /** Backoff (ms) before retry `attempt` (0-based) for an error `message`. Pure
@@ -157,7 +168,7 @@ export async function withD1Retry<T>(
         : d1RetryDelayMs(attempt, msg, opts);
       // Out of wall-clock budget → surface the error rather than sleep past it,
       // marked so a caller can tell "ran out of time" from "kept failing".
-      if (opts.deadline !== undefined && Date.now() + delay > opts.deadline) {
+      if (opts.deadline !== undefined && (opts.now ?? Date.now)() + delay > opts.deadline) {
         markDeadlineGiveUp(err);
         throw err;
       }
@@ -166,7 +177,8 @@ export async function withD1Retry<T>(
           `[d1-retry] ${opts.label}: transient D1 error (attempt ${attempt + 1}/${retries + 1}), retrying in ${delay}ms — ${msg}`,
         );
       }
-      await new Promise((r) => setTimeout(r, delay));
+      if (opts.sleep) await opts.sleep(delay);
+      else await new Promise((r) => setTimeout(r, delay));
     }
   }
   // Unreachable (loop either returns or throws), but satisfies the type checker.

@@ -25,6 +25,7 @@ import {
   VELOCITY_DIAG_WALK_KEY,
   VELOCITY_DIAG_WALK_MAX_AGE_MS,
   VELOCITY_DIAG_TICK_BUDGET_MS,
+  VELOCITY_DIAG_TTL_S,
   VELOCITY_DIAG_OVERLOAD_WAIT_MS,
   VELOCITY_DIAG_MINUTES_UTC,
   VELOCITY_DIAG_HOURS_UTC,
@@ -32,7 +33,7 @@ import {
   type VelocityWalkState,
 } from "../src/lib/velocity-diag";
 import { navigatorWarmPhases } from "../src/cron/navigator";
-import { seedValue } from "../src/lib/cached-value";
+import { peekValue, seedValue } from "../src/lib/cached-value";
 import type { Env } from "../src/types";
 
 type Row = { flag: string | null; has_reg: number; n: number };
@@ -98,12 +99,13 @@ function clockFns(clock: { t: number }) {
   };
 }
 
-const T515 = Date.parse("2026-12-09T05:15:00Z");
 const T545 = Date.parse("2026-12-09T05:45:00Z");
-const T1715 = Date.parse("2026-12-09T17:15:00Z");
+const T945 = Date.parse("2026-12-09T09:45:00Z");
+const T1745 = Date.parse("2026-12-09T17:45:00Z");
+const T2145 = Date.parse("2026-12-09T21:45:00Z");
 
 describe("velocity walk tick gate", () => {
-  it("allows exactly 05:15, 05:45, 17:15, 17:45 UTC", () => {
+  it("allows exactly 05:45, 09:45, 17:45, 21:45 UTC", () => {
     let allowed = 0;
     for (let h = 0; h < 24; h++) {
       for (let m = 0; m < 60; m += 5) {
@@ -112,12 +114,23 @@ describe("velocity walk tick gate", () => {
       }
     }
     expect(allowed).toBe(4);
-    expect([T515, T545, T1715, Date.parse("2026-12-09T17:45:00Z")].every(isVelocityDiagTick)).toBe(true);
+    expect([T545, T945, T1745, T2145].every(isVelocityDiagTick)).toBe(true);
+    expect(isVelocityDiagTick(Date.parse("2026-12-09T05:15:00Z"))).toBe(false);
+  });
+
+  it("hours are hour % 4 = 1 (never the NEXUS hour) and not cube_healer's 0/6/12/18", () => {
+    expect(VELOCITY_DIAG_HOURS_UTC).toEqual([5, 9, 17, 21]);
+    for (const h of VELOCITY_DIAG_HOURS_UTC) {
+      expect(h % 4).toBe(1);
+      expect(h % 6).not.toBe(0);
+    }
   });
 
   it("every allowed minute is on the */5 grid, off page_capture's */10 grid, on an A2-only warm tick", () => {
-    expect(VELOCITY_DIAG_HOURS_UTC).toEqual([5, 17]);
+    expect(VELOCITY_DIAG_MINUTES_UTC).toEqual([45]);
     for (const m of VELOCITY_DIAG_MINUTES_UTC) {
+      // clear of the :07-:19 orchestrator / enricher / cartographer / greynoise window
+      expect(m).toBeGreaterThan(19);
       expect(m % 5).toBe(0);
       expect(m % 10).not.toBe(0);
       expect(navigatorWarmPhases(m)).toEqual({ A: false, A2: true, B: false, C: false, D: false });
@@ -236,7 +249,7 @@ describe("advanceVelocityWalk", () => {
 
 describe("runVelocityDiagRecount — resumable across ticks", () => {
   function setup(hi: number, extra: Partial<Parameters<typeof fakeDb>[0]> = {}) {
-    const clock = { t: 1_000_000 };
+    const clock = { t: Date.now() };
     const kv = fakeKv();
     const { db, reads } = fakeDb({ hi, clock, chunkCostMs: 600, ...extra });
     const env = { DB: db, CACHE: kv } as unknown as Env;
@@ -250,22 +263,23 @@ describe("runVelocityDiagRecount — resumable across ticks", () => {
       return runVelocityDiagRecount({ env, nowMs, chunkRows: 100, ...clockFns(clock) });
     };
 
-    const r1 = await tick(T515);
+    const r1 = await tick(T545);
     expect(r1).toMatchObject({ ran: true, completed: false, stop: "budget", hi: 5_000 });
     expect(await readVelocityDiag(env)).toBeNull();
-    const s1 = await readVelocityWalk(env, T515);
+    const w1 = await readVelocityWalk(env, T545);
+    const s1 = w1.ok ? w1.state : null;
     expect(s1?.cursor).toBe(r1.ran && !r1.completed ? r1.cursor : -1);
     expect(s1?.ticks).toBe(1);
     // ≤ 60 s budget per tick: 600 ms chunk + 2 s pause, start needs 5 s left.
     expect(reads.length).toBeLessThanOrEqual(Math.ceil(VELOCITY_DIAG_TICK_BUDGET_MS / 2_600));
 
     const readsAfter1 = reads.length;
-    const r2 = await tick(T545);
+    const r2 = await tick(T945);
     expect(r2.ran).toBe(true);
     // The second tick starts where the first stopped — no re-read from 0.
     expect(reads[readsAfter1][0]).toBe(s1!.cursor);
 
-    const ticks = [T1715, T545, T1715, T545, T1715, T545, T1715, T545, T1715, T545];
+    const ticks = [T945, T1745, T2145, T545, T945, T1745, T2145, T545, T945, T1745];
     let last = r2;
     for (const t of ticks) {
       if (last.ran && last.completed) break;
@@ -284,23 +298,23 @@ describe("runVelocityDiagRecount — resumable across ticks", () => {
 
     // A fresh block: no new walk.
     kv.store.delete(VELOCITY_DIAG_CLAIM_KEY);
-    expect(await runVelocityDiagRecount({ env, nowMs: T1715, ...clockFns(clock) })).toEqual({ ran: false, reason: "fresh" });
+    expect(await runVelocityDiagRecount({ env, nowMs: T1745, ...clockFns(clock) })).toEqual({ ran: false, reason: "fresh" });
   });
 
   it("an in-progress walk continues even while an older block is fresh", async () => {
     const { clock, kv, env } = setup(1_000);
     await seedValue(env, VELOCITY_DIAG_CACHE_KEY, { by_flag: [], total: 1, coverage: {} }, 3_600);
-    const walk: VelocityWalkState = { ...newVelocityWalk(1_000, T515), cursor: 500, chunks: 5, ticks: 1, groups: [{ flag: null, has_reg: 1, n: 500 }] };
+    const walk: VelocityWalkState = { ...newVelocityWalk(1_000, T545), cursor: 500, chunks: 5, ticks: 1, groups: [{ flag: null, has_reg: 1, n: 500 }] };
     await kv.put(VELOCITY_DIAG_WALK_KEY, JSON.stringify(walk));
-    const r = await runVelocityDiagRecount({ env, nowMs: T545, chunkRows: 100, pauseMs: 0, ...clockFns(clock) });
+    const r = await runVelocityDiagRecount({ env, nowMs: T945, chunkRows: 100, pauseMs: 0, ...clockFns(clock) });
     expect(r).toMatchObject({ ran: true, completed: true, total: 1_000, ticks: 2 });
   });
 
   it("restarts a walk older than the max age", async () => {
     const { clock, kv, reads, env } = setup(300);
-    const stale: VelocityWalkState = { ...newVelocityWalk(300, T515 - VELOCITY_DIAG_WALK_MAX_AGE_MS - 1), cursor: 200, chunks: 2, ticks: 3, groups: [{ flag: null, has_reg: 1, n: 999 }] };
+    const stale: VelocityWalkState = { ...newVelocityWalk(300, T545 - VELOCITY_DIAG_WALK_MAX_AGE_MS - 1), cursor: 200, chunks: 2, ticks: 3, groups: [{ flag: null, has_reg: 1, n: 999 }] };
     await kv.put(VELOCITY_DIAG_WALK_KEY, JSON.stringify(stale));
-    const r = await runVelocityDiagRecount({ env, nowMs: T515, chunkRows: 100, pauseMs: 0, ...clockFns(clock) });
+    const r = await runVelocityDiagRecount({ env, nowMs: T545, chunkRows: 100, pauseMs: 0, ...clockFns(clock) });
     expect(r).toMatchObject({ ran: true, completed: true, total: 300, ticks: 1 });
     expect(reads[0][0]).toBe(0);
   });
@@ -308,14 +322,14 @@ describe("runVelocityDiagRecount — resumable across ticks", () => {
   it("ignores a malformed walk state", async () => {
     const { clock, kv, env } = setup(200);
     await kv.put(VELOCITY_DIAG_WALK_KEY, JSON.stringify({ v: 1, cursor: "x" }));
-    const r = await runVelocityDiagRecount({ env, nowMs: T515, chunkRows: 100, pauseMs: 0, ...clockFns(clock) });
+    const r = await runVelocityDiagRecount({ env, nowMs: T545, chunkRows: 100, pauseMs: 0, ...clockFns(clock) });
     expect(r).toMatchObject({ ran: true, completed: true, total: 200 });
   });
 
   it("an overloaded chunk mid-walk is retried, the walk still finishes and stores", async () => {
     const { clock, env } = setup(400, { overloadOn: new Map([[200, 1]]) });
     const r = await runVelocityDiagRecount({
-      env, nowMs: T515, chunkRows: 100, pauseMs: 0, tickBudgetMs: 60_000, ...clockFns(clock),
+      env, nowMs: T545, chunkRows: 100, pauseMs: 0, tickBudgetMs: 60_000, ...clockFns(clock),
     });
     expect(r).toMatchObject({ ran: true, completed: true, total: 400 });
   });
@@ -323,12 +337,128 @@ describe("runVelocityDiagRecount — resumable across ticks", () => {
   it("a non-overload chunk error keeps the progress for the next tick", async () => {
     const failOn = new Set([200]);
     const { clock, kv, env } = setup(400, { failOn });
-    const r = await runVelocityDiagRecount({ env, nowMs: T515, chunkRows: 100, pauseMs: 0, ...clockFns(clock) });
+    const r = await runVelocityDiagRecount({ env, nowMs: T545, chunkRows: 100, pauseMs: 0, ...clockFns(clock) });
     expect(r).toMatchObject({ ran: false, reason: "error" });
-    expect((await readVelocityWalk(env, T515))?.cursor).toBe(200);
+    const w = await readVelocityWalk(env, T545);
+    expect(w.ok && w.state?.cursor).toBe(200);
     failOn.clear();
     kv.store.delete(VELOCITY_DIAG_CLAIM_KEY);
-    const r2 = await runVelocityDiagRecount({ env, nowMs: T545, chunkRows: 100, pauseMs: 0, ...clockFns(clock) });
+    const r2 = await runVelocityDiagRecount({ env, nowMs: T945, chunkRows: 100, pauseMs: 0, ...clockFns(clock) });
     expect(r2).toMatchObject({ ran: true, completed: true, total: 400 });
+  });
+
+  /** fakeKv that, like KV, rejects (429) a second write to one key < 1 s after the previous one. */
+  function rateLimitedKv(clock: { t: number }) {
+    const kv = fakeKv();
+    const lastWrite = new Map<string, number>();
+    const rejected: string[] = [];
+    const walkWrites: Array<{ op: "put" | "delete"; at: number }> = [];
+    const guard = (key: string, op: "put" | "delete") => {
+      const last = lastWrite.get(key);
+      if (last !== undefined && clock.t - last < 1_000) {
+        rejected.push(key);
+        throw new Error("KV PUT failed: 429 Too Many Requests");
+      }
+      lastWrite.set(key, clock.t);
+      if (key === VELOCITY_DIAG_WALK_KEY) walkWrites.push({ op, at: clock.t });
+    };
+    const limited = {
+      store: kv.store,
+      get: kv.get,
+      put: async (key: string, value: string) => {
+        guard(key, "put");
+        await kv.put(key, value);
+      },
+      delete: async (key: string) => {
+        guard(key, "delete");
+        await kv.delete(key);
+      },
+    } as unknown as KVNamespace & { store: Map<string, string> };
+    return { kv: limited, rejected, walkWrites };
+  }
+
+  it("KV same-key rate limit: no write before the first chunk, writes ≥ 1 s apart, walk completes (M1)", async () => {
+    const clock = { t: Date.now() };
+    const { kv, rejected, walkWrites } = rateLimitedKv(clock);
+    // Fast chunks and NO pause: only the writer's spacing keeps writes apart.
+    const { db, reads } = fakeDb({ hi: 1_000, clock, chunkCostMs: 50 });
+    const env = { DB: db, CACHE: kv } as unknown as Env;
+    const r = await runVelocityDiagRecount({ env, nowMs: T545, chunkRows: 100, pauseMs: 0, ...clockFns(clock) });
+    expect(r).toMatchObject({ ran: true, completed: true, total: 1_000, ticks: 1 });
+    expect(rejected).toEqual([]);
+    // One put per chunk (the tick bump rides on the first one), then the delete.
+    expect(walkWrites.filter((w) => w.op === "put")).toHaveLength(reads.length);
+    expect(walkWrites.at(-1)?.op).toBe("delete");
+    for (let i = 1; i < walkWrites.length; i++) {
+      expect(walkWrites[i].at - walkWrites[i - 1].at).toBeGreaterThanOrEqual(1_000);
+    }
+    expect(kv.store.has(VELOCITY_DIAG_WALK_KEY)).toBe(false);
+  });
+
+  it("a finished walk left in KV whose block is already stored is dropped, never re-stored (L1)", async () => {
+    const { clock, kv, reads, env } = setup(300);
+    const completedAt = clock.t - 3_600_000;
+    const done: VelocityWalkState = { ...newVelocityWalk(300, completedAt - 60_000), cursor: 300, chunks: 3, ticks: 1, completedAt, groups: [{ flag: null, has_reg: 1, n: 300 }] };
+    await kv.put(VELOCITY_DIAG_WALK_KEY, JSON.stringify(done));
+    await seedValue(env, VELOCITY_DIAG_CACHE_KEY, { by_flag: [], total: 300, coverage: {} }, VELOCITY_DIAG_TTL_S, completedAt);
+    const before = kv.store.get(`cv:${VELOCITY_DIAG_CACHE_KEY}`);
+    const r = await runVelocityDiagRecount({ env, nowMs: T945, ...clockFns(clock) });
+    expect(r).toEqual({ ran: false, reason: "fresh" });
+    expect(kv.store.get(`cv:${VELOCITY_DIAG_CACHE_KEY}`)).toBe(before);
+    expect(kv.store.has(VELOCITY_DIAG_WALK_KEY)).toBe(false);
+    expect(reads).toHaveLength(0);
+  });
+
+  it("a finished walk whose block save failed is stored under its completion time, without D1 reads (L1)", async () => {
+    const { clock, kv, reads, env } = setup(300);
+    const completedAt = clock.t - 4 * 3_600_000;
+    const done: VelocityWalkState = { ...newVelocityWalk(300, completedAt - 60_000), cursor: 300, chunks: 3, ticks: 2, completedAt, groups: [{ flag: "fast", has_reg: 1, n: 300 }] };
+    await kv.put(VELOCITY_DIAG_WALK_KEY, JSON.stringify(done));
+    const r = await runVelocityDiagRecount({ env, nowMs: T945, ...clockFns(clock) });
+    expect(r).toMatchObject({ ran: true, completed: true, total: 300, finalizedOnly: true });
+    expect(reads).toHaveLength(0);
+    const stored = await peekValue(env, VELOCITY_DIAG_CACHE_KEY, VELOCITY_DIAG_TTL_S);
+    expect(stored?.t).toBe(completedAt);
+    expect(kv.store.has(VELOCITY_DIAG_WALK_KEY)).toBe(false);
+  });
+
+  it("the final chunk's write stamps completedAt and the block carries it", async () => {
+    const { clock, kv, env } = setup(200);
+    const failingSeed = {
+      ...kv,
+      store: kv.store,
+      get: kv.get,
+      delete: kv.delete,
+      put: async (key: string, value: string) => {
+        if (key === `cv:${VELOCITY_DIAG_CACHE_KEY}`) throw new Error("kv put outage");
+        await kv.put(key, value);
+      },
+    } as unknown as KVNamespace;
+    const r = await runVelocityDiagRecount({ env: { ...env, CACHE: failingSeed } as Env, nowMs: T545, chunkRows: 100, pauseMs: 0, ...clockFns(clock) });
+    expect(r).toMatchObject({ ran: false, reason: "error" });
+    const left = JSON.parse(kv.store.get(VELOCITY_DIAG_WALK_KEY) as string) as VelocityWalkState;
+    expect(left.cursor).toBe(200);
+    expect(typeof left.completedAt).toBe("number");
+  });
+
+  it("a KV error reading the walk skips the tick without touching D1 or the saved progress (L2)", async () => {
+    const { clock, kv, reads, env } = setup(300);
+    const progress = JSON.stringify({ ...newVelocityWalk(300, T545), cursor: 100, chunks: 1, ticks: 1, groups: [{ flag: null, has_reg: 0, n: 100 }] });
+    await kv.put(VELOCITY_DIAG_WALK_KEY, progress);
+    const flaky = {
+      ...kv,
+      store: kv.store,
+      put: kv.put,
+      delete: kv.delete,
+      get: async (key: string) => {
+        if (key === VELOCITY_DIAG_WALK_KEY) throw new Error("KV GET failed: 500");
+        return kv.get(key);
+      },
+    } as unknown as KVNamespace;
+    const r = await runVelocityDiagRecount({ env: { ...env, CACHE: flaky } as Env, nowMs: T945, ...clockFns(clock) });
+    expect(r).toMatchObject({ ran: false, reason: "error" });
+    expect(reads).toHaveLength(0);
+    expect(kv.store.get(VELOCITY_DIAG_WALK_KEY)).toBe(progress);
+    expect(kv.store.has(VELOCITY_DIAG_CLAIM_KEY)).toBe(false);
   });
 });
