@@ -55,17 +55,26 @@
 // marker (rollback). No KV cursor is read, so every isolate (cold, warm, or
 // still serving a stale flag mid-rollback) sees exactly the same set the
 // done KV split gives: no double count, and no row written on core after the
-// copy is lost. In normal operation the core part is one empty rowid range
-// seek per query. `from` is agent_budget_rollups' cut-over month: its rows
+// copy is lost. historyParts first probes core with a pure rowid range seek
+// (step2bCoreHasRows, ≤ 1 row read, never cached) and drops the core part
+// when nothing is above the bound — the normal case is ONE telemetry part.
+// The probe is needed because `rowid > ?` inside the caller's query is not
+// always a seek (an equality on another indexed column makes the planner
+// walk that index and filter rowid). agent_budget_rollups (`from`) always
+// keeps its core part: its overlap rows always exist, and the table is tiny. `from` is agent_budget_rollups' cut-over month: its rows
 // (on both DBs, pre-flip increments on core) sit inside the frozen rowid
 // range and stay a per-key SUM until step 3 merges them. Staging / dev / an
 // unknown ENVIRONMENT list nothing (empty maps): unchanged.
 //
 // Invariant the constant relies on: core rowids above the bound are only
-// ever NEW rows. Step 3 (deleting core's copies) must therefore remove the
-// table from STEP2B_CORE_HISTORY first, or keep core's max-rowid row: SQLite
-// reuses rowids once the highest ones are gone (an empty table restarts at
-// 1), and such a row would then be hidden.
+// ever NEW rows, and rowids at or below it are the copied ones. Step 3
+// (deleting core's copies) must therefore remove the table from
+// STEP2B_CORE_HISTORY first, or keep core's max-rowid row: SQLite reuses
+// rowids once the highest ones are gone (an empty table restarts at 1), and
+// such a row would then be hidden. A VACUUM of core invalidates the bounds
+// too: it may renumber rowids of tables without an INTEGER PRIMARY KEY —
+// all seven qualify (TEXT / composite keys) — so re-derive or remove every
+// bound before one (D1 does not VACUUM a live database on its own).
 //
 // agent_configs / agent_approvals are small config tables: they are copied
 // before the flip (POST /api/internal/telemetry/copy-config) and then read
@@ -199,6 +208,25 @@ export function step2bCoreSplit(table: TelemetryHistoryTable, plan: Step2bCorePl
     split: ` AND (${a}rowid > ? OR COALESCE(${a}${HISTORY_TIME_COLUMN[table]}, '') >= ?)`,
     splitBinds: [plan.coreRowidAbove, plan.from],
   };
+}
+
+/**
+ * Step 2b probe: does core hold any row above the frozen bound? A pure rowid
+ * range seek (`SEARCH <table> USING INTEGER PRIMARY KEY (rowid>?)`, ≤ 1 row
+ * read). It exists because `rowid > ?` inside a caller's query is NOT always
+ * a seek: with an equality on another indexed column the planner walks that
+ * index and filters rowid (prod 2026-12: agent_runs WHERE agent_id = ? AND
+ * rowid > ? read 62,910 rows for 0). Run per historyParts call — never
+ * cached, so a row written on core (a rollback) is seen by the next read.
+ * On a probe error the core part is kept (reading it is always exact).
+ */
+export async function step2bCoreHasRows(core: ReadDb, table: TelemetryHistoryTable, plan: Step2bCorePlan): Promise<boolean> {
+  try {
+    const r = await core.prepare(`SELECT 1 AS x FROM ${table} WHERE rowid > ? LIMIT 1`).bind(plan.coreRowidAbove).first<{ x: number }>();
+    return r !== null;
+  } catch {
+    return true;
+  }
 }
 
 /** KV key holding the backfill cursor for one history table. */
@@ -433,8 +461,9 @@ export interface ReadPart {
  *     'used' marker → one core part, no split;
  *   - route 'telemetry', or route 'core' with the 'used' marker (rollback):
  *     telemetry + core. For a table in STEP2B_CORE_HISTORY the core part is
- *     the constant rowid-bound split (no KV cursor read); otherwise both
- *     parts carry the KV-cursor splits.
+ *     the constant rowid-bound split (no KV cursor read), dropped when the
+ *     rowid probe finds nothing above the bound (→ one telemetry part);
+ *     otherwise both parts carry the KV-cursor splits.
  */
 export async function historyParts(
   env: Env | undefined,
@@ -470,6 +499,11 @@ export async function historyParts(
   // union path — telemetry owns the frozen region, core serves only rows
   // written after it (+ the rollups overlap). Same set as the done KV split.
   const plan = step2bCorePlan(env, table);
+  if (plan !== null && plan.from === undefined && !(await step2bCoreHasRows(core, table, plan))) {
+    // Nothing on core above the frozen bound (the normal case): telemetry
+    // holds the whole history — one part, and no core read beyond the probe.
+    return [{ source: "telemetry", db: telemetry, writeDb: telemetry, split: "", splitBinds: [] }];
+  }
   const splits = plan !== null
     ? { telemetry: { split: "", splitBinds: [] as unknown[] }, core: step2bCoreSplit(table, plan, opts.alias) }
     : await historySplits(env, table, opts.alias, nowMs);
@@ -483,8 +517,9 @@ export async function historyParts(
 /**
  * True when a read plan is the pre-cut-over single CORE read (route core,
  * telemetry never used) — the only plan on which a caller may take a
- * core-only shortcut (env.DB, a core JOIN). Prefer it to
- * `parts.length === 1`, which says nothing about which DB the part is.
+ * core-only shortcut (env.DB, a core JOIN). A single part can also be
+ * TELEMETRY (step 2b, nothing on core above the bound), so never test
+ * `parts.length === 1` for that.
  */
 export function isSingleCoreRead(parts: readonly ReadPart[]): boolean {
   return parts.length === 1 && parts[0]!.source === "core";

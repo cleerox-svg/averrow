@@ -1305,6 +1305,16 @@ export async function step2bCheck(
       : `coreRowidAbove ${plan.coreRowidAbove} < the done cursor's core_max_rowid ${cursorMax}: copied rows in between would be counted twice`);
   }
   if (hidden > 0) problems.push(`${hidden} core row(s) inside the frozen rowid bound are outside the copied region and would be hidden`);
+  // `from` keeps core rows >= from: those up to tc_max are in the copied
+  // region (on telemetry too) and would be counted twice; it must be the
+  // cursor's overlap start.
+  if (plan.from !== undefined) {
+    if (full.tc_max !== null && plan.from <= full.tc_max) {
+      problems.push(`from ${plan.from} <= the done cursor's tc_max ${full.tc_max}: copied rows from ${plan.from} to ${full.tc_max} would be counted twice`);
+    } else if (full.overlap_from != null && plan.from !== full.overlap_from) {
+      problems.push(`from ${plan.from} differs from the done cursor's overlap_from ${full.overlap_from}`);
+    }
+  }
   return { matches_cursor: matches, core_rows_hidden: hidden, problem: problems.length > 0 ? problems.join("; ") : null };
 }
 

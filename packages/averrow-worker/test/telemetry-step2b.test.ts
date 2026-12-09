@@ -4,9 +4,11 @@
  *
  * Real SQLite core (every migrations/ file) + TELEMETRY_DB (every
  * migrations-telemetry/ file), a done full-history backfill, then:
- *   1. prod + a listed table → telemetry (no split) + core rows above the
- *      frozen rowid bound, no KV cursor read; totals exact; a cold isolate
- *      whose cursor reads fail cannot double-count (the old union did).
+ *   1. prod + a listed table → a rowid probe; nothing above the frozen bound
+ *      → ONE telemetry part, else telemetry (no split) + core rows above the
+ *      bound; no KV cursor read; totals exact; a cold isolate whose cursor
+ *      reads fail cannot double-count (the old union did). The probe is a
+ *      rowid SEARCH (EXPLAIN QUERY PLAN).
  *   2. M1: a row written on core after the copy (a rollback) is visible on
  *      EVERY isolate — still serving a stale 'telemetry' flag, cold with KV
  *      down (prod cold default 'telemetry'), or on route core + marker.
@@ -15,8 +17,8 @@
  *      on a cold isolate; rollback upserts stay visible; spend gates
  *      (getMonthlySpend / getStatus throttle) read the same totals.
  *   5. backfill-status / preflight check the constant against the done
- *      cursor: a mismatch or a row hidden inside the bound blocks; a
- *      rollback row does not.
+ *      cursor: a mismatch, a row hidden inside the bound, or a rollups `from`
+ *      off the overlap blocks; a rollback row does not.
  *   6. isSingleCoreRead.
  */
 
@@ -34,6 +36,7 @@ import {
   fullBackfillCursorKey,
   historyParts,
   isSingleCoreRead,
+  step2bCoreHasRows,
   parseFullBackfillCursor,
   resetBackfillCursorCache,
   step2bCorePlan,
@@ -51,6 +54,7 @@ import {
   telemetryPreflight,
 } from "../src/lib/telemetry-cutover";
 import { BudgetManager } from "../src/lib/budgetManager";
+import { withRoutedFeedConfig } from "../src/handlers/diagnostics";
 
 function openTelemetryDb(): SqliteDb {
   const nodeRequire = createRequire(import.meta.url);
@@ -202,28 +206,48 @@ describe("step 2b: the plan constant", () => {
 });
 
 describe.skipIf(!hasSqlite())("step 2b: listed table, done backfill", () => {
-  it("telemetry (no split) + core above the bound; no KV cursor read; totals exact", async () => {
+  it("nothing on core above the bound → ONE telemetry part (no split, no KV cursor read); totals exact", async () => {
     const w = world();
     const expected = await seedDoneRuns(w);
-    const plan = freeze(w, "agent_runs");
+    freeze(w, "agent_runs");
     w.kv.gets.length = 0;
     const parts = await fresh(w);
-    expect(parts.map((p) => p.source)).toEqual(["telemetry", "core"]);
-    expect(parts[0]).toMatchObject({ split: "", splitBinds: [] });
-    expect(parts[1]).toMatchObject({ split: " AND rowid > ?", splitBinds: [plan.coreRowidAbove] });
+    expect(parts).toHaveLength(1);
+    expect(parts[0]).toMatchObject({ source: "telemetry", split: "", splitBinds: [] });
+    expect(parts[0]!.writeDb).toBe(w.env.TELEMETRY_DB);
     expect(w.kv.gets.filter((k) => k.startsWith("telemetry_backfill"))).toEqual([]);
     expect(await totals(parts)).toEqual(expected);
-    expect(await totals([parts[1]!])).toEqual({ n: 0, s: 0, ids: [] });
     expect(isSingleCoreRead(parts)).toBe(false);
   });
 
-  it("an alias qualifies the rowid", async () => {
+  it("a core row above the bound → telemetry + core (rowid split, alias-qualified)", async () => {
+    const w = world();
+    const expected = await seedDoneRuns(w);
+    const plan = freeze(w, "agent_runs");
+    insertRun(w.core, "late", 1, 5);
+    const parts = await fresh(w);
+    expect(parts.map((p) => p.source)).toEqual(["telemetry", "core"]);
+    expect(parts[1]).toMatchObject({ split: " AND rowid > ?", splitBinds: [plan.coreRowidAbove] });
+    expect(await totals(parts)).toEqual({ n: expected.n + 1, s: expected.s + 5, ids: [...expected.ids, "late"].sort() });
+    resetTelemetryRouteCache();
+    const aliased = await historyParts(w.env, "agent_runs", { alias: "ar" });
+    expect(aliased[1]).toMatchObject({ split: " AND ar.rowid > ?", splitBinds: [plan.coreRowidAbove] });
+  });
+
+  it("the probe is a pure rowid SEARCH on every history table; a probe error keeps the core part", async () => {
+    const core = openMigratedDb();
+    for (const t of Object.keys(prodPlans)) {
+      const plan = core.prepare(`EXPLAIN QUERY PLAN SELECT 1 AS x FROM ${t} WHERE rowid > ? LIMIT 1`).all(1) as Array<{ detail: string }>;
+      expect(plan.map((p) => p.detail)).toEqual([`SEARCH ${t} USING INTEGER PRIMARY KEY (rowid>?)`]);
+    }
     const w = world();
     await seedDoneRuns(w);
-    const plan = freeze(w, "agent_runs");
+    freeze(w, "agent_runs");
+    const failing = { prepare: (sql: string) => { if (sql.startsWith("SELECT 1 AS x")) throw new Error("core down"); return w.env.DB.prepare(sql); } };
+    expect(await step2bCoreHasRows(failing, "agent_runs", { coreRowidAbove: 1 })).toBe(true);
     resetTelemetryRouteCache();
-    const parts = await historyParts(w.env, "agent_runs", { alias: "ar" });
-    expect(parts[1]).toMatchObject({ split: " AND ar.rowid > ?", splitBinds: [plan.coreRowidAbove] });
+    const parts = await historyParts(w.env, "agent_runs", { core: failing });
+    expect(parts.map((p) => p.source)).toEqual(["telemetry", "core"]);
   });
 
   it("a cold isolate whose cursor reads fail cannot double-count (the KV-split union did)", async () => {
@@ -348,6 +372,35 @@ describe.skipIf(!hasSqlite())("step 2b: the constant is checked against the done
     expect(step2bBlock(pf.blocking)).toHaveLength(1);
     const status = await telemetryBackfillStatus(w.env, { tables: ["agent_runs"] });
     expect(status.tables[0]!.step2b?.core_rows_hidden).toBe(1);
+  });
+
+  it("rollups: a `from` at or below tc_max (double count) or off the cursor's overlap_from is a problem", async () => {
+    const w = world();
+    const r = (db: SqliteDb, ym: string) => db.prepare(
+      `INSERT INTO agent_budget_rollups (agent_id, year_month, total_input_tokens, total_output_tokens, total_cost_usd, call_count, updated_at) VALUES ('observer', ?, 1, 1, 1, 1, '2026-11-01 00:00:00')`,
+    ).run(ym);
+    r(w.core, "2026-09"); r(w.core, "2026-10"); r(w.core, "2026-11"); r(w.tel, "2026-11");
+    await fullBackfill(w, "agent_budget_rollups");
+    const check = async (from: string) => {
+      freeze(w, "agent_budget_rollups", { from });
+      return (await telemetryBackfillStatus(w.env, { tables: ["agent_budget_rollups"] })).tables[0]!.step2b!.problem;
+    };
+    expect(await check("2026-11")).toBeNull();
+    expect(await check("2026-10")).toMatch(/counted twice/);
+    expect(await check("2026-12")).toMatch(/would be hidden|overlap_from/);
+  });
+
+  it("withRoutedFeedConfig overlays the routed (core) config on a single telemetry part after a flip back", async () => {
+    const w = world();
+    STEP2B_CORE_HISTORY.prod.feed_pull_history = { coreRowidAbove: Number.MAX_SAFE_INTEGER };
+    const feed = String((rowsOf(w.core, "SELECT feed_name FROM feed_configs ORDER BY feed_name LIMIT 1")[0] as { feed_name: string }).feed_name);
+    w.core.prepare("UPDATE feed_configs SET display_name = 'core name' WHERE feed_name = ?").run(feed);
+    w.kv.store.set(FAMILY_ROUTE_KV_KEYS.feeds, "core");
+    w.kv.store.set(FAMILY_USED_KV_KEYS.feeds, "2026-11-23T00:00:00Z");
+    const parts = await fresh(w, "feed_pull_history");
+    expect(parts.map((p) => p.source)).toEqual(["telemetry"]);
+    const out = await withRoutedFeedConfig(w.env, { results: [{ feed_name: feed, display_name: "tel name", enabled: 1, paused_reason: null }], meta: { rows_read: 0, rows_written: 0 } });
+    expect(out.results[0]!.display_name).toBe("core name");
   });
 
   it("a listed table whose full backfill never ran is a problem", async () => {
