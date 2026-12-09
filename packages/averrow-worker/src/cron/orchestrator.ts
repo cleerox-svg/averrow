@@ -12,6 +12,16 @@ import { historyParts, unionRowsWithPart } from "../lib/telemetry-read";
 
 /** Dedicated daily Observer cron (see the branch in runScheduled). */
 export const OBSERVER_CRON = '41 0 * * *';
+/**
+ * Strategist's dedicated 6-hourly cron (PR-Q), minute 12 since 2026-12-09, was
+ * the :10 slot: there it shared the minute with page_capture's 10-minute run
+ * and Navigator's :10 warm phases A + C, and on 2026-12-09 12:10 every one of
+ * its 20 count-sweep clusters failed "D1 DB is overloaded". Minute 12 is off
+ * the 5- and 10-minute grids and used by no other trigger (cube_healer left it
+ * on 2026-11-29). Strategist has no minute gate (isFullCountRefreshHour is
+ * hour-only; its deadlines run from run start) — cron-audit-safe.
+ */
+export const STRATEGIST_CRON = '12 */6 * * *';
 
 /** Dedicated 6-hourly cube_healer cron (see the branch in runScheduled). */
 export const CUBE_HEALER_CRON = '47 */6 * * *';
@@ -163,7 +173,8 @@ async function runScheduled(event: ScheduledEvent, env: Env, ctx: ExecutionConte
   // D1 writer contention. Overlaps "prev hour" with Navigator — safe because
   // INSERT OR REPLACE is idempotent.
   // Moved from :12 to :47 on 2026-11-29: at :12 it stacked on the
-  // hour%4==0 NEXUS dispatch and (00/12) strategist :10 + sparrow :11 and
+  // hour%4==0 NEXUS dispatch and (00/12) strategist (then :10; :12 since
+  // 2026-12-09, now alone there) + sparrow :11 and
   // tripped D1's overload window. CRON-AUDIT (CLAUDE.md §6): exact
   // event.cron match; cube_healer's only time gate is pickHealScope's UTC
   // HOUR 0 check (cold heal at 00:47), no minute gate anywhere.
@@ -328,7 +339,7 @@ async function runScheduled(event: ScheduledEvent, env: Env, ctx: ExecutionConte
   // telemetry, so FC's stall watchdog structurally couldn't see it fail (R2).
   //
   // Same escape-hatch template as enricher (:08) / cartographer (:09) /
-  // strategist (:10) / seclookup (:21): each gets its own cron trigger and a
+  // strategist (:12) / seclookup (:21): each gets its own cron trigger and a
   // fresh per-invocation CPU + wall budget, dispatched by exact event.cron
   // match. Minutes 18/22/23 are hourly, off the */5 Navigator grid, and
   // distinct from every other dedicated cron. Each branch returns early so a
@@ -450,7 +461,7 @@ async function runScheduled(event: ScheduledEvent, env: Env, ctx: ExecutionConte
   // Each branch returns early so a single cron tick stays focused on
   // one agent.
 
-  if (event.cron === '10 */6 * * *') {
+  if (event.cron === STRATEGIST_CRON) {
     try {
       const { agentModules } = await import('../agents');
       const { executeAgent } = await import('../lib/agentRunner');
@@ -944,7 +955,7 @@ async function runScheduled(event: ScheduledEvent, env: Env, ctx: ExecutionConte
   // Each now has its own cron trigger with a fresh per-invocation budget,
   // dispatched by exact event.cron match at the top of handleScheduled
   // (same escape-hatch template as enricher :08 / cartographer :09 /
-  // strategist :10 / seclookup :21):
+  // strategist :12 / seclookup :21):
   //   ct_monitor      → 18 * * * *
   //   lookalike_check → 22 * * * *
   //   trademark_scan  → 23 * * * *
@@ -1659,7 +1670,8 @@ async function runThreatFeedScan(env: Env, ctx: ExecutionContext, scheduledTime:
 
   // Cartographer: see note above. Flight Control handles it via scaleAgents.
 
-  // Strategist relocated to dedicated `10 */6 * * *` cron in PR-Q.
+  // Strategist relocated to its dedicated cron in PR-Q (STRATEGIST_CRON,
+  // `12 */6 * * *` since 2026-12-09, was `10 */6 * * *`).
   // Was here as `hour % 6 === 0` inline await but routinely failed to
   // run when the orchestrator's parent worker exhausted its CPU budget
   // on analyst's 113s inline await above. FC's recoverStalledAgents

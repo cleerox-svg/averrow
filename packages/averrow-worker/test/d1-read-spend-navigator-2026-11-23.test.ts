@@ -24,11 +24,12 @@ import {
   computeVelocityGroupsChunked,
   runVelocityDiagRecount,
   readVelocityDiag,
-  isVelocityDiagHour,
+  isVelocityDiagTick,
   foldVelocityDistribution,
   VELOCITY_DIAG_CACHE_KEY,
   VELOCITY_DIAG_CLAIM_KEY,
   VELOCITY_DIAG_TTL_S,
+  VELOCITY_DIAG_WALK_KEY,
 } from "../src/lib/velocity-diag";
 import { diagOverloadRetrier, DIAG_OVERLOAD_RETRIES, navigatorWarmRollup, NAVIGATOR_WARM_ROLLUP_ENDPOINT } from "../src/handlers/diagnostics";
 import { navigatorWarmMeterLabel, runMeteredWarmPhase } from "../src/cron/navigator";
@@ -337,6 +338,13 @@ describe("diagnostics roll-up of the per-target warm rows (review L4)", () => {
 type Row = { flag: string | null; has_reg: number; n: number };
 const sortRows = (r: Row[]) => [...r].sort((a, b) => `${a.flag}|${a.has_reg}`.localeCompare(`${b.flag}|${b.has_reg}`));
 
+/** A fake clock starting at real time: the walk spaces KV writes ≥ 1.1 s
+ *  apart, which must not sleep for real in a test. */
+function fakeClock() {
+  let t = Date.now();
+  return { now: () => t, sleep: async (ms: number) => { t += ms; } };
+}
+
 describe("velocity diagnostics block", () => {
   it("mergeVelocityGroups sums per (flag, has_reg), NULL distinct from any string", () => {
     expect(sortRows(mergeVelocityGroups([
@@ -347,10 +355,13 @@ describe("velocity diagnostics block", () => {
     ]));
   });
 
-  it("isVelocityDiagHour: UTC 05 and 17 only", () => {
-    expect(isVelocityDiagHour(Date.parse("2026-11-23T05:00:00Z"))).toBe(true);
-    expect(isVelocityDiagHour(Date.parse("2026-11-23T17:55:00Z"))).toBe(true);
-    expect(isVelocityDiagHour(Date.parse("2026-11-23T04:59:00Z"))).toBe(false);
+  it("isVelocityDiagTick: 05:45/09:45/17:45/21:45 UTC only (moved off :00, 2026-12-09)", () => {
+    for (const t of ["05:45", "09:45", "17:45", "21:45"]) {
+      expect(isVelocityDiagTick(Date.parse(`2026-11-23T${t}:00Z`))).toBe(true);
+    }
+    for (const t of ["05:00", "05:15", "05:10", "05:20", "05:05", "05:25", "05:35", "17:00", "17:15", "17:55", "04:45", "06:45", "13:45"]) {
+      expect(isVelocityDiagTick(Date.parse(`2026-11-23T${t}:00Z`))).toBe(false);
+    }
   });
 
   it("diagnostics no longer runs the GROUP BY; it reads KV", () => {
@@ -358,7 +369,7 @@ describe("velocity diagnostics block", () => {
     expect(diag).not.toMatch(/GROUP BY weaponization_flag/);
     expect(diag).toMatch(/const entry = await readVelocityDiag\(env\);\s+if \(!entry\) throw new Error\(VELOCITY_DIAG_PENDING_ERROR\);/);
     const nav = read("cron/navigator.ts");
-    expect(nav).toMatch(/if \(isVelocityDiagHour\(scheduledTime\.getTime\(\)\)\) \{\s+_ctx\.waitUntil\(\s+runVelocityDiagRecount\(\{ env, nowMs: scheduledTime\.getTime\(\), overBudget: skipNonEssential \}\)/);
+    expect(nav).toMatch(/if \(isVelocityDiagTick\(scheduledTime\.getTime\(\)\)\) \{\s+_ctx\.waitUntil\(\s+runVelocityDiagRecount\(\{ env, nowMs: scheduledTime\.getTime\(\), overBudget: skipNonEssential \}\)/);
   });
 
   describe.skipIf(!hasSqlite())("chunked walk on the migrated schema", () => {
@@ -390,14 +401,16 @@ describe("velocity diagnostics block", () => {
     it("runVelocityDiagRecount gates, claims, seeds; readVelocityDiag reads it back", async () => {
       const kv = fakeKv();
       const env = { DB: d1FromSqlite(raw), CACHE: kv } as unknown as Env;
-      const at5 = Date.parse("2026-11-23T05:00:00Z");
-      expect(await runVelocityDiagRecount({ env, nowMs: Date.parse("2026-11-23T06:00:00Z") })).toEqual({ ran: false, reason: "not_recount_hour" });
+      const at5 = Date.parse("2026-11-23T05:45:00Z");
+      expect(await runVelocityDiagRecount({ env, nowMs: Date.parse("2026-11-23T05:00:00Z") })).toEqual({ ran: false, reason: "not_recount_tick" });
       expect(await runVelocityDiagRecount({ env, nowMs: at5, overBudget: true })).toEqual({ ran: false, reason: "over_budget" });
       expect(await readVelocityDiag(env)).toBeNull();
 
-      const r = await runVelocityDiagRecount({ env, nowMs: at5, pauseMs: 0, chunkRows: 300 });
-      expect(r).toMatchObject({ ran: true, total: 1_234 });
+      const r = await runVelocityDiagRecount({ env, nowMs: at5, pauseMs: 0, chunkRows: 300, ...fakeClock() });
+      expect(r).toMatchObject({ ran: true, completed: true, total: 1_234 });
       expect(kv.store.has(VELOCITY_DIAG_CLAIM_KEY)).toBe(true);
+      // A finished walk's state is deleted.
+      expect(kv.store.has(VELOCITY_DIAG_WALK_KEY)).toBe(false);
       const stored = await readVelocityDiag(env);
       expect(stored?.value.total).toBe(1_234);
       expect(stored?.value.coverage.candidates_total).toBe(1_234 - Math.ceil(1_234 / 4));
@@ -409,7 +422,7 @@ describe("velocity diagnostics block", () => {
     it("another tick's claim stops a second walk", async () => {
       const kv = fakeKv({ [VELOCITY_DIAG_CLAIM_KEY]: "x" });
       const env = { DB: d1FromSqlite(raw), CACHE: kv } as unknown as Env;
-      expect(await runVelocityDiagRecount({ env, nowMs: Date.parse("2026-11-23T17:05:00Z") })).toEqual({ ran: false, reason: "claimed" });
+      expect(await runVelocityDiagRecount({ env, nowMs: Date.parse("2026-11-23T17:45:00Z") })).toEqual({ ran: false, reason: "claimed" });
     });
 
     it("a failed KV save of the computed block is an error result, not ran:true", async () => {
@@ -423,24 +436,26 @@ describe("velocity diagnostics block", () => {
         },
       } as unknown as KVNamespace;
       const env = { DB: d1FromSqlite(raw), CACHE: failingKv } as unknown as Env;
-      const r = await runVelocityDiagRecount({ env, nowMs: Date.parse("2026-11-23T05:00:00Z"), pauseMs: 0, chunkRows: 300 });
+      const r = await runVelocityDiagRecount({ env, nowMs: Date.parse("2026-11-23T05:45:00Z"), pauseMs: 0, chunkRows: 300, ...fakeClock() });
       expect(r).toEqual({ ran: false, reason: "error", error: "velocity diag computed but not saved to KV" });
       expect(await readVelocityDiag(env)).toBeNull();
+      // The finished walk stays, so the retry needs no D1 reads.
+      expect(JSON.parse(kv.store.get(VELOCITY_DIAG_WALK_KEY) as string)).toMatchObject({ cursor: 1_234, hi: 1_234 });
     });
 
     it("a D1 error stores nothing and never throws", async () => {
       const kv = fakeKv();
       const env = {
-        DB: { prepare: () => { throw new Error("D1_ERROR: D1 DB is overloaded."); } },
+        DB: { prepare: () => { throw new Error("D1_ERROR: no such table: threats"); } },
         CACHE: kv,
       } as unknown as Env;
-      const r = await runVelocityDiagRecount({ env, nowMs: Date.parse("2026-11-23T05:00:00Z") });
+      const r = await runVelocityDiagRecount({ env, nowMs: Date.parse("2026-11-23T05:45:00Z") });
       expect(r).toMatchObject({ ran: false, reason: "error" });
       expect(await readVelocityDiag(env)).toBeNull();
     });
   });
 
-  it("readVelocityDiag honours the 26h servable window", async () => {
+  it("readVelocityDiag honours the 72h servable window", async () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(Date.parse("2026-11-23T05:00:00Z"));

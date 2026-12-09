@@ -447,10 +447,13 @@ export async function seedValue<T>(
   key: string,
   value: T,
   ttlSeconds: number,
+  /** When the value was computed (epoch ms); default now. A job that stores
+   *  a result computed earlier passes it so readers see its true age. */
+  computedAt?: number,
 ): Promise<boolean> {
   if (ttlSeconds <= 0 || !env.CACHE) return false;
   try {
-    const entry: CachedEntry<T> = { v: value, t: Date.now() };
+    const entry: CachedEntry<T> = { v: value, t: computedAt ?? Date.now() };
     await env.CACHE.put(CACHE_PREFIX + key, JSON.stringify(entry), {
       expirationTtl: Math.max(ttlSeconds * 2, 60),
     });

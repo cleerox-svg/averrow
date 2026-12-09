@@ -681,13 +681,35 @@ navigator:    */5 * * * *    (every 5 min — DNS resolution, cube refresh, KV c
                                `dns_drainable:recount_claim` (20 min), skipped if the cached entry is < 1h
                                old or D1 is over its soft-cap; seeds the `cachedCount` key with a 26h TTL;
                                one slot/day — a failed scan retries the next day)
-                              (UTC hours 5 and 17, hour-only gate: `runVelocityDiagRecount` as a
-                               waitUntil tail — the diagnostics `velocity` block, `lib/velocity-diag.ts`:
-                               the (weaponization_flag, has_reg) GROUP BY over every threats row, walked
-                               in 200K-rowid chunks with 500 ms pauses (exactly the single statement's
-                               result); KV claim `velocity_diag:recount_claim` (20 min), skipped if the
-                               stored block is < 6h old or D1 is over its soft-cap; stored 26h. Diagnostics
-                               only reads it — the in-request ~3.3M-row GROUP BY tripped the overload window)
+                              (05:45, 09:45, 17:45, 21:45 UTC ticks only — hour + minute of `scheduledTime`,
+                               `isVelocityDiagTick`; :45 is an A2-only warm tick, off page_capture's `*/10`
+                               grid and clear of the :07–:19 orchestrator / enricher / cartographer /
+                               greynoise window; hours 5/9/17/21 are hour % 4 = 1 (no NEXUS) and not
+                               cube_healer's 0/6/12/18; was hour-only → the :00 tick until 2026-12-09:
+                               `runVelocityDiagRecount` as a waitUntil tail — the diagnostics `velocity`
+                               block, `lib/velocity-diag.ts`: the (weaponization_flag, has_reg) GROUP BY over
+                               every threats row as a RESUMABLE walk: KV state `velocity_diag:walk` (rowid
+                               snapshot `hi`, cursor, merged groups, `completedAt`; written after every chunk,
+                               36h TTL, restarted when > 96h old) advanced ≤ 60 s per tick
+                               (`VELOCITY_DIAG_TICK_BUDGET_MS`; a scheduled handler's waitUntil tail runs
+                               inside the 15-min cron wall, not the 30 s fetch limit) in 100K-rowid chunks
+                               2 s apart; a chunk rejected as D1-overloaded waits 10.5 s
+                               (`D1_OVERLOAD_WINDOW_WAIT_MS`) and is retried in place through `withD1Retry`
+                               (≤ 2, never past the tick budget), else the tick just stops. KV allows one
+                               write per key per second: no write before a tick's first chunk, and every
+                               put/delete of the walk key is spaced ≥ 1.1 s. The block is stored (72h) with
+                               the walk's `completedAt` as its timestamp only when the walk reaches `hi` (~2
+                               ticks — 05:45 + 09:45 or 17:45 + 21:45 — at ~3.3M rowids; normally at most
+                               ~16h behind the table), then the walk state is deleted; a finished walk left
+                               in KV is finalized later without re-reading D1 or a fresh timestamp. A KV
+                               error reading the walk skips the tick. No new walk while the block is < 6h
+                               old; per-tick KV claim `velocity_diag:recount_claim` (10 min); skipped over the
+                               soft-cap. The old all-or-nothing walk (200K / 500 ms at :00, beside
+                               page_capture + warm A/A2, no overload retry, in-memory counts, 20-min claim
+                               → re-walk from 0 at :20/:40) never stored a block: 6.78M rows read
+                               05:00–06:00 on 2026-12-09, flight_control and page_capture failed overloaded.
+                               Diagnostics only reads it — the in-request ~3.3M-row GROUP BY tripped the
+                               overload window)
                               (D1 meter: each warm TARGET is its own row, `agent:navigator:warm_<phase>:<slug>`
                                (`navigatorWarmMeterLabel` / `navigatorWarmTargetSlug`, e.g.
                                `warm_B:threats_inflow_7d`; + `:bg` for an abandoned sequential call's late
@@ -769,15 +791,19 @@ cartographer: 9 * * * *     (hourly at :09 — guaranteed maintenance run with o
                              stamp is written only when every period succeeded.
                              Dedicated cron added in PR-F after 24% failure rate
                              observed at the orchestrator's :07-:12 window.)
-strategist:   10 */6 * * * (every 6h at :10 — relocated from orchestrator in PR-Q because
+strategist:   12 */6 * * * (every 6h at :12 — `STRATEGIST_CRON`, cron/orchestrator.ts; was :10 until
+                             2026-12-09, where it shared the minute with page_capture's */10 run and
+                             Navigator's :10 warm phases A + C and on 2026-12-09 12:10 lost all 20
+                             count-sweep clusters to D1 overload; :12 is off the */5 and */10 grids and
+                             used by no other trigger. Relocated from orchestrator in PR-Q because
                              the hour%6===0 inline-await dispatch was routinely starved
                              by analyst's 113s ahead of it. 2026-12 overload hardening:
                              every run-level D1 statement goes through `withOverloadRetry`
                              (lib/d1-retry.ts, shared with cartographerD1; head reads bounded
                              by RUN_BUDGET_MS 210 s, tail by TAIL_DEADLINE_MS 270 s from run
                              start). The every-campaign count sweep (brand_count, provider_count
-                             AND threat_count in one subquery) advances ONLY on the 06:10 and
-                             18:10 runs (hour-only gate, `isFullCountRefreshHour` — never a NEXUS
+                             AND threat_count in one subquery) advances ONLY on the 06:12 and
+                             18:12 runs (hour-only gate, `isFullCountRefreshHour` — never a NEXUS
                              hour%4===0 hour) unless a sweep completed < 20h ago: ONE rolling KV
                              cursor `strategist:campaign_counts_sweep` (JSON: cursor, sweep start,
                              lastCompletedAt, failure streak; not day-keyed — it wraps at the end),
@@ -792,7 +818,7 @@ strategist:   10 */6 * * * (every 6h at :10 — relocated from orchestrator in P
                              unbounded correlated UPDATE: failed 8/13 midnights, 96–853 s.)
 sparrow:      11 */6 * * * (every 6h at :11 — same rationale as strategist)
 cube-healer:  47 */6 * * *  (every 6 hours at :47 — moved from :12 on 2026-11-29 to de-stack it from
-                             NEXUS (:07+, hour%4) / strategist :10 / sparrow :11; 2-day hot heal; the
+                             NEXUS (:07+, hour%4) / strategist (then :10, :12 since 2026-12-09) / sparrow :11; 2-day hot heal; the
                              00:47 UTC run is a 14-day cold heal, hour-0 gate in `pickHealScope`)
 app_store:    13 */6 * * * (every 6h at :13 — dedicated cron PR-Q)
 dark_web:     14 */6 * * * (every 6h at :14 — dedicated cron PR-Q)
@@ -1052,7 +1078,8 @@ News Watcher:         hour % 6 === 2 (executeAgent — jittered off NEXUS (%4===
                        Attributor (%4===1) / Sparrow+Strategist (%6===0) so Haiku load
                        doesn't stack on one tick; orchestrator.ts:1264)
 Strategist:           NOT dispatched on this hourly tick — relocated to dedicated
-                       `10 */6 * * *` cron in PR-Q (see schedule above); the
+                       `12 */6 * * *` cron (`STRATEGIST_CRON`; `10 */6 * * *` from PR-Q
+                       until 2026-12-09, see schedule above); the
                        hour % 6 === 0 inline-await gate no longer exists in
                        runThreatFeedScan (orchestrator.ts:346)
 Sparrow:              NOT dispatched on this hourly tick — relocated to dedicated
@@ -2233,7 +2260,7 @@ The endpoint `GET /api/internal/platform-diagnostics?hours=N` returns:
 | `platform_totals` | `brands`, `providers`, `campaigns`, `clusters`, `feeds_enabled`, `feeds_disabled` |
 | `brand_count_drift` | Last cube_healer reconciliation of `brands.threat_count` AND `brands.active_threat_count` in one pass (`brandsChecked`, `drifted`, `fixed`, `checked_at`). Persistent large `drifted` = a brand-link writer is skipping the counter bump — see `lib/brand-count-reconciler.ts`. |
 | `page_analysis` | Page-content scorer health + Lane 3 shadow telemetry over the analyzed `lookalike_domains` population. Cloaking (Wave 3, rec 4): `walls_observed`, `wall_rate_pct`, `by_family[]` (GROUP BY `page_anti_bot_wall`, migration 0260) — rising `wall_rate_pct` = growing crawler blind spot. **`fetched_ok` is a misnomer kept for contract stability**: it counts every row the pass has touched, successes and failures alike — `by_fetch_outcome[]` is the actual success/failure split (inferred from `page_ai_signals` being non-NULL, so rows last analyzed before migration 0264 read as `not_scored_*` until their next pass). `truncated: true` means the population exceeded `PAGE_DIAG_ROW_LIMIT` and **every number in the block is then a lower bound**. Lane 3 shadow blocks (migration 0264), structurally separate by design: `ai_build.*` (`scored`, `any_fired`, `by_signal[]` with rates, `class_a_cap_hits`, `escalations_attributable` — the metric that decides whether Class A is promoted or demoted to metadata — `escalations_any`, `persisted_delta_drift`, which is stale-weight-table detection and should decay on the 24h cadence; a value that doesn't is a writer bug), `exfil.*` (`by_sink_host[]`, `distinct_sink_ids`, `sink_ids_per_firing` — far below 1.0 means one operator running many kits, the clustering finding this lane exists to produce), `generator.by_token[]` (builder mix, weight 0). No rate is actionable below n=30. See `lib/page-fetch.ts` / `lib/page-phishing-scorer.ts` and `docs/LANE3_AI_BUILD_ARTIFACTS_SPEC.md` §6. |
-| `velocity` | Weaponization-velocity distribution (Wave 3, rec 5) over `threats.weaponization_flag` (migration 0259): `by_flag[]` (`very_fast`/`fast`/`normal`/`not_computable`), `total`. Metadata/evidence only — never gates alert-triage/alert-ai-judge. **Read from KV only** (2026-11-23): Navigator recomputes it at UTC 05 and 17 in bounded rowid chunks (`lib/velocity-diag.ts`, see §6 Navigator), so it lags the table by up to ~12h (26h if a recompute was skipped); none stored yet → `velocity: null` + `velocity_error`. The old in-request GROUP BY (~3.3M rows) spent D1's 10 s window itself and the sections after it (`dmarc_ingest`, `recent_platform_alerts`) failed overloaded. |
+| `velocity` | Weaponization-velocity distribution (Wave 3, rec 5) over `threats.weaponization_flag` (migration 0259): `by_flag[]` (`very_fast`/`fast`/`normal`/`not_computable`), `total`. Metadata/evidence only — never gates alert-triage/alert-ai-judge. **Read from KV only** (2026-11-23): Navigator computes it as a resumable rowid-chunk walk advanced ≤ 60 s on each of 4 ticks a day (05:45/09:45/17:45/21:45 UTC; `lib/velocity-diag.ts`, see §6 Navigator) and stores it only when a walk finishes (~2 ticks, 4h apart; stored at 09:45 / 21:45), so it is normally at most ~16h behind the table and stays servable 72h; none stored yet → `velocity: null` + `velocity_error`. The old in-request GROUP BY (~3.3M rows) spent D1's 10 s window itself and the sections after it (`dmarc_ingest`, `recent_platform_alerts`) failed overloaded. |
 | `d1_hourly` / `d1_attribution_hourly` | Spike-hour attribution (endpoint_version 16). `d1_hourly[]`: per-UTC-hour account-wide `rows_read` / `rows_written` across every D1 database (+ `per_database[]`), window = `hours` capped at 48. `d1_attribution_hourly.hours[]`: the same hours' top Analytics Engine endpoints from `lib/d1-meter.ts` — `agent:<id>` (every `executeAgent` run) + `agent:<id>:bg` (its waitUntil tail), `agent:navigator:warm_<phase>:<slug>` (Navigator's page-load warms, one row per warm target since 2026-12-03 — per phase from 2026-11-23 — e.g. `agent:navigator:warm_B:threats_inflow_7d`), `cron:<expr>` (scheduled invocation) + `cron:<expr>:bg` (its waitUntil tail), `workflow:<name>` (per step; not `geoip_refresh`, deliberately unmetered). Meter layers are exclusive — an agent dispatched by a cron invocation, by Flight Control or by a Workflow is counted only in its own `agent:` rows, so `cron:` / `workflow:` rows hold only non-agent work and all per-job rows are disjoint and can be summed; that hour's `d1_hourly.rows_read` minus the sum is unmetered traffic (HTTP handlers, the GeoIP import). The inline-vs-`:bg` split of one layer is by time, not by job. Metering needs the `AE` binding; it is a no-op without it. Both AE readers group by `blob2` and fold the record weight in code (`foldAeRecordCount`: a `''` point counts `_sample_interval`, any store point `_sample_interval * double6`) — AE SQL answered HTTP 422 to the `if(blob2 = '', 1, double6)` form; an AE error now carries the head of AE's response body. `d1_attribution_24h` (24h top 40, sample-interval-weighted) carries the same labels next to the per-handler ones. **Warm roll-up (endpoint_version 20):** the 31 per-target warm labels can each fall below the top-N cut, so each `d1_attribution_hourly.hours[]` row and `d1_attribution_24h` carry an additive `rollups` array with one `agent:navigator:warm (roll-up)` row (`rollup: true`, `targets` = labels folded) summing every `agent:navigator:warm_*` label incl. `:bg` over the FULL list. It overlaps `endpoints` / `by_endpoint` — never add the two. The Databases page edge graph (`parseEndpointLabel`, `lib/db-health.ts`) folds them into one `navigator:warm` source. Slugs derive from the target's path text, so editing a warm's query string renames its label. `d1_top_queries_24h` is SAMPLED per-query data — see `d1_top_queries_note`; confirm a rare query's frequency before acting on it. |
 | `_meta` | `db_clock_utc` (verify timezone), `window_hours`, `generated_at` |
 

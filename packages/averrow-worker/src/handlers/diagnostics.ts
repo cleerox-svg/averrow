@@ -1153,10 +1153,11 @@ export function diagOverloadRetrier(
  *  as one statement in prod); run inside this request it spent D1's 10 s
  *  window by itself, so the sections read after it (dmarc_ingest,
  *  recent_platform_alerts) failed "D1 DB is overloaded". Navigator now
- *  computes it twice a day in bounded rowid chunks (lib/velocity-diag.ts,
- *  UTC hours VELOCITY_DIAG_HOURS_UTC) and this block reads the stored
- *  result: it can lag by up to ~12h (26h if a recompute was skipped). No
- *  stored result → `velocity: null` + `velocity_error`. */
+ *  computes it as a resumable rowid-chunk walk advanced on 4 ticks a day
+ *  (lib/velocity-diag.ts, 05:45/09:45/17:45/21:45 UTC; ~2 ticks, 4h apart,
+ *  per walk) and this block reads the stored result: it is normally at most
+ *  ~16h behind the table and stays servable 72h. No stored result →
+ *  `velocity: null` + `velocity_error`. */
 async function buildVelocityDiag(env: Env): Promise<VelocityDiag> {
   const entry = await readVelocityDiag(env);
   if (!entry) throw new Error(VELOCITY_DIAG_PENDING_ERROR);
