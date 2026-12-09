@@ -82,9 +82,12 @@ import {
   HISTORY_TIME_COLUMN,
   parseBackfillCursor,
   parseFullBackfillCursor,
+  step2bCorePlan,
+  step2bCoreSplit,
   telemetrySplitPredicate,
   type BackfillCursor,
   type FullBackfillCursor,
+  type Step2bCorePlan,
   type TelemetryHistoryTable,
 } from "./telemetry-read";
 
@@ -1223,6 +1226,16 @@ export interface BackfillTableStatus {
    * copy is deleted; any > 0 keeps all_done false.
    */
   core_rows_outside_region?: { above_max_rowid: number; after_tc_max: number | null };
+  /**
+   * Step 2b (lib/telemetry-read.ts STEP2B_CORE_HISTORY), only for a listed
+   * table: this environment's constant plan, whether its frozen rowid bound
+   * equals the done full-backfill cursor's core_max_rowid, the core rows it
+   * would hide although they are not on telemetry (null = cannot tell: not
+   * done), and `problem` (null = consistent). With verify=1 also the rows the
+   * plan reads from core (normally 0; rollups: the overlap; equals
+   * core_rows_in_union when consistent).
+   */
+  step2b?: { core_plan: Step2bCorePlan; matches_cursor: boolean; core_rows_hidden: number | null; problem: string | null; core_rows_read?: number };
 }
 
 export interface BackfillStatus {
@@ -1238,6 +1251,72 @@ export interface BackfillStatus {
 }
 
 const SAMPLE_ROWS = 500;
+
+export interface Step2bCheck {
+  /** The constant's coreRowidAbove equals the done cursor's core_max_rowid (0 when core was empty). */
+  matches_cursor: boolean;
+  /** Core rows at or below the frozen bound, outside the copied region, not kept by `from` (null = not done). */
+  core_rows_hidden: number | null;
+  /** Why the constant does not describe this table's state; null = consistent. */
+  problem: string | null;
+}
+
+/**
+ * Checks a step-2b plan against the table's done full-backfill cursor.
+ * Rows written to core after the copy (e.g. during a rollback) get rowids
+ * above the bound and are always read, so the only ways the constant can
+ * be wrong are: the backfill is not done, the bound differs from the
+ * cursor's core_max_rowid (above → rows in between hidden; below → copied
+ * rows double-counted), or a row inside the bound lies outside the region
+ * (time column after tc_max — none once `core_rows_outside_region` is 0).
+ * Bare time column (index range from tc_max); `knownAfterTcMax` reuses
+ * backfill-status' `after_tc_max` count when the plan has no `from`.
+ */
+export async function step2bCheck(
+  core: D1Database,
+  table: TelemetryHistoryTable,
+  full: FullBackfillCursor | null,
+  plan: Step2bCorePlan,
+  knownAfterTcMax?: number | null,
+): Promise<Step2bCheck> {
+  if (!full?.done) {
+    return { matches_cursor: false, core_rows_hidden: null, problem: `the full-history backfill is ${full ? "not done" : "not started"}` };
+  }
+  const cursorMax = full.core_max_rowid ?? 0;
+  const matches = plan.coreRowidAbove === cursorMax;
+  const tc = HISTORY_TIME_COLUMN[table];
+  let hidden = 0;
+  if (full.tc_max === null) {
+    // Nothing was copied: every core row inside the bound (not kept by `from`) is hidden.
+    const stmt = core.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE rowid <= ?${plan.from !== undefined ? ` AND COALESCE(${tc}, '') < ?` : ""}`);
+    const r = await stmt.bind(plan.coreRowidAbove, ...(plan.from !== undefined ? [plan.from] : [])).first<{ n: number }>();
+    hidden = Number(r?.n ?? 0);
+  } else if (plan.from === undefined && typeof knownAfterTcMax === "number" && matches) {
+    hidden = knownAfterTcMax;
+  } else {
+    const stmt = core.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${tc} > ? AND rowid <= ?${plan.from !== undefined ? ` AND ${tc} < ?` : ""}`);
+    const r = await stmt.bind(full.tc_max, Math.min(plan.coreRowidAbove, cursorMax), ...(plan.from !== undefined ? [plan.from] : [])).first<{ n: number }>();
+    hidden = Number(r?.n ?? 0);
+  }
+  const problems: string[] = [];
+  if (!matches) {
+    problems.push(plan.coreRowidAbove > cursorMax
+      ? `coreRowidAbove ${plan.coreRowidAbove} > the done cursor's core_max_rowid ${cursorMax}: core rows in between are not on TELEMETRY_DB and would be hidden`
+      : `coreRowidAbove ${plan.coreRowidAbove} < the done cursor's core_max_rowid ${cursorMax}: copied rows in between would be counted twice`);
+  }
+  if (hidden > 0) problems.push(`${hidden} core row(s) inside the frozen rowid bound are outside the copied region and would be hidden`);
+  // `from` keeps core rows >= from: those up to tc_max are in the copied
+  // region (on telemetry too) and would be counted twice; it must be the
+  // cursor's overlap start.
+  if (plan.from !== undefined) {
+    if (full.tc_max !== null && plan.from <= full.tc_max) {
+      problems.push(`from ${plan.from} <= the done cursor's tc_max ${full.tc_max}: copied rows from ${plan.from} to ${full.tc_max} would be counted twice`);
+    } else if (full.overlap_from != null && plan.from !== full.overlap_from) {
+      problems.push(`from ${plan.from} differs from the done cursor's overlap_from ${full.overlap_from}`);
+    }
+  }
+  return { matches_cursor: matches, core_rows_hidden: hidden, problem: problems.length > 0 ? problems.join("; ") : null };
+}
 
 /** GET /api/internal/telemetry/backfill-status — per history table: cursors, rowid span, size estimate. */
 export async function telemetryBackfillStatus(
@@ -1308,6 +1387,16 @@ export async function telemetryBackfillStatus(
       }
       row.core_rows_outside_region = { above_max_rowid: Number(above?.n ?? 0), after_tc_max: after };
     }
+    const plan = step2bCorePlan(env, table);
+    if (plan !== null) {
+      const check = await step2bCheck(core, table, full, plan, row.core_rows_outside_region?.after_tc_max);
+      row.step2b = { core_plan: plan, ...check };
+      if (opts.verify) {
+        const sp = step2bCoreSplit(table, plan);
+        const r = await core.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE 1 = 1${sp.split}`).bind(...sp.splitBinds).first<{ n: number }>();
+        row.step2b.core_rows_read = Number(r?.n ?? 0);
+      }
+    }
     out.push(row);
   }
   const remaining = out.reduce((n, t) => n + (t.est_bytes_remaining ?? 0), 0);
@@ -1361,7 +1450,14 @@ export interface TelemetryPreflight {
   tables: TablePreflight[];
   config: ConfigPreflight[];
   /** Telemetry-side counts only: a COUNT(*) over core's history tables is a full scan. */
-  history: Array<{ table: TelemetryHistoryTable; telemetry_rows: number | null; backfill: BackfillCursor | null; backfill_all: FullBackfillCursor | null }>;
+  history: Array<{
+    table: TelemetryHistoryTable;
+    telemetry_rows: number | null;
+    backfill: BackfillCursor | null;
+    backfill_all: FullBackfillCursor | null;
+    /** Step 2b only: the constant plan checked against the done cursor (blocks when `problem` is set). */
+    step2b?: Step2bCheck;
+  }>;
 }
 
 /**
@@ -1523,7 +1619,20 @@ export async function telemetryPreflight(env: Env, family: TelemetryFamily = "ag
     try { backfill = parseBackfillCursor(await env.CACHE.get(backfillCursorKey(table))); } catch { backfill = null; }
     try { backfillAll = parseFullBackfillCursor(await env.CACHE.get(fullBackfillCursorKey(table))); } catch { backfillAll = null; }
     const telRows = await countRows(telemetry, table);
-    result.history.push({ table, telemetry_rows: telRows, backfill, backfill_all: backfillAll });
+    const entry: TelemetryPreflight["history"][number] = { table, telemetry_rows: telRows, backfill, backfill_all: backfillAll };
+    // Step 2b: a listed table's reads use the constant rowid bound, not the
+    // KV cursor. Rows written on core after the copy (a rollback) stay
+    // visible on their own; block only if the constant does not match the
+    // done cursor (rows would be hidden or double-counted).
+    const plan = step2bCorePlan(env, table);
+    if (plan !== null) {
+      const check = await step2bCheck(telemetryDbFor(env, "core"), table, backfillAll, plan);
+      entry.step2b = check;
+      if (check.problem !== null) {
+        blocking.push(`${table}: STEP2B_CORE_HISTORY (lib/telemetry-read.ts) does not match this table's state — ${check.problem}. Correct the constant from GET /api/internal/telemetry/backfill-status (full.core_max_rowid), or remove the table from it for this environment, and deploy before flipping; the backfill tools cannot re-copy rows (a done full-backfill cursor is sticky)`);
+      }
+    }
+    result.history.push(entry);
   }
 
   result.ok = blocking.length === 0;

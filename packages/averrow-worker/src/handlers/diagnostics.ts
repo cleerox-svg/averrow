@@ -31,20 +31,22 @@ import { labelPerDatabase } from "../lib/db-registry";
 import { getDatabasesPayload, type DatabasesPayload } from "../lib/db-health";
 import { getWorkflowAgentStats } from "../lib/workflow-agent-stats";
 import { familyStore, telemetryStore } from "../lib/db-route";
-import { byDesc, byId, historyParts, unionAggregateFirst, unionFirst, unionGroupedResult, unionRowsResult } from "../lib/telemetry-read";
+import { byDesc, byId, historyParts, isSingleCoreRead, unionAggregateFirst, unionFirst, unionGroupedResult, unionRowsResult } from "../lib/telemetry-read";
 
 /**
  * Track B1d: on the feeds union path, the per-feed rollup's config columns
  * (display_name, enabled, paused_reason) come from the ROUTED store's
  * feed_configs — not the per-part LEFT JOIN, which for a feed whose in-window
- * pulls all sit on core would show core's stale pause state. One part (feeds
- * never on telemetry): the rows are returned untouched.
+ * pulls all sit on core would show core's stale pause state. The single
+ * CORE read (feeds never on telemetry): the rows are returned untouched. A
+ * single TELEMETRY part (step 2b) is overlaid too — after a flip back to
+ * core the routed config is core's, not the part's JOIN.
  */
 export async function withRoutedFeedConfig<T extends { feed_name: string; display_name: string | null; enabled: number | null; paused_reason: string | null }>(
   env: Env,
   result: { results: T[]; meta: { rows_read: number; rows_written: number } },
 ): Promise<{ results: T[]; meta: { rows_read: number; rows_written: number } }> {
-  if ((await historyParts(env, 'feed_pull_history')).length === 1) return result;
+  if (isSingleCoreRead(await historyParts(env, 'feed_pull_history'))) return result;
   const cfg = await (await familyStore(env, 'feeds')).prepare(
     `SELECT feed_name, display_name, enabled, paused_reason FROM feed_configs`,
   ).all<{ feed_name: string; display_name: string | null; enabled: number | null; paused_reason: string | null }>();
@@ -2148,7 +2150,9 @@ export async function handlePlatformDiagnostics(request: Request, env: Env): Pro
       // Track B1c: during the cut-over the activity log spans telemetry ∪
       // core; the shared rollup (lib/workflow-agent-stats.ts) merges the
       // parts (last_error from the part holding the newest failure).
-      if ((await historyParts(env, 'agent_activity_log')).length > 1) {
+      // Only the pre-cut-over single-CORE plan may take the env.DB statement
+      // below; any union (KV-split or step 2b) goes through the shared rollup.
+      if (!isSingleCoreRead(await historyParts(env, 'agent_activity_log'))) {
         const merged = await getWorkflowAgentStats(env.DB, hoursBack, env);
         return { results: [...merged.values()].map((w): WorkflowMeshRow => ({
           agent_id: w.agent_id, dispatched: w.dispatched, completed: w.completed,
