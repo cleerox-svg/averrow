@@ -21,6 +21,8 @@
  * originally raised in docs/archive/SECURITY_AUDIT_2026-06-10.md).
  */
 
+import { ipv6EmbeddedIpv4, parseIpv6Groups } from "./ipv6";
+
 export type UrlGuardResult = { ok: true } | { ok: false; reason: string };
 
 /** The platform's own hostnames: every custom domain the Worker serves
@@ -74,6 +76,26 @@ export function ipv6BlockReason(host: string): string | null {
   const addr = host.toLowerCase();
   if (addr === "::" || addr === "0:0:0:0:0:0:0:0") return "Unspecified IPv6 address is not allowed";
   if (addr === "::1" || addr === "0:0:0:0:0:0:0:1") return "Loopback IPv6 address is not allowed";
+
+  // Parsed form: catches every spelling of the embedded-IPv4 families
+  // (URL serialises ::ffff:127.0.0.1 as ::ffff:7f00:1, which the dotted
+  // regex below never sees) and 6to4.
+  const groups = parseIpv6Groups(addr);
+  if (groups) {
+    if (groups.every((g) => g === 0)) return "Unspecified IPv6 address is not allowed";
+    if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) return "Loopback IPv6 address is not allowed";
+    const embedded = ipv6EmbeddedIpv4(groups);
+    if (embedded?.kind === "mapped") {
+      return ipv4BlockReason(embedded.ipv4) ?? "IPv4-mapped IPv6 addresses are not allowed";
+    }
+    if (embedded?.kind === "compatible") {
+      return ipv4BlockReason(embedded.ipv4) ?? "IPv4-compatible IPv6 addresses are not allowed";
+    }
+    if (embedded?.kind === "6to4") {
+      const reason = ipv4BlockReason(embedded.ipv4);
+      if (reason) return `6to4 address (2002::/16) embeds a non-public IPv4: ${reason}`;
+    }
+  }
 
   // IPv4-mapped IPv6 (::ffff:a.b.c.d) — apply the IPv4 rules to the tail.
   const mapped = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(addr);
