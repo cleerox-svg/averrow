@@ -20,8 +20,13 @@ import {
   CLONE_HOST_RECHECK_CLAIM_SQL,
   CLONE_OVERFLOW_CAPTURES_PER_DAY,
   CLONE_OVERFLOW_RESERVOIR_SLOTS,
+  CLONE_OVERFLOW_SEEN_WRITE_BOUND,
+  RECHECK_BEACON_CURSOR_KEY,
+  RECHECK_BEACON_TODAY_SQL,
+  RECHECK_BEACON_WINDOW_SQL,
   RECHECK_DAILY_CAP_PER_BEACON,
-  RECHECK_SWEEP_CANDIDATES_SQL,
+  recheckHostCursorKey,
+  retryPendingRescues,
   cloneHostRecheckClaimStmt,
   cryptoRandomBelow,
   isCloneOverflowSweepHour,
@@ -33,6 +38,7 @@ import {
 import {
   CLONE_HOSTS_BY_CAPTURE_SQL,
   CLONE_OVERFLOW_BY_CAPTURE_SQL,
+  CLONE_OVERFLOW_RESCUE_MAX_ATTEMPTS,
   buildCloneBeaconLoginAlertContent,
   isCloneLoginEvidence,
   onCloneBeaconCaptureFinalized,
@@ -675,28 +681,85 @@ describe.skipIf(!hasSqlite())("processCloneBeaconHit — hardening", () => {
     ]);
   });
 
-  it("a deduped beacon capture names the EXISTING capture of the page in staff_notes", async () => {
+  it("a deduped beacon capture names the EXISTING capture: a FEED capture of a threat on this brand is reused and evaluated", async () => {
     const f = fixture();
-    f.raw.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at)
-      VALUES ('pc_feed', 't_feed', 'https://evil.example/', 'evil.example/', 'captured', 1, '${TODAY} 09:00:00', '${TODAY} 09:00:00')`);
+    f.raw.exec(`INSERT INTO threats (id, malicious_domain, threat_type, source_feed, target_brand_id, status) VALUES ('t_feed', 'evil.example', 'phishing', 'test', 'b1', 'active')`);
+    f.raw.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at, page_state, page_state_reason, has_password_field)
+      VALUES ('pc_feed', 't_feed', 'https://evil.example/', 'evil.example/', 'captured', 1, '${TODAY} 09:00:00', '${TODAY} 09:00:00', 'live_login', 'password_field', 1)`);
     const r = await processCloneBeaconHit(hit("https://evil.example/"), f.env, f.deps());
     expect(r.outcome).toBe("claimed");
     expect(r.firstSighting?.captureId).toBeNull();
     expect(r.firstSighting?.existingCaptureId).toBe("pc_feed");
-    expect(rows<{ staff_notes: string }>(f.raw, "SELECT staff_notes FROM alerts")[0]!.staff_notes).toContain("pc_feed");
+    expect(r.firstSighting?.refreshedCaptureId).toBeUndefined();
+    expect(r.firstSighting?.loginChecks?.[0]?.outcome).toBe("noted"); // judged with this brand in context; the alert is open
+    expect(rows(f.raw, "SELECT capture_id, login_notified_capture_id FROM clone_beacon_hosts")).toEqual([{ capture_id: "pc_feed", login_notified_capture_id: "pc_feed" }]);
+    expect(rows<{ staff_notes: string }>(f.raw, "SELECT staff_notes FROM alerts")[0]!.staff_notes).toMatch(/pc_feed[\s\S]*shows a login form/);
     expect(rows(f.raw, "SELECT COUNT(*) AS n FROM page_captures")).toEqual([{ n: 1 }]);
   });
 
-  it("a deduped beacon capture whose existing capture already FINISHED showing a login form is evaluated at once", async () => {
+  it("a FEED capture of a threat on ANOTHER brand is not reused: a fresh target-only capture is queued", async () => {
+    const f = fixture();
+    f.raw.exec(`INSERT INTO brands (id, name, canonical_domain, tier) VALUES ('b2', 'Globex', 'globex.com', 'monitored')`);
+    f.raw.exec(`INSERT INTO threats (id, malicious_domain, threat_type, source_feed, target_brand_id, status) VALUES ('t_other', 'evil.example', 'phishing', 'test', 'b2', 'active')`);
+    f.raw.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at, page_state, page_state_reason)
+      VALUES ('pc_other', 't_other', 'https://evil.example/', 'evil.example/', 'captured', 1, '${TODAY} 09:00:00', '${TODAY} 09:00:00', 'other', 'login_page')`);
+    const r = await processCloneBeaconHit(hit("https://evil.example/"), f.env, f.deps());
+    expect(r.firstSighting?.captureId).toMatch(/^pc_/);
+    expect(r.firstSighting?.captureId).not.toBe("pc_other");
+    expect(r.firstSighting?.existingCaptureId ?? null).toBeNull();
+    expect(rows(f.raw, "SELECT COUNT(*) AS n FROM page_captures WHERE threat_id IS NULL AND status = 'queued'")).toEqual([{ n: 1 }]);
+  });
+
+  it("a FINISHED target-only capture (judged without this brand) is never reused: a fresh capture replaces it, no verdict reused", async () => {
     const f = fixture();
     f.raw.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at, page_state, page_state_reason, has_password_field)
       VALUES ('pc_done', NULL, 'https://evil.example/', 'evil.example/', 'captured', 1, '${TODAY} 09:00:00', '${TODAY} 09:00:00', 'live_login', 'password_field', 1)`);
     const r = await processCloneBeaconHit(hit("https://evil.example/"), f.env, f.deps());
     expect(r.outcome).toBe("claimed");
-    expect(r.firstSighting?.existingCaptureId).toBe("pc_done");
-    expect(r.firstSighting?.loginChecks?.[0]?.outcome).toBe("noted"); // the alert is open
-    expect(rows(f.raw, "SELECT capture_id, login_notified_capture_id FROM clone_beacon_hosts")).toEqual([{ capture_id: "pc_done", login_notified_capture_id: "pc_done" }]);
-    expect(rows<{ staff_notes: string }>(f.raw, "SELECT staff_notes FROM alerts")[0]!.staff_notes).toMatch(/pc_done[\s\S]*shows a login form/);
+    expect(r.firstSighting?.existingCaptureId ?? null).toBeNull();
+    const capId = r.firstSighting?.captureId;
+    expect(capId).toMatch(/^pc_/);
+    expect(capId).not.toBe("pc_done");
+    expect(r.firstSighting?.loginChecks).toBeUndefined();
+    expect(rows(f.raw, "SELECT capture_id, login_notified_capture_id FROM clone_beacon_hosts")).toEqual([{ capture_id: capId, login_notified_capture_id: null }]);
+  });
+
+  it("an IN-FLIGHT target-only capture is reused (no double capture); its finalize then judges it", async () => {
+    const f = fixture();
+    f.raw.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at)
+      VALUES ('pc_q', NULL, 'https://evil.example/', 'evil.example/', 'queued', 0, '${TODAY} 09:00:00', '${TODAY} 09:00:00')`);
+    const r = await processCloneBeaconHit(hit("https://evil.example/"), f.env, f.deps());
+    expect(r.firstSighting?.existingCaptureId).toBe("pc_q");
+    expect(r.firstSighting?.loginChecks).toBeUndefined();
+    expect(rows(f.raw, "SELECT capture_id FROM clone_beacon_hosts")).toEqual([{ capture_id: "pc_q" }]);
+    expect(rows(f.raw, "SELECT COUNT(*) AS n FROM page_captures")).toEqual([{ n: 1 }]);
+  });
+
+  it("an in-flight target-only capture that FINISHED before the host pointed at it is refreshed (its verdict is not reused)", async () => {
+    const f = fixture();
+    f.raw.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at)
+      VALUES ('pc_race', NULL, 'https://evil.example/', 'evil.example/', 'queued', 0, '${TODAY} 09:00:00', '${TODAY} 09:00:00')`);
+    // The capture finalizes between the dedup and the follow-up read.
+    const db = new Proxy(f.db, {
+      get(target, prop, recv) {
+        if (prop === "prepare") {
+          return (sql: string) => {
+            if (/SELECT status, page_state, page_state_reason, threat_id FROM page_captures/.test(sql)) {
+              f.raw.exec(`UPDATE page_captures SET status = 'captured', page_state = 'live_login', page_state_reason = 'password_field' WHERE id = 'pc_race'`);
+            }
+            return target.prepare(sql);
+          };
+        }
+        return Reflect.get(target, prop, recv);
+      },
+    });
+    const r = await processCloneBeaconHit(hit("https://evil.example/"), f.env, { ...f.deps(), writeDb: db });
+    expect(r.firstSighting?.existingCaptureId).toBe("pc_race");
+    const fresh = r.firstSighting?.refreshedCaptureId;
+    expect(fresh).toMatch(/^pc_/);
+    expect(fresh).not.toBe("pc_race");
+    expect(r.firstSighting?.loginChecks).toBeUndefined();
+    expect(rows(f.raw, "SELECT capture_id FROM clone_beacon_hosts")).toEqual([{ capture_id: fresh }]);
   });
 
   // ── Hits never re-check (round 3 item 3: the sweep does) ──
@@ -775,22 +838,24 @@ describe.skipIf(!hasSqlite())("re-check sweep (runCloneRecheckSweep)", () => {
     expect(rows(f.raw, "SELECT COUNT(*) AS n FROM page_captures")).toEqual([{ n: 0 }]);
   });
 
-  it("at most RECHECK_DAILY_CAP_PER_BEACON per beacon per UTC day (atomic, in the UPDATE); the next day the budget is fresh", async () => {
+  it("at most RECHECK_DAILY_CAP_PER_BEACON per beacon per UTC day: a beacon at its cap is skipped WITHOUT reading its hosts; the next day the budget is fresh", async () => {
     const f = fixture();
     for (let i = 0; i < RECHECK_DAILY_CAP_PER_BEACON; i++) {
       f.raw.exec(`INSERT INTO clone_beacon_hosts (org_id, brand_id, host, beacon_id, first_seen, last_recapture_at)
         VALUES (7, 'b1', 'r${i}.example', '${TOKEN}', '${TODAY} 01:00:00', '${TODAY} 0${i % 10}:00:00')`);
     }
     closedHost(f, "evil.example");
+    const before = f.log.length;
     const r = await sweep(f, T0);
     expect(r.results).toEqual([]);
-    expect(r.not_due).toBe(1);
+    expect(r).toMatchObject({ beacons: 1, beacons_at_cap: 1, rows_read: 0, candidates: 0 });
+    expect(f.log.slice(before).some((e) => e.sql === RECHECK_BEACON_WINDOW_SQL)).toBe(false);
     expect(rows(f.raw, "SELECT last_recapture_at FROM clone_beacon_hosts WHERE host = 'evil.example'")).toEqual([{ last_recapture_at: null }]);
     f.raw.exec(`UPDATE clone_beacon_hits SET day = '2026-12-11'`);
     expect((await sweep(f, T0 + DAY)).results[0]?.outcome).toBe("queued");
   });
 
-  it("round-robin: never-re-checked first, then the oldest re-check; hosts whose last two captures were unreachable / parked go last", async () => {
+  it("order: COALESCE(last_recapture_at, first_seen) — a host re-checked long ago beats a newer never-re-checked one; dead hosts go last", async () => {
     const f = fixture();
     closedHost(f, "old.example", { lastRecapture: "2026-12-01 00:00:00" });
     closedHost(f, "never.example");
@@ -806,7 +871,69 @@ describe.skipIf(!hasSqlite())("re-check sweep (runCloneRecheckSweep)", () => {
       picked.push(...r.results.map((x) => x.host));
       if (k === 0) expect(r.deprioritized).toBe(1);
     }
-    expect(picked).toEqual(["never.example", "older.example", "old.example", "dead.example"]);
+    // older (11-30) < old (12-01) < dead = never (first seen today; dead is
+    // deprioritized inside its window).
+    expect(picked).toEqual(["older.example", "old.example", "never.example", "dead.example"]);
+  });
+
+  /** A second live beacon of org 7 / brand b1. */
+  function addBeacon(f: Fixture, id: string): void {
+    f.raw.exec(`INSERT INTO clone_beacons (id, org_id, brand_id, label) VALUES ('${id}', 7, 'b1', 'Second')`);
+  }
+
+  it("per-beacon round-robin: a beacon at its daily cap does not starve another beacon's hosts", async () => {
+    const f = fixture();
+    const B2 = "bcn_second_beacon";
+    addBeacon(f, B2);
+    // TOKEN: at today's cap with plenty of due candidates.
+    for (let i = 0; i < RECHECK_DAILY_CAP_PER_BEACON; i++) {
+      f.raw.exec(`INSERT INTO clone_beacon_hosts (org_id, brand_id, host, beacon_id, first_seen, last_recapture_at)
+        VALUES (7, 'b1', 'r${i}.example', '${TOKEN}', '${TODAY} 01:00:00', '${TODAY} 0${i % 10}:00:00')`);
+    }
+    for (let i = 0; i < 30; i++) closedHost(f, `busy${i}.example`);
+    closedHost(f, "other-org.example", { beacon: B2 });
+    const r = await sweep(f, T0);
+    expect(r.beacons).toBe(2);
+    expect(r.beacons_at_cap).toBe(1);
+    expect(r.results.map((x) => [x.host, x.beaconId])).toEqual([["other-org.example", B2]]);
+    for (const b of f.binds) expect(b.binds, b.sql).toBe(b.placeholders);
+  });
+
+  it("the beacon cursor rotates through live beacons (bounded per tick) and wraps; revoked beacons are never visited", async () => {
+    const f = fixture();
+    const ids = [TOKEN, "bcn_b", "bcn_c"];
+    addBeacon(f, "bcn_b");
+    addBeacon(f, "bcn_c");
+    for (const id of ids) closedHost(f, `h-${id.slice(0, 6).toLowerCase()}.example`, { beacon: id });
+    const order = [...ids].sort();
+    const visited: string[] = [];
+    for (let k = 0; k < 4; k++) {
+      const r = await runCloneRecheckSweep(f.env, f.db, at(T0 + k * 60_000), { deadline: Date.now() + 30_000, beaconsPerTick: 1 });
+      expect(r.beacons).toBe(1);
+      visited.push(JSON.parse((await f.kv.get(RECHECK_BEACON_CURSOR_KEY)) ?? "{}").id);
+    }
+    expect(visited).toEqual([order[0], order[1], order[2], order[0]]);
+    expect(visited).not.toContain(REVOKED);
+  });
+
+  it("a beacon's walk reads at most rowsPerBeacon rows per visit and resumes from its KV cursor; a short window wraps", async () => {
+    const f = fixture();
+    // Three OPEN-alert hosts (not candidates) ahead of one due host.
+    for (const [i, h] of ["a1.example", "a2.example", "a3.example"].entries()) {
+      closedHost(f, h, { status: "new" });
+      f.raw.exec(`UPDATE clone_beacon_hosts SET first_seen = '2026-12-0${i + 1} 00:00:00' WHERE host = '${h}'`);
+    }
+    closedHost(f, "due.example");
+    const tick = (ms: number) => runCloneRecheckSweep(f.env, f.db, at(ms), { deadline: Date.now() + 30_000, rowsPerBeacon: 2 });
+    const r1 = await tick(T0);
+    expect(r1).toMatchObject({ rows_read: 2, candidates: 0, results: [] });
+    expect(JSON.parse((await f.kv.get(recheckHostCursorKey(TOKEN)))!)).toEqual({ k: "2026-12-02 00:00:00", host: "a2.example" });
+    const r2 = await tick(T0 + 60_000);
+    expect(r2.rows_read).toBe(2);
+    expect(r2.results.map((x) => x.host)).toEqual(["due.example"]);
+    const r3 = await tick(T0 + 120_000); // past the end: a short window wraps
+    expect(r3.rows_read).toBeLessThanOrEqual(2);
+    expect(await f.kv.get(recheckHostCursorKey(TOKEN))).toBeNull();
   });
 
   it("a FAILED earlier capture of the page doesn't dedup the re-check's capture (item 6)", async () => {
@@ -827,7 +954,7 @@ describe.skipIf(!hasSqlite())("re-check sweep (runCloneRecheckSweep)", () => {
     expect(r.errors[0]).toMatch(/boom/);
   });
 
-  it("claim binds its placeholders and seeks the per-beacon re-check index; candidates walk the partial re-check index", () => {
+  it("claim binds its placeholders and seeks the per-beacon re-check index; the window walks the per-beacon key index", () => {
     const f = fixture();
     const seen: string[] = [];
     const db = { prepare: (sql: string) => { seen.push(sql); return f.db.prepare(sql); } } as unknown as D1Database;
@@ -839,11 +966,15 @@ describe.skipIf(!hasSqlite())("re-check sweep (runCloneRecheckSweep)", () => {
       .map((x) => x.detail).join("\n");
     expect(plan).toMatch(/idx_clone_beacon_hosts_beacon_recapture/);
     expect(plan).not.toMatch(/SCAN (x|clone_beacon_hosts)(?! USING)/);
-    const cplan = (f.raw.prepare(`EXPLAIN QUERY PLAN ${RECHECK_SWEEP_CANDIDATES_SQL}`)
-      .all("c", "resolved", "false_positive", "2026-12-07", 30) as Array<{ detail: string }>).map((x) => x.detail).join("\n");
-    expect(cplan).toMatch(/idx_clone_beacon_hosts_recheck/);
-    expect(cplan).toMatch(/clone_beacon_hits USING PRIMARY KEY|sqlite_autoindex_clone_beacon_hits/);
-    expect(cplan).not.toMatch(/TEMP B-TREE/);
+    const wplan = (f.raw.prepare(`EXPLAIN QUERY PLAN ${RECHECK_BEACON_WINDOW_SQL}`)
+      .all("resolved", "false_positive", "c", "2026-12-07", TOKEN, "", "", "", 200) as Array<{ detail: string }>).map((x) => x.detail).join("\n");
+    expect((RECHECK_BEACON_WINDOW_SQL.match(/\?/g) ?? []).length).toBe(9);
+    expect(wplan).toMatch(/SEARCH h USING INDEX idx_clone_beacon_hosts_beacon_recheck_key/);
+    expect(wplan).toMatch(/clone_beacon_hits USING PRIMARY KEY|sqlite_autoindex_clone_beacon_hits/);
+    expect(wplan).not.toMatch(/TEMP B-TREE/);
+    const tplan = (f.raw.prepare(`EXPLAIN QUERY PLAN ${RECHECK_BEACON_TODAY_SQL}`)
+      .all(TOKEN, "s", "e", 10) as Array<{ detail: string }>).map((x) => x.detail).join("\n");
+    expect(tplan).toMatch(/idx_clone_beacon_hosts_beacon_recapture/);
   });
 
   it("Navigator runs both sweeps behind hour-only gates, skipped over the soft cap", () => {
@@ -984,10 +1115,112 @@ describe.skipIf(!hasSqlite())("overflow reservoir", () => {
     await runCloneOverflowSweep(f.env, f.db, new Date(T0 + DAY), { deadline: Date.now() + 30_000 });
     const capId = rows<{ capture_id: string }>(f.raw, "SELECT capture_id FROM clone_beacon_overflow")[0]!.capture_id;
     f.raw.exec(`UPDATE org_members SET status = 'removed'`);
-    const r = await onCloneBeaconCaptureFinalized(f.env, f.db, capId, "live_login", "kit_match", { now: T0 + DAY });
+    // A kit match alone never counts (the kit's target brand is unknown).
+    expect(await onCloneBeaconCaptureFinalized(f.env, f.db, capId, "live_login", "kit_match", { now: T0 + DAY })).toEqual([]);
+    const r = await onCloneBeaconCaptureFinalized(f.env, f.db, capId, "live_login", "password_field", { now: T0 + DAY });
     expect(r[0]!.outcome).toBe("failed");
     expect(rows(f.raw, "SELECT COUNT(*) AS n FROM clone_beacon_hosts")).toEqual([{ n: 0 }]);
-    expect(rows(f.raw, "SELECT handled_capture_id FROM clone_beacon_overflow")).toEqual([{ handled_capture_id: null }]);
+    // Marked for a retry by the next sweep tick (item 4), guard released.
+    expect(rows(f.raw, "SELECT handled_capture_id, outcome, rescue_attempts FROM clone_beacon_overflow")).toEqual([
+      { handled_capture_id: null, outcome: "rescue_pending", rescue_attempts: 1 },
+    ]);
+  });
+
+  it("a failed rescue is retried by the next sweep tick; it succeeds once the cause is gone", async () => {
+    const f = fixture();
+    await sample(f, "late.example");
+    await runCloneOverflowSweep(f.env, f.db, new Date(T0 + DAY), { deadline: Date.now() + 30_000 });
+    const capId = rows<{ capture_id: string }>(f.raw, "SELECT capture_id FROM clone_beacon_overflow")[0]!.capture_id;
+    f.raw.exec(`UPDATE page_captures SET status = 'captured', page_state = 'live_login', page_state_reason = 'password_field' WHERE id = '${capId}'`);
+    f.raw.exec(`UPDATE org_members SET status = 'removed'`);
+    expect((await onCloneBeaconCaptureFinalized(f.env, f.db, capId, "live_login", "password_field", { now: T0 + DAY }))[0]!.outcome).toBe("failed");
+    f.raw.exec(`UPDATE org_members SET status = 'active'`);
+    const rr = await retryPendingRescues(f.env, f.db, new Date(T0 + DAY + 3_600_000), Date.now() + 30_000);
+    expect(rr).toEqual({ retried: 1, errors: [] });
+    expect(rows(f.raw, "SELECT outcome, handled_capture_id, rescue_attempts FROM clone_beacon_overflow")).toEqual([
+      { outcome: "rescued", handled_capture_id: capId, rescue_attempts: 1 },
+    ]);
+    expect(rows(f.raw, "SELECT COUNT(*) AS n FROM alerts")).toEqual([{ n: 1 }]);
+    // The sweeps call it (the re-check sweep at its tail; the overflow sweep too).
+    const src = readFileSync(resolve(__dirname, "../src/lib/clone-beacon-sweeps.ts"), "utf8");
+    expect(src.match(/await retryPendingRescues\(/g)?.length).toBe(2);
+  });
+
+  it("a rescue that keeps failing is settled `failed` after CLONE_OVERFLOW_RESCUE_MAX_ATTEMPTS, guard kept (no 4th attempt)", async () => {
+    const f = fixture();
+    await sample(f, "late.example");
+    await runCloneOverflowSweep(f.env, f.db, new Date(T0 + DAY), { deadline: Date.now() + 30_000 });
+    const capId = rows<{ capture_id: string }>(f.raw, "SELECT capture_id FROM clone_beacon_overflow")[0]!.capture_id;
+    f.raw.exec(`UPDATE page_captures SET status = 'captured', page_state = 'live_login', page_state_reason = 'password_field' WHERE id = '${capId}'`);
+    f.raw.exec(`UPDATE org_members SET status = 'removed'`);
+    await onCloneBeaconCaptureFinalized(f.env, f.db, capId, "live_login", "password_field", { now: T0 + DAY });
+    for (let i = 1; i < CLONE_OVERFLOW_RESCUE_MAX_ATTEMPTS; i++) {
+      expect((await retryPendingRescues(f.env, f.db, new Date(T0 + DAY + i * 3_600_000), Date.now() + 30_000)).retried).toBe(1);
+    }
+    expect(rows(f.raw, "SELECT outcome, handled_capture_id, rescue_attempts FROM clone_beacon_overflow")).toEqual([
+      { outcome: "failed", handled_capture_id: capId, rescue_attempts: CLONE_OVERFLOW_RESCUE_MAX_ATTEMPTS },
+    ]);
+    expect((await retryPendingRescues(f.env, f.db, new Date(T0 + 2 * DAY), Date.now() + 30_000)).retried).toBe(0);
+    expect((await onCloneBeaconCaptureFinalized(f.env, f.db, capId, "live_login", "password_field", { now: T0 + 2 * DAY }))[0]!.outcome).toBe("already_handled");
+    expect(rows(f.raw, "SELECT COUNT(*) AS n FROM alerts")).toEqual([{ n: 0 }]);
+    for (const b of f.binds) expect(b.binds, b.sql).toBe(b.placeholders);
+  });
+
+  it("a pending rescue whose capture is no longer login evidence is settled `failed` without a retry", async () => {
+    const f = fixture();
+    await sample(f, "late.example");
+    await runCloneOverflowSweep(f.env, f.db, new Date(T0 + DAY), { deadline: Date.now() + 30_000 });
+    f.raw.exec(`UPDATE clone_beacon_overflow SET outcome = 'rescue_pending', rescue_attempts = 1`);
+    f.raw.exec(`UPDATE page_captures SET status = 'captured', page_state = 'live_login', page_state_reason = 'kit_match'`);
+    expect((await retryPendingRescues(f.env, f.db, new Date(T0 + DAY), Date.now() + 30_000)).retried).toBe(0);
+    expect(rows(f.raw, "SELECT outcome FROM clone_beacon_overflow")).toEqual([{ outcome: "failed" }]);
+  });
+
+  it("overflow sweep dedups only within 12 h, and only to an in-flight capture (a finished target-only one is replaced)", async () => {
+    const f = fixture();
+    await sample(f, "fresh.example");
+    await sample(f, "stale.example");
+    await sample(f, "done.example");
+    const sweepAt = new Date(T0 + DAY); // 2026-12-11 10:00
+    // In flight, 11 h old → reused.
+    f.raw.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at)
+      VALUES ('pc_fresh', NULL, 'https://fresh.example/', 'fresh.example/', 'queued', 0, '2026-12-10 23:00:00', '2026-12-10 23:00:00')`);
+    // In flight but 13 h old → outside the window: a new capture.
+    f.raw.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at)
+      VALUES ('pc_stale', NULL, 'https://stale.example/', 'stale.example/', 'queued', 0, '2026-12-10 21:00:00', '2026-12-10 21:00:00')`);
+    // Finished target-only (judged without the brand), recent → replaced by a fresh one.
+    f.raw.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at, page_state, page_state_reason)
+      VALUES ('pc_done2', NULL, 'https://done.example/', 'done.example/', 'captured', 1, '2026-12-11 09:00:00', '2026-12-11 09:00:00', 'live_login', 'password_field')`);
+    const r = await runCloneOverflowSweep(f.env, f.db, sweepAt, { deadline: Date.now() + 30_000 });
+    expect(r).toMatchObject({ queued: 2, deduped: 1, login_checks: 0 });
+    const slot = (h: string) => rows<{ capture_id: string }>(f.raw, `SELECT capture_id FROM clone_beacon_overflow WHERE host = '${h}'`)[0]!.capture_id;
+    expect(slot("fresh.example")).toBe("pc_fresh");
+    expect(slot("stale.example")).not.toBe("pc_stale");
+    expect(slot("done.example")).not.toBe("pc_done2");
+    expect(rows(f.raw, "SELECT COUNT(*) AS n FROM alerts")).toEqual([{ n: 0 }]); // no verdict reused
+  });
+
+  it("the reservoir never stores a host already CLAIMED for the org + brand (item 5)", async () => {
+    const f = fixture();
+    f.raw.exec(`INSERT INTO clone_beacon_hosts (org_id, brand_id, host, beacon_id, first_seen) VALUES (7, 'b1', 'known.example', '${TOKEN}', '${TODAY} 01:00:00')`);
+    const r = await sample(f, "known.example");
+    expect(r).toMatchObject({ seen: 1, slot: 0, stored: false });
+    expect(rows(f.raw, "SELECT COUNT(*) AS n FROM clone_beacon_overflow")).toEqual([{ n: 0 }]);
+  });
+
+  it("past CLONE_OVERFLOW_SEEN_WRITE_BOUND the counter is no longer written; n is estimated in the isolate", async () => {
+    const f = fixture();
+    f.raw.exec(`INSERT INTO clone_beacon_overflow_seen (beacon_id, day, seen) VALUES ('${TOKEN}', '${TODAY}', ${CLONE_OVERFLOW_SEEN_WRITE_BOUND})`);
+    const asked: number[] = [];
+    const r1 = await sample(f, "flood1.example", (n) => { asked.push(n); return n - 1; });
+    expect(r1).toMatchObject({ seen: CLONE_OVERFLOW_SEEN_WRITE_BOUND + 1, estimated: true, slot: null });
+    const before = f.log.length;
+    const r2 = await sample(f, "flood2.example", (n) => { asked.push(n); return 2; });
+    expect(r2).toMatchObject({ seen: CLONE_OVERFLOW_SEEN_WRITE_BOUND + 2, estimated: true, slot: 2, stored: true });
+    expect(asked).toEqual([CLONE_OVERFLOW_SEEN_WRITE_BOUND + 1, CLONE_OVERFLOW_SEEN_WRITE_BOUND + 2]);
+    // The second offer wrote only the slot, never the counter.
+    expect(f.log.slice(before).some((e) => /clone_beacon_overflow_seen/.test(e.sql))).toBe(false);
+    expect(rows(f.raw, "SELECT seen FROM clone_beacon_overflow_seen")).toEqual([{ seen: CLONE_OVERFLOW_SEEN_WRITE_BOUND }]);
   });
 
   it("the slot lookup by capture id is one partial-index seek", () => {
@@ -1008,11 +1241,24 @@ describe.skipIf(!hasSqlite())("capture-state alerts (onCloneBeaconCaptureFinaliz
   const login = (f: Fixture, captureId: string, now = T0 + 3_600_000) =>
     onCloneBeaconCaptureFinalized(f.env, f.db, captureId, "live_login", "password_field", { now });
 
-  it("isCloneLoginEvidence: live_login only — a bare password field (other / login_page) never counts", () => {
-    expect(isCloneLoginEvidence("live_login")).toBe(true);
-    expect(isCloneLoginEvidence("other")).toBe(false);
-    expect(isCloneLoginEvidence("takedown")).toBe(false);
-    expect(isCloneLoginEvidence(null)).toBe(false);
+  it("isCloneLoginEvidence: live_login / password_field only — a kit match alone or a bare password field never counts", () => {
+    expect(isCloneLoginEvidence("live_login", "password_field")).toBe(true);
+    expect(isCloneLoginEvidence("live_login", "kit_match")).toBe(false);
+    expect(isCloneLoginEvidence("live_login", null)).toBe(false);
+    expect(isCloneLoginEvidence("other", "login_page")).toBe(false);
+    expect(isCloneLoginEvidence("takedown", "http_404")).toBe(false);
+    expect(isCloneLoginEvidence(null, null)).toBe(false);
+  });
+
+  it("a live_login / kit_match capture touches no D1 and alerts nothing (first sighting, re-alert, missing alert)", async () => {
+    const f = fixture();
+    const { alertId, captureId } = await claimed(f);
+    f.raw.exec(`UPDATE alerts SET status = 'resolved' WHERE id = '${alertId}'`);
+    const db = { prepare: () => { throw new Error("no D1 expected"); } } as unknown as D1Database;
+    expect(await onCloneBeaconCaptureFinalized(f.env, db, captureId, "live_login", "kit_match", { now: T0 + 3_600_000 })).toEqual([]);
+    f.raw.exec(`DELETE FROM alerts`);
+    expect(await onCloneBeaconCaptureFinalized(f.env, f.db, captureId, "live_login", "kit_match", { now: T0 + 3_600_000 })).toEqual([]);
+    expect(rows(f.raw, "SELECT COUNT(*) AS n FROM alerts")).toEqual([{ n: 0 }]);
   });
 
   it("a non-live capture touches no D1 at all", async () => {
@@ -1053,7 +1299,7 @@ describe.skipIf(!hasSqlite())("capture-state alerts (onCloneBeaconCaptureFinaliz
     expect((await login(f, captureId))[0]!.outcome).toBe("already_handled");
     f.raw.exec(`UPDATE alerts SET status = 'false_positive' WHERE id = '${a2}'`);
     f.raw.exec(`UPDATE clone_beacon_hosts SET capture_id = 'pc_later'`);
-    const r3 = await onCloneBeaconCaptureFinalized(f.env, f.db, "pc_later", "live_login", "kit_match", { now: T0 + 5 * 86_400_000 });
+    const r3 = await onCloneBeaconCaptureFinalized(f.env, f.db, "pc_later", "live_login", "password_field", { now: T0 + 5 * 86_400_000 });
     expect(r3[0]!.outcome).toBe("alerted");
     expect(rows(f.raw, "SELECT COUNT(*) AS n FROM alerts")).toEqual([{ n: 3 }]);
     for (const b of f.binds) expect(b.binds, b.sql).toBe(b.placeholders);
@@ -1172,7 +1418,7 @@ describe.skipIf(!hasSqlite())("capture-state alerts (onCloneBeaconCaptureFinaliz
   it("runPageCapture calls the hook after evidence linking, gated on live_login, deadline clipped to the run budget (source pinned)", () => {
     const src = readFileSync(resolve(__dirname, "../src/lib/page-capture.ts"), "utf8");
     const link = src.indexOf("stats.evidence_linked += await linkCaptureEvidence(");
-    const gate = src.indexOf("if (isCloneLoginCapture(state))", link);
+    const gate = src.indexOf("if (isCloneLoginCapture(state, reason))", link);
     const call = src.indexOf("onCloneBeaconCaptureFinalized(env, db, row.id, state, reason", gate);
     const after = src.indexOf("await afterCapture(db, row, state, reason, clock(), stats);", call);
     expect(link).toBeGreaterThan(0);

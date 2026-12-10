@@ -1061,8 +1061,9 @@ async function runNavigatorImpl(
     // and hour-2 ticks (finished days' reservoir samples → ≤ 5 target-only
     // captures per beacon-day, the cap diagnostic's sampled hosts, 14-day
     // retention), the re-check sweep on the UTC hour-4 / 10 / 16 / 22 ticks
-    // (closed hosts with recent clone hits, oldest re-check first, ≤ 10 per
-    // beacon per day). Both bounded per tick, on the primary, overload-only
+    // (round-robin over beacons via a KV cursor, ≤ 5 beacons and ≤ 200 host
+    // rows per beacon per tick; closed hosts with recent clone hits, oldest
+    // first; ≤ 10 per beacon per day). Both retry failed overflow rescues. Both bounded per tick, on the primary, overload-only
     // retries, stop ≤ 8 s or at the soft cap, skipped over it. Never throw.
     {
       const hour = scheduledTime.getUTCHours();
@@ -1899,12 +1900,16 @@ export const navigatorAgent: AgentModule = {
       });
     }
     const cr = result.cloneRecheckSweepResult;
-    if (cr && (cr.results.length > 0 || cr.errors.length > 0)) {
+    if (cr && (cr.results.length > 0 || cr.rescue_retries > 0 || cr.errors.length > 0)) {
       agentOutputs.push({
         type: 'diagnostic',
-        summary: `clone-beacon-recheck-sweep: candidates=${cr.candidates} queued=${cr.results.filter((r) => r.outcome === 'queued').length} deprioritized=${cr.deprioritized} not_due=${cr.not_due}${cr.errors.length ? ` err="${cr.errors[0]!.slice(0, 120)}"` : ''}`,
+        summary: `clone-beacon-recheck-sweep: beacons=${cr.beacons} at_cap=${cr.beacons_at_cap} rows=${cr.rows_read} candidates=${cr.candidates} queued=${cr.results.filter((r) => r.outcome === 'queued').length} deprioritized=${cr.deprioritized} rescue_retries=${cr.rescue_retries}${cr.errors.length ? ` err="${cr.errors[0]!.slice(0, 120)}"` : ''}`,
         severity: cr.errors.length || cr.results.some((r) => r.outcome === 'failed') ? 'medium' : 'info',
-        details: { candidates: cr.candidates, deprioritized: cr.deprioritized, not_due: cr.not_due, results: cr.results.slice(0, 10), errors: cr.errors.slice(0, 10) },
+        details: {
+          beacons: cr.beacons, beacons_at_cap: cr.beacons_at_cap, rows_read: cr.rows_read, candidates: cr.candidates,
+          deprioritized: cr.deprioritized, not_due: cr.not_due, rescue_retries: cr.rescue_retries,
+          results: cr.results.slice(0, 10), errors: cr.errors.slice(0, 10),
+        },
       });
     }
 

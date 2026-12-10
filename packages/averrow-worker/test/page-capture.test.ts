@@ -295,7 +295,7 @@ describe.skipIf(!hasSqlite())("page capture pipeline (real SQLite)", () => {
       expect((await enqueueAutoCaptureStmt(db, null, "https://evil-clone.example/", NOW, "pc_beacon").run()).meta.changes).toBe(1);
       // A feed threat for the same target still gets its own capture.
       expect(await enqueueAutoCaptures(db, [{ threatId: "t_feed", maliciousUrl: "https://evil-clone.example/" }], NOW)).toBe(1);
-      // A second target-only enqueue dedups against either capture.
+      // A second target-only enqueue dedups against the IN-FLIGHT target-only capture.
       expect((await enqueueAutoCaptureStmt(db, null, "https://www.evil-clone.example/", NOW).run()).meta.changes).toBe(0);
       expect(await recentCaptureIdForTarget(db, "https://www.evil-clone.example/", NOW)).toMatch(/^pc_/);
       // The reverse still holds: a threat capture dedups a later threat on the target.
@@ -305,6 +305,29 @@ describe.skipIf(!hasSqlite())("page capture pipeline (real SQLite)", () => {
       expect((await enqueueAutoCaptureStmt(db, null, "https://evil-clone.example/", later, "pc_fresh", 12).run()).meta.changes).toBe(1);
       expect(await recentCaptureIdForTarget(db, "https://evil-clone.example/", NOW, 1)).not.toBeNull();
       expect(rows(`SELECT threat_id FROM page_captures ORDER BY id`).map((r) => r["threat_id"]).sort()).toEqual([null, null, "t_feed"].sort());
+    });
+
+    it("a target-only enqueue reuses only a capture judged with its brand: in-flight target-only, or a feed capture of a threat on that brand", async () => {
+      const ts = d1Ts(NOW);
+      rawDb.exec(`INSERT INTO threats (id, malicious_domain, threat_type, source_feed, target_brand_id, status) VALUES
+        ('t_b1', 'clone.example', 'phishing', 'test', 'b1', 'active'), ('t_b2', 'clone.example', 'phishing', 'test', 'b2', 'active')`);
+      // A finished target-only capture (judged without b1): never reused.
+      rawDb.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at)
+        VALUES ('pc_done', NULL, 'https://clone.example/', 'clone.example/', 'captured', 1, '${ts}', '${ts}')`);
+      // A feed capture of ANOTHER brand's threat: never reused.
+      rawDb.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at)
+        VALUES ('pc_b2', 't_b2', 'https://clone.example/', 'clone.example/', 'captured', 1, '${ts}', '${ts}')`);
+      expect(await recentCaptureIdForTarget(db, "https://clone.example/", NOW, 12, "b1")).toBeNull();
+      expect(await recentCaptureIdForTarget(db, "https://clone.example/", NOW, 12, null)).toBeNull();
+      // A feed capture of b1's threat: reused for b1 (any non-failed status), not for b2's other threat context.
+      rawDb.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at)
+        VALUES ('pc_b1', 't_b1', 'https://clone.example/', 'clone.example/', 'captured', 1, '${ts}', '${ts}')`);
+      expect(await recentCaptureIdForTarget(db, "https://clone.example/", NOW, 12, "b1")).toBe("pc_b1");
+      expect((await enqueueAutoCaptureStmt(db, null, "https://clone.example/", NOW, "pc_x1", 12, "b1").run()).meta.changes).toBe(0);
+      expect((await enqueueAutoCaptureStmt(db, null, "https://clone.example/", NOW, "pc_x3", 12, "b3").run()).meta.changes).toBe(1);
+      // pc_x3 is in flight: it now dedups any brand's target-only enqueue (its verdict reads every beacon row at finalize).
+      expect((await enqueueAutoCaptureStmt(db, null, "https://clone.example/", NOW, "pc_x4", 12, "b4").run()).meta.changes).toBe(0);
+      expect(await recentCaptureIdForTarget(db, "https://clone.example/", NOW, 12, "b4")).toBe("pc_x3");
     });
 
     it("a FAILED capture of the page never dedups a target-only enqueue, and the dedup lookup skips it", async () => {

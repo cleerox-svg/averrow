@@ -693,7 +693,7 @@ describe.skipIf(!hasSqlite())("migration 0351_clone_beacons", () => {
   beforeEach(() => resetCloneBeaconLookupCache());
 
   it("applies on top of every earlier migration and is idempotent", () => {
-    const raw = openMigratedDb({ exclude: [FILE, "0352_clone_beacon_hardening.sql", "0353_clone_beacon_capture_state.sql", "0354_clone_beacon_overflow.sql"] });
+    const raw = openMigratedDb({ exclude: [FILE, "0352_clone_beacon_hardening.sql", "0353_clone_beacon_capture_state.sql", "0354_clone_beacon_overflow.sql", "0355_clone_beacon_recheck_rr.sql"] });
     for (const stmt of splitStatements(MIGRATION)) raw.exec(stmt);
     for (const stmt of splitStatements(MIGRATION)) raw.exec(stmt);
     const tables = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'clone_beacon%' ORDER BY name").all() as Array<{ name: string }>).map((r) => r.name);
@@ -879,17 +879,34 @@ describe.skipIf(!hasSqlite())("migration 0353_clone_beacon_capture_state", () =>
 });
 
 describe.skipIf(!hasSqlite())("migration 0354_clone_beacon_overflow", () => {
-  it("adds the overflow reservoir tables and the re-check / capture indexes (additive, idempotent)", () => {
+  it("adds the overflow reservoir tables and the capture / day indexes (additive, idempotent)", () => {
     const raw = openMigratedDb();
     const tables = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'clone_beacon_overflow%' ORDER BY name").all() as Array<{ name: string }>).map((r) => r.name);
     expect(tables).toEqual(["clone_beacon_overflow", "clone_beacon_overflow_seen"]);
     const idx = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_clone_beacon_%' ORDER BY name").all() as Array<{ name: string }>).map((r) => r.name);
     expect(idx).toEqual(expect.arrayContaining([
-      "idx_clone_beacon_hosts_recheck", "idx_clone_beacon_overflow_capture", "idx_clone_beacon_overflow_day", "idx_clone_beacon_overflow_seen_day",
+      "idx_clone_beacon_overflow_capture", "idx_clone_beacon_overflow_day", "idx_clone_beacon_overflow_seen_day",
     ]));
+    // The global re-check index was superseded by 0355's per-beacon one.
+    expect(idx).not.toContain("idx_clone_beacon_hosts_recheck");
     const sql = readFileSync(resolve(__dirname, "..", "migrations", "0354_clone_beacon_overflow.sql"), "utf8");
     expect(sql).not.toMatch(/\bDROP\b|\bRENAME\b|ALTER\s+COLUMN/i);
     for (const stmt of splitStatements(sql)) raw.exec(stmt);
+  });
+});
+
+describe.skipIf(!hasSqlite())("migration 0355_clone_beacon_recheck_rr", () => {
+  it("adds the per-beacon re-check key index (partial, expression) and overflow rescue_attempts (additive, idempotent index)", () => {
+    const raw = openMigratedDb();
+    const idx = raw.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_clone_beacon_hosts_beacon_recheck_key'").get() as { sql: string } | undefined;
+    expect(idx?.sql).toMatch(/beacon_id,\s*COALESCE\(last_recapture_at,\s*first_seen\),\s*host/);
+    expect(idx?.sql).toMatch(/WHERE alert_id IS NOT NULL/);
+    const cols = raw.prepare("PRAGMA table_info(clone_beacon_overflow)").all() as Array<{ name: string; dflt_value: string | null; notnull: number }>;
+    const ra = cols.find((c) => c.name === "rescue_attempts");
+    expect(ra).toMatchObject({ dflt_value: "0", notnull: 1 });
+    const sql = readFileSync(resolve(__dirname, "..", "migrations", "0355_clone_beacon_recheck_rr.sql"), "utf8");
+    expect(sql).not.toMatch(/\bDROP\b|\bRENAME\b|ALTER\s+COLUMN/i);
+    for (const stmt of splitStatements(sql).filter((x) => /CREATE INDEX/i.test(x))) raw.exec(stmt);
   });
 });
 

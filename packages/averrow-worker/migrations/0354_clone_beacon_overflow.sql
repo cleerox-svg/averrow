@@ -1,4 +1,4 @@
--- Clone beacon: overflow reservoir + the re-check sweep index (follow-up to
+-- Clone beacon: overflow reservoir (follow-up to
 -- 0351 / 0352 / 0353; still no creation route, so no clone_beacons rows exist
 -- in prod). Additive only: two new tables and three indexes. Core tables
 -- only (not telemetry), so no migrations-telemetry/ mirror.
@@ -43,8 +43,3 @@ CREATE INDEX IF NOT EXISTS idx_clone_beacon_overflow_day ON clone_beacon_overflo
 -- Capture finalize → overflow slots: one seek, only queued slots are in it.
 CREATE INDEX IF NOT EXISTS idx_clone_beacon_overflow_capture
   ON clone_beacon_overflow(capture_id) WHERE capture_id IS NOT NULL;
-
--- Re-check sweep (Navigator): claimed hosts with an alert, oldest re-check
--- first (NULL first in an ascending walk).
-CREATE INDEX IF NOT EXISTS idx_clone_beacon_hosts_recheck
-  ON clone_beacon_hosts(last_recapture_at) WHERE alert_id IS NOT NULL;

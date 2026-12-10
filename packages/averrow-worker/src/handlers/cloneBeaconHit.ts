@@ -43,7 +43,9 @@
  *      sampleCloneOverflowHost, 10 slots, crypto-random, so an attacker who
  *      burns the cap can't pick which later hosts are kept; Navigator's
  *      overflow sweep captures up to 5 of them after the day ends and a
- *      live_login capture claims the host past the cap and alerts) → atomic
+ *      live_login / password_field capture claims the host past the cap and
+ *      alerts, 1 – 2 days late; a flood of forged hosts dilutes a real
+ *      host's chance to ~5 / n) → atomic
  *      claim. A claim that
  *      changes 0 rows is told apart by one PK read: the host already claimed
  *      (`claim_not_won`, memoized) vs the cap filled by a concurrent isolate
@@ -58,9 +60,12 @@
  *      lost claim response is indistinguishable from a lost race;
  *   8. hits never re-check a host. Claimed hosts whose alert the customer
  *      closed are re-checked by Navigator's re-check sweep
- *      (lib/clone-beacon-sweeps.ts: round-robin, ≤ 10 per beacon per UTC
- *      day, ≥ 72 h apart), and whether a host alerts again is decided by what
- *      that capture SHOWS (live_login), not by how many hits arrive.
+ *      (lib/clone-beacon-sweeps.ts: per-beacon round-robin, ≤ 10 per beacon
+ *      per UTC day, ≥ 72 h apart), and whether a host alerts again is decided
+ *      by what that capture SHOWS (live_login / password_field), not by how
+ *      many hits arrive. Every capture-based path sees only what the page
+ *      serves our crawler: a kit that cloaks crawlers defeats them (the
+ *      first-visit alert needs no capture).
  * Visitor buckets are HMAC digests of the /24 or /48, counted per isolate and
  * summed across isolates — an UPPER bound that one attacker can inflate, so
  * they are counters only and gate nothing.
@@ -86,7 +91,11 @@
  *     https://<host as sent>/, so staff get a screenshot to verify against
  *     (its id — or, when the enqueue was deduped, the id of the existing
  *     capture of that page — is written to the alert's staff-only
- *     staff_notes). A target-only capture is never takedown evidence and
+ *     staff_notes). An existing capture is reused only when its verdict has
+ *     this brand in context (an in-flight target-only capture, or a feed
+ *     capture of a threat on the brand — TARGET_ONLY_REUSABLE_SQL); a
+ *     finished target-only one is replaced by a fresh capture
+ *     (followDedupedCapture). A target-only capture is never takedown evidence and
  *     never suppresses a feed threat's own capture (lib/page-capture.ts).
  * Promotion of a verified clone into a threat is a follow-up.
  */
@@ -120,13 +129,13 @@ import {
   cloneBeaconEventData,
   cloneCaptureNote,
   errMsg,
-  evaluateFinishedCloneCapture,
+  followDedupedCapture,
   findExistingCloneAlert,
   overloadOnly,
   queueCloneTargetCapture,
   type CloneCaptureLoginResult,
 } from "../lib/clone-beacon-alerts";
-import { sampleCloneOverflowHost, writeCloneBeaconCapDiag, type OverflowSampleResult } from "../lib/clone-beacon-sweeps";
+import { resetCloneOverflowSampleState, sampleCloneOverflowHost, writeCloneBeaconCapDiag, type OverflowSampleResult } from "../lib/clone-beacon-sweeps";
 import { sqliteUtc } from "../lib/contact-rate";
 import { getReadSession, getWriteDb } from "../lib/db";
 import { pageFetchHostStaticBlockReason } from "../lib/url-guard";
@@ -206,6 +215,7 @@ export function resetCloneBeaconHitState(): void {
   releasedMemo.clear();
   ownershipMemo.clear();
   overflowMemo.clear();
+  resetCloneOverflowSampleState();
   capDiagMemo.clear();
   defaultState.limiter = new BeaconRequestLimiter();
   defaultState.coalescer = new CloneBeaconHitCoalescer();
@@ -561,6 +571,8 @@ export interface FirstSightingResult {
   existingCaptureId?: string | null;
   /** The claim was released because no alert was created or found. */
   released?: boolean;
+  /** A fresh capture queued because the deduped one finished without this brand in context. */
+  refreshedCaptureId?: string;
   /** Login-form verdicts acted on at once (an already-finished existing capture). */
   loginChecks?: CloneCaptureLoginResult[];
   errors: string[];
@@ -623,7 +635,7 @@ export async function recordFirstCloneSighting(
   if (!out.alertId) return out;
 
   // Target-only page capture (no threats row — see the module doc).
-  const url = await queueCloneTargetCapture(writeDb, displayHost, opts.now, opts.deadline, out);
+  const url = await queueCloneTargetCapture(writeDb, displayHost, beacon.brand_id, opts.now, opts.deadline, out);
   const captureRef = out.captureId ?? out.existingCaptureId ?? null;
 
   // Stamps: the host row's alert id + capture id; the capture id in the
@@ -643,10 +655,18 @@ export async function recordFirstCloneSighting(
     }
     await overloadOnly(() => writeDb.batch(stmts), opts.deadline);
     // An already-finished existing capture never runs its finalize hook
-    // again: evaluate its stored verdict now.
+    // again: a feed capture of this brand is evaluated now; a target-only
+    // one judged without this brand is replaced by a fresh capture.
     if (!out.captureId && out.existingCaptureId) {
-      const checks = await evaluateFinishedCloneCapture(env, writeDb, out.existingCaptureId, opts.now.getTime(), opts.deadline);
-      if (checks.length > 0) out.loginChecks = checks;
+      const f = await followDedupedCapture(env, writeDb, out.existingCaptureId, {
+        displayHost, brandId: beacon.brand_id, now: opts.now.getTime(), deadline: opts.deadline,
+        restamp: (id) => writeDb.prepare(
+          `UPDATE clone_beacon_hosts SET capture_id = ? WHERE org_id = ? AND brand_id = ? AND host = ?`,
+        ).bind(id, beacon.org_id, beacon.brand_id, host),
+      });
+      if (f.checks && f.checks.length > 0) out.loginChecks = f.checks;
+      if (f.freshCaptureId) out.refreshedCaptureId = f.freshCaptureId;
+      if (f.errors) out.errors.push(...f.errors);
     }
   } catch (err) {
     out.errors.push(`stamp: ${errMsg(err)}`);

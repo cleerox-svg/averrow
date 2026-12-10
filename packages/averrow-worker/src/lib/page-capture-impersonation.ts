@@ -170,16 +170,18 @@ export const IMPERSONATION_SQL =
 /** Brands a clone beacon points this TARGET-ONLY capture at: the brands of
  *  the clone_beacon_hosts rows and overflow slots whose capture it is (two
  *  seeks on the partial capture_id indexes; empty for any other capture).
- *  Normally one brand. 3 binds: capture id ×2, limit. */
+ *  Normally one brand; ordered by brand id. 3 binds: capture id ×2, limit. */
 export const BEACON_IMPERSONATION_SQL =
   `SELECT NULL AS technique, NULL AS impersonated_idp, ${BRAND_COLUMNS_SQL}
      FROM brands b
     WHERE b.id IN (SELECT h.brand_id FROM clone_beacon_hosts h WHERE h.capture_id = ?
                    UNION
                    SELECT o.brand_id FROM clone_beacon_overflow o WHERE o.capture_id = ?)
+    ORDER BY b.id
     LIMIT ?`;
-/** Brands read for one target-only capture. */
-export const BEACON_IMPERSONATION_MAX_BRANDS = 5;
+/** Brands read for one target-only capture (deterministic order; high
+ *  enough that a host's victim brand is never dropped in practice). */
+export const BEACON_IMPERSONATION_MAX_BRANDS = 20;
 
 /** The capture's impersonation context: the threat's target brand / IdP
  *  vendor; for a TARGET-ONLY capture (no threat) the brand of the clone

@@ -247,9 +247,8 @@ export interface AutoCaptureItem {
  * `threatId` null = a TARGET-ONLY capture (the clone beacon's unverified
  * first sighting, handlers/cloneBeaconHit.ts, and lib/clone-beacon-sweeps.ts'
  * re-checks / overflow captures): the two threat probes match nothing
- * (`= NULL`), so only the target dedup applies — against any recent capture
- * of the target that did not FAIL (a feed capture already covers the page;
- * a failed one showed nothing). The row
+ * (`= NULL`), so only the target dedup applies — against a recent capture
+ * whose verdict has `brandId` in context (TARGET_ONLY_REUSABLE_SQL). The row
  * has no re-capture chain and is never takedown evidence: a target-only row
  * neither suppresses a threat's enqueue (the threat path's target dedup
  * ignores `threat_id IS NULL` rows) nor links to takedowns
@@ -265,40 +264,65 @@ export function enqueueAutoCaptureStmt(
   now: Date = new Date(),
   id: string = newCaptureId(),
   targetDedupHours: number = CAPTURE_TARGET_DEDUP_DAYS * 24,
+  brandId: string | null = null,
 ): D1PreparedStatement {
   const ts = d1Ts(now);
   const key = captureTargetKey(targetUrl) ?? targetUrl;
   const dedupSince = d1Ts(new Date(now.getTime() - targetDedupHours * 3_600_000));
   // Threat path: only threat-backed captures dedup the target (a residual
   // filter on the idx_page_captures_target_created walk). Target-only path:
-  // a FAILED capture of the page doesn't count (it showed nothing to judge).
-  const targetOnlyFilter = threatId === null ? " AND status <> 'failed'" : " AND threat_id IS NOT NULL";
+  // TARGET_ONLY_REUSABLE_SQL (1 bind: the beacon's brand).
+  const targetFilter = threatId === null ? ` AND ${TARGET_ONLY_REUSABLE_SQL}` : " AND pc.threat_id IS NOT NULL";
+  const targetBinds: unknown[] = threatId === null ? [key, dedupSince, brandId] : [key, dedupSince];
   return db.prepare(
     `INSERT OR IGNORE INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at)
      SELECT ?, ?, ?, ?, 'queued', 0, ?, ?
       WHERE NOT EXISTS (SELECT 1 FROM page_captures WHERE threat_id = ?)
-        AND NOT EXISTS (SELECT 1 FROM page_captures WHERE target_key = ? AND created_at >= ?${targetOnlyFilter})
+        AND NOT EXISTS (SELECT 1 FROM page_captures pc WHERE pc.target_key = ? AND pc.created_at >= ?${targetFilter})
         AND NOT EXISTS (SELECT 1 FROM threats WHERE id = ? AND source_feed IN (${NO_AUTO_CAPTURE_FEED_LIST.map(() => "?").join(",")}))`,
-  ).bind(id, threatId, targetUrl, key, ts, ts, threatId, key, dedupSince, threatId, ...NO_AUTO_CAPTURE_FEED_LIST);
+  ).bind(id, threatId, targetUrl, key, ts, ts, threatId, ...targetBinds, threatId, ...NO_AUTO_CAPTURE_FEED_LIST);
 }
 
 /**
- * The newest non-failed capture of `targetUrl`'s target created within the
- * last `withinHours` (the row a deduped target-only enqueue lost to — the
- * same `status <> 'failed'` filter as that dedup), or null. One seek on
- * idx_page_captures_target_created.
+ * Which existing capture `pc` of a target a TARGET-ONLY (clone-beacon)
+ * enqueue may reuse instead of queueing its own: never a failed one, and
+ * only one whose verdict will be (or was) computed with the beacon's brand
+ * in context —
+ *   - a target-only capture still QUEUED / CAPTURING: its impersonation
+ *     context is read at finalize from every beacon row pointing at it
+ *     (page-capture-impersonation BEACON_IMPERSONATION_SQL), the caller's
+ *     included once it points there;
+ *   - a feed capture (any non-failed status) whose threat targets the
+ *     beacon's brand.
+ * A FINISHED target-only capture (judged against other beacons' brands) or a
+ * feed capture of another brand is never reused. 1 bind: the brand id (NULL
+ * → only in-flight target-only captures).
+ */
+export const TARGET_ONLY_REUSABLE_SQL =
+  `pc.status <> 'failed'
+   AND ((pc.threat_id IS NULL AND pc.status IN ('queued', 'capturing'))
+        OR (pc.threat_id IS NOT NULL
+            AND EXISTS (SELECT 1 FROM threats t WHERE t.id = pc.threat_id AND t.target_brand_id = ?)))`;
+
+/**
+ * The newest capture of `targetUrl`'s target created within the last
+ * `withinHours` that a target-only enqueue for `brandId` may reuse (the row
+ * a deduped enqueue lost to — the same TARGET_ONLY_REUSABLE_SQL filter), or
+ * null. One seek on idx_page_captures_target_created.
  */
 export async function recentCaptureIdForTarget(
   db: Pick<D1Database, "prepare">,
   targetUrl: string,
   now: Date = new Date(),
   withinHours: number = CAPTURE_TARGET_DEDUP_DAYS * 24,
+  brandId: string | null = null,
 ): Promise<string | null> {
   const key = captureTargetKey(targetUrl) ?? targetUrl;
   const since = d1Ts(new Date(now.getTime() - withinHours * 3_600_000));
   const row = await db.prepare(
-    `SELECT id FROM page_captures WHERE target_key = ? AND created_at >= ? AND status <> 'failed' ORDER BY created_at DESC LIMIT 1`,
-  ).bind(key, since).first<{ id: string }>();
+    `SELECT pc.id FROM page_captures pc WHERE pc.target_key = ? AND pc.created_at >= ? AND ${TARGET_ONLY_REUSABLE_SQL}
+      ORDER BY pc.created_at DESC LIMIT 1`,
+  ).bind(key, since, brandId).first<{ id: string }>();
   return row?.id ?? null;
 }
 
@@ -1983,16 +2007,15 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
         } catch (err) {
           console.warn(`[page-capture] evidence link failed for ${row.id}: ${err instanceof Error ? err.message : String(err)}`);
         }
-        // A LIVE login page (live_login: a password field on a page naming
-        // the brand — for a target-only capture the clone beacon's brand —
-        // or a kit match) may be a clone-beacon host's latest capture
+        // A LIVE login page naming the brand (live_login / password_field —
+        // for a target-only capture the clone beacon's brand) may be a clone-beacon host's latest capture
         // (usually its own target-only capture; sometimes a feed capture a
         // beacon enqueue was deduped to) or an overflow slot's capture: act
         // on that host's alert (lib/clone-beacon-alerts.ts). Nothing at all
         // for other pages; else two seeks on partial indexes (empty for any
         // capture no beacon host / slot points at). Its retry deadline is
         // clipped to what is left of this run's budget. Never throws.
-        if (isCloneLoginCapture(state)) {
+        if (isCloneLoginCapture(state, reason)) {
           try {
             const nowMs = clock().getTime();
             const { onCloneBeaconCaptureFinalized } = await import("./clone-beacon-alerts");
@@ -2035,13 +2058,15 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
 
 /** Does a finalized capture count as a clone-beacon LOGIN page (the gate of
  *  every beacon alert driven by a capture, re-exported as clone-beacon-alerts
- *  isCloneLoginEvidence)? live_login only: a password field on a page naming
- *  the impersonated brand (for a target-only capture, the beacon's brand —
- *  page-capture-impersonation loadImpersonationContext), or a kit match.
- *  other / login_page (a password field on a page naming nobody) never
- *  counts. Pure. */
-export function isCloneLoginCapture(state: string | null | undefined): boolean {
-  return state === "live_login";
+ *  isCloneLoginEvidence)? live_login / password_field only: a password field
+ *  on a page naming the impersonated brand (for a target-only capture, the
+ *  beacon's brand — page-capture-impersonation loadImpersonationContext).
+ *  A kit match (live_login / kit_match) is NOT enough: IOK rules don't name
+ *  the brand a kit targets, so a generic kit on a page that never names the
+ *  beacon's brand proves nothing about it. other / login_page (a password
+ *  field on a page naming nobody) never counts. Pure. */
+export function isCloneLoginCapture(state: string | null | undefined, reason: string | null | undefined): boolean {
+  return state === "live_login" && reason === "password_field";
 }
 
 /** The clone-beacon finalize hook's retry deadline: 20 s, clipped to the end

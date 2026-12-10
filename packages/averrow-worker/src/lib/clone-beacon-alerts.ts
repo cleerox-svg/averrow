@@ -2,7 +2,7 @@
  * Clone beacon — alert text, alert lookups and the CAPTURE-STATE-driven
  * alerts (the hit route is handlers/cloneBeaconHit.ts, the detection helpers
  * lib/clone-beacon.ts, the Navigator sweeps lib/clone-beacon-sweeps.ts,
- * migrations 0351 – 0354).
+ * migrations 0351 – 0355).
  *
  * Why capture state, not visitor counts: a beacon hit's Referer, IP and
  * User-Agent are all attacker-controlled, and visitor buckets are per-isolate
@@ -11,14 +11,20 @@
  * sighting. What an attacker can't fake without actually serving a phishing
  * page is what Averrow's own browser sees when it renders https://<host>/:
  *
- *   - the only capture verdict that counts is `live_login`
+ *   - the only capture verdict that counts is `live_login / password_field`
  *     (isCloneLoginEvidence): a password field on a page that names the
  *     beacon's brand — a target-only capture is judged against the beacon's
- *     brand (page-capture-impersonation loadImpersonationContext) — or a
- *     phishing-kit rule match. A bare password field (other / login_page)
- *     never counts. When a host points at a FEED capture (an enqueue that
- *     deduped to it), that capture counts only if its threat targets the
- *     host row's brand;
+ *     brand (page-capture-impersonation loadImpersonationContext). A kit
+ *     match alone (live_login / kit_match) does NOT count — IOK rules don't
+ *     say which brand a kit targets — and a bare password field (other /
+ *     login_page) never counts. When a host points at a FEED capture (an
+ *     enqueue that deduped to it), that capture counts only if its threat
+ *     targets the host row's brand;
+ *   - a beacon enqueue reuses an existing capture only when that capture's
+ *     verdict has the beacon's brand in context (page-capture
+ *     TARGET_ONLY_REUSABLE_SQL: an in-flight target-only capture, or a feed
+ *     capture of this brand); a target-only capture that finished before the
+ *     row pointed at it is replaced by a fresh one (followDedupedCapture);
  *   - every clone host's latest TARGET-ONLY page capture id is stored on its
  *     clone_beacon_hosts row (capture_id, migration 0353): at the first
  *     sighting, and at every re-check (Navigator's re-check sweep — closed
@@ -26,7 +32,7 @@
  *   - every overflow slot (a new host past the daily cap, reservoir-sampled;
  *     clone_beacon_overflow, migration 0354) that the overflow sweep picked
  *     stores its capture id the same way;
- *   - when a live_login capture finalizes (lib/page-capture.ts runPageCapture
+ *   - when such a capture finalizes (lib/page-capture.ts runPageCapture
  *     → onCloneBeaconCaptureFinalized), the host rows and overflow slots
  *     pointing at it are found by two partial-index seeks and, at most once
  *     per capture (login_notified_capture_id / handled_capture_id):
@@ -40,13 +46,19 @@
  *       * overflow slot → the host is claimed (bypassing the daily cap; the
  *         claim's first_seen is the slot's sampled_at, so it never uses a
  *         slot of today's cap) and the same first-sighting alert is raised.
+ *         A failed rescue (no active member, a write error) resets the slot
+ *         to `rescue_pending` so a later sweep tick retries it; after
+ *         CLONE_OVERFLOW_RESCUE_MAX_ATTEMPTS (3) it is settled `failed`.
  *     When createAlert dedupes (an open alert for the host already exists,
  *     e.g. one whose insert response was lost) the existing alert is
  *     resolved by a bounded idx_alerts_source read and noted instead.
  *
- * Residual: when one target-only capture is shared by host rows of several
+ * Residuals: when one target-only capture is shared by host rows of several
  * brands (two orgs claimed the same host), a page naming ANY of those brands
- * is live_login for all of them.
+ * is live_login for all of them; a page that never names the brand in its
+ * title / body / form host (a logo-only clone) is never a login capture; and
+ * crawler cloaking (a kit that shows Averrow's browser a benign page) defeats
+ * every capture-based path — only the unverified first-sighting alert stays.
  *
  * Customer-facing text defangs the host (`evil[.]com`): title, summary and
  * the event data createAlert hands to webhooks / integrations. The raw host
@@ -208,11 +220,15 @@ export interface CaptureQueueOut {
   errors: string[];
 }
 
-/** Queue a target-only capture of https://<displayHost>/; on a dedup (0
- *  changes) report the existing capture of the page instead. Never throws. */
+/** Queue a target-only capture of https://<displayHost>/ for a beacon row of
+ *  `brandId`; on a dedup (0 changes) report the existing capture it may
+ *  reuse instead (page-capture TARGET_ONLY_REUSABLE_SQL: an in-flight
+ *  target-only capture, or a feed capture of this brand — never a finished
+ *  capture judged without this brand). Never throws. */
 export async function queueCloneTargetCapture(
   writeDb: D1Database,
   displayHost: string,
+  brandId: string,
   now: Date,
   deadline: number,
   out: CaptureQueueOut,
@@ -222,16 +238,67 @@ export async function queueCloneTargetCapture(
   if (!url) return null;
   try {
     const id = newCaptureId();
-    const r = await overloadOnly(() => enqueueAutoCaptureStmt(writeDb, null, url, now, id, dedupHours).run(), deadline);
+    const r = await overloadOnly(() => enqueueAutoCaptureStmt(writeDb, null, url, now, id, dedupHours, brandId).run(), deadline);
     if (Number(r.meta?.changes ?? 0) === 1) {
       out.captureId = id;
     } else {
-      out.existingCaptureId = await recentCaptureIdForTarget(writeDb, url, now, dedupHours);
+      out.existingCaptureId = await recentCaptureIdForTarget(writeDb, url, now, dedupHours, brandId);
     }
   } catch (err) {
     out.errors.push(`capture: ${errMsg(err)}`);
   }
   return url;
+}
+
+export interface DedupedCaptureFollowUp {
+  /** in_flight: nothing to do yet (the finalize hook will see the row);
+   *  evaluated: a finished feed capture of this brand — its stored verdict
+   *  was acted on; refreshed: a target-only capture finished before the row
+   *  pointed at it (judged without this brand) — a fresh capture was queued
+   *  and `restamp` pointed the row at it. */
+  state: "in_flight" | "evaluated" | "refreshed" | "missing" | "failed";
+  checks?: CloneCaptureLoginResult[];
+  freshCaptureId?: string;
+  errors?: string[];
+}
+
+/**
+ * A beacon row now points at `existingId` (an enqueue dedup). If that
+ * capture already finished, its finalize hook ran before the row pointed at
+ * it: a feed capture (whose threat targets this brand, by the dedup filter)
+ * is evaluated now; a finished TARGET-ONLY capture was judged without this
+ * brand in context, so its verdict is NOT reused — a fresh capture is queued
+ * (no target dedup) and `restamp(freshId)` points the row at it. Never throws.
+ */
+export async function followDedupedCapture(
+  env: Env,
+  db: D1Database,
+  existingId: string,
+  c: { displayHost: string; brandId: string; now: number; deadline: number; restamp: (captureId: string) => D1PreparedStatement },
+): Promise<DedupedCaptureFollowUp> {
+  try {
+    const row = await db.prepare(
+      `SELECT status, page_state, page_state_reason, threat_id FROM page_captures WHERE id = ?`,
+    ).bind(existingId).first<{ status: string; page_state: string | null; page_state_reason: string | null; threat_id: string | null }>();
+    if (!row) return { state: "missing" };
+    if (row.status === "queued" || row.status === "capturing") return { state: "in_flight" };
+    if (row.threat_id !== null) {
+      const checks = row.status === "captured" || row.status === "blocked"
+        ? await onCloneBeaconCaptureFinalized(env, db, existingId, row.page_state, row.page_state_reason, {
+          now: c.now, deadline: c.deadline, threatId: row.threat_id,
+        })
+        : [];
+      return { state: "evaluated", checks };
+    }
+    const out: CaptureQueueOut = { captureId: null, errors: [] };
+    await queueCloneTargetCapture(db, c.displayHost, c.brandId, new Date(c.now), c.deadline, out, 0);
+    if (!out.captureId) return { state: "failed", errors: out.errors.length ? out.errors : ["capture: not queued"] };
+    const fresh = out.captureId;
+    await overloadOnly(() => c.restamp(fresh).run(), c.deadline);
+    return { state: "refreshed", freshCaptureId: fresh };
+  } catch (err) {
+    return { state: "failed", errors: [errMsg(err)] };
+  }
 }
 
 export function cloneCaptureNote(prefix: string, url: string | null, captureId: string | null, existingId: string | null | undefined): string | null {
@@ -245,30 +312,11 @@ export function cloneCaptureNote(prefix: string, url: string | null, captureId: 
   return null;
 }
 
-/**
- * The host row now points at `captureId`, an EXISTING capture (an enqueue
- * dedup). If that capture already finished, its finalize hook ran before
- * the row pointed at it — evaluate its stored state now. One PK read.
- * Never throws.
- */
-export async function evaluateFinishedCloneCapture(env: Env, db: D1Database, captureId: string, now: number, deadline: number): Promise<CloneCaptureLoginResult[]> {
-  try {
-    const row = await db.prepare(
-      `SELECT status, page_state, page_state_reason, threat_id FROM page_captures WHERE id = ?`,
-    ).bind(captureId).first<{ status: string; page_state: string | null; page_state_reason: string | null; threat_id: string | null }>();
-    if (!row || (row.status !== "captured" && row.status !== "blocked")) return [];
-    return await onCloneBeaconCaptureFinalized(env, db, captureId, row.page_state, row.page_state_reason, {
-      now, deadline, threatId: row.threat_id,
-    });
-  } catch {
-    return [];
-  }
-}
-
 // ─── Capture-state alerts ─────────────────────────────────────────────
 
-/** Does a finalized capture count as a clone login page? live_login only
- *  (a password field on a page naming the brand, or a kit match). One
+/** Does a finalized capture count as a clone login page? live_login /
+ *  password_field only (a password field on a page naming the brand; a kit
+ *  match alone doesn't say which brand the kit targets). One
  *  definition, in page-capture.ts, so the finalize loop's gate and this
  *  module agree. */
 export const isCloneLoginEvidence = isCloneLoginCapture;
@@ -317,6 +365,22 @@ export const CLONE_OVERFLOW_GUARD_SQL =
   `UPDATE clone_beacon_overflow SET handled_capture_id = ?
     WHERE beacon_id = ? AND day = ? AND slot = ? AND capture_id = ?
       AND (handled_capture_id IS NULL OR handled_capture_id <> ?)`;
+
+/** Rescue attempts per overflow slot before it is settled `failed`. */
+export const CLONE_OVERFLOW_RESCUE_MAX_ATTEMPTS = 3;
+
+/** A failed rescue: count the attempt and mark the slot `rescue_pending`
+ *  (the per-capture guard is released, so a sweep retry can run) or, on the
+ *  last attempt, settle it `failed` and KEEP the guard (a late re-finalize of
+ *  the same capture can't start a fourth attempt). SET expressions read the
+ *  pre-update row. 7 binds: max attempts, previous guard, max attempts,
+ *  beacon, day, slot, capture id. */
+export const CLONE_OVERFLOW_RESCUE_FAILED_SQL =
+  `UPDATE clone_beacon_overflow
+      SET handled_capture_id = CASE WHEN rescue_attempts + 1 >= ? THEN handled_capture_id ELSE ? END,
+          rescue_attempts = rescue_attempts + 1,
+          outcome = CASE WHEN rescue_attempts + 1 >= ? THEN 'failed' ELSE 'rescue_pending' END
+    WHERE beacon_id = ? AND day = ? AND slot = ? AND handled_capture_id = ?`;
 
 /** Rescue claim of an overflow host: no daily cap (the cap is what the
  *  reservoir works around). first_seen = the slot's sampled_at, so it never
@@ -376,8 +440,8 @@ export interface CloneCaptureHookOptions {
 /**
  * A capture finalized (runPageCapture, or an already-finished capture a
  * beacon row just pointed at). Returns at once (no D1) unless it is
- * live_login; then one partial-index seek each for the host rows and the
- * overflow slots that point at it, and per row the at-most-once guard and
+ * live_login / password_field; then one partial-index seek each for the
+ * host rows and the overflow slots that point at it, and per row the at-most-once guard and
  * the action (see the module doc). A failed action releases its guard.
  * Never throws.
  */
@@ -389,7 +453,7 @@ export async function onCloneBeaconCaptureFinalized(
   reason: string | null | undefined,
   opts: CloneCaptureHookOptions = {},
 ): Promise<CloneCaptureLoginResult[]> {
-  if (!isCloneLoginEvidence(pageState)) return [];
+  if (!isCloneLoginEvidence(pageState, reason)) return [];
   const results: CloneCaptureLoginResult[] = [];
   const now = opts.now ?? Date.now();
   const deadline = opts.deadline ?? now + 20_000;
@@ -601,12 +665,12 @@ async function rescueOverflowHost(
       errors.push(`outcome: ${errMsg(err)}`);
     }
   };
+  // A failed rescue: release the guard and mark the slot for a retry by a
+  // later sweep tick, or settle it `failed` after the last attempt.
   const release = async (): Promise<void> => {
     try {
-      await overloadOnly(() => db.prepare(
-        `UPDATE clone_beacon_overflow SET handled_capture_id = ?
-          WHERE beacon_id = ? AND day = ? AND slot = ? AND handled_capture_id = ?`,
-      ).bind(row.handled_capture_id, row.beacon_id, row.day, row.slot, captureId).run(), deadline);
+      await overloadOnly(() => db.prepare(CLONE_OVERFLOW_RESCUE_FAILED_SQL)
+        .bind(CLONE_OVERFLOW_RESCUE_MAX_ATTEMPTS, row.handled_capture_id, CLONE_OVERFLOW_RESCUE_MAX_ATTEMPTS, row.beacon_id, row.day, row.slot, captureId).run(), deadline);
     } catch (err) {
       errors.push(`release: ${errMsg(err)}`);
     }
