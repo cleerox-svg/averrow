@@ -45,6 +45,8 @@ import {
 import { purgeExpiredBrandScans, type BrandScanPurgeResult } from '../lib/brand-scan-retention';
 import { purgeExpiredEmailRoutingEvents, type EmailRoutingPurgeResult } from '../lib/email-routing-retention';
 import { purgeExpiredContactRate, type ContactRatePurgeResult } from '../lib/contact-rate';
+import { runCloneBeaconHitsRetention, type CloneBeaconHitsRetentionResult } from '../lib/clone-beacon';
+import { store } from '../lib/db-registry';
 import { runDmarcRollupCatchUp, type DmarcRollupCatchUpResult } from '../lib/dmarc-source-rollup';
 import { purgeExpiredDmarcData, type DmarcPurgeResult } from '../lib/dmarc-retention';
 import { drainAlertBackfillQueue, type AlertBackfillDrainResult } from '../lib/alert-backfill';
@@ -793,6 +795,8 @@ interface NavigatorImplResult {
   /** email_routing_events 90-day retention outcome — hour-0 ticks only. */
   emailRoutingPurgeResult: EmailRoutingPurgeResult | null;
   contactRatePurgeResult: ContactRatePurgeResult | null;
+  /** clone_beacon_hits 180-day retention — hour-0 ticks only. */
+  cloneBeaconHitsPurgeResult: CloneBeaconHitsRetentionResult | null;
   /** DMARC rollup catch-up — every tick; null when skipped (soft cap). */
   dmarcRollupCatchUpResult: DmarcRollupCatchUpResult | null;
   /** DMARC aggregate-report retention — every tick; null when skipped. */
@@ -823,6 +827,7 @@ async function runNavigatorImpl(
   let brandScanPurgeResult: BrandScanPurgeResult | null = null;
   let emailRoutingPurgeResult: EmailRoutingPurgeResult | null = null;
   let contactRatePurgeResult: ContactRatePurgeResult | null = null;
+  let cloneBeaconHitsPurgeResult: CloneBeaconHitsRetentionResult | null = null;
   let dmarcRollupCatchUpResult: DmarcRollupCatchUpResult | null = null;
   let dmarcPurgeResult: DmarcPurgeResult | null = null;
   let alertBackfillDrainResult: AlertBackfillDrainResult | null = null;
@@ -1025,6 +1030,15 @@ async function runNavigatorImpl(
     // CONTACT_RATE_PURGE_MAX_BATCHES bounded DELETEs otherwise. Never throws.
     if (scheduledTime.getUTCHours() === 0 && !isOverCap()) {
       contactRatePurgeResult = await purgeExpiredContactRate(env);
+    }
+
+    // ── 2f2. clone_beacon_hits expiry (clone beacon daily counters, 180 days) ──
+    // Hour-only gate (cron-audit rule), skipped over the soft cap like its
+    // neighbours. One indexed seek on idx_clone_beacon_hits_day when nothing
+    // is due, at most CLONE_BEACON_HITS_PURGE_MAX_BATCHES bounded DELETEs on
+    // the primary otherwise; a backlog continues next hour-0 tick. Never throws.
+    if (scheduledTime.getUTCHours() === 0 && !isOverCap()) {
+      cloneBeaconHitsPurgeResult = await runCloneBeaconHitsRetention(store(env, 'core'), scheduledTime.toISOString());
     }
 
     // ── 2g. DMARC aggregate-report retention (reports/records/sources 180d,
@@ -1559,6 +1573,7 @@ async function runNavigatorImpl(
     brandScanPurgeResult,
     emailRoutingPurgeResult,
     contactRatePurgeResult,
+    cloneBeaconHitsPurgeResult,
     dmarcRollupCatchUpResult,
     dmarcPurgeResult,
     alertBackfillDrainResult,
@@ -1823,6 +1838,17 @@ export const navigatorAgent: AgentModule = {
         summary: `contact-rate-expiry: deleted=${cp.deleted} batches=${cp.batches} more=${cp.more_remaining ? 'yes' : 'no'}${cp.error ? ` err="${cp.error.slice(0, 120)}"` : ''}`,
         severity: cp.error ? 'medium' : 'info',
         details: { ...cp },
+      });
+    }
+
+    // clone_beacon_hits expiry — only when it deleted something or failed.
+    if (result.cloneBeaconHitsPurgeResult && (result.cloneBeaconHitsPurgeResult.deleted > 0 || result.cloneBeaconHitsPurgeResult.error)) {
+      const cb = result.cloneBeaconHitsPurgeResult;
+      agentOutputs.push({
+        type: 'diagnostic',
+        summary: `clone-beacon-hits-expiry: deleted=${cb.deleted} batches=${cb.batches} more=${cb.more_remaining ? 'yes' : 'no'}${cb.error ? ` err="${cb.error.slice(0, 120)}"` : ''}`,
+        severity: cb.error ? 'medium' : 'info',
+        details: { ...cb },
       });
     }
 

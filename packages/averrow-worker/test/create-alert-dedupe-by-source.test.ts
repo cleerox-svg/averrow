@@ -31,12 +31,13 @@ const walk = (dir: string): string[] =>
   });
 
 describe("dedupeBySource is opt-in and used by the app-store scanner + org-private alert writers only", () => {
-  it("only the app-store scanner, operation-movement, campaign fan-out and threat-actor alerts pass dedupeBySource", () => {
+  it("only the app-store scanner, operation-movement, campaign fan-out, threat-actor and clone-beacon alerts pass dedupeBySource", () => {
     const users = walk(srcRoot)
       .filter((p) => !p.endsWith(join("lib", "alerts.ts")))
       .filter((p) => readFileSync(p, "utf8").includes("dedupeBySource"))
       .map((p) => p.slice(srcRoot.length + 1));
     expect(users.sort()).toEqual([
+      join("handlers", "cloneBeaconHit.ts"),
       join("lib", "alert-fanout.ts"),
       join("lib", "operation-movement-alerts.ts"),
       join("lib", "threat-actor-alerts.ts"),

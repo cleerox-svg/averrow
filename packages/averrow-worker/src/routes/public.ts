@@ -37,6 +37,7 @@ import { handlePublicEmailSecurity } from "../handlers/emailSecurity";
 import { EMAIL_LOGO_PATH, handleEmailLogo } from "../handlers/emailAssets";
 import { handleBrandLogo } from "../handlers/brandLogo";
 import { OPS_BASE, OPS_HOME, RETIRED_OPS_BASE } from "../lib/app-paths";
+import { handleCloneBeaconHit } from "../handlers/cloneBeaconHit";
 
 // The /ops and /tenant app shells (and the /login redirect into them) are
 // sign-in surfaces, not marketing pages: keep them out of search results.
@@ -180,6 +181,14 @@ export function registerPublicRoutes(router: RouterType<IRequest>): void {
     handleBrandLogo(request, env, request.params["file"]));
   router.head("/api/brand-logo/:file", (request: IRequest, env: Env) =>
     handleBrandLogo(request, env, request.params["file"]));
+
+  // Clone beacon (handlers/cloneBeaconHit.ts): the same 1x1 GIF for every
+  // /r/* request on averrow.com (valid, unknown, revoked, malformed or
+  // rate-limited token alike); all work runs in waitUntil. No static asset
+  // lives under /r/, so the request reaches the Worker; lrxradar.com's
+  // honeypot catch-all (index.ts) is hostname-gated and answers before the
+  // router, and other hosts fall through to the catch-all 404 (undefined).
+  router.get("/r/*", (request: Request, env: Env, ctx: ExecutionContext) => handleCloneBeaconHit(request, env, ctx));
 
   router.get("/status", async (_request: Request, env: Env) => {
     const html = await renderStatusPage(env);

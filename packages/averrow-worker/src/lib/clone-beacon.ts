@@ -536,6 +536,36 @@ export async function purgeExpiredCloneBeaconHits(
   return { deleted, batches, more: true };
 }
 
+/** Rows per DELETE for Navigator's hour-0 clone_beacon_hits sweep. */
+export const CLONE_BEACON_HITS_PURGE_BATCH = 1000;
+
+export interface CloneBeaconHitsRetentionResult {
+  deleted: number;
+  batches: number;
+  more_remaining: boolean;
+  error: string | null;
+}
+
+/**
+ * Navigator's hour-0 clone_beacon_hits retention (next to the contact-rate
+ * purge): one indexed seek on idx_clone_beacon_hits_day when nothing is due,
+ * at most CLONE_BEACON_HITS_PURGE_MAX_BATCHES bounded DELETEs otherwise; a
+ * backlog continues on the next hour-0 tick. Writes through `db` (the
+ * primary). Never throws.
+ */
+export async function runCloneBeaconHitsRetention(
+  db: Pick<D1Database, "prepare">,
+  nowIso: string,
+  batch: number = CLONE_BEACON_HITS_PURGE_BATCH,
+): Promise<CloneBeaconHitsRetentionResult> {
+  try {
+    const r = await purgeExpiredCloneBeaconHits(db, nowIso, batch);
+    return { deleted: r.deleted, batches: r.batches, more_remaining: r.more, error: null };
+  } catch (err) {
+    return { deleted: 0, batches: 0, more_remaining: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 // ─── In-isolate coalescing ────────────────────────────────────────────
 
 /** Minimum gap between two flushes of one key. */

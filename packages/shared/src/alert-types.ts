@@ -85,7 +85,7 @@ export const ALERT_TYPES: readonly AlertTypeDef[] = [
     description: 'Phishing site or campaign targeting a monitored brand',
     defaultSeverity: 'critical',
     dedupWindow: '-1 hour',
-    writers: ['analyst', 'sentinel'],
+    writers: ['analyst', 'sentinel', 'clone_beacon'],
   },
   {
     key: 'email_grade_change',

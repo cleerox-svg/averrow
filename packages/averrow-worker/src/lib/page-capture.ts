@@ -243,12 +243,19 @@ export interface AutoCaptureItem {
  *     threat id with no threats row yet is not refused by this guard.
  * The partial unique index (one open row per threat) still backstops races —
  * hence INSERT OR IGNORE. 10 + NO_AUTO_CAPTURE_FEEDS.size binds.
+ *
+ * `threatId` null = a TARGET-ONLY capture (the clone beacon's unverified
+ * first sighting, handlers/cloneBeaconHit.ts): the two threat probes match
+ * nothing (`= NULL`), so only the target dedup applies; the row has no
+ * re-capture chain and reaches takedowns only through page_capture_targets
+ * aliases. `id` lets a caller know the new row's id.
  */
 export function enqueueAutoCaptureStmt(
   db: D1Database,
-  threatId: string,
+  threatId: string | null,
   targetUrl: string,
   now: Date = new Date(),
+  id: string = newCaptureId(),
 ): D1PreparedStatement {
   const ts = d1Ts(now);
   const key = captureTargetKey(targetUrl) ?? targetUrl;
@@ -259,7 +266,7 @@ export function enqueueAutoCaptureStmt(
       WHERE NOT EXISTS (SELECT 1 FROM page_captures WHERE threat_id = ?)
         AND NOT EXISTS (SELECT 1 FROM page_captures WHERE target_key = ? AND created_at >= ?)
         AND NOT EXISTS (SELECT 1 FROM threats WHERE id = ? AND source_feed IN (${NO_AUTO_CAPTURE_FEED_LIST.map(() => "?").join(",")}))`,
-  ).bind(newCaptureId(), threatId, targetUrl, key, ts, ts, threatId, key, dedupSince, threatId, ...NO_AUTO_CAPTURE_FEED_LIST);
+  ).bind(id, threatId, targetUrl, key, ts, ts, threatId, key, dedupSince, threatId, ...NO_AUTO_CAPTURE_FEED_LIST);
 }
 
 /** Record that `threatId` was reported for `targetKey` — whether or not the
