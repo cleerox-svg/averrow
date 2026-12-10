@@ -1305,8 +1305,8 @@ export const REPO_MANIFEST: RepoInventory = {
       "path": "packages/averrow-worker/src/feeds/urlscanio.ts",
       "source_type": "api",
       "schedule": null,
-      "loc": 460,
-      "last_modified": "2026-12-10T04:18:45.027Z"
+      "loc": 468,
+      "last_modified": "2026-12-10T04:27:33.613Z"
     },
     {
       "name": "virustotal",

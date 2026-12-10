@@ -5,7 +5,8 @@
 // Site Script Watch keep treating them as the brand's own).
 import { describe, it, expect } from "vitest";
 import {
-  PATH_HOSTED_USER_CONTENT_APEXES, SHARED_HOSTING_DOMAINS, isUnderSharedHosting, isUserContentHost,
+  PATH_HOSTED_USER_CONTENT_APEXES, PATH_HOSTED_SHARED_HOSTS, SHARED_HOSTING_DOMAINS, isUnderSharedHosting,
+  isUserContentHost, isPathHostedContentHost,
   resolveOfficialDomain, type OfficialDomainRow,
 } from "../src/lib/safeDomains";
 
@@ -35,6 +36,17 @@ describe("isUserContentHost", () => {
       expect(SHARED_HOSTING_DOMAINS.has(apex), apex).toBe(false);
       expect(isUnderSharedHosting(apex), apex).toBe(false);
     }
+  });
+});
+
+describe("path-hosted content hosts", () => {
+  it("every PATH_HOSTED_SHARED_HOSTS entry is also shared hosting; the content-host check covers both lists", () => {
+    for (const h of PATH_HOSTED_SHARED_HOSTS) expect(SHARED_HOSTING_DOMAINS.has(h), h).toBe(true);
+    for (const h of ["drive.google.com", "forms.gle", "1drv.ms", "onedrive.live.com", "dropbox.com", "www.dropbox.com"]) {
+      expect(isPathHostedContentHost(h), h).toBe(true);
+    }
+    // Tenant-subdomain shared hosting is not path-hosted.
+    for (const h of ["acme.myshopify.com", "x.github.io", "google.com"]) expect(isPathHostedContentHost(h), h).toBe(false);
   });
 });
 

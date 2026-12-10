@@ -13,7 +13,7 @@ import {
   urlscanio, URLSCAN_QUERY, URLSCAN_PAGE_SIZE, URLSCAN_MAX_PAGES, URLSCAN_CONFIDENCE,
   URLSCAN_CAP_GAP_MINUTES, parseUrlscanResult, pickThreatType, buildSearchUrl, dropBrandOwnedHosts,
   sanitizeSubmittedUrl, brandOwnedMatch, shouldSkipAsBrandOwned, keepParamName, redactPathSegment,
-  BRAND_LOOKUP_RETRIES,
+  BRAND_LOOKUP_RETRIES, isOffRoot,
 } from "../src/feeds/urlscanio";
 import type { OfficialDomainRow } from "../src/lib/safeDomains";
 import { feedModules } from "../src/feeds";
@@ -354,6 +354,42 @@ describe("urlscanio feed", () => {
     const okta = [row("okta.com", { trusted: 1 })];
     expect(shouldSkipAsBrandOwned("www.okta.com", "https://www.okta.com/login", okta)).toBe(true);
     expect(shouldSkipAsBrandOwned("acme.okta.com", "https://acme.okta.com/login", okta)).toBe(false);
+  });
+
+  it("path-hosted shared hosts that are trusted canonicals: user content off the root is kept, the root is skipped", () => {
+    const row = (domain: string, o: Partial<OfficialDomainRow> = {}): OfficialDomainRow =>
+      ({ domain, brand_id: `b_${domain}`, brand_name: null, source: "canonical_domain", trusted: 1, brand_claimed: 0, ...o });
+    const rows = [row("drive.google.com"), row("onedrive.live.com"), row("1drv.ms"), row("forms.gle")];
+    const keep = [
+      ["drive.google.com", "https://drive.google.com/file/d/1AbC/view"],
+      ["forms.gle", "https://forms.gle/AbCd1234"],
+      ["1drv.ms", "https://1drv.ms/u/s!AbCdEf"],
+      ["onedrive.live.com", "https://onedrive.live.com/?cid="],  // query-only counts as off-root
+    ] as const;
+    for (const [h, u] of keep) expect(shouldSkipAsBrandOwned(h, u, rows), u).toBe(false);
+    expect(shouldSkipAsBrandOwned("drive.google.com", "https://drive.google.com/", rows)).toBe(true);
+    expect(shouldSkipAsBrandOwned("onedrive.live.com", "https://onedrive.live.com", rows)).toBe(true);
+    expect(isOffRoot("https://onedrive.live.com/?cid=")).toBe(true);
+    expect(isOffRoot("https://onedrive.live.com/")).toBe(false);
+    expect(isOffRoot("https://onedrive.live.com/#x")).toBe(false);
+  });
+
+  it("end to end: the four prod-shaped user-content URLs survive sanitizing and the guard", async () => {
+    const sub = (i: number, url: string) => result(i, ["phishing"], { task: { url, uuid: `u${i}` }, page: {} });
+    globalThis.fetch = vi.fn(async () => page([
+      sub(1, "https://drive.google.com/file/d/1AbCdEfGh/view?usp=sharing"),
+      sub(2, "https://forms.gle/AbCd1234"),
+      sub(3, "https://1drv.ms/u/s!AbCdEf"),
+      sub(4, "https://onedrive.live.com/?cid=ABC123&id=XYZ"),
+      sub(5, "https://drive.google.com/"),
+    ])) as unknown as typeof fetch;
+    const canon = (domain: string): OfficialRow =>
+      ({ domain, brand_id: `b_${domain}`, brand_name: domain, source: "canonical_domain", trusted: 1, brand_claimed: 0 });
+    const h = makeEnv({}, { rows: ["drive.google.com", "onedrive.live.com", "1drv.ms", "forms.gle"].map(canon) });
+    const r = await urlscanio.ingest(CTX(h.env));
+    expect(h.inserted.map((a) => a[COL_DOMAIN]).sort()).toEqual(["1drv.ms", "drive.google.com", "forms.gle", "onedrive.live.com"]);
+    expect(h.inserted.map((a) => a[COL_URL])).not.toContain("https://drive.google.com/");
+    expect(r.warning).toMatch(/1 submission\(s\) of a brand's own domain skipped/);
   });
 
   it("the brand-domain lookup FAILS CLOSED: the pull fails and nothing is inserted", async () => {

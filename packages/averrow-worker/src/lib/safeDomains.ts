@@ -112,13 +112,20 @@ export const TRUSTED_BRAND_CANONICAL_SQL =
   `WHEN b.tier = 'customer' OR b.source IN (${sqlList(TRUSTED_BRAND_SOURCES)}) ` +
   `OR b.tranco_rank <= ${TRUSTED_TRANCO_RANK_MAX} THEN 1 ELSE 0 END`;
 
-/** SQL: 1 when the `b` (brands) row is held by an org or on the staff watchlist.
- *  Both probes are index seeks (idx_ob_brand / idx_org_brands_brand on
- *  org_brands(brand_id); monitored_brands' PK (brand_id, tenant_id)). No binds. */
+/** SQL: 1 when the `b` (brands) row is held by an org or on the STAFF
+ *  watchlist. A monitored_brands row counts only when a staff user added it
+ *  (`users.role <> 'client'`): the unauthenticated public monitor
+ *  (POST /api/v1/public/monitor) writes rows with added_by='self_service',
+ *  which must never claim a domain. Every probe is an index seek
+ *  (idx_ob_brand / idx_org_brands_brand on org_brands(brand_id);
+ *  monitored_brands' PK (brand_id, tenant_id); users' PK — a scalar
+ *  subquery, so the planner can't flatten it into a scan of users; an
+ *  added_by with no users row reads as 'client'). No binds. */
 export const BRAND_CLAIMED_SQL =
   `CASE WHEN b.id IS NOT NULL AND (` +
   `EXISTS (SELECT 1 FROM org_brands ob WHERE ob.brand_id = b.id) OR ` +
-  `EXISTS (SELECT 1 FROM monitored_brands mb WHERE mb.brand_id = b.id AND mb.removed_at IS NULL)` +
+  `EXISTS (SELECT 1 FROM monitored_brands mb WHERE mb.brand_id = b.id AND mb.removed_at IS NULL ` +
+  `AND COALESCE((SELECT u.role FROM users u WHERE u.id = mb.added_by), 'client') <> 'client')` +
   `) THEN 1 ELSE 0 END`;
 
 /** SQL: 1 when the `s` (brand_safe_domains) row is a human decision. */
@@ -229,6 +236,31 @@ export const PATH_HOSTED_USER_CONTENT_APEXES: ReadonlySet<string> = new Set([
 /** Is `host` one of PATH_HOSTED_USER_CONTENT_APEXES or under one? */
 export function isUnderPathHostedApex(host: string): boolean {
   return findHostSuffix(host, PATH_HOSTED_USER_CONTENT_APEXES) !== null;
+}
+
+/**
+ * The SHARED_HOSTING_DOMAINS entries whose users' content lives in the PATH
+ * (drive.google.com/file/d/<id>, forms.gle/<code>, 1drv.ms/u/s!…,
+ * onedrive.live.com/?cid=…), not in a tenant subdomain. Several are TRUSTED
+ * brand canonicals in prod (drive.google.com manual, onedrive.live.com
+ * curated, 1drv.ms and forms.gle by Tranco rank), so an exact match must not
+ * by itself make a user's file "the vendor's own page". Every entry is also
+ * in SHARED_HOSTING_DOMAINS (pinned by a test).
+ */
+export const PATH_HOSTED_SHARED_HOSTS: ReadonlySet<string> = new Set([
+  "sites.google.com", "docs.google.com", "drive.google.com", "forms.gle", "script.google.com",
+  "usercontent.google.com", "storage.googleapis.com", "firebasestorage.googleapis.com",
+  "1drv.ms", "onedrive.live.com", "forms.office.com", "forms.microsoft.com", "sway.office.com",
+  "app.box.com",
+]);
+
+/**
+ * Is `host` a host whose users' content is addressed by PATH — under
+ * PATH_HOSTED_USER_CONTENT_APEXES or PATH_HOSTED_SHARED_HOSTS? On these, a
+ * non-root URL is a user's content and its root is the vendor's page.
+ */
+export function isPathHostedContentHost(host: string): boolean {
+  return isUnderPathHostedApex(host) || findHostSuffix(host, PATH_HOSTED_SHARED_HOSTS) !== null;
 }
 
 /**

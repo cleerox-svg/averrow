@@ -3,7 +3,7 @@ import { threatId64 } from "./types";
 import { bulkInsertThreats } from "../lib/feedRunner";
 import { readCappedText } from "../lib/capped-body";
 import {
-  hostAndParents, isUnderPathHostedApex, isUnderSharedHosting, loadOfficialDomainMatches, normalizeHost,
+  hostAndParents, isPathHostedContentHost, isUnderSharedHosting, loadOfficialDomainMatches, normalizeHost,
   type OfficialDomainRow,
 } from "../lib/safeDomains";
 import { D1_OVERLOAD_RETRY_BASE_MS, withD1Retry } from "../lib/d1-retry";
@@ -69,13 +69,16 @@ import { D1_OVERLOAD_RETRY_BASE_MS, withD1Retry } from "../lib/d1-retry";
  * its host matches an OWNED row — a TRUSTED official domain (the
  * TRUSTED_* definition alert triage uses) or a CLAIMED brand's
  * canonical_domain / safe domain (an org_brands row, or a monitored_brands
- * row with removed_at NULL), whatever the brand's source or tier. Unclaimed
+ * row with removed_at NULL added by a STAFF user — never the public
+ * monitor's self_service rows), whatever the brand's source or tier. Unclaimed
  * untrusted brands never count (an analyst / public-assess brand's canonical
  * may be the phishing domain; the Tranco catalog holds typosquats). An exact
  * (www-insensitive) match is skipped even on shared hosting; a subdomain
  * match is skipped unless the host is under SHARED_HOSTING_DOMAINS (another
- * tenant / user); a host under PATH_HOSTED_USER_CONTENT_APEXES (dropbox.com,
- * bit.ly, typeform.com …) is kept when its path is not the root. Indexed
+ * tenant / user); a path-hosted content host (PATH_HOSTED_USER_CONTENT_APEXES
+ * dropbox.com, bit.ly, typeform.com …; PATH_HOSTED_SHARED_HOSTS
+ * drive.google.com, forms.gle, 1drv.ms, onedrive.live.com …) is kept off the
+ * root (a path or a query), even on an exact trusted match. Indexed
  * lookup, ≤ 99 binds per statement, retried on transient D1 errors with the
  * overload backoff; it FAILS CLOSED — a lookup that still fails fails the
  * pull (nothing inserted; the 3 h window re-reads next run).
@@ -248,7 +251,7 @@ export interface OwnedMatch { domain: string; exact: boolean }
  * Exact matches win. A row is owned only when it is TRUSTED (the
  * TRUSTED_SAFE_DOMAIN_SQL / TRUSTED_BRAND_CANONICAL_SQL definition) or its
  * brand is CLAIMED (an org_brands row, or a monitored_brands row with
- * removed_at NULL) — whatever its source or tier. Nothing else counts: an
+ * removed_at NULL added by a staff user) — whatever its source or tier. Nothing else counts: an
  * unclaimed analyst / public-assess brand's canonical may be the phishing
  * domain itself, and the Tranco catalog contains typosquats. A `*.` wildcard
  * row covers strict subdomains only.
@@ -274,12 +277,13 @@ export function brandOwnedMatch(host: string, rows: readonly OfficialDomainRow[]
   return sub;
 }
 
-/** Path other than "/" or empty (query and fragment ignored). */
-function hasNonRootPath(url: string | null | undefined): boolean {
+/** Not the root: a path other than "/" or empty, OR a query
+ *  (onedrive.live.com/?cid=… is a user's file). Fragment ignored. */
+export function isOffRoot(url: string | null | undefined): boolean {
   if (!url) return false;
   try {
-    const p = new URL(url).pathname;
-    return p !== "" && p !== "/";
+    const u = new URL(url);
+    return (u.pathname !== "" && u.pathname !== "/") || u.search !== "";
   } catch {
     return false;
   }
@@ -288,9 +292,13 @@ function hasNonRootPath(url: string | null | undefined): boolean {
 /**
  * PURE. Skip this submission as a brand's own page?
  *   - no owned match → keep;
- *   - host under PATH_HOSTED_USER_CONTENT_APEXES (dropbox.com, bit.ly,
- *     typeform.com …) with a non-root path → keep (a user's file / form /
- *     short link); its root (`www.dropbox.com/`) is the vendor's → skip;
+ *   - path-hosted content host (`isPathHostedContentHost`: the
+ *     PATH_HOSTED_USER_CONTENT_APEXES dropbox.com, bit.ly, typeform.com …
+ *     and the PATH_HOSTED_SHARED_HOSTS drive.google.com, forms.gle, 1drv.ms,
+ *     onedrive.live.com …) off the root (`isOffRoot`: a path, or a query) →
+ *     keep (a user's file / form / short link) even on an exact trusted
+ *     match; its root (`www.dropbox.com/`, `drive.google.com/`) is the
+ *     vendor's → skip;
  *   - exact match → skip, even on shared hosting (acme.myshopify.com with a
  *     manual safe domain; www.okta.com, slack.com);
  *   - subdomain match on a shared-hosting host (other.myshopify.com,
@@ -300,7 +308,7 @@ function hasNonRootPath(url: string | null | undefined): boolean {
 export function shouldSkipAsBrandOwned(host: string, url: string | null | undefined, rows: readonly OfficialDomainRow[]): boolean {
   const m = brandOwnedMatch(host, rows);
   if (!m) return false;
-  if (isUnderPathHostedApex(host) && hasNonRootPath(url)) return false;
+  if (isPathHostedContentHost(host) && isOffRoot(url)) return false;
   if (m.exact) return true;
   return !isUnderSharedHosting(host);
 }

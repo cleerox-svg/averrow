@@ -6,7 +6,12 @@
 // lookup failed with anything but a 429 (a dead IP never pins the walk),
 // but never past an un-tried one; a short page or a stale walk restarts at
 // the top; an unusable index hint returns an empty page (never unhinted).
-import { describe, it, expect, vi, afterEach } from "vitest";
+//
+// Speed: the file migrates ONE in-memory DB (beforeAll) and clears the
+// tables these tests touch before each test, seeds in one transaction, and
+// makes batchGeoLookup's 300 ms inter-request pause instant — the cap test
+// alone used to spend ~3.9 s sleeping and timed out in CI at 5 s.
+import { describe, it, expect, vi, afterEach, beforeAll, beforeEach } from "vitest";
 import { hasSqlite, openMigratedDb, d1FromSqlite, fakeKv, type SqliteDb } from "./sqlite-d1-harness";
 import {
   fillMissingProviders, PROVIDER_FILL_SELECT_SQL, PROVIDER_FILL_CURSOR_KEY, PROVIDER_FILL_LOOKUPS,
@@ -21,12 +26,26 @@ const plan = (raw: SqliteDb, sql: string, ...binds: unknown[]): string =>
   (raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...binds) as Array<{ detail: string }>)
     .map((r) => r.detail).join(" | ");
 
+let shared: SqliteDb | null = null;
+/** The file's migrated DB, emptied of the rows earlier tests wrote. */
+function openMigratedDbShared(): SqliteDb {
+  if (!shared) shared = openMigratedDb();
+  return shared;
+}
+
 function seed(raw: SqliteDb, rows: Array<{ id: string; ip: string | null; lat: number | null; priv?: number; provider?: string | null; at: string }>) {
   const ins = raw.prepare(
     `INSERT INTO threats (id, source_feed, threat_type, ip_address, lat, lng, is_private_ip, hosting_provider_id, created_at)
      VALUES (?, 'feed', 'phishing', ?, ?, ?, ?, ?, ?)`,
   );
-  for (const r of rows) ins.run(r.id, r.ip, r.lat, r.lat, r.priv ?? 0, r.provider ?? null, r.at);
+  raw.exec("BEGIN");
+  try {
+    for (const r of rows) ins.run(r.id, r.ip, r.lat, r.lat, r.priv ?? 0, r.provider ?? null, r.at);
+    raw.exec("COMMIT");
+  } catch (err) {
+    raw.exec("ROLLBACK");
+    throw err;
+  }
 }
 
 /** ipinfo stub: org "AS64500 Example Hosting" for every IP except `noOrg`; `status` overrides per IP. */
@@ -49,8 +68,18 @@ const cursorOf = async (env: Env) =>
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe.skipIf(!hasSqlite())("provider fill (Cartographer Phase 1b)", () => {
+  beforeAll(() => { openMigratedDbShared(); });
+  beforeEach(() => {
+    shared?.exec("DELETE FROM threats; DELETE FROM hosting_providers;");
+    // batchGeoLookup pauses 300 ms between ipinfo requests; run it at once.
+    // (Only that pause is replaced — a zero/absent delay keeps real timing.)
+    const realSetTimeout = globalThis.setTimeout;
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...a: unknown[]) => void, ms?: number, ...a: unknown[]) =>
+      ms === 300 ? realSetTimeout(fn, 0, ...a) : realSetTimeout(fn, ms, ...a)) as unknown as typeof setTimeout);
+  });
+
   it("the page is a descending range seek on idx_threats_ip_no_provider with no temp sort", () => {
-    const raw = openMigratedDb();
+    const raw = openMigratedDbShared();
     const p = plan(raw, PROVIDER_FILL_SELECT_SQL, "9999-12-31 23:59:59", Number.MAX_SAFE_INTEGER, FLOOR);
     expect(p).toMatch(/SEARCH threats USING INDEX idx_threats_ip_no_provider \(created_at>\? AND created_at<\?\)/);
     expect(p).not.toMatch(/TEMP B-TREE/);
@@ -59,7 +88,7 @@ describe.skipIf(!hasSqlite())("provider fill (Cartographer Phase 1b)", () => {
 
   it("fills only rows with coordinates and a public IP, newest first; never reads rows older than 7 days", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: NOW });
-    const raw = openMigratedDb();
+    const raw = openMigratedDbShared();
     seed(raw, [
       { id: "a", ip: "198.51.100.1", lat: 1, at: "2026-12-01 00:00:01" },
       { id: "b", ip: "198.51.100.2", lat: null, at: "2026-12-01 00:00:02" }, // Phase 0/1's job
@@ -83,7 +112,7 @@ describe.skipIf(!hasSqlite())("provider fill (Cartographer Phase 1b)", () => {
 
   it("caps lookups per run and continues below the last handled row (no re-pick of attempted rows)", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: NOW });
-    const raw = openMigratedDb();
+    const raw = openMigratedDbShared();
     const rows = Array.from({ length: PROVIDER_FILL_LOOKUPS + 5 }, (_, i) => ({
       id: `r${String(i).padStart(2, "0")}`, ip: `198.51.100.${i + 1}`, lat: 1,
       at: `2026-12-01 00:00:${String(i).padStart(2, "0")}`,
@@ -106,7 +135,7 @@ describe.skipIf(!hasSqlite())("provider fill (Cartographer Phase 1b)", () => {
 
   it("a non-429 failure counts as handled: the cursor moves past it", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: NOW });
-    const raw = openMigratedDb();
+    const raw = openMigratedDbShared();
     seed(raw, [
       { id: "a", ip: "198.51.100.1", lat: 1, at: "2026-12-01 00:00:01" },
       { id: "b", ip: "198.51.100.2", lat: 1, at: "2026-12-01 00:00:02" },
@@ -120,7 +149,7 @@ describe.skipIf(!hasSqlite())("provider fill (Cartographer Phase 1b)", () => {
 
   it("a failed lookup on the only candidate does not pin the walk", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: NOW });
-    const raw = openMigratedDb();
+    const raw = openMigratedDbShared();
     const rows = Array.from({ length: 200 }, (_, i) => ({
       id: `r${String(i).padStart(3, "0")}`, ip: i === 199 ? "198.51.100.1" : "198.51.100.2", lat: i === 199 ? 1 : null,
       at: `2026-12-01 00:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}`,
@@ -135,7 +164,7 @@ describe.skipIf(!hasSqlite())("provider fill (Cartographer Phase 1b)", () => {
 
   it("a 429 stops the cursor before the rate-limited row (retried next run)", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: NOW });
-    const raw = openMigratedDb();
+    const raw = openMigratedDbShared();
     seed(raw, [
       { id: "a", ip: "198.51.100.1", lat: 1, at: "2026-12-01 00:00:01" },
       { id: "b", ip: "198.51.100.2", lat: 1, at: "2026-12-01 00:00:02" },
@@ -149,7 +178,7 @@ describe.skipIf(!hasSqlite())("provider fill (Cartographer Phase 1b)", () => {
 
   it("a walk older than the reset period restarts at the newest row", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: NOW });
-    const raw = openMigratedDb();
+    const raw = openMigratedDbShared();
     seed(raw, [{ id: "a", ip: "198.51.100.1", lat: 1, at: "2026-12-03 11:00:00" }]);
     const calls = mockIpinfo();
     const stale = { c: "2026-11-28 00:00:00", r: 1, s: NOW - (PROVIDER_FILL_SWEEP_RESET_HOURS + 1) * 3_600_000 };
