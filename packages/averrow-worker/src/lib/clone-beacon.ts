@@ -49,11 +49,9 @@
 
 import type { Env } from "../types";
 import {
-  OFFICIAL_DOMAIN_KEYS_PER_QUERY,
   SHARED_HOSTING_DOMAINS,
   findHostSuffix,
   hostAndParents,
-  isPathHostedContentHost,
   normalizeHost,
   resolveOfficialDomain,
   type OfficialDomainRow,
@@ -286,6 +284,15 @@ export interface BrandOfficialRow {
 }
 
 /**
+ * Keys per loadBrandOfficialRows statement. Each key binds three times (plain,
+ * `*.` wildcard, canonical) plus two brand ids, so 32 keys = 98 binds, under
+ * D1's 100-bind cap. (OFFICIAL_DOMAIN_KEYS_PER_QUERY is sized for a
+ * different statement shape: 33 here would be 101 binds and throw for a host
+ * with 34+ labels, turning a deep-subdomain clone into `unknown`.)
+ */
+export const BRAND_OFFICIAL_KEYS_PER_QUERY = 32;
+
+/**
  * Every brand_safe_domains row (plain or `*.` wildcard) and the canonical
  * domain of `brandId` that `host` equals or sits under. One statement for a
  * normal host. Reads only (a read session is fine). Throws on a D1 error —
@@ -298,8 +305,8 @@ export async function loadBrandOfficialRows(
 ): Promise<BrandOfficialRow[]> {
   const keys = hostAndParents(host);
   const out: BrandOfficialRow[] = [];
-  for (let i = 0; i < keys.length; i += OFFICIAL_DOMAIN_KEYS_PER_QUERY) {
-    const chunk = keys.slice(i, i + OFFICIAL_DOMAIN_KEYS_PER_QUERY);
+  for (let i = 0; i < keys.length; i += BRAND_OFFICIAL_KEYS_PER_QUERY) {
+    const chunk = keys.slice(i, i + BRAND_OFFICIAL_KEYS_PER_QUERY);
     const safeKeys = [...chunk, ...chunk.map((k) => `*.${k}`)];
     const ph = (n: number) => Array.from({ length: n }, () => "?").join(",");
     const res = await db.prepare(
@@ -321,10 +328,12 @@ export async function loadBrandOfficialRows(
  * resolveOfficialDomain with every row treated as trusted (they are all the
  * beacon's own brand), which keeps its rules: exact match always (`www.`
  * ignored); subdomain only when the host is not user content and the key is
- * not under shared hosting. Path-hosted content hosts are never official.
+ * not under shared hosting. A path-hosted content host (sites.google.com …)
+ * is official only on an exact match with one of the brand's own rows, which
+ * matters only for a brand that IS such a host; resolveOfficialDomain already
+ * refuses subdomain matches for user content.
  */
 export function isBrandOfficialHost(host: string, brandId: string, rows: readonly BrandOfficialRow[]): boolean {
-  if (isPathHostedContentHost(host)) return false;
   const asTrusted: OfficialDomainRow[] = rows.map((r) => ({
     domain: r.domain, brand_id: brandId, brand_name: null, source: r.source, trusted: 1,
   }));
@@ -851,7 +860,11 @@ function parseCachedPositive(raw: string | null): { value: CloneBeaconRecord; re
 
 export interface CloneBeaconLookupDeps {
   kv: KVNamespace;
-  /** A read session is fine: this only reads. */
+  /**
+   * Pass the PRIMARY database binding, not a read session: a lagging replica could
+   * return a row from before a revocation with a readAt after the
+   * invalidation marker, re-caching a revoked beacon for up to 5 minutes.
+   */
   db: Pick<D1Database, "prepare">;
   /** Injected clock (tests). */
   nowMs?: () => number;

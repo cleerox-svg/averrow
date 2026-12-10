@@ -179,8 +179,10 @@ describe("classifyBeaconHit", () => {
     ["acme.github.io", "official"], // exact match under shared hosting
     ["evil.acme.github.io", "clone"], // no subdomain trust under shared hosting
     ["evil.vercel.app", "clone"], // key IS shared hosting: exact only
-    // Path-hosted user content is never official, even with a brand row.
-    ["sites.google.com", "clone"],
+    // Path-hosted user content: official only on an exact brand row (a brand
+    // that IS such a host); subdomains never.
+    ["sites.google.com", "official"],
+    ["evil.sites.google.com", "clone"],
     ["docs.google.com", "clone"],
     ["acme-login.example.net", "clone"],
     ["example.translate.goog", "benign_proxy"],
@@ -243,6 +245,24 @@ describe("classifyBeaconHit", () => {
     for (const h of ["averrow.com", "averrow.ca", "trustradar.ca", "lrxradar.com", "cleerox.workers.dev", "translate.goog"]) {
       expect(BENIGN_PROXY_HOSTS.has(h)).toBe(true);
     }
+  });
+});
+
+describe("loadBrandOfficialRows bind cap", () => {
+  it("keeps every statement under D1's 100-bind limit for a very deep host", async () => {
+    const host = `${Array.from({ length: 120 }, () => "a").join(".")}.evil.com`;
+    const bindCounts: number[] = [];
+    const db = {
+      prepare: (_sql: string) => ({
+        bind: (...args: unknown[]) => {
+          bindCounts.push(args.length);
+          return { all: async () => ({ results: [] }) };
+        },
+      }),
+    } as unknown as Pick<D1Database, "prepare">;
+    await loadBrandOfficialRows(db, "b1", host);
+    expect(bindCounts.length).toBeGreaterThan(1);
+    expect(Math.max(...bindCounts)).toBeLessThanOrEqual(100);
   });
 });
 
