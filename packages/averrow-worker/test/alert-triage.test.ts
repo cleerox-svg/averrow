@@ -839,6 +839,24 @@ const NOW = Date.parse("2026-10-05T00:00:00Z");
 const ctx = (officialRows: OfficialDomainRow[], extra: { registrationEvidence?: string | null } = {}) =>
   ({ officialRows, nowMs: NOW, ...extra });
 
+describe("decideLookalikeRegistrationTriage — user-content hosts are never an official subdomain", () => {
+  it("a page on sites.google.com / docs.google.com / storage.googleapis.com is kept, not dismissed via google.com / googleapis.com", () => {
+    const rows = [trustedCanon("google.com", "brand_google", "Google"), trustedCanon("googleapis.com", "brand_gapis", "Google APIs")];
+    for (const host of ["sites.google.com", "docs.google.com", "drive.google.com", "storage.googleapis.com", "x.googleusercontent.com"]) {
+      expect(decideLookalikeRegistrationTriage({ lookalike_domain: host }, ctx(rows)).action, host).toBe("keep");
+    }
+    // An ordinary official subdomain still dismisses.
+    expect(decideLookalikeRegistrationTriage({ lookalike_domain: "mail.google.com" }, ctx(rows)).action).toBe("dismiss");
+  });
+
+  it("subdomains of path-hosted brand apexes (dropbox.com, box.com) are refused; the apex itself still dismisses", () => {
+    const rows = [trustedCanon("dropbox.com", "brand_dbx", "Dropbox"), trustedCanon("box.com", "brand_box", "Box")];
+    expect(decideLookalikeRegistrationTriage({ lookalike_domain: "paper.dropbox.com" }, ctx(rows)).action).toBe("keep");
+    expect(decideLookalikeRegistrationTriage({ lookalike_domain: "acme.app.box.com" }, ctx(rows)).action).toBe("keep");
+    expect(decideLookalikeRegistrationTriage({ lookalike_domain: "dropbox.com" }, ctx(rows)).action).toBe("dismiss");
+  });
+});
+
 describe("decideLookalikeRegistrationTriage — trusted official domain dismisses", () => {
   it("dismisses on a trusted canonical match (zoom.com flagged as a lookalike of zoom.us)", () => {
     const d = decideLookalikeRegistrationTriage({ lookalike_domain: "zoom.com" }, ctx([trustedCanon("zoom.com", "brand_zoom_com", "Zoom")]));

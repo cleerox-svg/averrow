@@ -15,7 +15,7 @@ describe("ruleBasedClassify — confidence by source_feed", () => {
     ["urlhaus", 80], ["openphish", 80], ["phishing_database", 80], ["phishstats", 80],
     ["tweetfeed", 70], ["mastodon_ioc", 70], ["otx_alienvault", 70], ["digitalside_osint", 70], ["circl_osint", 70],
     ["ct_logs", 50], ["typosquat_scanner", 50], ["nrd_hagezi", 50],
-    ["dshield", 60], ["blocklist_de", 60], ["some_new_feed", 60],
+    ["dshield", 60], ["blocklist_de", 60], ["urlscanio", 60], ["some_new_feed", 60],
   ])("%s with a known type → %i", (feed, expected) => {
     expect(ruleBasedClassify({ sourceFeed: feed, threatType: "phishing" }).confidence).toBe(expected);
   });

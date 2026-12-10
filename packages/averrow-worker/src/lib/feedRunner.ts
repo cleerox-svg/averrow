@@ -27,10 +27,15 @@ import { isPrivateIP } from "./geoip";
 import { withD1Retry, isD1OverloadError, D1_OVERLOAD_RETRY_BASE_MS, type D1RetryOptions } from "./d1-retry";
 import { computeBackoffRetryAt, FEED_RETRY_LADDER } from "./backoff";
 import { tagThreat, needsBrandTokens, loadBrandTokens, isIdpFamilyTag } from "./idp-tagging";
-import { enqueueAutoCaptures } from "./page-capture";
+import { enqueueAutoCaptures, NO_AUTO_CAPTURE_FEEDS } from "./page-capture";
 import { withD1Meter } from "./d1-meter";
 import { familyStore, resolveFamily, telemetryDbFor, telemetryStore, type TelemetryHandle, type TelemetryRoute } from "./db-route";
 import { byDesc, historyParts, unionFirst } from "./telemetry-read";
+
+// Feeds whose rows are never auto-enqueued for page capture. Defined (and
+// enforced in SQL) in lib/page-capture.ts; checked here too so the insert
+// paths spare the statements. Re-exported for existing importers.
+export { NO_AUTO_CAPTURE_FEEDS };
 
 // ─── Deduplication ───────────────────────────────────────────────
 
@@ -165,9 +170,10 @@ export async function insertThreat(db: D1Database, threat: ThreatRow): Promise<b
   // Phishing page capture (lib/page-capture.ts): a NEW IdP-family threat is
   // queued for a headless-browser capture. One cheap INSERT … WHERE NOT
   // EXISTS; never awaits the browser; never throws.
-  if (inserted && isIdpFamilyTag(tagThreat(threat, brandTokens))) {
+  if (inserted && !NO_AUTO_CAPTURE_FEEDS.has(threat.source_feed) && isIdpFamilyTag(tagThreat(threat, brandTokens))) {
     await enqueueAutoCaptures(db, [{
       threatId: threat.id, maliciousUrl: threat.malicious_url, maliciousDomain: threat.malicious_domain,
+      sourceFeed: threat.source_feed,
     }]);
   }
 
@@ -270,7 +276,9 @@ export async function bulkInsertThreats(
           const brandId = rows[i + k]?.target_brand_id;
           if (brandId) brandBumps.set(brandId, (brandBumps.get(brandId) ?? 0) + changed);
           const row = rows[i + k];
-          if (row && isIdpFamilyTag(tagThreat(row, rowTokens[i + k]))) captureCandidates.push(row);
+          if (row && !NO_AUTO_CAPTURE_FEEDS.has(row.source_feed) && isIdpFamilyTag(tagThreat(row, rowTokens[i + k]))) {
+            captureCandidates.push(row);
+          }
         }
       }
     } catch (err) {
@@ -314,7 +322,7 @@ export async function bulkInsertThreats(
   // throws, never awaits the browser (lib/page-capture.ts).
   if (captureCandidates.length > 0) {
     await enqueueAutoCaptures(db, captureCandidates.map((r) => ({
-      threatId: r.id, maliciousUrl: r.malicious_url, maliciousDomain: r.malicious_domain,
+      threatId: r.id, maliciousUrl: r.malicious_url, maliciousDomain: r.malicious_domain, sourceFeed: r.source_feed,
     })));
   }
 

@@ -248,7 +248,7 @@ Same `requireStaff` gate; handler `handlers/observatoryEvents.ts`. Feeds the Int
 | GET | `/api/threats/:id` | Staff | Get threat detail. Also `infoblox_reference`: `null` unless the threat's domain (from `malicious_domain`, else the `malicious_url` host; exact, or a parent domain not under shared hosting) or `ip_address` is on a live Infoblox Threat Intel list (`infoblox_reference`, migration 0336), else `{ label_note, credit, licence_url, matches[] }` with each match `{ indicator, indicator_type, match: 'exact' \| 'parent_domain', infoblox_label, label_kind: 'actor' \| 'campaign', classification, detected_date, source_file, publication_url, updated_at }` (≤ 20). `infoblox_label` is Infoblox's published name, NOT an Averrow attribution; show `credit` with it (CC BY 4.0). Staff-only context: never shown to customers, never used by triage, scoring or attribution; best-effort, `null` on read error |
 | PATCH | `/api/threats/:id` | Admin | Update threat status |
 | POST | `/api/threats/enrich-geo` | Admin | Enrich threats with geo data |
-| POST | `/api/threats/enrich-all` | Admin | Full enrichment run |
+| POST | `/api/threats/enrich-all` | Admin | Full enrichment run (`runEnrichmentPipeline`: DNS, RDAP, brand match, CF rank, corroboration, count syncs). No GeoIP / ASN / hosting-provider stage since 2026-12-10 — that is Cartographer's; `geoEnriched` / `providersUpserted` stay in the response, always 0 |
 
 ## Feeds
 

@@ -1888,7 +1888,7 @@ export function isMatchableInput(raw: string): boolean {
  */
 export async function tagIdpAfterBrandMatch(
   db: D1Database,
-  row: { id: string; malicious_domain: string | null; malicious_url: string | null; technique: string | null },
+  row: { id: string; malicious_domain: string | null; malicious_url: string | null; technique: string | null; source_feed?: string | null },
   brand: Pick<BrandRow, "name" | "canonical_domain"> | undefined,
 ): Promise<void> {
   if (!brand) return;
@@ -1899,7 +1899,9 @@ export async function tagIdpAfterBrandMatch(
     // Newly IdP-tagged → page-capture queue (lib/page-capture.ts). Never
     // throws, never awaits the browser.
     if ((res.meta?.changes ?? 0) > 0 && isIdpFamilyTag(tag)) {
-      await enqueueAutoCaptures(db, [{ threatId: row.id, maliciousUrl: row.malicious_url, maliciousDomain: row.malicious_domain }]);
+      await enqueueAutoCaptures(db, [{
+        threatId: row.id, maliciousUrl: row.malicious_url, maliciousDomain: row.malicious_domain, sourceFeed: row.source_feed ?? null,
+      }]);
     }
   } catch {
     // Best-effort — the IdP backfill re-covers it.
@@ -2026,10 +2028,10 @@ export async function loadBrandsCached(env: { DB: D1Database; CACHE?: KVNamespac
 export async function enrichBrands(db: D1Database, cache?: KVNamespace): Promise<{ matched: number; total: number }> {
   // Candidates FIRST: when there are none, the catalog isn't needed at all.
   const rows = await db.prepare(
-    `SELECT id, malicious_domain, malicious_url, technique FROM threats
+    `SELECT id, malicious_domain, malicious_url, technique, source_feed FROM threats
      WHERE malicious_domain IS NOT NULL AND target_brand_id IS NULL
      LIMIT 500`,
-  ).all<{ id: string; malicious_domain: string; malicious_url: string | null; technique: string | null }>();
+  ).all<{ id: string; malicious_domain: string; malicious_url: string | null; technique: string | null; source_feed: string | null }>();
   const total = rows.results.length;
   if (total === 0) return { matched: 0, total: 0 };
 

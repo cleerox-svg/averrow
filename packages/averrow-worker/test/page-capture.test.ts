@@ -1077,7 +1077,9 @@ describe.skipIf(!hasSqlite())("page capture pipeline (real SQLite)", () => {
       // Context only: no alert, no severity / triage write, no other table touched.
       expect(createAlertSpy).not.toHaveBeenCalled();
       const writes = log.filter((l) => /^\s*(INSERT|UPDATE|DELETE)/i.test(l.sql)).map((l) => l.sql);
-      expect(writes.some((w) => /\b(alerts|threats)\b/i.test(w.replace(/page_capture\w*/g, "")))).toBe(false);
+      // The write's TARGET table (a page_captures INSERT may read threats in
+      // a guard subquery — NO_AUTO_CAPTURE_FEEDS — which is not a write).
+      expect(writes.some((w) => /^\s*(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:alerts|threats)\b/i.test(w))).toBe(false);
       expect(log.every((l) => !l.error)).toBe(true);
     });
 

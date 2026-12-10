@@ -112,15 +112,40 @@ export const TRUSTED_BRAND_CANONICAL_SQL =
   `WHEN b.tier = 'customer' OR b.source IN (${sqlList(TRUSTED_BRAND_SOURCES)}) ` +
   `OR b.tranco_rank <= ${TRUSTED_TRANCO_RANK_MAX} THEN 1 ELSE 0 END`;
 
+/** SQL: 1 when the `b` (brands) row is held by an org or on the STAFF
+ *  watchlist. A monitored_brands row counts only when a staff user added it
+ *  (`users.role <> 'client'`): the unauthenticated public monitor
+ *  (POST /api/v1/public/monitor) writes rows with added_by='self_service',
+ *  which must never claim a domain. Every probe is an index seek
+ *  (idx_ob_brand / idx_org_brands_brand on org_brands(brand_id);
+ *  monitored_brands' PK (brand_id, tenant_id); users' PK — a scalar
+ *  subquery, so the planner can't flatten it into a scan of users; an
+ *  added_by with no users row reads as 'client'). No binds. */
+export const BRAND_CLAIMED_SQL =
+  `CASE WHEN b.id IS NOT NULL AND (` +
+  `EXISTS (SELECT 1 FROM org_brands ob WHERE ob.brand_id = b.id) OR ` +
+  `EXISTS (SELECT 1 FROM monitored_brands mb WHERE mb.brand_id = b.id AND mb.removed_at IS NULL ` +
+  `AND COALESCE((SELECT u.role FROM users u WHERE u.id = mb.added_by), 'client') <> 'client')` +
+  `) THEN 1 ELSE 0 END`;
+
 /** SQL: 1 when the `s` (brand_safe_domains) row is a human decision. */
 export const TRUSTED_SAFE_DOMAIN_SQL =
   `CASE WHEN s.source IN (${sqlList(TRUSTED_SAFE_DOMAIN_SOURCES)}) THEN 1 ELSE 0 END`;
 
 /**
- * Domains whose SUBDOMAINS are handed to third parties (private public-
- * suffix style). `paypal-login.github.io` is NOT owned by GitHub, so the
- * subdomain branch never applies when the matched key is, or sits under,
- * one of these. An exact match still can.
+ * Domains whose SUBDOMAINS (or, for the path-hosted group below, PATHS) are
+ * handed to third parties (private public-suffix style).
+ * `paypal-login.github.io` is NOT owned by GitHub, so the subdomain branch
+ * of `resolveOfficialDomain` never applies when the matched key is, or sits
+ * under, one of these, nor when the HOST being resolved sits under one
+ * (docs.google.com is not "a subdomain of google.com" for trust purposes).
+ * An exact match still can.
+ *
+ * Only add a host whose content belongs to its users, never a brand's own
+ * apex: other readers (DMARC enrollment, BIMI, Site Script Watch, the
+ * app-store autofill) treat a canonical domain under this list as not the
+ * brand's own. Path-hosted apexes that ARE a brand's canonical domain
+ * (dropbox.com, box.com, bit.ly) go in PATH_HOSTED_USER_CONTENT_APEXES.
  */
 export const SHARED_HOSTING_DOMAINS: ReadonlySet<string> = new Set([
   "github.io", "gitlab.io", "gitbook.io", "readthedocs.io", "webflow.io",
@@ -150,6 +175,20 @@ export const SHARED_HOSTING_DOMAINS: ReadonlySet<string> = new Set([
   "cpanel.site", "hostingersite.com", "meusitehostgator.com.br", "misitiohostgator.com",
   "mybluehost.me", "linodeobjects.com", "linodeusercontent.com",
   "firebaseio.com", "firebasedatabase.app", "myqcloud.com", "tcloudbaseapp.com",
+  // Path-hosted user content (2026-12-10): one host, many unrelated users'
+  // documents / files / forms addressed by PATH (docs.google.com/forms/d/…,
+  // raw.githubusercontent.com/<user>/…). Each entry is a vendor SUB-host or
+  // user-content-only domain, not a vendor's apex, so it is not expected to
+  // be a brand canonical_domain (not verified against prod brands — a brand
+  // whose canonical is one of these would be treated as shared hosting by
+  // DMARC / BIMI / Site Script Watch). A page here is the user's, not the
+  // vendor's.
+  // (sites.google.com is listed above with the site builders.)
+  "docs.google.com", "drive.google.com", "forms.gle", "googleusercontent.com",
+  "storage.googleapis.com", "firebasestorage.googleapis.com",
+  "githubusercontent.com", "dropboxusercontent.com", "app.box.com",
+  "1drv.ms", "onedrive.live.com", "forms.office.com", "forms.microsoft.com",
+  "script.google.com", "usercontent.google.com", "sway.office.com",
   // Identity-provider tenant hosts: acme-sso.okta.com is an attacker's
   // tenant, never an "official subdomain" of Okta / OneLogin / Auth0
   // (docs/IDP_IMPERSONATION_PLAN_2026-10.md). Same table the classifier uses.
@@ -174,6 +213,65 @@ export function findHostSuffix(host: string, suffixes: { has(key: string): boole
 /** Is `domain` a shared-hosting domain or under one? */
 export function isUnderSharedHosting(domain: string): boolean {
   return findHostSuffix(domain, SHARED_HOSTING_DOMAINS) !== null;
+}
+
+/**
+ * Brand apexes that ALSO serve their users' content by path
+ * (dropbox.com/s/<id>, bit.ly/<code>). They stay OUT of
+ * SHARED_HOSTING_DOMAINS because they are real brands' canonical domains
+ * (DMARC / BIMI / Site Script Watch must keep treating them as first-party).
+ * A host equal to or under one is user content for `isUserContentHost`.
+ */
+export const PATH_HOSTED_USER_CONTENT_APEXES: ReadonlySet<string> = new Set([
+  "dropbox.com", "box.com", "bit.ly", "tinyurl.com", "ow.ly", "linktr.ee",
+  "wetransfer.com", "we.tl", "notion.so", "mediafire.com", "pastebin.com",
+  // Form / design builders: anyone publishes at <acct>.typeform.com/to/<id>,
+  // form.jotform.com/<id>, www.canva.com/design/<id>. Here rather than in
+  // SHARED_HOSTING_DOMAINS because each apex is also the vendor's own site.
+  "typeform.com", "jotform.com", "canva.com",
+  // github.com / gitlab.com stay OUT on purpose: their own sign-in pages
+  // are what a tagged submission of them would be.
+]);
+
+/** Is `host` one of PATH_HOSTED_USER_CONTENT_APEXES or under one? */
+export function isUnderPathHostedApex(host: string): boolean {
+  return findHostSuffix(host, PATH_HOSTED_USER_CONTENT_APEXES) !== null;
+}
+
+/**
+ * The SHARED_HOSTING_DOMAINS entries whose users' content lives in the PATH
+ * (drive.google.com/file/d/<id>, forms.gle/<code>, 1drv.ms/u/s!…,
+ * onedrive.live.com/?cid=…), not in a tenant subdomain. Several are TRUSTED
+ * brand canonicals in prod (drive.google.com manual, onedrive.live.com
+ * curated, 1drv.ms and forms.gle by Tranco rank), so an exact match must not
+ * by itself make a user's file "the vendor's own page". Every entry is also
+ * in SHARED_HOSTING_DOMAINS (pinned by a test).
+ */
+export const PATH_HOSTED_SHARED_HOSTS: ReadonlySet<string> = new Set([
+  "sites.google.com", "docs.google.com", "drive.google.com", "forms.gle", "script.google.com",
+  "usercontent.google.com", "storage.googleapis.com", "firebasestorage.googleapis.com",
+  "1drv.ms", "onedrive.live.com", "forms.office.com", "forms.microsoft.com", "sway.office.com",
+  "app.box.com",
+]);
+
+/**
+ * Is `host` a host whose users' content is addressed by PATH — under
+ * PATH_HOSTED_USER_CONTENT_APEXES or PATH_HOSTED_SHARED_HOSTS? On these, a
+ * non-root URL is a user's content and its root is the vendor's page.
+ */
+export function isPathHostedContentHost(host: string): boolean {
+  return isUnderPathHostedApex(host) || findHostSuffix(host, PATH_HOSTED_SHARED_HOSTS) !== null;
+}
+
+/**
+ * Is `host` user content — under SHARED_HOSTING_DOMAINS or
+ * PATH_HOSTED_USER_CONTENT_APEXES? A URL on such a host says nothing about
+ * the vendor: it is never "a subdomain of an official domain"
+ * (`resolveOfficialDomain`), and feeds that skip brand-owned hosts
+ * (feeds/urlscanio.ts) never skip it.
+ */
+export function isUserContentHost(host: string): boolean {
+  return isUnderSharedHosting(host) || isUnderPathHostedApex(host);
 }
 
 /** Lowercase, trim, strip a scheme / path / port and a trailing dot. */
@@ -213,6 +311,11 @@ export interface OfficialDomainRow {
   source: "safe_domain" | "canonical_domain";
   /** 1 = in the trusted set (see the block comment), 0 = possible owner only. */
   trusted: number;
+  /** 1 = the row's brand is CLAIMED: it has an org_brands row (a customer
+   *  holds it) or a monitored_brands row with removed_at NULL (staff chose
+   *  to watch it) — whatever its source. Only computed with
+   *  `loadOfficialDomainMatches(…, { withClaimed: true })`; else 0. */
+  brand_claimed?: number;
 }
 
 /** The resolved match for one host. */
@@ -244,8 +347,11 @@ const byPreference = (a: OfficialDomainMatch, b: OfficialDomainMatch) =>
  *
  *   exact       host == key (www. ignored). Trusted or possible.
  *   subdomain   host under key, or under a `*.key` wildcard row. TRUSTED
- *               keys only, and never when the key is or sits under a
- *               shared-hosting domain.
+ *               keys only, never when the key is or sits under a
+ *               shared-hosting domain, and never when the HOST is user
+ *               content (`isUserContentHost`: docs.google.com is not an
+ *               official subdomain of google.com — a phishing form there
+ *               must not be auto-dismissed).
  *
  * Exact beats subdomain; canonical beats safe_domain; then brand_id
  * order, so the chosen brand is deterministic.
@@ -259,6 +365,7 @@ export function resolveOfficialDomain(
   const none: OfficialDomainResolution = { trusted: null, possible: null };
   if (parents.length === 0) return none;
   const bare = h.replace(/^www\./, "");
+  const userContent = isUserContentHost(h);
 
   const trusted: OfficialDomainMatch[] = [];
   const possible: OfficialDomainMatch[] = [];
@@ -282,7 +389,7 @@ export function resolveOfficialDomain(
     };
     if (exact) {
       (isTrusted ? trusted : possible).push(m);
-    } else if (isTrusted && !isUnderSharedHosting(official)) {
+    } else if (isTrusted && !userContent && !isUnderSharedHosting(official)) {
       trusted.push(m);
     }
   }
@@ -306,7 +413,11 @@ export const OFFICIAL_DOMAIN_KEYS_PER_QUERY = 33;
 export async function loadOfficialDomainMatches(
   db: Pick<D1Database, "prepare">,
   hosts: readonly string[],
+  opts: { withClaimed?: boolean } = {},
 ): Promise<OfficialDomainRow[]> {
+  // `brand_claimed` costs two index probes per matched row; only callers
+  // that read it (feeds/urlscanio.ts) ask for it. Otherwise a constant 0.
+  const claimed = opts.withClaimed ? BRAND_CLAIMED_SQL : "0";
   const keys = Array.from(new Set(hosts.flatMap((h) => hostAndParents(h))));
   const out: OfficialDomainRow[] = [];
   for (let i = 0; i < keys.length; i += OFFICIAL_DOMAIN_KEYS_PER_QUERY) {
@@ -315,13 +426,15 @@ export async function loadOfficialDomainMatches(
     const ph = (n: number) => Array.from({ length: n }, () => "?").join(",");
     const res = await db.prepare(
       `SELECT s.domain AS domain, s.brand_id AS brand_id, b.name AS brand_name,
-              'safe_domain' AS source, ${TRUSTED_SAFE_DOMAIN_SQL} AS trusted
+              'safe_domain' AS source, ${TRUSTED_SAFE_DOMAIN_SQL} AS trusted,
+              ${claimed} AS brand_claimed
          FROM brand_safe_domains s
          LEFT JOIN brands b ON b.id = s.brand_id
         WHERE s.domain IN (${ph(safeKeys.length)})
        UNION ALL
        SELECT b.canonical_domain AS domain, b.id AS brand_id, b.name AS brand_name,
-              'canonical_domain' AS source, ${TRUSTED_BRAND_CANONICAL_SQL} AS trusted
+              'canonical_domain' AS source, ${TRUSTED_BRAND_CANONICAL_SQL} AS trusted,
+              ${claimed} AS brand_claimed
          FROM brands b
         WHERE b.canonical_domain IN (${ph(chunk.length)})`,
     ).bind(...safeKeys, ...chunk).all<OfficialDomainRow>();

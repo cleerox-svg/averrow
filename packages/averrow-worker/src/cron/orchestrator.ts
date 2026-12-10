@@ -1437,7 +1437,7 @@ async function runThreatFeedScan(env: Env, ctx: ExecutionContext, scheduledTime:
   // Cadence gate (2026-05-16 cost sweep): runs at hour % 4 === 0
   // (00/04/08/12/16/20 UTC = 6×/day) instead of every hourly tick
   // (24×/day). Each invocation issues 5 COUNT(*) diagnostics +
-  // touches every stage (DNS, geo, RDAP, brand, ranking, corroboration,
+  // touches every stage (DNS, RDAP, brand, ranking, corroboration,
   // provider-counts sync). Most stages also run from dedicated
   // dispatch paths (Navigator dns-backfill every 5min, Cartographer
   // geo every hour, brand-match backfill below, Stage 4c gated to
@@ -1452,7 +1452,6 @@ async function runThreatFeedScan(env: Env, ctx: ExecutionContext, scheduledTime:
       const enrichResult = await runEnrichmentPipeline(env);
       logger.info('threat_feed_scan_enrichment', {
         dnsResolved: enrichResult.dnsResolved,
-        geoEnriched: enrichResult.geoEnriched,
         whoisEnriched: enrichResult.whoisEnriched,
         brandsMatched: enrichResult.brandsMatched,
         domainRanksChecked: enrichResult.domainRanksChecked,
