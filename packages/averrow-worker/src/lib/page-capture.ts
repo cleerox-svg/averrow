@@ -220,6 +220,11 @@ export interface AutoCaptureItem {
   threatId: string;
   maliciousUrl?: string | null;
   maliciousDomain?: string | null;
+  /** The threat's source_feed when the caller has it: an item from a
+   *  NO_AUTO_CAPTURE_FEEDS feed is dropped before the in-call target dedup,
+   *  so it can never mask another feed's threat on the same target. Absent →
+   *  the SQL guard in enqueueAutoCaptureStmt still refuses it. */
+  sourceFeed?: string | null;
 }
 
 /**
@@ -291,6 +296,8 @@ export async function enqueueAutoCaptures(
     // Alias always (PK insert) — a deduped threat still gets the evidence.
     stmts.push(targetAliasStmt(db, key, it.threatId, now));
     isEnqueue.push(false);
+    // A refused feed's item must not claim the target for this call.
+    if (it.sourceFeed && NO_AUTO_CAPTURE_FEEDS.has(it.sourceFeed)) continue;
     // In-call dedup mirrors the SQL guards (and spares the statement).
     if (seenKeys.has(key)) continue;
     seenKeys.add(key);

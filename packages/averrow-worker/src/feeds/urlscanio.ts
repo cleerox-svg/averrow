@@ -3,8 +3,10 @@ import { threatId64 } from "./types";
 import { bulkInsertThreats } from "../lib/feedRunner";
 import { readCappedText } from "../lib/capped-body";
 import {
-  hostAndParents, isUserContentHost, loadOfficialDomainMatches, normalizeHost, type OfficialDomainRow,
+  hostAndParents, isUnderPathHostedApex, isUnderSharedHosting, loadOfficialDomainMatches, normalizeHost,
+  type OfficialDomainRow,
 } from "../lib/safeDomains";
+import { D1_OVERLOAD_RETRY_BASE_MS, withD1Retry } from "../lib/d1-retry";
 
 /**
  * urlscan.io public search feed — verdict-free (restored 2026-12-10).
@@ -56,20 +58,27 @@ import {
  * ioc_value.url, and the dedup id): userinfo and fragment dropped, query
  * parameter NAMES kept with empty values (`?email=victim@x` → `?email=`) —
  * a submitted phishing link often carries the victim's address or a token.
+ * Only identifier-shaped parameter names are kept (`keepParamName`), and
+ * path segments with an `@` or a long token-shaped value become
+ * `[redacted]` (`redactPathSegment`).
  * The host is lowercased (punycode for IDNs, per WHATWG URL) with trailing
  * dots removed.
  *
- * Poisoning guard: anyone can tag `https://acme.com/login` phishing on
- * urlscan. A submission whose host EQUALS or is a SUBDOMAIN of any brand's
- * `canonical_domain` or any `brand_safe_domains` entry — trusted or not, any
- * tier — is skipped (`dropBrandOwnedHosts`), EXCEPT (a) when the host is
- * user content (`isUserContentHost`: shared hosting such as github.io and
- * sites.google.com, path-hosted content such as docs.google.com,
- * dropbox.com, bit.ly — the page there is a user's, not the vendor's) and
- * (b) rows of brands whose source is untrusted (`ai_attributed` /
- * `public_assess` / `self_service`, whose canonical_domain may itself be the
- * phishing domain) unless the row is also trusted. Indexed lookup, ≤ 99 binds
- * per statement; fails open (nothing skipped, pull warning) on error.
+ * Poisoning guard (`dropBrandOwnedHosts`): anyone can tag
+ * `https://acme.com/login` phishing on urlscan. A submission is skipped when
+ * its host matches an OWNED row — a TRUSTED official domain (the
+ * TRUSTED_* definition alert triage uses) or a CLAIMED brand's
+ * canonical_domain / safe domain (an org_brands row, or a monitored_brands
+ * row with removed_at NULL), whatever the brand's source or tier. Unclaimed
+ * untrusted brands never count (an analyst / public-assess brand's canonical
+ * may be the phishing domain; the Tranco catalog holds typosquats). An exact
+ * (www-insensitive) match is skipped even on shared hosting; a subdomain
+ * match is skipped unless the host is under SHARED_HOSTING_DOMAINS (another
+ * tenant / user); a host under PATH_HOSTED_USER_CONTENT_APEXES (dropbox.com,
+ * bit.ly, typeform.com …) is kept when its path is not the root. Indexed
+ * lookup, ≤ 99 binds per statement, retried on transient D1 errors with the
+ * overload backoff; it FAILS CLOSED — a lookup that still fails fails the
+ * pull (nothing inserted; the 3 h window re-reads next run).
  * Rows are never auto-enqueued for page capture (NO_AUTO_CAPTURE_FEEDS,
  * lib/page-capture.ts): urlscan already holds the screenshot.
  *
@@ -128,12 +137,41 @@ export function pickThreatType(tags: unknown): ThreatRow["threat_type"] {
 
 const bareHost = (h: string): string => h.trim().toLowerCase().replace(/\.+$/, "").replace(/^www\./, "");
 
+/** A query parameter NAME we keep: identifier-shaped, ≤ 33 chars, not a token. */
+const PARAM_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,32}$/;
+/** Characters of a token-like path segment (base64 / base64url / hex). */
+const TOKEN_SEGMENT_RE = /^[A-Za-z0-9_\-+=%]{24,}$/;
+export const REDACTED_SEGMENT = "[redacted]";
+
+/** Mixed upper + lower + digit, the shape of a base64 / random token. */
+const mixedClasses = (v: string): boolean => /[A-Z]/.test(v) && /[a-z]/.test(v) && /[0-9]/.test(v);
+
+/** Keep a query parameter name? Identifier-shaped and not base64-looking. */
+export function keepParamName(name: string): boolean {
+  if (!PARAM_NAME_RE.test(name)) return false;
+  // A 16+ char name mixing upper / lower / digits is a token used as a key.
+  return !(name.length >= 16 && mixedClasses(name));
+}
+
+/** Redact a path segment holding an e-mail (`@`) or a long token. */
+export function redactPathSegment(seg: string): string {
+  if (seg === "") return seg;
+  if (seg.includes("@") || /%40/i.test(seg)) return REDACTED_SEGMENT;
+  if (TOKEN_SEGMENT_RE.test(seg) && (mixedClasses(seg) || /^[0-9a-f]{24,}$/i.test(seg) || /=$/.test(seg))) {
+    return REDACTED_SEGMENT;
+  }
+  return seg;
+}
+
 /**
  * The submitted URL as we store it: http(s) only; userinfo and fragment
- * dropped; every query parameter kept by NAME with an empty value; host
- * lowercased without trailing dots. Null when unparseable / not http(s).
- * (lib/site-script-watch.ts `redactEvidenceUrl` is the same idea but keeps
- * identity-param values such as `id`, which a phishing link must not.)
+ * dropped; query parameters kept by NAME only (empty value), and only names
+ * that pass `keepParamName` (others dropped entirely); path segments with an
+ * `@` or a long token-shaped value replaced by `[redacted]`; host lowercased
+ * without trailing dots. The host is never changed by redaction. Null when
+ * unparseable / not http(s). (lib/site-script-watch.ts `redactEvidenceUrl`
+ * is the same idea but keeps identity-param values such as `id`, which a
+ * phishing link must not.)
  */
 export function sanitizeSubmittedUrl(raw: string): { url: string; host: string } | null {
   let u: URL;
@@ -149,9 +187,10 @@ export function sanitizeSubmittedUrl(raw: string): { url: string; host: string }
   u.username = "";
   u.password = "";
   u.hash = "";
+  u.pathname = u.pathname.split("/").map(redactPathSegment).join("/");
   if (u.search) {
     const names = new URLSearchParams();
-    for (const k of u.searchParams.keys()) names.append(k, "");
+    for (const k of u.searchParams.keys()) if (keepParamName(k)) names.append(k, "");
     u.search = names.toString();
   }
   return { url: u.href, host };
@@ -201,54 +240,105 @@ export function parseUrlscanResult(r: unknown): Omit<ThreatRow, "id"> | null {
   };
 }
 
+/** A brand match for one host: exact (www-insensitive) or a subdomain. */
+export interface OwnedMatch { domain: string; exact: boolean }
+
 /**
- * PURE. Is `host` a brand's own host per the rows the lookup returned —
- * equal to, or a subdomain of, a canonical_domain / safe-domain key (a `*.`
- * wildcard row covers strict subdomains only)? A row counts when it is
- * trusted, or its brand's source is not untrusted. Callers exclude
- * user-content hosts first.
+ * PURE. The OWNED row `host` equals (www-insensitive) or sits under, or null.
+ * Exact matches win. A row is owned only when it is TRUSTED (the
+ * TRUSTED_SAFE_DOMAIN_SQL / TRUSTED_BRAND_CANONICAL_SQL definition) or its
+ * brand is CLAIMED (an org_brands row, or a monitored_brands row with
+ * removed_at NULL) — whatever its source or tier. Nothing else counts: an
+ * unclaimed analyst / public-assess brand's canonical may be the phishing
+ * domain itself, and the Tranco catalog contains typosquats. A `*.` wildcard
+ * row covers strict subdomains only.
  */
-export function isBrandOwnedHost(host: string, rows: readonly OfficialDomainRow[]): boolean {
+export function brandOwnedMatch(host: string, rows: readonly OfficialDomainRow[]): OwnedMatch | null {
   const h = normalizeHost(host);
   const parents = hostAndParents(h);
-  if (parents.length === 0) return false;
+  if (parents.length === 0) return null;
   const bare = h.replace(/^www\./, "");
+  let sub: OwnedMatch | null = null;
   for (const r of rows) {
-    if (Number(r.trusted) !== 1 && Number(r.brand_untrusted ?? 0) === 1) continue;
+    if (Number(r.trusted) !== 1 && Number(r.brand_claimed ?? 0) !== 1) continue;
     const key = normalizeHost(r.domain);
     if (key.startsWith("*.")) {
       const off = key.slice(2);
-      if (off !== h && off !== bare && parents.includes(off)) return true;
+      if (off !== h && off !== bare && parents.includes(off)) sub ??= { domain: off, exact: false };
+    } else if (key === h || key === bare) {
+      return { domain: key, exact: true };
     } else if (parents.includes(key)) {
-      return true;
+      sub ??= { domain: key, exact: false };
     }
   }
-  return false;
+  return sub;
+}
+
+/** Path other than "/" or empty (query and fragment ignored). */
+function hasNonRootPath(url: string | null | undefined): boolean {
+  if (!url) return false;
+  try {
+    const p = new URL(url).pathname;
+    return p !== "" && p !== "/";
+  } catch {
+    return false;
+  }
 }
 
 /**
- * Drop rows whose submitted host is a brand's own host (`isBrandOwnedHost`)
- * and not user content (`isUserContentHost`). One indexed lookup per 33
- * distinct keys (≤ 99 binds). Fails open: a lookup error keeps every row and
- * is returned for the pull warning.
+ * PURE. Skip this submission as a brand's own page?
+ *   - no owned match → keep;
+ *   - host under PATH_HOSTED_USER_CONTENT_APEXES (dropbox.com, bit.ly,
+ *     typeform.com …) with a non-root path → keep (a user's file / form /
+ *     short link); its root (`www.dropbox.com/`) is the vendor's → skip;
+ *   - exact match → skip, even on shared hosting (acme.myshopify.com with a
+ *     manual safe domain; www.okta.com, slack.com);
+ *   - subdomain match on a shared-hosting host (other.myshopify.com,
+ *     sites.google.com under google.com) → keep (another tenant / user);
+ *   - other subdomain match → skip.
+ */
+export function shouldSkipAsBrandOwned(host: string, url: string | null | undefined, rows: readonly OfficialDomainRow[]): boolean {
+  const m = brandOwnedMatch(host, rows);
+  if (!m) return false;
+  if (isUnderPathHostedApex(host) && hasNonRootPath(url)) return false;
+  if (m.exact) return true;
+  return !isUnderSharedHosting(host);
+}
+
+/** Retries of the brand-domain lookup after the first try (overload backoff
+ *  3 s / 6 s + jitter — well inside the feed's 120 s pull timeout). */
+export const BRAND_LOOKUP_RETRIES = 2;
+
+/**
+ * Drop rows that are a brand's own page (`shouldSkipAsBrandOwned`). Every
+ * host is looked up: one indexed statement per 33 distinct keys (≤ 99
+ * binds), retried on transient D1 errors with the overload backoff. FAILS
+ * CLOSED: if the lookup still fails it throws, so the pull fails, the
+ * breaker backs off and the 3 h window re-reads the same scans next run —
+ * nothing is inserted unchecked.
  */
 export async function dropBrandOwnedHosts(
   db: Pick<D1Database, "prepare">,
   rows: ThreatRow[],
-): Promise<{ kept: ThreatRow[]; skipped: number; lookupError: string | null }> {
-  const hosts = [...new Set(
-    rows.map((r) => r.malicious_domain).filter((d): d is string => !!d && !isUserContentHost(d)),
-  )];
-  if (hosts.length === 0) return { kept: rows, skipped: 0, lookupError: null };
+  opts: { sleep?: (ms: number) => Promise<void> } = {},
+): Promise<{ kept: ThreatRow[]; skipped: number }> {
+  const hosts = [...new Set(rows.map((r) => r.malicious_domain).filter((d): d is string => !!d))];
+  if (hosts.length === 0) return { kept: rows, skipped: 0 };
   let matches: OfficialDomainRow[];
   try {
-    matches = await loadOfficialDomainMatches(db, hosts);
+    matches = await withD1Retry(() => loadOfficialDomainMatches(db, hosts, { withClaimed: true }), {
+      retries: BRAND_LOOKUP_RETRIES,
+      overloadBaseMs: D1_OVERLOAD_RETRY_BASE_MS,
+      label: "urlscanio brand-domain lookup",
+      ...(opts.sleep ? { sleep: opts.sleep } : {}),
+    });
   } catch (err) {
-    return { kept: rows, skipped: 0, lookupError: err instanceof Error ? err.message : String(err) };
+    throw new Error(
+      `urlscan.io: brand-domain lookup failed — pull aborted, nothing inserted: ${err instanceof Error ? err.message : String(err)}`.slice(0, 400),
+    );
   }
-  const owned = new Set(hosts.filter((h) => isBrandOwnedHost(h, matches)));
-  const kept = rows.filter((r) => !(r.malicious_domain && owned.has(r.malicious_domain)));
-  return { kept, skipped: rows.length - kept.length, lookupError: null };
+  const kept = rows.filter((r) => !(r.malicious_domain && shouldSkipAsBrandOwned(r.malicious_domain, r.malicious_url, matches)));
+  return { kept, skipped: rows.length - kept.length };
 }
 
 /** Epoch ms of the OLDEST `task.time` in a page (results are newest first), or null. */
@@ -354,7 +444,7 @@ export const urlscanio: FeedModule = {
       if (!cursor) break;
     }
 
-    const { kept, skipped: owned, lookupError } = await dropBrandOwnedHosts(ctx.env.DB, rows);
+    const { kept, skipped: owned } = await dropBrandOwnedHosts(ctx.env.DB, rows);
     const { itemsNew, itemsDuplicate, itemsError } = await bulkInsertThreats(ctx.env.DB, kept);
     const result: FeedResult = { itemsFetched: kept.length, itemsNew, itemsDuplicate, itemsError };
     const notes = [
@@ -362,7 +452,6 @@ export const urlscanio: FeedModule = {
       capGap ? `urlscan.io: page cap hit (${URLSCAN_MAX_PAGES} full pages of ${URLSCAN_PAGE_SIZE}) and the oldest read result is under ${URLSCAN_CAP_GAP_MINUTES} min old — matches since the previous run were not read` : undefined,
       skipped > 0 ? `urlscan.io: ${skipped} result(s) without a usable URL skipped` : undefined,
       owned > 0 ? `urlscan.io: ${owned} submission(s) of a brand's own domain skipped` : undefined,
-      lookupError ? `urlscan.io: brand-domain lookup failed, nothing skipped: ${lookupError.slice(0, 200)}` : undefined,
     ].filter((x): x is string => !!x);
     if (notes.length > 0) result.warning = notes.join("; ");
     return result;

@@ -159,15 +159,15 @@ export async function handleCaptureBackfill(request: Request, env: Env, now: Dat
   const since = d1Ts(new Date(now.getTime() - days * 86_400_000));
   // Indexed range on idx_threats_technique_created (migration 0288).
   const res = await env.DB.prepare(
-    `SELECT id, malicious_url, malicious_domain FROM threats
+    `SELECT id, malicious_url, malicious_domain, source_feed FROM threats
       WHERE technique IN (${FAMILY_PH}) AND created_at >= ?
         AND (malicious_url IS NOT NULL OR malicious_domain IS NOT NULL)
       ORDER BY created_at DESC
       LIMIT ?`,
-  ).bind(...IDP_FAMILY_TECHNIQUES, since, limit).all<{ id: string; malicious_url: string | null; malicious_domain: string | null }>();
+  ).bind(...IDP_FAMILY_TECHNIQUES, since, limit).all<{ id: string; malicious_url: string | null; malicious_domain: string | null; source_feed: string | null }>();
   const rows = res.results ?? [];
   const queued = await enqueueAutoCaptures(env.DB, rows.map((r) => ({
-    threatId: r.id, maliciousUrl: r.malicious_url, maliciousDomain: r.malicious_domain,
+    threatId: r.id, maliciousUrl: r.malicious_url, maliciousDomain: r.malicious_domain, sourceFeed: r.source_feed,
   })), now);
   await audit(env, {
     action: "page_capture_backfill",

@@ -66,4 +66,20 @@ describe.skipIf(!hasSqlite())("page-capture auto-enqueue skips urlscanio rows", 
     // The alias row is still written (evidence linking), for both.
     expect(raw.prepare(`SELECT COUNT(*) AS n FROM page_capture_targets`).get()).toEqual({ n: 2 });
   });
+
+  it("a refused urlscanio item does not mask another feed's threat on the same target in one call", async () => {
+    const raw = openDerivedDb(["threats", "page_captures", "page_capture_targets", "brands"]);
+    const db = d1FromSqlite(raw);
+    raw.prepare(`INSERT INTO threats (id, source_feed, threat_type, malicious_url, malicious_domain, status)
+                 VALUES ('t_us', 'urlscanio', 'phishing', 'https://same.example/login', 'same.example', 'active'),
+                        ('t_op', 'openphish', 'phishing', 'https://same.example/login', 'same.example', 'active')`).run();
+    const queued = await enqueueAutoCaptures(db, [
+      { threatId: "t_us", maliciousUrl: "https://same.example/login", sourceFeed: "urlscanio" },
+      { threatId: "t_op", maliciousUrl: "https://same.example/login", sourceFeed: "openphish" },
+    ]);
+    expect(queued).toBe(1);
+    expect(raw.prepare(`SELECT threat_id FROM page_captures`).all()).toEqual([{ threat_id: "t_op" }]);
+    // Both are aliased to the target, so the capture's evidence still reaches both.
+    expect(raw.prepare(`SELECT COUNT(*) AS n FROM page_capture_targets`).get()).toEqual({ n: 2 });
+  });
 });

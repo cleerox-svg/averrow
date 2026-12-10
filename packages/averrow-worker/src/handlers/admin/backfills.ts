@@ -665,12 +665,12 @@ export async function runBrandMatchBackfill(env: Env): Promise<BrandMatchBackfil
   if (brands.length === 0) return { matched: 0, checked: 0, pending: 0, pending_capped: false };
 
   const rows = await env.DB.prepare(
-    `SELECT id, malicious_domain, malicious_url, ioc_value, technique FROM threats
+    `SELECT id, malicious_domain, malicious_url, ioc_value, technique, source_feed FROM threats
      WHERE target_brand_id IS NULL AND (malicious_domain IS NOT NULL OR malicious_url IS NOT NULL OR ioc_value IS NOT NULL)
      ORDER BY created_at DESC
      LIMIT ?`,
   ).bind(BRAND_MATCH_BATCH).all<{
-    id: string; malicious_domain: string | null; malicious_url: string | null;
+    id: string; malicious_domain: string | null; malicious_url: string | null; source_feed: string | null;
     ioc_value: string | null; technique: string | null;
   }>();
   const brandById = new Map(brands.map((b) => [b.id, b]));

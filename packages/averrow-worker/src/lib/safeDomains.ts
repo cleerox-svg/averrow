@@ -112,9 +112,14 @@ export const TRUSTED_BRAND_CANONICAL_SQL =
   `WHEN b.tier = 'customer' OR b.source IN (${sqlList(TRUSTED_BRAND_SOURCES)}) ` +
   `OR b.tranco_rank <= ${TRUSTED_TRANCO_RANK_MAX} THEN 1 ELSE 0 END`;
 
-/** SQL: 1 when the `b` (brands) row's source is never trusted (NULL `b` → 0). */
-export const BRAND_UNTRUSTED_SQL =
-  `CASE WHEN COALESCE(b.source, '') IN (${sqlList(UNTRUSTED_BRAND_SOURCES)}) THEN 1 ELSE 0 END`;
+/** SQL: 1 when the `b` (brands) row is held by an org or on the staff watchlist.
+ *  Both probes are index seeks (idx_ob_brand / idx_org_brands_brand on
+ *  org_brands(brand_id); monitored_brands' PK (brand_id, tenant_id)). No binds. */
+export const BRAND_CLAIMED_SQL =
+  `CASE WHEN b.id IS NOT NULL AND (` +
+  `EXISTS (SELECT 1 FROM org_brands ob WHERE ob.brand_id = b.id) OR ` +
+  `EXISTS (SELECT 1 FROM monitored_brands mb WHERE mb.brand_id = b.id AND mb.removed_at IS NULL)` +
+  `) THEN 1 ELSE 0 END`;
 
 /** SQL: 1 when the `s` (brand_safe_domains) row is a human decision. */
 export const TRUSTED_SAFE_DOMAIN_SQL =
@@ -165,13 +170,18 @@ export const SHARED_HOSTING_DOMAINS: ReadonlySet<string> = new Set([
   "firebaseio.com", "firebasedatabase.app", "myqcloud.com", "tcloudbaseapp.com",
   // Path-hosted user content (2026-12-10): one host, many unrelated users'
   // documents / files / forms addressed by PATH (docs.google.com/forms/d/…,
-  // raw.githubusercontent.com/<user>/…). None of these is any brand's
-  // canonical domain; a phishing page here is the user's, never the vendor's.
+  // raw.githubusercontent.com/<user>/…). Each entry is a vendor SUB-host or
+  // user-content-only domain, not a vendor's apex, so it is not expected to
+  // be a brand canonical_domain (not verified against prod brands — a brand
+  // whose canonical is one of these would be treated as shared hosting by
+  // DMARC / BIMI / Site Script Watch). A page here is the user's, not the
+  // vendor's.
   // (sites.google.com is listed above with the site builders.)
   "docs.google.com", "drive.google.com", "forms.gle", "googleusercontent.com",
   "storage.googleapis.com", "firebasestorage.googleapis.com",
   "githubusercontent.com", "dropboxusercontent.com", "app.box.com",
   "1drv.ms", "onedrive.live.com", "forms.office.com", "forms.microsoft.com",
+  "script.google.com", "usercontent.google.com", "sway.office.com",
   // Identity-provider tenant hosts: acme-sso.okta.com is an attacker's
   // tenant, never an "official subdomain" of Okta / OneLogin / Auth0
   // (docs/IDP_IMPERSONATION_PLAN_2026-10.md). Same table the classifier uses.
@@ -208,7 +218,18 @@ export function isUnderSharedHosting(domain: string): boolean {
 export const PATH_HOSTED_USER_CONTENT_APEXES: ReadonlySet<string> = new Set([
   "dropbox.com", "box.com", "bit.ly", "tinyurl.com", "ow.ly", "linktr.ee",
   "wetransfer.com", "we.tl", "notion.so", "mediafire.com", "pastebin.com",
+  // Form / design builders: anyone publishes at <acct>.typeform.com/to/<id>,
+  // form.jotform.com/<id>, www.canva.com/design/<id>. Here rather than in
+  // SHARED_HOSTING_DOMAINS because each apex is also the vendor's own site.
+  "typeform.com", "jotform.com", "canva.com",
+  // github.com / gitlab.com stay OUT on purpose: their own sign-in pages
+  // are what a tagged submission of them would be.
 ]);
+
+/** Is `host` one of PATH_HOSTED_USER_CONTENT_APEXES or under one? */
+export function isUnderPathHostedApex(host: string): boolean {
+  return findHostSuffix(host, PATH_HOSTED_USER_CONTENT_APEXES) !== null;
+}
 
 /**
  * Is `host` user content — under SHARED_HOSTING_DOMAINS or
@@ -218,7 +239,7 @@ export const PATH_HOSTED_USER_CONTENT_APEXES: ReadonlySet<string> = new Set([
  * (feeds/urlscanio.ts) never skip it.
  */
 export function isUserContentHost(host: string): boolean {
-  return isUnderSharedHosting(host) || findHostSuffix(host, PATH_HOSTED_USER_CONTENT_APEXES) !== null;
+  return isUnderSharedHosting(host) || isUnderPathHostedApex(host);
 }
 
 /** Lowercase, trim, strip a scheme / path / port and a trailing dot. */
@@ -258,11 +279,11 @@ export interface OfficialDomainRow {
   source: "safe_domain" | "canonical_domain";
   /** 1 = in the trusted set (see the block comment), 0 = possible owner only. */
   trusted: number;
-  /** 1 = the row's brand has an UNTRUSTED_BRAND_SOURCES source (its
-   *  canonical_domain may itself be a phishing / attacker-submitted domain);
-   *  0 otherwise, including a safe-domain row with no brand. Absent on rows
-   *  built by older callers / test fakes — read as 0. */
-  brand_untrusted?: number;
+  /** 1 = the row's brand is CLAIMED: it has an org_brands row (a customer
+   *  holds it) or a monitored_brands row with removed_at NULL (staff chose
+   *  to watch it) — whatever its source. Only computed with
+   *  `loadOfficialDomainMatches(…, { withClaimed: true })`; else 0. */
+  brand_claimed?: number;
 }
 
 /** The resolved match for one host. */
@@ -360,7 +381,11 @@ export const OFFICIAL_DOMAIN_KEYS_PER_QUERY = 33;
 export async function loadOfficialDomainMatches(
   db: Pick<D1Database, "prepare">,
   hosts: readonly string[],
+  opts: { withClaimed?: boolean } = {},
 ): Promise<OfficialDomainRow[]> {
+  // `brand_claimed` costs two index probes per matched row; only callers
+  // that read it (feeds/urlscanio.ts) ask for it. Otherwise a constant 0.
+  const claimed = opts.withClaimed ? BRAND_CLAIMED_SQL : "0";
   const keys = Array.from(new Set(hosts.flatMap((h) => hostAndParents(h))));
   const out: OfficialDomainRow[] = [];
   for (let i = 0; i < keys.length; i += OFFICIAL_DOMAIN_KEYS_PER_QUERY) {
@@ -370,14 +395,14 @@ export async function loadOfficialDomainMatches(
     const res = await db.prepare(
       `SELECT s.domain AS domain, s.brand_id AS brand_id, b.name AS brand_name,
               'safe_domain' AS source, ${TRUSTED_SAFE_DOMAIN_SQL} AS trusted,
-              ${BRAND_UNTRUSTED_SQL} AS brand_untrusted
+              ${claimed} AS brand_claimed
          FROM brand_safe_domains s
          LEFT JOIN brands b ON b.id = s.brand_id
         WHERE s.domain IN (${ph(safeKeys.length)})
        UNION ALL
        SELECT b.canonical_domain AS domain, b.id AS brand_id, b.name AS brand_name,
               'canonical_domain' AS source, ${TRUSTED_BRAND_CANONICAL_SQL} AS trusted,
-              ${BRAND_UNTRUSTED_SQL} AS brand_untrusted
+              ${claimed} AS brand_claimed
          FROM brands b
         WHERE b.canonical_domain IN (${ph(chunk.length)})`,
     ).bind(...safeKeys, ...chunk).all<OfficialDomainRow>();

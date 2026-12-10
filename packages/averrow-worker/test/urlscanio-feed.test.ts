@@ -12,8 +12,10 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import {
   urlscanio, URLSCAN_QUERY, URLSCAN_PAGE_SIZE, URLSCAN_MAX_PAGES, URLSCAN_CONFIDENCE,
   URLSCAN_CAP_GAP_MINUTES, parseUrlscanResult, pickThreatType, buildSearchUrl, dropBrandOwnedHosts,
-  sanitizeSubmittedUrl, isBrandOwnedHost,
+  sanitizeSubmittedUrl, brandOwnedMatch, shouldSkipAsBrandOwned, keepParamName, redactPathSegment,
+  BRAND_LOOKUP_RETRIES,
 } from "../src/feeds/urlscanio";
+import type { OfficialDomainRow } from "../src/lib/safeDomains";
 import { feedModules } from "../src/feeds";
 import type { Env } from "../src/types";
 
@@ -29,10 +31,10 @@ const COL_CONFIDENCE = 12;
 const COL_SEVERITY = 15;
 
 interface OfficialRow {
-  domain: string; brand_id: string; brand_name: string | null; source: string; trusted: number; brand_untrusted?: number;
+  domain: string; brand_id: string; brand_name: string | null; source: string; trusted: number; brand_claimed?: number;
 }
 
-function makeEnv(extra: Record<string, unknown> = {}, official: { rows?: OfficialRow[]; fail?: boolean } = {}) {
+function makeEnv(extra: Record<string, unknown> = {}, official: { rows?: OfficialRow[]; fail?: boolean | string } = {}) {
   const inserted: unknown[][] = [];
   const existing = new Set<string>();
   const sqls: string[] = [];
@@ -43,7 +45,7 @@ function makeEnv(extra: Record<string, unknown> = {}, official: { rows?: Officia
     async all() {
       sqls.push(sql);
       if (/FROM brand_safe_domains/.test(sql)) {
-        if (official.fail) throw new Error("D1 overloaded");
+        if (official.fail) throw new Error(typeof official.fail === "string" ? official.fail : "no such table: brand_safe_domains");
         // Return the configured rows whose key was bound (the real query's IN lists).
         return { results: (official.rows ?? []).filter((r) => args.includes(r.domain)) };
       }
@@ -286,79 +288,134 @@ describe("urlscanio feed", () => {
     expect(parseUrlscanResult({ task: {}, page: { url: "https://x.test/", domain: "x.test" } })).toBeNull();
   });
 
-  it("a brand's own host (any tier, trusted or not, exact or subdomain) is skipped; user content and untrusted-source brands are not", async () => {
+  it("skips owned hosts (trusted or claimed) and keeps unclaimed untrusted brands and user content", async () => {
     const sub = (i: number, url: string) => result(i, ["phishing"], { task: { url, uuid: `u${i}` }, page: {} });
     globalThis.fetch = vi.fn(async () => page([
-      sub(1, "https://www.microsoft.com/en-us"),              // trusted canonical, exact (www.)
-      sub(2, "https://login.microsoft.com/x"),                // trusted canonical, subdomain
-      sub(3, "https://acme.com/login"),                       // monitored-tier brand, untrusted canonical: exact
-      sub(4, "https://portal.acme.com/login"),                // ... and a subdomain
-      sub(5, "https://x.acme-safe.test/"),                    // auto_detected *. safe-domain row
-      sub(6, "https://icloudflnd.info/verify"),               // ai_attributed brand (canonical IS the phish)
-      sub(7, "https://sites.google.com/view/acme-login"),     // user content under google.com
-      sub(8, "https://www.dropbox.com/s/abc/acme.html"),      // path-hosted brand apex
-      sub(9, "https://acme-login.github.io/"),                // shared hosting, even though it is a brand canonical
-      sub(10, "https://shop-example10.test/"),                // nobody's
+      sub(1, "https://www.microsoft.com/en-us"),            // trusted canonical, exact (www.)
+      sub(2, "https://login.microsoft.com/x"),              // trusted canonical, subdomain
+      sub(3, "https://acme.com/login"),                     // public_assess brand CLAIMED by an org: exact
+      sub(4, "https://portal.acme.com/login"),              // ... and a subdomain
+      sub(5, "https://x.acme-safe.test/"),                  // manual (trusted) *. safe-domain row
+      sub(6, "https://assessed.test/login"),                // public_assess brand, unclaimed
+      sub(7, "https://icloudflnd.info/verify"),             // NULL-source analyst brand, unclaimed
+      sub(8, "https://cloudfare.com/"),                     // Tranco typosquat brand, unclaimed
+      sub(9, "https://sites.google.com/view/acme-login"),   // user content under google.com
+      sub(10, "https://www.dropbox.com/s/abc/acme.html"),   // path-hosted apex, non-root path
+      sub(11, "https://www.dropbox.com/"),                  // path-hosted apex ROOT → the vendor's
+      sub(12, "https://acme.myshopify.com/login"),          // shared hosting, EXACT manual safe domain
+      sub(13, "https://other.myshopify.com/login"),         // shared hosting, another tenant
+      sub(14, "https://shop-example14.test/"),              // nobody's
     ])) as unknown as typeof fetch;
-    const canon = (domain: string, trusted: number, brand_untrusted = 0): OfficialRow =>
-      ({ domain, brand_id: `b_${domain}`, brand_name: domain, source: "canonical_domain", trusted, brand_untrusted });
+    const canon = (domain: string, trusted: number, brand_claimed = 0): OfficialRow =>
+      ({ domain, brand_id: `b_${domain}`, brand_name: domain, source: "canonical_domain", trusted, brand_claimed });
+    const safe = (domain: string, trusted: number): OfficialRow =>
+      ({ domain, brand_id: `b_${domain}`, brand_name: domain, source: "safe_domain", trusted, brand_claimed: 0 });
     const h = makeEnv({}, { rows: [
       canon("microsoft.com", 1),
-      canon("acme.com", 0),
-      { domain: "*.acme-safe.test", brand_id: "b_s", brand_name: "S", source: "safe_domain", trusted: 0, brand_untrusted: 0 },
-      canon("icloudflnd.info", 0, 1),
+      canon("acme.com", 0, 1),
+      safe("*.acme-safe.test", 1),
+      canon("assessed.test", 0),
+      canon("icloudflnd.info", 0),
+      canon("cloudfare.com", 0),
       canon("google.com", 1),
       canon("dropbox.com", 1),
-      canon("acme-login.github.io", 0),
+      safe("acme.myshopify.com", 1),
+      canon("myshopify.com", 1),
     ] });
     const r = await urlscanio.ingest(CTX(h.env));
-    const urls = h.inserted.map((a) => a[COL_URL]).sort();
-    expect(urls).toEqual([
-      "https://acme-login.github.io/",
+    expect(h.inserted.map((a) => a[COL_URL]).sort()).toEqual([
+      "https://assessed.test/login",
+      "https://cloudfare.com/",
       "https://icloudflnd.info/verify",
-      "https://shop-example10.test/",
+      "https://other.myshopify.com/login",
+      "https://shop-example14.test/",
       "https://sites.google.com/view/acme-login",
       "https://www.dropbox.com/s/abc/acme.html",
     ]);
-    expect(r.warning).toMatch(/5 submission\(s\) of a brand's own domain skipped/);
-    // User-content hosts are never looked up at all.
-    const boundKeys = h.sqls.filter((q) => /FROM brand_safe_domains/.test(q)).length;
-    expect(boundKeys).toBeGreaterThanOrEqual(1);
+    expect(r.warning).toMatch(/7 submission\(s\) of a brand's own domain skipped/);
   });
 
-  it("isBrandOwnedHost: a wildcard row covers strict subdomains only; untrusted-source rows count only when trusted", () => {
-    const w = [{ domain: "*.acme.test", brand_id: "b", brand_name: null, source: "safe_domain" as const, trusted: 0 }];
-    expect(isBrandOwnedHost("a.acme.test", w)).toBe(true);
-    expect(isBrandOwnedHost("acme.test", w)).toBe(false);
-    const bad = [{ domain: "evil.test", brand_id: "b", brand_name: null, source: "canonical_domain" as const, trusted: 0, brand_untrusted: 1 }];
-    expect(isBrandOwnedHost("evil.test", bad)).toBe(false);
-    expect(isBrandOwnedHost("evil.test", [{ ...bad[0]!, trusted: 1 }])).toBe(true);
+  it("brandOwnedMatch / shouldSkipAsBrandOwned rules", () => {
+    const row = (domain: string, o: Partial<OfficialDomainRow> = {}): OfficialDomainRow =>
+      ({ domain, brand_id: "b", brand_name: null, source: "canonical_domain", trusted: 0, brand_claimed: 0, ...o });
+    // Wildcard: strict subdomains only.
+    expect(brandOwnedMatch("a.acme.test", [row("*.acme.test", { trusted: 1 })])).toEqual({ domain: "acme.test", exact: false });
+    expect(brandOwnedMatch("acme.test", [row("*.acme.test", { trusted: 1 })])).toBeNull();
+    // Neither trusted nor claimed → never owned (whatever the source).
+    expect(brandOwnedMatch("evil.test", [row("evil.test")])).toBeNull();
+    expect(brandOwnedMatch("evil.test", [row("evil.test", { brand_claimed: 1 })])?.exact).toBe(true);
+    // Path-hosted apexes: root skipped, content kept, including under a subdomain.
+    const dbx = [row("dropbox.com", { trusted: 1 }), row("typeform.com", { trusted: 1 })];
+    expect(shouldSkipAsBrandOwned("dropbox.com", "https://dropbox.com/", dbx)).toBe(true);
+    expect(shouldSkipAsBrandOwned("dropbox.com", "https://dropbox.com/s/abc", dbx)).toBe(false);
+    expect(shouldSkipAsBrandOwned("acme.typeform.com", "https://acme.typeform.com/to/x", dbx)).toBe(false);
+    expect(shouldSkipAsBrandOwned("acme.typeform.com", "https://acme.typeform.com/", dbx)).toBe(true);
+    // Vendor apex on shared hosting: exact match still skipped.
+    const okta = [row("okta.com", { trusted: 1 })];
+    expect(shouldSkipAsBrandOwned("www.okta.com", "https://www.okta.com/login", okta)).toBe(true);
+    expect(shouldSkipAsBrandOwned("acme.okta.com", "https://acme.okta.com/login", okta)).toBe(false);
   });
 
-  it("the brand-domain lookup fails open (nothing skipped) with a warning", async () => {
+  it("the brand-domain lookup FAILS CLOSED: the pull fails and nothing is inserted", async () => {
     globalThis.fetch = vi.fn(async () => page([
       result(1, ["phishing"], { task: { url: "https://www.microsoft.com/", uuid: "a" }, page: { domain: "www.microsoft.com" } }),
     ])) as unknown as typeof fetch;
     const h = makeEnv({}, { fail: true });
-    const r = await urlscanio.ingest(CTX(h.env));
-    expect(r.itemsNew).toBe(1);
-    expect(r.warning).toMatch(/brand-domain lookup failed, nothing skipped/);
+    await expect(urlscanio.ingest(CTX(h.env))).rejects.toThrow(/brand-domain lookup failed — pull aborted, nothing inserted/);
+    expect(h.inserted).toHaveLength(0);
   });
 
-  it("sanitizes the submitted URL: no userinfo, no fragment, query param names only; trailing-dot host normalised", () => {
+  it("retries a transient (overloaded) lookup BRAND_LOOKUP_RETRIES times with the overload backoff, then throws", async () => {
+    let calls = 0;
+    const db = {
+      prepare: () => ({ bind: () => ({ all: async () => { calls++; throw new Error("D1 DB is overloaded. Too many requests queued."); } }) }),
+    };
+    const sleeps: number[] = [];
+    const rows = [{ id: "t", source_feed: "urlscanio", threat_type: "phishing" as const, malicious_url: "https://a.test/", malicious_domain: "a.test" }];
+    await expect(dropBrandOwnedHosts(db as unknown as D1Database, rows, { sleep: async (ms) => { sleeps.push(ms); } }))
+      .rejects.toThrow(/pull aborted/);
+    expect(calls).toBe(BRAND_LOOKUP_RETRIES + 1);
+    expect(sleeps).toHaveLength(BRAND_LOOKUP_RETRIES);
+    expect(sleeps[0]).toBeGreaterThanOrEqual(3_000);
+    // A transient error that clears is not a failure.
+    let n = 0;
+    const flaky = {
+      prepare: () => ({ bind: () => ({ all: async () => {
+        if (n++ === 0) throw new Error("D1 DB is overloaded. Too many requests queued.");
+        return { results: [] };
+      } }) }),
+    };
+    expect((await dropBrandOwnedHosts(flaky as unknown as D1Database, rows, { sleep: async () => {} })).kept).toHaveLength(1);
+  });
+
+  it("sanitizes the submitted URL: no userinfo / fragment; safe param names only; e-mail and token path segments redacted", () => {
     expect(sanitizeSubmittedUrl("https://user:pa55@Evil-Login.test./a/b?email=victim@x.test&t=abc&flag#frag")).toEqual({
       url: "https://evil-login.test/a/b?email=&t=&flag=", host: "evil-login.test",
     });
     expect(sanitizeSubmittedUrl("javascript:alert(1)")).toBeNull();
+    // Param names: identifier-shaped only; token-looking or odd names dropped entirely.
+    expect(keepParamName("utm_source")).toBe(true);
+    expect(keepParamName("aGVsbG8gd29ybGQ2MDQ")).toBe(false);
+    expect(keepParamName("victim@corp.test")).toBe(false);
+    expect(keepParamName("1abc")).toBe(false);
+    expect(keepParamName("a".repeat(34))).toBe(false);
+    expect(sanitizeSubmittedUrl("https://e.test/x?aGVsbG8gd29ybGQ2MDQ=1&victim%40corp.test=&id=7")!.url).toBe("https://e.test/x?id=");
+    // Path segments.
+    expect(redactPathSegment("victim@corp.test")).toBe("[redacted]");
+    expect(redactPathSegment("victim%40corp.test")).toBe("[redacted]");
+    expect(redactPathSegment("eyJhbGciOiJIUzI1NiJ9xYz12")).toBe("[redacted]");
+    expect(redactPathSegment("0123456789abcdef0123456789abcdef")).toBe("[redacted]");
+    expect(redactPathSegment("my-long-article-title-here-2024")).toBe("my-long-article-title-here-2024");
+    expect(redactPathSegment("login")).toBe("login");
+    expect(sanitizeSubmittedUrl("https://evil.test/u/victim@corp.test/eyJhbGciOiJIUzI1NiJ9xYz12/login")!.url)
+      .toBe("https://evil.test/u/[redacted]/[redacted]/login");
     const row = parseUrlscanResult(result(1, ["phishing"], {
       task: { url: "https://bob:secret@evil-login.test./x?email=victim%40corp.test#step2", uuid: "01a25df6-d369-75fe-8ffa-000000000001" },
-      page: { domain: "evil-login.test" , ip: "198.51.100.7" },
+      page: { domain: "evil-login.test", ip: "198.51.100.7" },
     }))!;
     expect(row.malicious_url).toBe("https://evil-login.test/x?email=");
     expect(row.malicious_domain).toBe("evil-login.test");
     expect(row.ip_address).toBe("198.51.100.7");
-    const ioc = JSON.parse(row.ioc_value as string) as { url: string };
-    expect(ioc.url).toBe("https://evil-login.test/x?email=");
     expect(JSON.stringify(row)).not.toMatch(/victim|secret|bob|step2/);
   });
 

@@ -69,6 +69,7 @@ interface ThreatScanRow {
   impersonated_idp: string | null;
   target_brand_id: string | null;
   status: string | null;
+  source_feed: string | null;
   /** COALESCE(last_seen, created_at) — when the threat was last observed. */
   seen_at: string | null;
 }
@@ -97,7 +98,7 @@ export async function backfillThreatIdpTags(env: Env, limit: number, now: Date =
   const cursor = await readCursor(env, IDP_BACKFILL_THREAT_CURSOR_KEY);
   const res = await env.DB.prepare(
     `SELECT rowid AS rid, id, malicious_domain, malicious_url, technique, impersonated_idp, target_brand_id,
-            status, COALESCE(last_seen, created_at) AS seen_at
+            status, source_feed, COALESCE(last_seen, created_at) AS seen_at
        FROM threats
       WHERE rowid > ?
         AND (technique IS NULL OR technique IN (${FAMILY_PLACEHOLDERS}))
@@ -126,7 +127,7 @@ export async function backfillThreatIdpTags(env: Env, limit: number, now: Date =
     // set a non-family technique is never overwritten.
     stmts.push(idpTagUpdateStmt(env.DB, r.id, tag));
     captureItems.push(isIdpFamilyTag(tag) && isLiveCaptureCandidate(r, now)
-      ? { threatId: r.id, maliciousUrl: r.malicious_url, maliciousDomain: r.malicious_domain }
+      ? { threatId: r.id, maliciousUrl: r.malicious_url, maliciousDomain: r.malicious_domain, sourceFeed: r.source_feed }
       : null);
   }
 

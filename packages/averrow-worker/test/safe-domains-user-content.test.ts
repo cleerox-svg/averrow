@@ -19,13 +19,18 @@ describe("isUserContentHost", () => {
       "lh3.googleusercontent.com", "raw.githubusercontent.com", "gist.githubusercontent.com",
       "dl.dropboxusercontent.com", "1drv.ms", "onedrive.live.com", "forms.office.com", "acme.app.box.com",
       "dropbox.com", "www.dropbox.com", "box.com", "bit.ly", "tinyurl.com", "x.github.io",
+      "script.google.com", "drive.usercontent.google.com", "sway.office.com",
+      "acme.typeform.com", "form.jotform.com", "www.canva.com",
     ]) expect(isUserContentHost(h), h).toBe(true);
-    for (const h of ["google.com", "mail.google.com", "acme.com", "login.microsoftonline.com", "github.com"]) {
+    for (const h of ["google.com", "mail.google.com", "acme.com", "login.microsoftonline.com", "github.com", "gitlab.com", "office.com"]) {
       expect(isUserContentHost(h), h).toBe(false);
     }
   });
 
   it("brand apexes stay out of SHARED_HOSTING_DOMAINS (first-party for DMARC / BIMI / Site Script Watch)", () => {
+    for (const apex of ["typeform.com", "jotform.com", "canva.com", "dropbox.com", "box.com", "bit.ly"]) {
+      expect(PATH_HOSTED_USER_CONTENT_APEXES.has(apex), apex).toBe(true);
+    }
     for (const apex of PATH_HOSTED_USER_CONTENT_APEXES) {
       expect(SHARED_HOSTING_DOMAINS.has(apex), apex).toBe(false);
       expect(isUnderSharedHosting(apex), apex).toBe(false);

@@ -173,6 +173,7 @@ export async function insertThreat(db: D1Database, threat: ThreatRow): Promise<b
   if (inserted && !NO_AUTO_CAPTURE_FEEDS.has(threat.source_feed) && isIdpFamilyTag(tagThreat(threat, brandTokens))) {
     await enqueueAutoCaptures(db, [{
       threatId: threat.id, maliciousUrl: threat.malicious_url, maliciousDomain: threat.malicious_domain,
+      sourceFeed: threat.source_feed,
     }]);
   }
 
@@ -321,7 +322,7 @@ export async function bulkInsertThreats(
   // throws, never awaits the browser (lib/page-capture.ts).
   if (captureCandidates.length > 0) {
     await enqueueAutoCaptures(db, captureCandidates.map((r) => ({
-      threatId: r.id, maliciousUrl: r.malicious_url, maliciousDomain: r.malicious_domain,
+      threatId: r.id, maliciousUrl: r.malicious_url, maliciousDomain: r.malicious_domain, sourceFeed: r.source_feed,
     })));
   }
 
