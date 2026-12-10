@@ -246,9 +246,15 @@ export interface AutoCaptureItem {
  *
  * `threatId` null = a TARGET-ONLY capture (the clone beacon's unverified
  * first sighting, handlers/cloneBeaconHit.ts): the two threat probes match
- * nothing (`= NULL`), so only the target dedup applies; the row has no
- * re-capture chain and reaches takedowns only through page_capture_targets
- * aliases. `id` lets a caller know the new row's id.
+ * nothing (`= NULL`), so only the target dedup applies — against ANY recent
+ * capture of the target (a feed capture already covers the page). The row
+ * has no re-capture chain and is never takedown evidence: a target-only row
+ * neither suppresses a threat's enqueue (the threat path's target dedup
+ * ignores `threat_id IS NULL` rows) nor links to takedowns
+ * (linkCaptureEvidence / CATCHUP_SQL skip it). `id` lets a caller know the
+ * new row's id. `targetDedupHours` overrides the target dedup window
+ * (default CAPTURE_TARGET_DEDUP_DAYS) — the beacon's re-alert asks for a
+ * fresh capture of a page last rendered days ago.
  */
 export function enqueueAutoCaptureStmt(
   db: D1Database,
@@ -256,17 +262,40 @@ export function enqueueAutoCaptureStmt(
   targetUrl: string,
   now: Date = new Date(),
   id: string = newCaptureId(),
+  targetDedupHours: number = CAPTURE_TARGET_DEDUP_DAYS * 24,
 ): D1PreparedStatement {
   const ts = d1Ts(now);
   const key = captureTargetKey(targetUrl) ?? targetUrl;
-  const dedupSince = d1Ts(addDays(now, -CAPTURE_TARGET_DEDUP_DAYS));
+  const dedupSince = d1Ts(new Date(now.getTime() - targetDedupHours * 3_600_000));
+  // Threat path: only threat-backed captures dedup the target (a residual
+  // filter on the idx_page_captures_target_created walk).
+  const targetOnlyFilter = threatId === null ? "" : " AND threat_id IS NOT NULL";
   return db.prepare(
     `INSERT OR IGNORE INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at)
      SELECT ?, ?, ?, ?, 'queued', 0, ?, ?
       WHERE NOT EXISTS (SELECT 1 FROM page_captures WHERE threat_id = ?)
-        AND NOT EXISTS (SELECT 1 FROM page_captures WHERE target_key = ? AND created_at >= ?)
+        AND NOT EXISTS (SELECT 1 FROM page_captures WHERE target_key = ? AND created_at >= ?${targetOnlyFilter})
         AND NOT EXISTS (SELECT 1 FROM threats WHERE id = ? AND source_feed IN (${NO_AUTO_CAPTURE_FEED_LIST.map(() => "?").join(",")}))`,
   ).bind(id, threatId, targetUrl, key, ts, ts, threatId, key, dedupSince, threatId, ...NO_AUTO_CAPTURE_FEED_LIST);
+}
+
+/**
+ * The newest capture of `targetUrl`'s target created within the last
+ * `withinHours` (the row a deduped target-only enqueue lost to), or null.
+ * One seek on idx_page_captures_target_created.
+ */
+export async function recentCaptureIdForTarget(
+  db: Pick<D1Database, "prepare">,
+  targetUrl: string,
+  now: Date = new Date(),
+  withinHours: number = CAPTURE_TARGET_DEDUP_DAYS * 24,
+): Promise<string | null> {
+  const key = captureTargetKey(targetUrl) ?? targetUrl;
+  const since = d1Ts(new Date(now.getTime() - withinHours * 3_600_000));
+  const row = await db.prepare(
+    `SELECT id FROM page_captures WHERE target_key = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1`,
+  ).bind(key, since).first<{ id: string }>();
+  return row?.id ?? null;
 }
 
 /** Record that `threatId` was reported for `targetKey` — whether or not the
@@ -1235,7 +1264,9 @@ export async function linkCaptureEvidence(
   now: Date = new Date(),
   targetKey: string | null = null,
 ): Promise<number> {
-  if (!threatId && !targetKey) return 0;
+  // A target-only capture (threat_id NULL — the clone beacon's unverified
+  // lead) is never takedown evidence, not even through target aliases.
+  if (!threatId) return 0;
   const ev = evidencePayload(captureId, stored);
   if (!ev) return 0;
   const { apiPath, storageKey, metaJson, title } = ev;
@@ -1325,6 +1356,7 @@ export const CATCHUP_SQL =
             (SELECT pc.id FROM page_capture_targets pt
                CROSS JOIN page_captures pc ON pc.target_key = pt.target_key
               WHERE pt.threat_id = tr.source_id AND +pc.status IN ('captured', 'blocked')
+                AND pc.threat_id IS NOT NULL
                 AND ${NOT_DECOY_SQL}
               ORDER BY ${CATCHUP_ORDER_SQL} LIMIT 1)
           ) AS capture_id

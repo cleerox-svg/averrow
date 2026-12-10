@@ -29,7 +29,16 @@ import {
   cloneBeaconHostClaimStmt,
   cloneBeaconKvKey,
   extractRequestHost,
+  extractRequestHosts,
   generateBeaconToken,
+  verifyBeaconToken,
+  BEACON_TOKEN_LENGTH,
+  CLONE_BEACON_HITS_CAPPED_UPSERT_SQL,
+  CLONE_BEACON_HITS_DAILY_HOST_CAP,
+  CLONE_BEACON_HOST_CORROBORATED_CLAIM_SQL,
+  CLONE_HOST_CORROBORATED_EXTRA,
+  CORROBORATION_MIN_BUCKETS,
+  cloneHostCorroborated,
   hostMatchesAllowlist,
   invalidateCloneBeaconCache,
   isLikelyBrowserImageFetch,
@@ -45,7 +54,9 @@ import { deriveSubkey } from "../src/lib/contact-rate";
 import { splitStatements } from "./migration-schema";
 import { d1FromSqlite, fakeKv, hasSqlite, openMigratedDb, type SqliteDb } from "./sqlite-d1-harness";
 
-const TOKEN = "AbCdEfGhIjKlMnOpQrStUv"; // 22 chars
+// Shape-valid (22 base64url + 24 hex = 46 chars); the MAC is not checked by
+// the library helpers below, only by verifyBeaconToken / the route.
+const TOKEN = "AbCdEfGhIjKlMnOpQrStUv0123456789abcdef01234567";
 const CHROME_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const FIREFOX_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0";
@@ -70,28 +81,51 @@ function recordingDb(): { db: Pick<D1Database, "prepare">; calls: Array<{ sql: s
 const placeholders = (sql: string) => (sql.match(/\?/g) ?? []).length;
 
 describe("tokens and paths", () => {
-  it("generates 22-char base64url tokens that parse back", () => {
+  const SECRET = { JWT_SECRET: "test-secret-0123456789abcdef0123456789" };
+
+  it("generates self-authenticating tokens (22 base64url + 24 hex MAC) that parse back and verify", async () => {
     const seen = new Set<string>();
     for (let i = 0; i < 50; i++) {
-      const t = generateBeaconToken();
-      expect(t).toMatch(/^[A-Za-z0-9_-]{22}$/);
+      const t = await generateBeaconToken(SECRET);
+      expect(t).toMatch(/^[A-Za-z0-9_-]{22}[0-9a-f]{24}$/);
+      expect(t).toHaveLength(BEACON_TOKEN_LENGTH);
       expect(parseBeaconPath(`/r/${t}.gif`)).toBe(t);
+      expect(await verifyBeaconToken(SECRET, t)).toBe(true);
       seen.add(t);
     }
     expect(seen.size).toBe(50);
   });
 
+  it("rejects a token whose MAC does not match (tampered random part or MAC, other secret, no secret)", async () => {
+    const t = await generateBeaconToken(SECRET);
+    const flip = (c: string, alt: string) => (c === alt[0] ? alt[1]! : alt[0]!);
+    const badMac = t.slice(0, -1) + flip(t.slice(-1), "0f");
+    const badRandom = flip(t[0]!, "Ab") + t.slice(1);
+    expect(await verifyBeaconToken(SECRET, badMac)).toBe(false);
+    expect(await verifyBeaconToken(SECRET, badRandom)).toBe(false);
+    expect(await verifyBeaconToken({ JWT_SECRET: "another-secret-value-0123456789" }, t)).toBe(false);
+    expect(await verifyBeaconToken({ JWT_SECRET: "" }, t)).toBe(false);
+    expect(await verifyBeaconToken(SECRET, "short")).toBe(false);
+    expect(await verifyBeaconToken(SECRET, TOKEN)).toBe(false); // shape-valid, MAC wrong
+  });
+
+  it("fails closed without JWT_SECRET: no token can be generated", async () => {
+    await expect(generateBeaconToken({ JWT_SECRET: "" })).rejects.toThrow(/JWT_SECRET/);
+  });
+
   it.each([
     [`/r/${TOKEN}.gif`, TOKEN],
-    [`/r/${"a".repeat(64)}.gif`, "a".repeat(64)],
-    [`/r/${TOKEN.slice(0, 21)}.gif`, null], // too short
-    [`/r/${"a".repeat(65)}.gif`, null], // too long
+    [`/r/${TOKEN.slice(0, 45)}.gif`, null], // too short
+    [`/r/${TOKEN}0.gif`, null], // too long
+    [`/r/${"a".repeat(64)}.gif`, null], // old free-length shape
+    [`/r/${TOKEN.slice(0, 22)}.gif`, null], // random part only
+    [`/r/${TOKEN.slice(0, 22)}${"A".repeat(24)}.gif`, null], // MAC part must be lowercase hex
     [`/r/${TOKEN}.png`, null],
     [`/r/${TOKEN}`, null],
     [`/r/${TOKEN}.gif/extra`, null],
     [`/x/${TOKEN}.gif`, null],
-    [`/r/AbCdEfGhIjKlMnOpQrSt+v.gif`, null], // '+' not base64url
-    [`/r/AbCdEfGhIjKlMnOpQrSt%2F.gif`, null],
+    [`/r/AbCdEfGhIjKlMnOpQrSt+v0123456789abcdef01234567.gif`, null], // '+' not base64url
+    [`/r/AbCdEfGhIjKlMnOpQrSt%2F0123456789abcdef01234567.gif`, null],
     [`/r/../${TOKEN}.gif`, null],
     [`/r/${TOKEN}.gif?x=1`, null],
   ])("parseBeaconPath(%s) → %s", (path, expected) => {
@@ -103,6 +137,13 @@ describe("extractRequestHost", () => {
   it("prefers the Referer over the Origin", () => {
     expect(extractRequestHost(req({ Referer: "https://clone.example.net/login?a=1", Origin: "https://other.example.org" }))).toBe("clone.example.net");
   });
+  it("extractRequestHosts keeps the www. form for display, strips it for matching", () => {
+    expect(extractRequestHosts(req({ Referer: "https://WWW.Clone.Example:8443/login" }))).toEqual({ host: "clone.example", displayHost: "www.clone.example" });
+    expect(extractRequestHosts(req({ Origin: "https://www.clone.example" }))).toEqual({ host: "clone.example", displayHost: "www.clone.example" });
+    expect(extractRequestHosts(req({ Referer: "https://login.clone.example/" }))).toEqual({ host: "login.clone.example", displayHost: "login.clone.example" });
+    expect(extractRequestHosts(req({}))).toEqual({ host: "", displayHost: "" });
+  });
+
   it("falls back to the Origin when there is no Referer", () => {
     expect(extractRequestHost(req({ Origin: "https://other.example.org" }))).toBe("other.example.org");
   });
@@ -389,17 +430,40 @@ describe("statement builders", () => {
       beaconId: TOKEN, host: "h", day: "2026-12-10", kind: "clone", hits: 3,
       firstSeen: "2026-12-10 00:00:00", lastSeen: "2026-12-10 00:01:00", visitorBuckets: 2,
     });
-    expect(calls[0]!.binds).toHaveLength(placeholders(CLONE_BEACON_HITS_UPSERT_SQL));
-    expect(CLONE_BEACON_HITS_UPSERT_SQL).toContain("ON CONFLICT(beacon_id, host, day, kind)");
-    expect(CLONE_BEACON_HITS_UPSERT_SQL).not.toMatch(/kind\s*=\s*excluded\.kind/);
+    expect(calls[0]!.sql).toBe(CLONE_BEACON_HITS_CAPPED_UPSERT_SQL);
+    expect(calls[0]!.binds).toHaveLength(placeholders(CLONE_BEACON_HITS_CAPPED_UPSERT_SQL));
+    // Reserved hosts take the plain upsert (never folded).
+    for (const host of ["", "(non-public)", "(other)"]) {
+      cloneBeaconHitsUpsertStmt(db, {
+        beaconId: TOKEN, host, day: "2026-12-10", kind: "no_referrer", hits: 1,
+        firstSeen: "2026-12-10 00:00:00", lastSeen: "2026-12-10 00:00:00", visitorBuckets: 0,
+      });
+      const c = calls[calls.length - 1]!;
+      expect(c.sql).toBe(CLONE_BEACON_HITS_UPSERT_SQL);
+      expect(c.binds).toHaveLength(placeholders(CLONE_BEACON_HITS_UPSERT_SQL));
+    }
+    for (const sql of [CLONE_BEACON_HITS_UPSERT_SQL, CLONE_BEACON_HITS_CAPPED_UPSERT_SQL]) {
+      expect(sql).toContain("ON CONFLICT(beacon_id, host, day, kind)");
+      expect(sql).not.toMatch(/kind\s*=\s*excluded\.kind/);
+    }
   });
 
   it("host claim binds exactly its placeholders, with the day bounds of first_seen", () => {
     const { db, calls } = recordingDb();
     cloneBeaconHostClaimStmt(db, { orgId: 1, brandId: "b", host: "h", beaconId: TOKEN, firstSeen: "2026-12-10 05:00:00" });
     expect(calls[0]!.binds).toHaveLength(placeholders(CLONE_BEACON_HOST_CLAIM_SQL));
-    expect(calls[0]!.binds.slice(5)).toEqual([TOKEN, "2026-12-10 00:00:00", "2026-12-11 00:00:00", CLONE_HOST_DAILY_CAP, CLONE_HOST_DAILY_CAP]);
+    expect(calls[0]!.binds[5]).toBe("h"); // display_host defaults to host
+    expect(calls[0]!.binds.slice(6)).toEqual([TOKEN, "2026-12-10 00:00:00", "2026-12-11 00:00:00", CLONE_HOST_DAILY_CAP, CLONE_HOST_DAILY_CAP]);
     expect(placeholders(CLONE_HOSTS_DAY_COUNT_SQL)).toBe(4);
+    cloneBeaconHostClaimStmt(db, {
+      orgId: 1, brandId: "b", host: "h", displayHost: "www.h", beaconId: TOKEN, firstSeen: "2026-12-10 05:00:00", corroborated: true,
+    });
+    expect(calls[1]!.sql).toBe(CLONE_BEACON_HOST_CORROBORATED_CLAIM_SQL);
+    expect(calls[1]!.binds).toHaveLength(placeholders(CLONE_BEACON_HOST_CORROBORATED_CLAIM_SQL));
+    const cap = CLONE_HOST_DAILY_CAP + CLONE_HOST_CORROBORATED_EXTRA;
+    expect(calls[1]!.binds.slice(5)).toEqual([
+      "www.h", TOKEN, "2026-12-10 00:00:00", "2026-12-11 00:00:00", cap, cap, TOKEN, "h", "2026-12-10", CORROBORATION_MIN_BUCKETS,
+    ]);
   });
 
   it("purge binds (cutoff day, batch) and the cutoff is 180 days back", () => {
@@ -464,7 +528,7 @@ describe("visitor buckets", () => {
 describe("lookupCloneBeacon", () => {
   beforeEach(() => resetCloneBeaconLookupCache());
 
-  const LIVE = { id: TOKEN, org_id: 7, brand_id: "b1", allowed_hosts_json: '["partner.example.net"]', revoked_at: null };
+  const LIVE = { id: TOKEN, org_id: 7, brand_id: "b1", label: "Main login", allowed_hosts_json: '["partner.example.net"]', revoked_at: null };
 
   function countingDb(row: () => Record<string, unknown> | null, gate?: () => Promise<void>) {
     let reads = 0;
@@ -507,10 +571,13 @@ describe("lookupCloneBeacon", () => {
   it("live beacon: positive-cached 5 min with a parsed allowlist; another isolate is served by KV", async () => {
     const live = countingDb(() => LIVE);
     const { kv, puts } = ttlKv();
-    expect(await lookupCloneBeacon({ kv, db: live.db }, TOKEN)).toEqual({ id: TOKEN, org_id: 7, brand_id: "b1", allowed_hosts: ["partner.example.net"] });
+    expect(await lookupCloneBeacon({ kv, db: live.db }, TOKEN)).toEqual({
+      id: TOKEN, org_id: 7, brand_id: "b1", allowed_hosts: ["partner.example.net"], label: "Main login",
+    });
     expect(puts).toEqual([{ key: cloneBeaconKvKey(TOKEN), ttl: BEACON_CACHE_POSITIVE_TTL_S }]);
     resetCloneBeaconLookupCache();
-    expect(await lookupCloneBeacon({ kv, db: live.db }, TOKEN)).not.toBeNull();
+    // The label rides in the KV-cached record: no re-read.
+    expect((await lookupCloneBeacon({ kv, db: live.db }, TOKEN))?.label).toBe("Main login");
     expect(live.reads()).toBe(1);
   });
 
@@ -609,7 +676,7 @@ describe.skipIf(!hasSqlite())("migration 0351_clone_beacons", () => {
   beforeEach(() => resetCloneBeaconLookupCache());
 
   it("applies on top of every earlier migration and is idempotent", () => {
-    const raw = openMigratedDb({ exclude: [FILE] });
+    const raw = openMigratedDb({ exclude: [FILE, "0352_clone_beacon_hardening.sql"] });
     for (const stmt of splitStatements(MIGRATION)) raw.exec(stmt);
     for (const stmt of splitStatements(MIGRATION)) raw.exec(stmt);
     const tables = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'clone_beacon%' ORDER BY name").all() as Array<{ name: string }>).map((r) => r.name);
@@ -663,5 +730,101 @@ describe.skipIf(!hasSqlite())("migration 0351_clone_beacons", () => {
     expect((await claim("d.example")).meta.changes).toBe(0); // cap reached for the day
     expect((await claim("d.example", "2026-12-11 00:00:05")).meta.changes).toBe(1); // next day
     expect(await cloneHostDailyCapReached(d1, TOKEN, "2026-12-11", 3)).toBe(false);
+  });
+});
+
+describe.skipIf(!hasSqlite())("migration 0352_clone_beacon_hardening", () => {
+  beforeEach(() => resetCloneBeaconLookupCache());
+
+  it("adds display_host / realerted_at / realert_alert_id and the beacon-day-host index (additive)", () => {
+    const raw = openMigratedDb();
+    const cols = (raw.prepare("PRAGMA table_info(clone_beacon_hosts)").all() as Array<{ name: string }>).map((c) => c.name);
+    expect(cols).toEqual(expect.arrayContaining(["display_host", "realerted_at", "realert_alert_id", "alert_id", "first_seen"]));
+    const idx = raw.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_clone_beacon_hits_beacon_day_host'").all();
+    expect(idx).toHaveLength(1);
+    const sql = readFileSync(resolve(__dirname, "..", "migrations", "0352_clone_beacon_hardening.sql"), "utf8");
+    expect(sql).not.toMatch(/\bDROP\b|\bRENAME\b|ALTER\s+COLUMN/i);
+  });
+
+  it("per-beacon per-day distinct-host cap: hosts past the cap fold into (other); known hosts keep counting", async () => {
+    const raw = openMigratedDb();
+    const d1 = d1FromSqlite(raw);
+    const up = (host: string, hostCap: number, day = "2026-12-10", kind: "clone" | "official" = "clone") =>
+      cloneBeaconHitsUpsertStmt(d1, {
+        beaconId: TOKEN, host, day, kind, hits: 1,
+        firstSeen: `${day} 10:00:00`, lastSeen: `${day} 10:00:00`, visitorBuckets: 1,
+      }, hostCap).run();
+    await up("a.example", 2);
+    await up("b.example", 2);
+    await up("c.example", 2); // third distinct host → folded
+    await up("d.example", 2); // folded too
+    await up("a.example", 2, "2026-12-10", "official"); // known host, other kind: kept
+    await up("c.example", 2, "2026-12-11"); // a new day starts fresh
+    const rows = raw.prepare("SELECT host, day, kind, hits FROM clone_beacon_hits ORDER BY day, host, kind").all();
+    expect(rows).toEqual([
+      { host: "(other)", day: "2026-12-10", kind: "clone", hits: 2 },
+      { host: "a.example", day: "2026-12-10", kind: "clone", hits: 1 },
+      { host: "a.example", day: "2026-12-10", kind: "official", hits: 1 },
+      { host: "b.example", day: "2026-12-10", kind: "clone", hits: 1 },
+      { host: "c.example", day: "2026-12-11", kind: "clone", hits: 1 },
+    ]);
+    expect(CLONE_BEACON_HITS_DAILY_HOST_CAP).toBe(200);
+  });
+
+  it("the cap check is index-bounded (no table scan)", () => {
+    const raw = openMigratedDb();
+    const plan = (raw.prepare(`EXPLAIN QUERY PLAN ${CLONE_BEACON_HITS_CAPPED_UPSERT_SQL}`)
+      .all(TOKEN, TOKEN, "h", "2026-12-10", TOKEN, "2026-12-10", 200, 200, "h", "2026-12-10", "clone", 1, "x", "x", 1, 1000, 1000) as Array<{ detail: string }>)
+      .map((r) => r.detail).join("\n");
+    expect(plan).not.toMatch(/SCAN clone_beacon_hits(?! USING)/);
+    expect(plan).toMatch(/idx_clone_beacon_hits_beacon_day_host/);
+  });
+
+  it("corroborated claim: only past the cap with >= 2 visitor buckets today, within the extra budget", async () => {
+    const raw = openMigratedDb();
+    const d1 = d1FromSqlite(raw);
+    const fs = "2026-12-10 10:00:00";
+    const claim = (host: string, corroborated: boolean) =>
+      cloneBeaconHostClaimStmt(d1, { orgId: 7, brandId: "b1", host, beaconId: TOKEN, firstSeen: fs, dailyCap: 1, corroborated }).run();
+    expect((await claim("a.example", false)).meta.changes).toBe(1);
+    expect((await claim("b.example", false)).meta.changes).toBe(0); // base cap (1) reached
+    expect((await claim("b.example", true)).meta.changes).toBe(0); // not corroborated
+    raw.exec(`INSERT INTO clone_beacon_hits (beacon_id, host, day, kind, hits, first_seen, last_seen, visitor_buckets)
+      VALUES ('${TOKEN}', 'b.example', '2026-12-10', 'clone', 3, '${fs}', '${fs}', ${CORROBORATION_MIN_BUCKETS})`);
+    expect(await cloneHostCorroborated(d1, TOKEN, "b.example", "2026-12-10")).toBe(true);
+    expect(await cloneHostCorroborated(d1, TOKEN, "b.example", "2026-12-11")).toBe(false);
+    expect((await claim("b.example", true)).meta.changes).toBe(1);
+    expect(raw.prepare("SELECT host, display_host FROM clone_beacon_hosts ORDER BY host").all()).toEqual([
+      { host: "a.example", display_host: "a.example" },
+      { host: "b.example", display_host: "b.example" },
+    ]);
+  });
+});
+
+describe("CloneBeaconHitCoalescer — flush every due key", () => {
+  const T0 = Date.parse("2026-12-10T10:00:00Z");
+  const h = (host: string) => ({ beaconId: TOKEN, host, day: "2026-12-10", kind: "clone" as const, bucket: null });
+
+  it("a later hit on ANY key drains the tail of an idle key (not only its own key)", () => {
+    const c = new CloneBeaconHitCoalescer();
+    c.add(h("a.example"), T0);
+    expect(c.drain(T0).map((d) => d.host)).toEqual(["a.example"]);
+    c.add(h("a.example"), T0 + 1_000); // burst tail, then a.example goes quiet
+    c.add(h("b.example"), T0 + COALESCE_FLUSH_INTERVAL_MS + 5);
+    const out = c.drain(T0 + COALESCE_FLUSH_INTERVAL_MS + 5);
+    expect(out.map((d) => [d.host, d.hits]).sort()).toEqual([["a.example", 1], ["b.example", 1]]);
+  });
+
+  it("max bounds one drain; the rest stay pending and due", () => {
+    const c = new CloneBeaconHitCoalescer();
+    for (const x of ["a", "b", "c"]) c.add(h(`${x}.example`), T0);
+    expect(c.drain(T0, { max: 2 })).toHaveLength(2);
+    expect(c.drain(T0, { max: 2 }).map((d) => d.host)).toEqual(["c.example"]);
+  });
+
+  it("carries the owner onto the delta", () => {
+    const c = new CloneBeaconHitCoalescer();
+    c.add({ ...h("a.example"), owner: { orgId: 7, brandId: "b1", label: "L" } }, T0);
+    expect(c.drain(T0)[0]!.owner).toEqual({ orgId: 7, brandId: "b1", label: "L" });
   });
 });

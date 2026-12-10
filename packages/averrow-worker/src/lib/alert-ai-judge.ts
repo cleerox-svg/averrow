@@ -177,6 +177,21 @@ export async function judgeAlertWithAI(
  *  but leaves it in 'new' for human review. */
 export const AUTO_DISMISS_CONFIDENCE_FLOOR = 90;
 
+/**
+ * Alert source types the judge may annotate but NEVER auto-dismiss.
+ * `clone_beacon`: the alert is raised from a visitor's browser reporting the
+ * customer's own login page served from a foreign host — the model sees only
+ * the host name, and an innocuous-looking name is exactly what a clone
+ * would pick, so "likely_safe" is not evidence (handlers/cloneBeaconHit.ts).
+ */
+export const NEVER_AUTO_DISMISS_SOURCE_TYPES: ReadonlySet<string> = new Set(['clone_beacon']);
+
+/** PURE. May this verdict auto-dismiss an alert of this source type? */
+export function judgeMayAutoDismiss(sourceType: string | null | undefined, verdict: JudgeResult): boolean {
+  if (sourceType && NEVER_AUTO_DISMISS_SOURCE_TYPES.has(sourceType)) return false;
+  return verdict.verdict === 'likely_safe' && verdict.confidence >= AUTO_DISMISS_CONFIDENCE_FLOOR;
+}
+
 // ─── Backfill ────────────────────────────────────────────────────
 
 export interface JudgeBackfillResult {
@@ -192,6 +207,7 @@ interface AlertRow {
   id: string;
   brand_id: string;
   alert_type: string;
+  source_type: string | null;
   details: string | null;
   ai_assessment: string | null;
 }
@@ -212,8 +228,9 @@ interface BrandRow {
  *   per batch.
  * - Operator runs repeatedly until `scanned < limit`.
  * - Auto-dismiss only when verdict='likely_safe' AND
- *   confidence >= AUTO_DISMISS_CONFIDENCE_FLOOR. All other verdicts
- *   stamp ai_assessment + leave alert in 'new'.
+ *   confidence >= AUTO_DISMISS_CONFIDENCE_FLOOR, and never for a source
+ *   type in NEVER_AUTO_DISMISS_SOURCE_TYPES (judgeMayAutoDismiss). All
+ *   other verdicts stamp ai_assessment + leave alert in 'new'.
  */
 export async function runAlertJudgeBackfill(
   env: Env,
@@ -223,7 +240,7 @@ export async function runAlertJudgeBackfill(
   const offset = Math.max(0, opts?.offset ?? 0);
 
   const rows = await env.DB.prepare(`
-    SELECT id, brand_id, alert_type, details, ai_assessment
+    SELECT id, brand_id, alert_type, source_type, details, ai_assessment
     FROM alerts
     WHERE status = 'new'
       AND ai_assessment IS NULL
@@ -278,10 +295,7 @@ export async function runAlertJudgeBackfill(
 
     const aiAssessment = `[AI ${verdict.verdict} @${verdict.confidence}%] ${verdict.reasoning}`;
 
-    if (
-      verdict.verdict === 'likely_safe' &&
-      verdict.confidence >= AUTO_DISMISS_CONFIDENCE_FLOOR
-    ) {
+    if (judgeMayAutoDismiss(alert.source_type, verdict)) {
       // Auto-dismiss with a stamped reason capturing the AI verdict.
       await env.DB.prepare(`
         UPDATE alerts
