@@ -692,7 +692,7 @@ export const REPO_MANIFEST: RepoInventory = {
       ],
       "ai_models_referenced": [],
       "loc": 858,
-      "last_modified": "2026-12-07T15:20:28.251Z"
+      "last_modified": "2026-12-10T03:21:44.647Z"
     },
     {
       "name": "siteScriptWatch",
@@ -804,8 +804,8 @@ export const REPO_MANIFEST: RepoInventory = {
         "threats"
       ],
       "ai_models_referenced": [],
-      "loc": 1300,
-      "last_modified": "2026-12-07T15:20:28.251Z"
+      "loc": 1301,
+      "last_modified": "2026-12-09T13:28:34.398Z"
     },
     {
       "name": "trademarkMonitor",
@@ -1299,6 +1299,14 @@ export const REPO_MANIFEST: RepoInventory = {
       "schedule": null,
       "loc": 83,
       "last_modified": "2026-11-23T01:25:36.214Z"
+    },
+    {
+      "name": "urlscanio",
+      "path": "packages/averrow-worker/src/feeds/urlscanio.ts",
+      "source_type": "api",
+      "schedule": null,
+      "loc": 213,
+      "last_modified": "2026-12-10T03:21:34.723Z"
     },
     {
       "name": "virustotal",
@@ -2142,7 +2150,7 @@ export const REPO_MANIFEST: RepoInventory = {
   ],
   "totals": {
     "agents": 45,
-    "feeds": 56,
+    "feeds": 57,
     "crons": 25,
     "workers": 1
   }

@@ -528,6 +528,30 @@ describe.skipIf(!hasSqlite())("feed repair migrations on a telemetry-schema DB",
     expect(readFileSync(resolve(TEL_DIR, "0004_remove_urlscanio_feed.sql"), "utf8")).toContain("mirrors migrations/0341_remove_urlscanio_feed.sql");
   });
 
+  it("0350 (core) and its telemetry mirror 0007 re-enable urlscanio over 0341's manual:removed park, idempotently", () => {
+    const pairs = [
+      [CORE_DIR, "0341_remove_urlscanio_feed.sql", "0350_restore_urlscanio_feed.sql"],
+      [TEL_DIR, "0004_remove_urlscanio_feed.sql", "0007_restore_urlscanio_feed.sql"],
+    ] as const;
+    for (const [dir, park, file] of pairs) {
+      const db = telemetryDb({ before: "0003_" });
+      seedFeed(db, "urlscanio", 0, "auto:auth_failure");
+      applyFile(db, resolve(dir, park));
+      expect(rowOf(db, "feed_configs", "urlscanio")).toMatchObject({ enabled: 0, paused_reason: URLSCAN_REASON });
+      db.prepare("UPDATE feed_status SET consecutive_failures = 4, next_retry_at = '2026-12-10 01:00:00', last_error = 'x' WHERE feed_name = 'urlscanio'").run();
+      for (let i = 0; i < 2; i++) {
+        applyFile(db, resolve(dir, file));
+        expect(rowOf(db, "feed_configs", "urlscanio")).toMatchObject({ enabled: 1, paused_reason: null, source_url: "https://urlscan.io/api/v1/search/" });
+        expect(rowOf(db, "feed_status", "urlscanio")).toMatchObject({
+          health_status: "healthy", consecutive_failures: 0, next_retry_at: null, last_error: null,
+        });
+      }
+    }
+    expect(isRunnableFeed("urlscanio")).toBe(true);
+    expect(feedModules["urlscanio"]).toBeDefined();
+    expect(readFileSync(resolve(TEL_DIR, "0007_restore_urlscanio_feed.sql"), "utf8")).toContain("mirrors migrations/0350_restore_urlscanio_feed.sql");
+  });
+
   it("0349 (core) and its telemetry mirror 0006 switch the six retired feeds back off with a manual: reason", () => {
     const retired = ["phishtank", "phishstats", "cryptoscamdb", "talos_ips", "c2_tracker", "hibp_stealer_logs"];
     for (const [dir, file] of [[CORE_DIR, "0349_redisable_retired_feeds.sql"], [TEL_DIR, "0006_redisable_retired_feeds.sql"]] as const) {
@@ -550,19 +574,19 @@ describe.skipIf(!hasSqlite())("feed repair migrations on a telemetry-schema DB",
 });
 
 describe.skipIf(!hasSqlite())("runAllFeeds — config row with no registered module", () => {
-  it("urlscanio has no module, and an ENABLED row for it is skipped without a pull or an error", async () => {
+  it("a retired feed (phishtank) has no module, and an ENABLED row for it is skipped without a pull or an error", async () => {
     resetTelemetryRouteCache();
-    expect(feedModules["urlscanio"]).toBeUndefined();
+    expect(feedModules["phishtank"]).toBeUndefined();
     const db = telemetryDb();
     // Only the row under test: real feeds the migrations seed (e.g.
     // cf_email_routing) would make real pulls here.
     db.exec("DELETE FROM feed_status");
     db.exec("DELETE FROM feed_configs");
-    seedFeed(db, "urlscanio", 1, null);
+    seedFeed(db, "phishtank", 1, null);
     const env = { DB: d1FromSqlite(db), CACHE: fakeKv() } as unknown as Env;
     const result = await runAllFeeds(env, feedModules);
     expect(result.feedsFailed).toBe(0);
     expect(result.feedsSkipped).toBeGreaterThanOrEqual(1);
-    expect(countOf(db, "SELECT COUNT(*) AS n FROM feed_pull_history WHERE feed_name = 'urlscanio'")).toBe(0);
+    expect(countOf(db, "SELECT COUNT(*) AS n FROM feed_pull_history WHERE feed_name = 'phishtank'")).toBe(0);
   });
 });

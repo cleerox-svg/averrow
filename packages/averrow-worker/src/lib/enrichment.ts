@@ -3,18 +3,19 @@
  *
  * Pipeline stages:
  * 1. DNS resolution: domain → IP (for threats missing ip_address)
- * 2. GeoIP + ASN: IP → country, ASN, hosting provider (brand matches first)
+ * 2. (removed 2026-12-10 — GeoIP / ASN / hosting provider is Cartographer's,
+ *    dedicated `9 * * * *` cron, Phases 0 / 0.5 / 1)
  * 3. WHOIS/RDAP: domain → registrar (for high-severity threats)
  * 4. Brand auto-detection: domain → target_brand_id
  * 5. Provider count sync: update hosting_providers.active_threat_count
  *
- * Budget: 5 geo lookups per cycle, 10 DNS lookups per cycle.
+ * Budget: 10 DNS lookups per cycle.
  * Designed to be idempotent — can safely re-run without duplicating work.
  */
 
 import type { Env } from "../types";
 import { batchResolve } from "./dns";
-import { batchGeoLookup, normalizeProvider, upsertHostingProvider, isPrivateIP, getGeoUsage, PRIVATE_IP_SQL_FILTER } from "./geoip";
+import { isPrivateIP, getGeoUsage } from "./geoip";
 import { batchRDAPLookup } from "./whois";
 import { enrichBrands } from "./brandDetect";
 import { prioritizeIdpDns } from "./dns-queue-priority";
@@ -23,10 +24,13 @@ import { agentOutputsStore } from "../db/agent-outputs";
 
 export interface EnrichmentResult {
   dnsResolved: number;
+  /** @deprecated Always 0 since Stage 2 was removed (2026-12-10); geo is
+   *  Cartographer's. Kept so the enrich-all response keeps its shape. */
   geoEnriched: number;
   domainRanksChecked: number;
   whoisEnriched: number;
   brandsMatched: number;
+  /** @deprecated Always 0 since Stage 2 was removed (2026-12-10). */
   providersUpserted: number;
   providerCountsUpdated: number;
   brandActiveCountsUpdated: number;
@@ -169,72 +173,18 @@ export async function runEnrichmentPipeline(env: Env): Promise<EnrichmentResult>
     }
   }
 
-  // ─── Stage 2: GeoIP + ASN + Hosting Provider ─────────────────
-  // Select threats needing geo: missing country_code OR asn OR hosting_provider_id OR lat
-  // Prioritize brand-matched threats first (most valuable for map/brand views)
-  const needsGeoRows = await env.DB.prepare(
-    `SELECT id, ip_address, target_brand_id FROM threats
-     WHERE ip_address IS NOT NULL
-       AND (country_code IS NULL OR asn IS NULL OR hosting_provider_id IS NULL OR lat IS NULL)
-       ${PRIVATE_IP_SQL_FILTER}
-     ORDER BY CASE WHEN target_brand_id IS NOT NULL THEN 0 ELSE 1 END, created_at DESC
-     LIMIT 100`,
-  ).all<{ id: string; ip_address: string; target_brand_id: string | null }>();
-
-  const needsGeo = needsGeoRows.results;
-  const brandedCount = needsGeo.filter(r => r.target_brand_id).length;
-  if (needsGeo.length > 0) {
-    const ips = needsGeo.map((r) => r.ip_address);
-
-    try {
-      const { results: geoMap } = await batchGeoLookup(ips, env.CACHE, env.IPINFO_TOKEN);
-
-      if (geoMap.size === 0 && ips.length > 0) {
-        console.error("[enrich] WARNING: GeoIP returned 0 results — ipinfo.io may be rate limiting or blocking");
-        try {
-          await (await agentOutputsStore(env)).prepare(
-            `INSERT INTO agent_outputs (id, agent_id, type, summary, severity, created_at)
-             VALUES (?, 'enrichment', 'diagnostic', ?, 'high', datetime('now'))`,
-          ).bind(
-            crypto.randomUUID(),
-            `[geo_enrichment] BLOCKED: ipinfo.io returned 0 results for ${ips.length} IPs. Free tier (50K/month) likely exhausted. Sample IPs: ${ips.slice(0, 5).join(", ")}`,
-          ).run();
-        } catch { /* non-fatal */ }
-      }
-
-      for (const row of needsGeo) {
-        const geo = geoMap.get(row.ip_address);
-        if (!geo) continue;
-
-        try {
-          const providerName = normalizeProvider(geo.isp, geo.org);
-          let providerId: string | null = null;
-
-          if (providerName) {
-            providerId = await upsertHostingProvider(env.DB, providerName, geo.as, geo.countryCode);
-            if (providerId) result.providersUpserted++;
-          }
-
-          await env.DB.prepare(
-            `UPDATE threats SET
-               country_code = COALESCE(country_code, ?),
-               asn = COALESCE(asn, ?),
-               lat = COALESCE(lat, ?),
-               lng = COALESCE(lng, ?),
-               hosting_provider_id = COALESCE(hosting_provider_id, ?)
-             WHERE id = ?`,
-          ).bind(
-            geo.countryCode, geo.as, geo.lat, geo.lng, providerId, row.id,
-          ).run();
-          result.geoEnriched++;
-        } catch (err) {
-          console.error(`[enrich] GeoIP update failed for ${row.id}:`, err);
-        }
-      }
-    } catch (err) {
-      console.error("[enrich] Stage 2 GeoIP batch lookup failed:", err);
-    }
-  }
+  // ─── Stage 2: GeoIP + ASN + Hosting Provider — REMOVED (2026-12-10) ─
+  // Cartographer (dedicated `9 * * * *` cron) owns geo / ASN / hosting-
+  // provider enrichment: Phase 0 (ip-api batch, ≤1,500 rows/run, provider
+  // upsert by ASN), Phase 0.5 (GeoLite2 MMDB) and Phase 1 (the same ipinfo
+  // batchGeoLookup + normalizeProvider + upsertHostingProvider this stage
+  // ran), all private-IP filtered and indexed. This stage re-did that work on
+  // ≤100 rows (≤50 ipinfo lookups) 6×/day through an unindexed SELECT —
+  // `(country_code IS NULL OR asn IS NULL OR hosting_provider_id IS NULL OR
+  // lat IS NULL) ORDER BY CASE …, created_at DESC` — a full scan of the
+  // threats table every run. `geoEnriched` / `providersUpserted` stay in
+  // EnrichmentResult (always 0) so the POST /api/threats/enrich-all response
+  // keeps its shape.
 
   // ─── Stage 3: WHOIS/RDAP ──────────────────────────────────────
   // Only enrich high/critical severity threats without registrar data

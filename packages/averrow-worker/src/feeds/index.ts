@@ -49,6 +49,11 @@ import { pulsedive } from "./pulsedive";
 import { c2_intel_feeds } from "./c2intelfeeds";
 import { typosquat_scanner } from "./typosquat_scanner";
 
+// ─── urlscan.io public search (restored 2026-12-10) ────────────
+// Verdict-free query on public-submitter tags; our plan refuses
+// every `verdicts.*` search field. See feeds/urlscanio.ts.
+import { urlscanio } from "./urlscanio";
+
 // ─── No-auth supplemental feeds ────────────────────────────────
 // NIST NVD full CVE catalog (supplements CISA KEV with broader
 // vuln coverage) + DigitalSide.it OSINT lists + TweetFeed
@@ -146,6 +151,9 @@ export const feedModules: Record<string, FeedModule> = {
   c2_intel_feeds,
   typosquat_scanner,
   cisa_iran_iocs,
+
+  // urlscan.io public search — submitter-tagged phishing / malicious scans.
+  urlscanio,
 
   // Supplemental no-auth feeds — vulnerabilities
   // + researcher-curated IOCs + honeypot-derived attacker IPs.

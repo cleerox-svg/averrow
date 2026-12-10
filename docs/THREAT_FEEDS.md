@@ -78,7 +78,7 @@ and there is no cold-cache cliff (the DB always knows what exists).
 one internal statement builder, so the single-row and bulk paths can't
 diverge. **Routing through the shared `bulkInsertThreats` helper:**
 `scam_blocklist`, `phishing_database`, `openphish`, `ipsum`, `urlhaus`,
-`threatfox`, `feodo`, `tweetfeed`, `nrd_hagezi` (its brand-matched
+`threatfox`, `feodo`, `tweetfeed`, `urlscanio`, `nrd_hagezi` (its brand-matched
 typosquat rows: the domain × brand match runs in memory through a needle
 index, one row per distinct domain, first brand wins — then one bulk flush
 per 20K-new-domain chunk; a busy NRD day with thousands of matches was
@@ -97,8 +97,9 @@ to *enrich* existing threats (bulk insert would lose that, and both pull
 a list fetch; `certstream` carries CT cert columns + a paired Durable
 Object. Disabled/dead feeds (`digitalside_osint`) are
 skipped; `phishtank`, `phishstats`, `cryptoscamdb` and `talos_ips` were
-retired 2026-10-30 and `urlscanio` was deleted 2026-12-01 (see "Retired
-feeds" below).
+retired 2026-10-30 (see "Retired feeds" below). `urlscanio` was deleted
+2026-12-01 and restored 2026-12-10 with a verdict-free query (see
+"urlscanio" below).
 
 > **Cross-feed note:** the KV dedup key (`dedup:{iocType}:{iocValue}`) is
 > NOT feed-scoped, so the old per-row path let one feed's `markSeen`
@@ -140,6 +141,7 @@ All feeds are registered in `packages/averrow-worker/src/feeds/index.ts` into on
 |------|------|--------|-------------|
 | **OpenPhish** | `openphish.ts` | Automated detection | Machine-detected phishing URLs |
 | **PhishDestroy** | `phishdestroy.ts` | phishdestroy/destroylist (`raw.githubusercontent.com/.../main/list.json`) | Curated phishing/scam domain list: a JSON array (~218K entries), sorted alphabetically, no timestamps. **Diff ingestion:** each run compares the list against the previous run's snapshot (sorted 64-bit domain hashes in KV `feed:phishdestroy:snapshot:v1`) and inserts only domains that are new and not already in `threats`, at most 1,000 per run; the remainder carries to the next run. The first run records a baseline and inserts nothing, so the back-catalog is never bulk-ingested. If `feed_configs.source_url` returns 404, the feed falls back to the canonical URL and writes a WARNING to that pull's `feed_pull_history.error_message`. Rows are IdP-tagged at ingest |
+| **urlscan.io** | `urlscanio.ts` | urlscan.io search API (`https://urlscan.io/api/v1/search/`) | Recent public scans their SUBMITTER tagged phishing / malicious (restored 2026-12-10, migration 0350). Query `task.tags:(phishing OR malicious) AND date:>now-2h` — never a `verdicts.*` field, which our plan refuses (HTTP 403). Polled hourly; ≤ 100 results/page, `search_after` paging while pages are full, ≤ 5 pages (500 results)/pull. Submitter tags are community labels, not a urlscan verdict: rows land at severity medium / confidence 60 (Sentinel default tier 60); tags map the type (malware → malware_distribution, credential / fake-login / aitm → credential_harvesting, else phishing). IPv4 and `AS<digits>` stored; `ioc_value` = JSON `{url, urlscan_id, screenshot}`. Dedup `threatId64` + `INSERT OR IGNORE`. Any non-2xx on the first page fails the pull (a 401/403 names the plan restriction in the error), so the breaker backs off; a later page failing keeps the rows already collected with a pull warning. `URLSCAN_API_KEY` (optional secret) is sent as `API-Key` |
 | **Phishing.Database** | `phishing_database.ts` | Phishing-Database/Phishing.Database | PyFunceble-validated phishing DOMAINS — the NEW-today (freshly-added) list; domain-level signal complementing the URL feeds (migration 0248) |
 | **Scam-Blocklist** | `scam_blocklist.ts` | jarelllama/Scam-Blocklist | Newly-created scam/fraud domains (fake stores, crypto drainers, brand-impersonation shops) (migration 0248) |
 | **phishunt.io** | `phishunt.ts` | phishunt.io (`https://phishunt.io/feed.json`) | Brand-labelled phishing URLs currently active (~700-record rolling window, ~0.85 MB, regenerated hourly; polled hourly, migration 0330). Each record carries the URL, targeted-brand slug, hosting IP/ASN and phishunt's verdict band: `critical`/`high` → severity high (confidence 85/80), `medium` → medium/70, `low` → low/55, `noise` skipped. IPv4 and `AS<digits>` are stored; country (a full name) and the brand slug are not (brand match runs downstream). Dedup is a per-feed SHA-256 id (`threatId64`) + `INSERT OR IGNORE`, so the repeated window costs no writes and `itemsNew` counts only new URLs (~25-60/day). Body capped at 8 MB, ≤ 2,000 rows/pull. HTTP error, non-JSON, non-array, empty array, or no record with a usable `url` fails the pull. An unknown verdict (not one of the five bands, or missing) is counted apart from `noise`: the pull fails when it produced no rows and any verdict was unknown, or when more than half the records carry one (upstream renamed the bands); fewer unknowns are skipped with a pull warning. An all-`noise` window is an empty success |
@@ -343,9 +345,11 @@ Owner decision 2026-10-30. All five had been disabled since migration 0252 (2026
 
 **Historical rows are kept and still handled.** Existing `threats` rows keep their `source_feed` values, and everything that labels, scores or classifies by those names is unchanged: Sentinel's feed-confidence tiers, `threatScoring.ts` feed trust, `admin-classify` high-confidence feeds, the abuse-mailbox domain-feed list, and `c2_intel_feeds`' dedup against existing `c2_tracker` rows. Flight Control's daily `c2_overlap` check (c2_tracker IPs seen in other feeds) was removed with the feed, since its corpus is frozen. The PhishTank-via-CIRCL lookup in `threat-feeds.ts` (below) is a separate path into `threat_signals` and is not part of this retirement.
 
-### Deleted feed — urlscanio (2026-12-01)
+### urlscanio — deleted 2026-12-01, restored 2026-12-10
 
-Owner decision 2026-12-01. `feeds/urlscanio.ts` and its `feedModules` registration were removed: our urlscan.io plan refuses searching every verdict field the feed relied on (`verdicts.overall.malicious`, then `verdicts.urlscan.score`, HTTP 403 "Your current plan does not allow you to search field …"), so it never had a successful pull. Migration 0341 (mirrored on `TELEMETRY_DB` by `migrations-telemetry/0004`) keeps the `feed_configs` / `feed_status` rows (`feed_pull_history` has a foreign key to `feed_configs`) with `enabled = 0`, `paused_reason = 'manual:removed — …'`, `health_status = 'disabled'`. `runAllFeeds` skips a config row with no registered module, `POST /api/feeds/:id/trigger` answers 501, and `POST /api/feeds/:id/unpause` refuses the `manual:` pause without `?force=1`. Prod held 0 `threats` rows with `source_feed = 'urlscanio'`, so its Sentinel feed-confidence tier entry was removed too (unlike the 2026-10-30 retirements, whose historical rows keep their tiers). The `URLSCAN_API_KEY` Worker secret (read only by the deleted module) can be deleted.
+Owner decision 2026-12-01: `feeds/urlscanio.ts` and its `feedModules` registration were removed because our urlscan.io plan refuses searching every verdict field the feed relied on (`verdicts.overall.malicious`, then `verdicts.urlscan.score`, HTTP 403 "… is not a documented search field or is not available on your plan"), so it never had a successful pull. Migration 0341 (mirrored on `TELEMETRY_DB` by `migrations-telemetry/0004`) parked the `feed_configs` / `feed_status` rows with `enabled = 0`, `paused_reason = 'manual:removed — …'`, `health_status = 'disabled'`.
+
+Owner decision 2026-12-10: restored with a verdict-free query on public-submitter tags (`task.tags:(phishing OR malicious) AND date:>now-2h`; verified that day against the live search API without a key: HTTP 200, ~430 matches/hour, while the `verdicts.urlscan.score` query answers 403). Migration 0350 (mirrored by `migrations-telemetry/0007`) re-enables the row the way `POST /api/feeds/:id/unpause` does (`enabled = 1`, `paused_reason` NULL, `health_status = 'healthy'`, breaker cleared) and resets `source_url` / `description`. Because tags are not a verdict, rows are kept at the conservative no-verdict level (medium / 60) and the Sentinel 70 tier the verdict-based feed had was NOT restored. No per-scan `/api/v1/result/<uuid>/` lookup (it answers 403 without a key). If urlscan.io ever gates `task.tags` on our plan, every pull fails with an error naming the plan restriction, the breaker backs off and the feed auto-pauses; it never succeeds silently. Module and behaviour: the table row above.
 
 ## Circuit Breaker Pattern
 
