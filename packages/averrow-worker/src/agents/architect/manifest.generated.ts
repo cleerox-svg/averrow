@@ -211,8 +211,8 @@ export const REPO_MANIFEST: RepoInventory = {
         "threats"
       ],
       "ai_models_referenced": [],
-      "loc": 1907,
-      "last_modified": "2026-12-08T21:00:58.399Z"
+      "loc": 1929,
+      "last_modified": "2026-12-10T03:58:28.799Z"
     },
     {
       "name": "ct-monitor",
@@ -1305,8 +1305,8 @@ export const REPO_MANIFEST: RepoInventory = {
       "path": "packages/averrow-worker/src/feeds/urlscanio.ts",
       "source_type": "api",
       "schedule": null,
-      "loc": 213,
-      "last_modified": "2026-12-10T03:21:34.723Z"
+      "loc": 371,
+      "last_modified": "2026-12-10T03:55:14.607Z"
     },
     {
       "name": "virustotal",

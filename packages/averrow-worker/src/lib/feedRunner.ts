@@ -27,18 +27,15 @@ import { isPrivateIP } from "./geoip";
 import { withD1Retry, isD1OverloadError, D1_OVERLOAD_RETRY_BASE_MS, type D1RetryOptions } from "./d1-retry";
 import { computeBackoffRetryAt, FEED_RETRY_LADDER } from "./backoff";
 import { tagThreat, needsBrandTokens, loadBrandTokens, isIdpFamilyTag } from "./idp-tagging";
-import { enqueueAutoCaptures } from "./page-capture";
+import { enqueueAutoCaptures, NO_AUTO_CAPTURE_FEEDS } from "./page-capture";
 import { withD1Meter } from "./d1-meter";
 import { familyStore, resolveFamily, telemetryDbFor, telemetryStore, type TelemetryHandle, type TelemetryRoute } from "./db-route";
 import { byDesc, historyParts, unionFirst } from "./telemetry-read";
 
-/**
- * Feeds whose NEW rows are never auto-enqueued for page capture: the source
- * already holds rendered evidence (urlscan.io keeps its own screenshot / DOM,
- * referenced from the row's ioc_value), so a capture would spend Browser
- * Rendering time and a CAPTURE_BATCH slot on a page someone already rendered.
- */
-export const NO_AUTO_CAPTURE_FEEDS: ReadonlySet<string> = new Set(["urlscanio"]);
+// Feeds whose rows are never auto-enqueued for page capture. Defined (and
+// enforced in SQL) in lib/page-capture.ts; checked here too so the insert
+// paths spare the statements. Re-exported for existing importers.
+export { NO_AUTO_CAPTURE_FEEDS };
 
 // ─── Deduplication ───────────────────────────────────────────────
 

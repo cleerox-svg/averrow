@@ -203,6 +203,19 @@ export function captureTargetKey(targetUrl: string): string | null {
 
 // ─── Enqueue ─────────────────────────────────────────────────────────
 
+/**
+ * Feeds whose threats are never AUTOMATICALLY queued for page capture
+ * (a manual "Capture now" still works). `urlscanio`: urlscan.io already
+ * rendered and screenshotted the page, its tags are set by anonymous
+ * submitters, and a Browser Rendering slot spent on it is one taken from a
+ * feed whose page we have not seen. Enforced inside
+ * `enqueueAutoCaptureStmt` so no caller can bypass it; feedRunner also
+ * checks it up front to spare the statements. Keep it small: each entry is
+ * one bind on every auto-enqueue statement.
+ */
+export const NO_AUTO_CAPTURE_FEEDS: ReadonlySet<string> = new Set(["urlscanio"]);
+const NO_AUTO_CAPTURE_FEED_LIST: readonly string[] = [...NO_AUTO_CAPTURE_FEEDS];
+
 export interface AutoCaptureItem {
   threatId: string;
   maliciousUrl?: string | null;
@@ -219,8 +232,12 @@ export interface AutoCaptureItem {
  *     the last CAPTURE_TARGET_DEDUP_DAYS (idx_page_captures_target_created),
  *     so one page reported under several threat ids (CertStream duplicates
  *     across CT logs, multi-feed hits) is rendered once.
+ *   - the threat's source_feed is not in NO_AUTO_CAPTURE_FEEDS (PK probe on
+ *     threats), so EVERY automatic path — feed insert, post-brand-match IdP
+ *     tagging, the IdP and capture backfills, CertStream — respects it. A
+ *     threat id with no threats row yet is not refused by this guard.
  * The partial unique index (one open row per threat) still backstops races —
- * hence INSERT OR IGNORE. 9 binds.
+ * hence INSERT OR IGNORE. 10 + NO_AUTO_CAPTURE_FEEDS.size binds.
  */
 export function enqueueAutoCaptureStmt(
   db: D1Database,
@@ -235,8 +252,9 @@ export function enqueueAutoCaptureStmt(
     `INSERT OR IGNORE INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at)
      SELECT ?, ?, ?, ?, 'queued', 0, ?, ?
       WHERE NOT EXISTS (SELECT 1 FROM page_captures WHERE threat_id = ?)
-        AND NOT EXISTS (SELECT 1 FROM page_captures WHERE target_key = ? AND created_at >= ?)`,
-  ).bind(newCaptureId(), threatId, targetUrl, key, ts, ts, threatId, key, dedupSince);
+        AND NOT EXISTS (SELECT 1 FROM page_captures WHERE target_key = ? AND created_at >= ?)
+        AND NOT EXISTS (SELECT 1 FROM threats WHERE id = ? AND source_feed IN (${NO_AUTO_CAPTURE_FEED_LIST.map(() => "?").join(",")}))`,
+  ).bind(newCaptureId(), threatId, targetUrl, key, ts, ts, threatId, key, dedupSince, threatId, ...NO_AUTO_CAPTURE_FEED_LIST);
 }
 
 /** Record that `threatId` was reported for `targetKey` — whether or not the

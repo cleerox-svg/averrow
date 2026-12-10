@@ -180,8 +180,10 @@ export async function runEnrichmentPipeline(env: Env): Promise<EnrichmentResult>
   // batchGeoLookup + normalizeProvider + upsertHostingProvider this stage
   // ran), all private-IP filtered and indexed. Rows that already have
   // coordinates but no provider — which none of those phases revisit — are
-  // filled by Cartographer Phase 1b (lib/provider-fill.ts, a bounded keyset
-  // page over idx_threats_ip_no_provider). This stage re-did that work on
+  // filled — for the last 7 days only, newest first, ≤10 ipinfo lookups per
+  // run, a fraction of the ~6.4K/day inflow — by Cartographer Phase 1b
+  // (lib/provider-fill.ts, a keyset page over idx_threats_ip_no_provider);
+  // the older backlog needs an ASN database (follow-up). This stage re-did that work on
   // ≤100 rows (≤50 ipinfo lookups) 6×/day through an unindexed SELECT —
   // `(country_code IS NULL OR asn IS NULL OR hosting_provider_id IS NULL OR
   // lat IS NULL) ORDER BY CASE …, created_at DESC` — a full scan of the

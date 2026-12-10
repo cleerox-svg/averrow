@@ -176,7 +176,14 @@ export async function batchGeoLookup(
   ips: string[],
   kv?: KVNamespace,
   token?: string,
-): Promise<{ results: Map<string, GeoIPResult>; attempted: Set<string>; answeredEmpty: Set<string> }> {
+): Promise<{
+  results: Map<string, GeoIPResult>;
+  attempted: Set<string>;
+  answeredEmpty: Set<string>;
+  /** The IP whose lookup answered HTTP 429 (the batch stopped there); it is
+   *  in `attempted` but was not really tried. Absent when no 429. */
+  rateLimitedIp?: string;
+}> {
   const results = new Map<string, GeoIPResult>();
   const attempted = new Set<string>();
   const answeredEmpty = new Set<string>();
@@ -215,7 +222,7 @@ export async function batchGeoLookup(
 
     if (rateLimited) {
       console.warn(`[geoip] HTTP 429 — stopping batch (${i} of ${batch.length} completed)`);
-      break;
+      return finish({ rateLimitedIp: ip });
     }
 
     if (geo) {
@@ -231,13 +238,13 @@ export async function batchGeoLookup(
     }
   }
 
-  // Track usage in KV
-  if (kv && successCount > 0) {
-    const newTotal = await incrementGeoUsage(kv, successCount);
+  return finish({});
+
+  async function finish(extra: { rateLimitedIp?: string }) {
+    // Track usage in KV
+    if (kv && successCount > 0) await incrementGeoUsage(kv, successCount);
+    return { results, attempted, answeredEmpty, ...extra };
   }
-
-
-  return { results, attempted, answeredEmpty };
 }
 
 /**

@@ -11,7 +11,8 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import {
   urlscanio, URLSCAN_QUERY, URLSCAN_PAGE_SIZE, URLSCAN_MAX_PAGES, URLSCAN_CONFIDENCE,
-  parseUrlscanResult, pickThreatType, buildSearchUrl, dropTrustedOfficialDomains,
+  URLSCAN_CAP_GAP_MINUTES, parseUrlscanResult, pickThreatType, buildSearchUrl, dropBrandOwnedHosts,
+  sanitizeSubmittedUrl, isBrandOwnedHost,
 } from "../src/feeds/urlscanio";
 import { feedModules } from "../src/feeds";
 import type { Env } from "../src/types";
@@ -27,7 +28,9 @@ const COL_ASN = 8;
 const COL_CONFIDENCE = 12;
 const COL_SEVERITY = 15;
 
-interface OfficialRow { domain: string; brand_id: string; brand_name: string | null; source: string; trusted: number }
+interface OfficialRow {
+  domain: string; brand_id: string; brand_name: string | null; source: string; trusted: number; brand_untrusted?: number;
+}
 
 function makeEnv(extra: Record<string, unknown> = {}, official: { rows?: OfficialRow[]; fail?: boolean } = {}) {
   const inserted: unknown[][] = [];
@@ -87,6 +90,11 @@ function result(i: number, tags: string[] = ["phishing"], extra: Record<string, 
     screenshot: `https://urlscan.io/screenshots/${uuid}.png`,
     ...extra,
   };
+}
+
+/** Set a result's task.time (the cap-gap check reads it). */
+function at<T extends { task: Record<string, unknown> }>(r: T, ms: number): T {
+  return { ...r, task: { ...r.task, time: new Date(ms).toISOString() } };
 }
 
 function page(results: unknown[]): Response {
@@ -175,14 +183,16 @@ describe("urlscanio feed", () => {
     expect(await urlscanio.ingest(CTX(h.env))).toEqual({ itemsFetched: 0, itemsNew: 0, itemsDuplicate: 0, itemsError: 0 });
   });
 
-  it("follows search_after while pages are full, up to the page cap", async () => {
+  it("follows search_after while pages are full, up to the page cap; warns when the newest 500 span < 70 min", async () => {
     const urls: string[] = [];
     let n = 0;
+    const now = Date.now();
     globalThis.fetch = vi.fn(async (u: string) => {
       urls.push(u);
       const start = n * URLSCAN_PAGE_SIZE;
       n++;
-      return page(Array.from({ length: URLSCAN_PAGE_SIZE }, (_, i) => result(start + i)));
+      // One result per 5 s: the oldest of 500 is ~42 min old → real loss.
+      return page(Array.from({ length: URLSCAN_PAGE_SIZE }, (_, i) => at(result(start + i), now - (start + i) * 5_000)));
     }) as unknown as typeof fetch;
     const h = makeEnv();
     const r = await urlscanio.ingest(CTX(h.env));
@@ -191,7 +201,22 @@ describe("urlscanio feed", () => {
     const last = result(URLSCAN_PAGE_SIZE - 1);
     expect(new URL(urls[1]!).searchParams.get("search_after")).toBe(last.sort.join(","));
     expect(r.itemsNew).toBe(URLSCAN_PAGE_SIZE * URLSCAN_MAX_PAGES);
-    expect(r.warning).toMatch(/page cap hit \(5 full pages of 100\)/);
+    expect(r.warning).toMatch(/page cap hit \(5 full pages of 100\) and the oldest read result is under 70 min old/);
+  });
+
+  it("a hit cap whose oldest result is older than the gap threshold is expected and does not warn", async () => {
+    let n = 0;
+    const now = Date.now();
+    globalThis.fetch = vi.fn(async () => {
+      const start = n * URLSCAN_PAGE_SIZE;
+      n++;
+      // One result per 10 s: the oldest of 500 is ~83 min old.
+      return page(Array.from({ length: URLSCAN_PAGE_SIZE }, (_, i) => at(result(start + i), now - (start + i) * 10_000)));
+    }) as unknown as typeof fetch;
+    const r = await urlscanio.ingest(CTX(makeEnv().env));
+    expect(r.itemsNew).toBe(URLSCAN_PAGE_SIZE * URLSCAN_MAX_PAGES);
+    expect(URLSCAN_CAP_GAP_MINUTES).toBe(70);
+    expect(r.warning).toBeUndefined();
   });
 
   it("a short last page is not a cap hit", async () => {
@@ -261,37 +286,83 @@ describe("urlscanio feed", () => {
     expect(parseUrlscanResult({ task: {}, page: { url: "https://x.test/", domain: "x.test" } })).toBeNull();
   });
 
-  it("a submission of a trusted official domain is skipped; untrusted possible-owner matches are kept", async () => {
+  it("a brand's own host (any tier, trusted or not, exact or subdomain) is skipped; user content and untrusted-source brands are not", async () => {
+    const sub = (i: number, url: string) => result(i, ["phishing"], { task: { url, uuid: `u${i}` }, page: {} });
     globalThis.fetch = vi.fn(async () => page([
-      result(1, ["phishing"], { task: { url: "https://www.microsoft.com/en-us", uuid: "a" }, page: { domain: "www.microsoft.com" } }),
-      result(2, ["phishing"], { task: { url: "https://login.microsoft.com/x", uuid: "b" }, page: { domain: "login.microsoft.com" } }),
-      result(3, ["phishing"], { task: { url: "https://shop-example3.test/", uuid: "c" }, page: { domain: "shop-example3.test" } }),
-      result(4, ["phishing"], { task: { url: "https://maybe-owner.com/", uuid: "d" }, page: { domain: "maybe-owner.com" } }),
+      sub(1, "https://www.microsoft.com/en-us"),              // trusted canonical, exact (www.)
+      sub(2, "https://login.microsoft.com/x"),                // trusted canonical, subdomain
+      sub(3, "https://acme.com/login"),                       // monitored-tier brand, untrusted canonical: exact
+      sub(4, "https://portal.acme.com/login"),                // ... and a subdomain
+      sub(5, "https://x.acme-safe.test/"),                    // auto_detected *. safe-domain row
+      sub(6, "https://icloudflnd.info/verify"),               // ai_attributed brand (canonical IS the phish)
+      sub(7, "https://sites.google.com/view/acme-login"),     // user content under google.com
+      sub(8, "https://www.dropbox.com/s/abc/acme.html"),      // path-hosted brand apex
+      sub(9, "https://acme-login.github.io/"),                // shared hosting, even though it is a brand canonical
+      sub(10, "https://shop-example10.test/"),                // nobody's
     ])) as unknown as typeof fetch;
+    const canon = (domain: string, trusted: number, brand_untrusted = 0): OfficialRow =>
+      ({ domain, brand_id: `b_${domain}`, brand_name: domain, source: "canonical_domain", trusted, brand_untrusted });
     const h = makeEnv({}, { rows: [
-      { domain: "microsoft.com", brand_id: "b_ms", brand_name: "Microsoft", source: "canonical_domain", trusted: 1 },
-      { domain: "maybe-owner.com", brand_id: "b_x", brand_name: "X", source: "canonical_domain", trusted: 0 },
+      canon("microsoft.com", 1),
+      canon("acme.com", 0),
+      { domain: "*.acme-safe.test", brand_id: "b_s", brand_name: "S", source: "safe_domain", trusted: 0, brand_untrusted: 0 },
+      canon("icloudflnd.info", 0, 1),
+      canon("google.com", 1),
+      canon("dropbox.com", 1),
+      canon("acme-login.github.io", 0),
     ] });
     const r = await urlscanio.ingest(CTX(h.env));
-    const urls = h.inserted.map((a) => a[COL_URL]);
-    expect(urls.sort()).toEqual(["https://maybe-owner.com/", "https://shop-example3.test/"]);
-    expect(r.itemsNew).toBe(2);
-    expect(r.warning).toMatch(/2 submission\(s\) of a trusted official domain skipped/);
-    // Indexed lookup, bound parameters ≤ 99 per statement.
-    expect(h.sqls.filter((q) => /FROM brand_safe_domains/.test(q)).length).toBeGreaterThanOrEqual(1);
+    const urls = h.inserted.map((a) => a[COL_URL]).sort();
+    expect(urls).toEqual([
+      "https://acme-login.github.io/",
+      "https://icloudflnd.info/verify",
+      "https://shop-example10.test/",
+      "https://sites.google.com/view/acme-login",
+      "https://www.dropbox.com/s/abc/acme.html",
+    ]);
+    expect(r.warning).toMatch(/5 submission\(s\) of a brand's own domain skipped/);
+    // User-content hosts are never looked up at all.
+    const boundKeys = h.sqls.filter((q) => /FROM brand_safe_domains/.test(q)).length;
+    expect(boundKeys).toBeGreaterThanOrEqual(1);
   });
 
-  it("the official-domain lookup fails open (nothing skipped) with a warning", async () => {
+  it("isBrandOwnedHost: a wildcard row covers strict subdomains only; untrusted-source rows count only when trusted", () => {
+    const w = [{ domain: "*.acme.test", brand_id: "b", brand_name: null, source: "safe_domain" as const, trusted: 0 }];
+    expect(isBrandOwnedHost("a.acme.test", w)).toBe(true);
+    expect(isBrandOwnedHost("acme.test", w)).toBe(false);
+    const bad = [{ domain: "evil.test", brand_id: "b", brand_name: null, source: "canonical_domain" as const, trusted: 0, brand_untrusted: 1 }];
+    expect(isBrandOwnedHost("evil.test", bad)).toBe(false);
+    expect(isBrandOwnedHost("evil.test", [{ ...bad[0]!, trusted: 1 }])).toBe(true);
+  });
+
+  it("the brand-domain lookup fails open (nothing skipped) with a warning", async () => {
     globalThis.fetch = vi.fn(async () => page([
       result(1, ["phishing"], { task: { url: "https://www.microsoft.com/", uuid: "a" }, page: { domain: "www.microsoft.com" } }),
     ])) as unknown as typeof fetch;
     const h = makeEnv({}, { fail: true });
     const r = await urlscanio.ingest(CTX(h.env));
     expect(r.itemsNew).toBe(1);
-    expect(r.warning).toMatch(/official-domain lookup failed, nothing skipped/);
+    expect(r.warning).toMatch(/brand-domain lookup failed, nothing skipped/);
   });
 
-  it("dropTrustedOfficialDomains binds ≤ 99 parameters per statement on a full pull", async () => {
+  it("sanitizes the submitted URL: no userinfo, no fragment, query param names only; trailing-dot host normalised", () => {
+    expect(sanitizeSubmittedUrl("https://user:pa55@Evil-Login.test./a/b?email=victim@x.test&t=abc&flag#frag")).toEqual({
+      url: "https://evil-login.test/a/b?email=&t=&flag=", host: "evil-login.test",
+    });
+    expect(sanitizeSubmittedUrl("javascript:alert(1)")).toBeNull();
+    const row = parseUrlscanResult(result(1, ["phishing"], {
+      task: { url: "https://bob:secret@evil-login.test./x?email=victim%40corp.test#step2", uuid: "01a25df6-d369-75fe-8ffa-000000000001" },
+      page: { domain: "evil-login.test" , ip: "198.51.100.7" },
+    }))!;
+    expect(row.malicious_url).toBe("https://evil-login.test/x?email=");
+    expect(row.malicious_domain).toBe("evil-login.test");
+    expect(row.ip_address).toBe("198.51.100.7");
+    const ioc = JSON.parse(row.ioc_value as string) as { url: string };
+    expect(ioc.url).toBe("https://evil-login.test/x?email=");
+    expect(JSON.stringify(row)).not.toMatch(/victim|secret|bob|step2/);
+  });
+
+  it("dropBrandOwnedHosts binds ≤ 99 parameters per statement on a full pull", async () => {
     const binds: number[] = [];
     const db = {
       prepare: (_sql: string) => ({
@@ -302,7 +373,7 @@ describe("urlscanio feed", () => {
       id: `t${i}`, source_feed: "urlscanio", threat_type: "phishing" as const,
       malicious_url: `https://a${i}.b${i}.example${i}.test/`, malicious_domain: `a${i}.b${i}.example${i}.test`,
     }));
-    const out = await dropTrustedOfficialDomains(db as unknown as D1Database, rows);
+    const out = await dropBrandOwnedHosts(db as unknown as D1Database, rows);
     expect(out.kept).toHaveLength(500);
     expect(Math.max(...binds)).toBeLessThanOrEqual(99);
   });
