@@ -45,6 +45,17 @@ import {
 import { purgeExpiredBrandScans, type BrandScanPurgeResult } from '../lib/brand-scan-retention';
 import { purgeExpiredEmailRoutingEvents, type EmailRoutingPurgeResult } from '../lib/email-routing-retention';
 import { purgeExpiredContactRate, type ContactRatePurgeResult } from '../lib/contact-rate';
+import { runCloneBeaconHitsRetention, type CloneBeaconHitsRetentionResult } from '../lib/clone-beacon';
+import { store } from '../lib/db-registry';
+import { getWriteDb } from '../lib/db';
+import {
+  isCloneOverflowSweepHour,
+  isCloneRecheckSweepHour,
+  runCloneOverflowSweep,
+  runCloneRecheckSweep,
+  type CloneOverflowSweepResult,
+  type CloneRecheckSweepResult,
+} from '../lib/clone-beacon-sweeps';
 import { runDmarcRollupCatchUp, type DmarcRollupCatchUpResult } from '../lib/dmarc-source-rollup';
 import { purgeExpiredDmarcData, type DmarcPurgeResult } from '../lib/dmarc-retention';
 import { drainAlertBackfillQueue, type AlertBackfillDrainResult } from '../lib/alert-backfill';
@@ -793,6 +804,12 @@ interface NavigatorImplResult {
   /** email_routing_events 90-day retention outcome — hour-0 ticks only. */
   emailRoutingPurgeResult: EmailRoutingPurgeResult | null;
   contactRatePurgeResult: ContactRatePurgeResult | null;
+  /** clone_beacon_hits 180-day retention — hour-0 ticks only. */
+  cloneBeaconHitsPurgeResult: CloneBeaconHitsRetentionResult | null;
+  /** Clone-beacon overflow sweep — UTC hours 1 and 2 only. */
+  cloneOverflowSweepResult: CloneOverflowSweepResult | null;
+  /** Clone-beacon re-check sweep — UTC hours 4 / 10 / 16 / 22 only. */
+  cloneRecheckSweepResult: CloneRecheckSweepResult | null;
   /** DMARC rollup catch-up — every tick; null when skipped (soft cap). */
   dmarcRollupCatchUpResult: DmarcRollupCatchUpResult | null;
   /** DMARC aggregate-report retention — every tick; null when skipped. */
@@ -823,6 +840,9 @@ async function runNavigatorImpl(
   let brandScanPurgeResult: BrandScanPurgeResult | null = null;
   let emailRoutingPurgeResult: EmailRoutingPurgeResult | null = null;
   let contactRatePurgeResult: ContactRatePurgeResult | null = null;
+  let cloneBeaconHitsPurgeResult: CloneBeaconHitsRetentionResult | null = null;
+  let cloneOverflowSweepResult: CloneOverflowSweepResult | null = null;
+  let cloneRecheckSweepResult: CloneRecheckSweepResult | null = null;
   let dmarcRollupCatchUpResult: DmarcRollupCatchUpResult | null = null;
   let dmarcPurgeResult: DmarcPurgeResult | null = null;
   let alertBackfillDrainResult: AlertBackfillDrainResult | null = null;
@@ -1025,6 +1045,37 @@ async function runNavigatorImpl(
     // CONTACT_RATE_PURGE_MAX_BATCHES bounded DELETEs otherwise. Never throws.
     if (scheduledTime.getUTCHours() === 0 && !isOverCap()) {
       contactRatePurgeResult = await purgeExpiredContactRate(env);
+    }
+
+    // ── 2f2. clone_beacon_hits expiry (clone beacon daily counters, 180 days) ──
+    // Hour-only gate (cron-audit rule), skipped over the soft cap like its
+    // neighbours. One indexed seek on idx_clone_beacon_hits_day when nothing
+    // is due, at most CLONE_BEACON_HITS_PURGE_MAX_BATCHES bounded DELETEs on
+    // the primary otherwise; a backlog continues next hour-0 tick. Never throws.
+    if (scheduledTime.getUTCHours() === 0 && !isOverCap()) {
+      cloneBeaconHitsPurgeResult = await runCloneBeaconHitsRetention(store(env, 'core'), scheduledTime.toISOString());
+    }
+
+    // ── 2f3. clone beacon sweeps (lib/clone-beacon-sweeps.ts) ──
+    // Hour-only gates (cron-audit rule), so each sweep runs on EVERY */5 tick
+    // of its hours: the overflow sweep on the 24 UTC hour-1 / hour-2 ticks a
+    // day (finished days' reservoir samples → ≤ 5 target-only
+    // captures per beacon-day, the cap diagnostic's sampled hosts, 14-day
+    // retention), the re-check sweep on the 48 UTC hour-4 / 10 / 16 / 22
+    // ticks a day (round-robin over beacons via a KV cursor, ≤ 5 beacons and ≤ 200 host
+    // rows per beacon per tick; closed hosts with recent clone hits, oldest
+    // first; ≤ 10 per beacon per day). Both retry failed overflow rescues (≤ 5
+    // per tick, ≥ 6 h apart per slot). Both bounded per tick, on the primary, overload-only
+    // retries, stop ≤ 8 s or at the soft cap, skipped over it. Never throw.
+    {
+      const hour = scheduledTime.getUTCHours();
+      const sweepDeadline = () => Math.min(Date.now() + 8_000, start + NAVIGATOR_SOFT_CAP_MS);
+      if (isCloneOverflowSweepHour(hour) && !isOverCap()) {
+        cloneOverflowSweepResult = await runCloneOverflowSweep(env, getWriteDb(env, { bookmark: null }), scheduledTime, { deadline: sweepDeadline() });
+      }
+      if (isCloneRecheckSweepHour(hour) && !isOverCap()) {
+        cloneRecheckSweepResult = await runCloneRecheckSweep(env, getWriteDb(env, { bookmark: null }), scheduledTime, { deadline: sweepDeadline() });
+      }
     }
 
     // ── 2g. DMARC aggregate-report retention (reports/records/sources 180d,
@@ -1559,6 +1610,9 @@ async function runNavigatorImpl(
     brandScanPurgeResult,
     emailRoutingPurgeResult,
     contactRatePurgeResult,
+    cloneBeaconHitsPurgeResult,
+    cloneOverflowSweepResult,
+    cloneRecheckSweepResult,
     dmarcRollupCatchUpResult,
     dmarcPurgeResult,
     alertBackfillDrainResult,
@@ -1823,6 +1877,41 @@ export const navigatorAgent: AgentModule = {
         summary: `contact-rate-expiry: deleted=${cp.deleted} batches=${cp.batches} more=${cp.more_remaining ? 'yes' : 'no'}${cp.error ? ` err="${cp.error.slice(0, 120)}"` : ''}`,
         severity: cp.error ? 'medium' : 'info',
         details: { ...cp },
+      });
+    }
+
+    // clone_beacon_hits expiry — only when it deleted something or failed.
+    if (result.cloneBeaconHitsPurgeResult && (result.cloneBeaconHitsPurgeResult.deleted > 0 || result.cloneBeaconHitsPurgeResult.error)) {
+      const cb = result.cloneBeaconHitsPurgeResult;
+      agentOutputs.push({
+        type: 'diagnostic',
+        summary: `clone-beacon-hits-expiry: deleted=${cb.deleted} batches=${cb.batches} more=${cb.more_remaining ? 'yes' : 'no'}${cb.error ? ` err="${cb.error.slice(0, 120)}"` : ''}`,
+        severity: cb.error ? 'medium' : 'info',
+        details: { ...cb },
+      });
+    }
+
+    // Clone beacon sweeps — only when they did something or failed.
+    const co = result.cloneOverflowSweepResult;
+    if (co && (co.groups + co.purged > 0 || co.errors.length > 0)) {
+      agentOutputs.push({
+        type: 'diagnostic',
+        summary: `clone-beacon-overflow-sweep: groups=${co.groups} queued=${co.queued} deduped=${co.deduped} not_selected=${co.not_selected} purged=${co.purged}${co.errors.length ? ` err="${co.errors[0]!.slice(0, 120)}"` : ''}`,
+        severity: co.errors.length ? 'medium' : 'info',
+        details: { ...co, errors: co.errors.slice(0, 10) },
+      });
+    }
+    const cr = result.cloneRecheckSweepResult;
+    if (cr && (cr.results.length > 0 || cr.rescue_retries > 0 || cr.errors.length > 0)) {
+      agentOutputs.push({
+        type: 'diagnostic',
+        summary: `clone-beacon-recheck-sweep: beacons=${cr.beacons} at_cap=${cr.beacons_at_cap} rows=${cr.rows_read} candidates=${cr.candidates} queued=${cr.results.filter((r) => r.outcome === 'queued').length} deprioritized=${cr.deprioritized} rescue_retries=${cr.rescue_retries}${cr.errors.length ? ` err="${cr.errors[0]!.slice(0, 120)}"` : ''}`,
+        severity: cr.errors.length || cr.results.some((r) => r.outcome === 'failed') ? 'medium' : 'info',
+        details: {
+          beacons: cr.beacons, beacons_at_cap: cr.beacons_at_cap, rows_read: cr.rows_read, candidates: cr.candidates,
+          deprioritized: cr.deprioritized, not_due: cr.not_due, rescue_retries: cr.rescue_retries,
+          results: cr.results.slice(0, 10), errors: cr.errors.slice(0, 10),
+        },
       });
     }
 

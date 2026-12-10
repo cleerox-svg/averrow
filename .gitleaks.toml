@@ -32,6 +32,10 @@ regexes = [
   # Made-up value seeded by the credential-masking test
   # (test/feed-unpause-guard.test.ts, reviewed 2026-12-01).
   "enc-key-abcd1234",
+  # Made-up clone-beacon test fixtures: a fake JWT secret and a fake beacon
+  # token (test/clone-beacon*.test.ts, reviewed 2026-12-10).
+  "test-secret-0123456789abcdef0123456789",
+  "AbCdEfGhIjKlMnOpQrStUv0123456789abcdef01234567",
 ]
 commits = [
   # imprsn8 default-admin hash (decommissioned in 2a021e28; credential dead).

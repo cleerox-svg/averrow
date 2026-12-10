@@ -26,6 +26,8 @@ import {
   d1Ts,
   detectAntiBotWall,
   enqueueAutoCaptures,
+  enqueueAutoCaptureStmt,
+  recentCaptureIdForTarget,
   enqueueManualCapture,
   failCapture,
   formActionHosts,
@@ -36,6 +38,7 @@ import {
   sweepExpiredCaptures,
   type CaptureDriver,
   type CaptureRequest,
+  type CaptureRow,
   type RawCapture,
 } from "../src/lib/page-capture";
 import { registerThreatRoutes } from "../src/routes/threats";
@@ -73,7 +76,9 @@ vi.mock("../src/lib/alerts", async (importOriginal) => {
   return { ...mod, createAlert: (...args: Parameters<typeof mod.createAlert>) => { createAlertSpy(...args); return mod.createAlert(...args); } };
 });
 
-const TABLES = ["page_captures", "page_capture_targets", "page_capture_kit_matches", "threats", "takedown_requests", "takedown_evidence", "brands", "brand_safe_domains"];
+const TABLES = ["page_captures", "page_capture_targets", "page_capture_kit_matches", "threats", "takedown_requests", "takedown_evidence", "brands", "brand_safe_domains",
+  // The clone-beacon login-form hook reads these after a login-form capture (lib/clone-beacon-alerts.ts).
+  "clone_beacon_hosts", "clone_beacons", "clone_beacon_overflow", "alerts"];
 const MIGRATION = resolve(__dirname, "..", "migrations", "0290_page_captures.sql");
 const NOW = new Date("2026-10-12T00:05:00Z");
 const PNG_D = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
@@ -283,6 +288,96 @@ describe.skipIf(!hasSqlite())("page capture pipeline (real SQLite)", () => {
       // Single-row path enqueues a new IdP row too.
       await feedInsertThreat(db, { ...idpRow, id: "f_idp2", malicious_url: "https://globex.okta-verify-login.com/signin", malicious_domain: "globex.okta-verify-login.com" });
       expect(rows(`SELECT COUNT(*) AS n FROM page_captures`)[0]!["n"]).toBe(2);
+    });
+
+    it("a target-only (threat_id NULL) capture never suppresses a threat's enqueue; beacon-vs-beacon dedup stays", async () => {
+      // A clone-beacon lead captured the page first.
+      expect((await enqueueAutoCaptureStmt(db, null, "https://evil-clone.example/", NOW, "pc_beacon").run()).meta.changes).toBe(1);
+      // A feed threat for the same target still gets its own capture.
+      expect(await enqueueAutoCaptures(db, [{ threatId: "t_feed", maliciousUrl: "https://evil-clone.example/" }], NOW)).toBe(1);
+      // A second target-only enqueue dedups against the IN-FLIGHT target-only capture.
+      expect((await enqueueAutoCaptureStmt(db, null, "https://www.evil-clone.example/", NOW).run()).meta.changes).toBe(0);
+      expect(await recentCaptureIdForTarget(db, "https://www.evil-clone.example/", NOW)).toMatch(/^pc_/);
+      // The reverse still holds: a threat capture dedups a later threat on the target.
+      expect(await enqueueAutoCaptures(db, [{ threatId: "t_feed2", maliciousUrl: "https://evil-clone.example/" }], NOW)).toBe(0);
+      // A shorter window (the beacon re-alert's) lets a fresh target-only capture in.
+      const later = new Date(NOW.getTime() + 13 * 3_600_000);
+      expect((await enqueueAutoCaptureStmt(db, null, "https://evil-clone.example/", later, "pc_fresh", 12).run()).meta.changes).toBe(1);
+      expect(await recentCaptureIdForTarget(db, "https://evil-clone.example/", NOW, 1)).not.toBeNull();
+      expect(rows(`SELECT threat_id FROM page_captures ORDER BY id`).map((r) => r["threat_id"]).sort()).toEqual([null, null, "t_feed"].sort());
+    });
+
+    it("a target-only enqueue reuses only a capture judged with its brand: in-flight target-only, or a feed capture of a threat on that brand", async () => {
+      const ts = d1Ts(NOW);
+      rawDb.exec(`INSERT INTO threats (id, malicious_domain, threat_type, source_feed, target_brand_id, status) VALUES
+        ('t_b1', 'clone.example', 'phishing', 'test', 'b1', 'active'), ('t_b2', 'clone.example', 'phishing', 'test', 'b2', 'active')`);
+      // A finished target-only capture (judged without b1): never reused.
+      rawDb.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at)
+        VALUES ('pc_done', NULL, 'https://clone.example/', 'clone.example/', 'captured', 1, '${ts}', '${ts}')`);
+      // A feed capture of ANOTHER brand's threat: never reused.
+      rawDb.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at)
+        VALUES ('pc_b2', 't_b2', 'https://clone.example/', 'clone.example/', 'captured', 1, '${ts}', '${ts}')`);
+      expect(await recentCaptureIdForTarget(db, "https://clone.example/", NOW, 12, "b1")).toBeNull();
+      expect(await recentCaptureIdForTarget(db, "https://clone.example/", NOW, 12, null)).toBeNull();
+      // A feed capture of b1's threat: reused for b1 (any non-failed status), not for b2's other threat context.
+      rawDb.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at)
+        VALUES ('pc_b1', 't_b1', 'https://clone.example/', 'clone.example/', 'captured', 1, '${ts}', '${ts}')`);
+      expect(await recentCaptureIdForTarget(db, "https://clone.example/", NOW, 12, "b1")).toBe("pc_b1");
+      expect((await enqueueAutoCaptureStmt(db, null, "https://clone.example/", NOW, "pc_x1", 12, "b1").run()).meta.changes).toBe(0);
+      expect((await enqueueAutoCaptureStmt(db, null, "https://clone.example/", NOW, "pc_x3", 12, "b3").run()).meta.changes).toBe(1);
+      // pc_x3 is in flight: it now dedups any brand's target-only enqueue (its verdict reads every beacon row at finalize).
+      expect((await enqueueAutoCaptureStmt(db, null, "https://clone.example/", NOW, "pc_x4", 12, "b4").run()).meta.changes).toBe(0);
+      expect(await recentCaptureIdForTarget(db, "https://clone.example/", NOW, 12, "b4")).toBe("pc_x3");
+    });
+
+    it("a FAILED capture of the page never dedups a target-only enqueue, and the dedup lookup skips it", async () => {
+      rawDb.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at)
+        VALUES ('pc_failed', NULL, 'https://evil-clone.example/', 'evil-clone.example/', 'failed', 3, '${d1Ts(NOW)}', '${d1Ts(NOW)}')`);
+      expect(await recentCaptureIdForTarget(db, "https://evil-clone.example/", NOW)).toBeNull();
+      expect((await enqueueAutoCaptureStmt(db, null, "https://evil-clone.example/", NOW, "pc_new").run()).meta.changes).toBe(1);
+      expect(await recentCaptureIdForTarget(db, "https://evil-clone.example/", NOW)).toBe("pc_new");
+      // A non-failed capture still dedups.
+      expect((await enqueueAutoCaptureStmt(db, null, "https://evil-clone.example/", NOW).run()).meta.changes).toBe(0);
+    });
+
+    it("a target-only capture is never takedown evidence (no direct or alias linking, no catch-up)", async () => {
+      // An alias threat on the same target with a takedown drafted.
+      rawDb.exec(`INSERT INTO page_capture_targets (target_key, threat_id, created_at) VALUES ('evil-clone.example/', 't_alias', '${d1Ts(NOW)}')`);
+      rawDb.exec(`INSERT INTO takedown_requests (id, brand_id, target_type, target_value, evidence_summary, source_type, source_id, status, created_at)
+        VALUES ('td_alias', 'b1', 'domain', 'x', 'x', 'threat', 't_alias', 'draft', '${d1Ts(NOW)}')`);
+      rawDb.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at, desktop_key)
+        VALUES ('pc_beacon', NULL, 'https://evil-clone.example/', 'evil-clone.example/', 'captured', 1, '${d1Ts(NOW)}', '${d1Ts(NOW)}', 'k/desktop.png')`);
+      const stored = { status: "captured" as const, desktopKey: "k/desktop.png", mobileKey: null, desktopSha: "d", mobileSha: null, htmlSha: null, finalUrl: null, antiBotWall: null };
+      expect(await linkCaptureEvidence(db, "pc_beacon", null, stored, NOW, "evil-clone.example/")).toBe(0);
+      const r = await catchUpCaptureEvidence(env, NOW);
+      expect(r.linked).toBe(0);
+      expect(rows(`SELECT screenshot_url FROM takedown_requests`)).toEqual([{ screenshot_url: null }]);
+      expect(rows(`SELECT COUNT(*) AS n FROM takedown_evidence`)).toEqual([{ n: 0 }]);
+      // Control: the same row with a threat id IS linked through the alias.
+      rawDb.exec(`UPDATE page_captures SET threat_id = 't_owner' WHERE id = 'pc_beacon'`);
+      await env.CACHE.delete(CATCHUP_CURSOR_KEY);
+      expect((await catchUpCaptureEvidence(env, NOW)).linked).toBe(1);
+    });
+
+    it("the capture detail never lists or picks a target-only capture through the alias branches", async () => {
+      const { CAPTURE_DETAIL_SQL, captureDetailBinds, orderCaptureDetail, selectPrimaryCapture } = await import("../src/lib/page-capture");
+      rawDb.exec(`INSERT INTO page_capture_targets (target_key, threat_id, created_at) VALUES ('evil-clone.example/', 't_alias', '${d1Ts(NOW)}')`);
+      // A target-only beacon capture with a strong live login + screenshot, and an older threat capture of the same page.
+      rawDb.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at, desktop_key, page_state, page_state_reason)
+        VALUES ('pc_beacon', NULL, 'https://evil-clone.example/', 'evil-clone.example/', 'captured', 1, '2026-10-12 10:00:00', '2026-10-12 10:00:00', 'k/b.png', 'live_login', 'password_field'),
+               ('pc_feed', 't_feed', 'https://evil-clone.example/', 'evil-clone.example/', 'captured', 1, '2026-10-11 10:00:00', '2026-10-11 10:00:00', 'k/f.png', 'other', 'rendered')`);
+      const res = await db.prepare(CAPTURE_DETAIL_SQL).bind(...captureDetailBinds("t_alias")).all<CaptureRow>();
+      const ids = (res.results ?? []).map((r) => r.id);
+      expect(ids).toEqual(["pc_feed"]);
+      expect(orderCaptureDetail(res.results ?? []).primaryId).toBe("pc_feed");
+      // Even a caller that hands it a target-only row never picks it.
+      const fake = { id: "x", status: "captured", desktop_key: "k", mobile_key: null, threat_id: null, page_state: "live_login", page_state_reason: "password_field", created_at: "2026-10-12 10:00:00" } as unknown as CaptureRow;
+      expect(selectPrimaryCapture([fake])).toBeNull();
+      expect(orderCaptureDetail([fake]).rows).toEqual([]);
+    });
+
+    it("CATCHUP_SQL's alias residual keeps threat_id off any index (unary +)", () => {
+      expect(CATCHUP_SQL).toMatch(/AND \+pc\.threat_id IS NOT NULL/);
     });
 
     it("captureTargetUrl prefers an http(s) URL, else the domain", () => {

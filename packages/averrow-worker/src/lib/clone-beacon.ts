@@ -1,6 +1,6 @@
 /**
- * Clone beacon — pure helpers, statement builders and caches (PR 1: nothing
- * is routed yet).
+ * Clone beacon — pure helpers, statement builders and caches (the route is
+ * handlers/cloneBeaconHit.ts).
  *
  * A customer puts
  *   <style>body{background-image:url(https://averrow.com/r/<token>.gif)}</style>
@@ -38,11 +38,25 @@
  *   the IPv4 /24 or IPv6 /48 under a per-day key from `deriveSubkey`
  *   (lib/contact-rate.ts; no new secret). With JWT_SECRET unset bucketing
  *   fails closed (no bucket counted).
- * - Abuse bounds: malformed tokens never reach KV / D1; unknown tokens are
- *   cached only in the isolate (no KV write per random token); a per-IP-bucket
- *   limiter runs before the lookup (BeaconRequestLimiter); the coalescer caps
- *   keys and hosts per beacon; new clone hosts are capped per beacon per UTC
- *   day (CLONE_HOST_DAILY_CAP, enforced inside the claim statement).
+ * - KEY ROTATION: beacon tokens are MAC'd under a subkey of JWT_SECRET
+ *   (BEACON_TOKEN_KEY_LABEL). Rotating JWT_SECRET therefore INVALIDATES EVERY
+ *   EMBEDDED BEACON TOKEN: each one then fails verifyBeaconToken and is
+ *   treated as unknown (no lookup, no alert) until the customer re-embeds a
+ *   newly minted token. A dedicated beacon secret is a later follow-up.
+ * - Abuse bounds: tokens are self-authenticating (random part + HMAC,
+ *   verifyBeaconToken), so malformed AND forged tokens never reach KV / D1;
+ *   unknown (validly MAC'd) tokens are cached only in the isolate (no KV
+ *   write per token); a per-IP-bucket limiter runs before the lookup
+ *   (BeaconRequestLimiter); the coalescer caps keys and hosts per beacon in
+ *   memory, and clone_beacon_hits stores at most
+ *   CLONE_BEACON_HITS_DAILY_HOST_CAP distinct hosts per beacon per UTC day
+ *   (the rest fold into `(other)`; reserved host values don't count, and
+ *   official / allowlisted hosts and hosts already claimed for the beacon's
+ *   org + brand never fold); new clone hosts are capped per beacon per UTC
+ *   day (CLONE_HOST_DAILY_CAP, enforced inside the claim statement). There
+ *   is deliberately no visitor-count "corroborated" budget: visitor buckets
+ *   are per-isolate sums an attacker can mint, so anti-blinding is driven by
+ *   page-capture STATE instead (lib/clone-beacon-alerts.ts).
  * - Deleting a brand cascades to clone_beacons only; hits / hosts rows are
  *   left orphaned (acceptable — see migration 0351).
  */
@@ -61,14 +75,24 @@ import { OWN_WORKERS_DEV_ACCOUNT_HOST, PLATFORM_HOSTS } from "./url-guard";
 import { isPublicSuffix } from "./registrable-domain";
 import { deriveSubkey, sqliteUtc, subkeyDigest } from "./contact-rate";
 import { ipv6PrefixString, parseIpv6Groups } from "./ipv6";
+import { timingSafeEqual } from "./internal-secret";
 
 // ─── Tokens and paths ─────────────────────────────────────────────────
 
 /** Random bytes per token: 16 bytes = 128 bits = 22 base64url chars. */
 export const BEACON_TOKEN_BYTES = 16;
-/** Accepted token shape (generated tokens are exactly 22 chars). */
-export const BEACON_TOKEN_RE = /^[A-Za-z0-9_-]{22,64}$/;
-const BEACON_PATH_RE = /^\/r\/([A-Za-z0-9_-]{22,64})\.gif$/;
+/** Length of the random part (base64url). */
+export const BEACON_TOKEN_RANDOM_CHARS = 22;
+/** Length of the MAC part: the first 96 bits of the HMAC, as lowercase hex. */
+export const BEACON_TOKEN_MAC_CHARS = 24;
+/** Total token length (random part + MAC). */
+export const BEACON_TOKEN_LENGTH = BEACON_TOKEN_RANDOM_CHARS + BEACON_TOKEN_MAC_CHARS;
+/** Accepted token shape: 22 base64url chars, then 24 lowercase hex chars. */
+export const BEACON_TOKEN_RE = /^[A-Za-z0-9_-]{22}[0-9a-f]{24}$/;
+const BEACON_PATH_RE = /^\/r\/([A-Za-z0-9_-]{22}[0-9a-f]{24})\.gif$/;
+/** deriveSubkey label of the token MAC key (domain-separated from every
+ *  other JWT_SECRET-derived key). */
+export const BEACON_TOKEN_KEY_LABEL = "averrow:clone-beacon-token:v1";
 
 function base64Url(bytes: Uint8Array): string {
   let bin = "";
@@ -76,11 +100,67 @@ function base64Url(bytes: Uint8Array): string {
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-/** A new beacon token: 22 base64url chars from crypto.getRandomValues. */
-export function generateBeaconToken(): string {
+/** In-isolate cache of derived subkeys, per label, tied to the secret they
+ *  were derived from (a rotated secret re-derives). Bounded: a handful of
+ *  labels (the token key + one visitor key per UTC day). */
+const subkeyCache = new Map<string, { secret: string; subkey: string }>();
+const SUBKEY_CACHE_MAX = 8;
+
+/** deriveSubkey with an in-isolate cache (one HMAC per label per isolate). */
+export async function cachedSubkey(env: Pick<Env, "JWT_SECRET">, label: string): Promise<string | null> {
+  const secret = env.JWT_SECRET ?? "";
+  if (!secret) return null;
+  const hit = subkeyCache.get(label);
+  if (hit && hit.secret === secret) return hit.subkey;
+  const subkey = await deriveSubkey(env, label);
+  if (!subkey) return null;
+  subkeyCache.delete(label);
+  if (subkeyCache.size >= SUBKEY_CACHE_MAX) {
+    const oldest = subkeyCache.keys().next();
+    if (!oldest.done) subkeyCache.delete(oldest.value);
+  }
+  subkeyCache.set(label, { secret, subkey });
+  return subkey;
+}
+
+async function beaconTokenMac(subkey: string, randomPart: string): Promise<string> {
+  return (await subkeyDigest(subkey, randomPart)).slice(0, BEACON_TOKEN_MAC_CHARS);
+}
+
+/**
+ * A new SELF-AUTHENTICATING beacon token: 22 base64url chars from
+ * crypto.getRandomValues followed by the first 96 bits (24 hex chars) of
+ * HMAC-SHA-256(subkey, randomPart), subkey = deriveSubkey(JWT_SECRET,
+ * BEACON_TOKEN_KEY_LABEL). The route checks the MAC in memory before any
+ * KV / D1 work (verifyBeaconToken), so a forged or guessed token costs no
+ * lookup. Throws without JWT_SECRET (fail closed: no token can be minted).
+ * The token is public (it sits in the customer's page source): the MAC only
+ * keeps random / enumerated tokens off KV and D1, it does not hide anything.
+ */
+export async function generateBeaconToken(env: Pick<Env, "JWT_SECRET">): Promise<string> {
+  const subkey = await cachedSubkey(env, BEACON_TOKEN_KEY_LABEL);
+  if (!subkey) throw new Error("generateBeaconToken: JWT_SECRET is not set");
   const bytes = new Uint8Array(BEACON_TOKEN_BYTES);
   crypto.getRandomValues(bytes);
-  return base64Url(bytes);
+  const randomPart = base64Url(bytes);
+  return `${randomPart}${await beaconTokenMac(subkey, randomPart)}`;
+}
+
+/**
+ * Does `token` carry a valid MAC? In memory only (one HMAC under a cached
+ * subkey), constant-time compare of the MAC part. False for a malformed
+ * token or without JWT_SECRET. Never throws.
+ */
+export async function verifyBeaconToken(env: Pick<Env, "JWT_SECRET">, token: string): Promise<boolean> {
+  try {
+    if (!BEACON_TOKEN_RE.test(token)) return false;
+    const subkey = await cachedSubkey(env, BEACON_TOKEN_KEY_LABEL);
+    if (!subkey) return false;
+    const expected = await beaconTokenMac(subkey, token.slice(0, BEACON_TOKEN_RANDOM_CHARS));
+    return timingSafeEqual(token.slice(BEACON_TOKEN_RANDOM_CHARS), expected);
+  } catch {
+    return false;
+  }
 }
 
 /** `/r/<token>.gif` → the token, or null for any other path. */
@@ -101,7 +181,7 @@ function isIpv4Literal(h: string): boolean {
 /** Normalise a URL hostname: IP literals kept (IPv6 without brackets),
  *  single-label / `.localhost` names kept, everything else must be a valid
  *  public hostname (`www.` dropped). '' when unusable. */
-function normalizeRequestHostname(hostname: string): string {
+function normalizeRequestHostname(hostname: string, stripWww = true): string {
   let h = hostname.toLowerCase().replace(/\.+$/, "");
   if (h.startsWith("[") && h.endsWith("]")) {
     h = h.slice(1, -1);
@@ -110,10 +190,10 @@ function normalizeRequestHostname(hostname: string): string {
   if (IPV4_RE.test(h)) return isIpv4Literal(h) ? h : "";
   if (SINGLE_LABEL_RE.test(h)) return h;
   if (h.endsWith(".localhost")) return "localhost";
-  return normalizePublicHostname(h, { stripWww: true }) ?? "";
+  return normalizePublicHostname(h, { stripWww }) ?? "";
 }
 
-function hostFromUrlHeader(value: string | null): string {
+function hostFromUrlHeader(value: string | null, stripWww = true): string {
   if (!value || value === "null" || value.length > 4096) return "";
   let url: URL;
   try {
@@ -122,7 +202,7 @@ function hostFromUrlHeader(value: string | null): string {
     return "";
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") return "";
-  return normalizeRequestHostname(url.hostname);
+  return normalizeRequestHostname(url.hostname, stripWww);
 }
 
 /**
@@ -134,6 +214,22 @@ function hostFromUrlHeader(value: string | null): string {
  */
 export function extractRequestHost(request: Pick<Request, "headers">): string {
   return hostFromUrlHeader(request.headers.get("Referer")) || hostFromUrlHeader(request.headers.get("Origin"));
+}
+
+/**
+ * extractRequestHost's host (`host`: matching, claims, dedupe, counters) and
+ * the same header's host as the browser sent it (`displayHost`: lowercased,
+ * validated, port / trailing dot dropped, but a leading `www.` KEPT) — the
+ * capture URL and the alert text use the latter, so a clone served only on
+ * `www.` is rendered and named as visitors saw it. Both '' when unusable.
+ */
+export function extractRequestHosts(request: Pick<Request, "headers">): { host: string; displayHost: string } {
+  for (const name of ["Referer", "Origin"]) {
+    const value = request.headers.get(name);
+    const host = hostFromUrlHeader(value);
+    if (host) return { host, displayHost: hostFromUrlHeader(value, false) || host };
+  }
+  return { host: "", displayHost: "" };
 }
 
 // ─── Browser check ────────────────────────────────────────────────────
@@ -391,14 +487,67 @@ export const VISITOR_BUCKET_CAP = 1000;
 /** Retention for clone_beacon_hits. */
 export const CLONE_BEACON_HITS_RETENTION_DAYS = 180;
 
-export const CLONE_BEACON_HITS_UPSERT_SQL = `INSERT INTO clone_beacon_hits
-    (beacon_id, host, day, kind, hits, first_seen, last_seen, visitor_buckets)
-  VALUES (?, ?, ?, ?, ?, ?, ?, MIN(?, ?))
-  ON CONFLICT(beacon_id, host, day, kind) DO UPDATE SET
+const CLONE_BEACON_HITS_ON_CONFLICT = `ON CONFLICT(beacon_id, host, day, kind) DO UPDATE SET
     hits = hits + excluded.hits,
     first_seen = MIN(first_seen, excluded.first_seen),
     last_seen = MAX(last_seen, excluded.last_seen),
     visitor_buckets = MIN(?, visitor_buckets + excluded.visitor_buckets)`;
+
+/** Plain upsert — used only for the reserved host values
+ *  (HITS_HOST_CAP_EXEMPT), which never count against the host cap. */
+export const CLONE_BEACON_HITS_UPSERT_SQL = `INSERT INTO clone_beacon_hits
+    (beacon_id, host, day, kind, hits, first_seen, last_seen, visitor_buckets)
+  VALUES (?, ?, ?, ?, ?, ?, ?, MIN(?, ?))
+  ${CLONE_BEACON_HITS_ON_CONFLICT}`;
+
+/** Distinct hosts one beacon may store per UTC day in clone_beacon_hits;
+ *  the hits of any further host are folded into one `(other)` row per kind
+ *  (abuse bound: the token is public, so anyone can send any Referer). */
+export const CLONE_BEACON_HITS_DAILY_HOST_CAP = 200;
+/** Host a hit is folded into past the daily distinct-host cap. */
+export const CLONE_BEACON_OTHER_HOST = "(other)";
+/** Reserved host values (no Referer, non-public, the fold row): never
+ *  capped, never counted toward the cap. */
+export const HITS_RESERVED_HOSTS: readonly string[] = ["", "(non-public)", CLONE_BEACON_OTHER_HOST];
+const HITS_HOST_CAP_EXEMPT: ReadonlySet<string> = new Set(HITS_RESERVED_HOSTS);
+/** Kinds that never fold: the customer's own (official) and allowlisted
+ *  hosts are always stored as themselves. They still count toward the cap
+ *  (an attacker can forge official SUBDOMAINS), but past
+ *  CLONE_BEACON_HITS_DAILY_HOST_CEILING distinct hosts even they fold, so
+ *  storage stays bounded. */
+const HITS_NEVER_FOLD_KINDS: ReadonlySet<BeaconHitKind> = new Set<BeaconHitKind>(["official", "allowlisted"]);
+/** Hard per-beacon per-UTC-day distinct-host ceiling for the never-fold
+ *  kinds (storage bound). */
+export const CLONE_BEACON_HITS_DAILY_HOST_CEILING = 1000;
+
+/**
+ * Capped upsert: the host is stored as itself when
+ *   - (beacon, day) already has a row for it (PK seek: beacon_id, host, day),
+ *   - or it is already CLAIMED for the beacon's org + brand
+ *     (clone_beacon_hosts PK seek) — a known clone can't be pushed into
+ *     `(other)` by forged hosts,
+ *   - or (beacon, day) holds fewer than the cap distinct NON-reserved hosts
+ *     (bounded count: a DISTINCT walk of idx_clone_beacon_hits_beacon_day_host
+ *     stopping at the cap — at most cap × 7 kinds + 3 reserved × 7 entries;
+ *     the reserved-host filter is on the index column),
+ * else as `(other)`. The cap is CLONE_BEACON_HITS_DAILY_HOST_CAP, or the
+ * larger CLONE_BEACON_HITS_DAILY_HOST_CEILING for official / allowlisted
+ * hits. One statement, so the decision and the write can't be split by a
+ * concurrent writer of the same isolate's batch. `WHERE 1` is SQLite's
+ * required disambiguator for INSERT … SELECT … ON CONFLICT. 23 binds.
+ */
+export const CLONE_BEACON_HITS_CAPPED_UPSERT_SQL = `INSERT INTO clone_beacon_hits
+    (beacon_id, host, day, kind, hits, first_seen, last_seen, visitor_buckets)
+  SELECT ?,
+         CASE WHEN EXISTS (SELECT 1 FROM clone_beacon_hits WHERE beacon_id = ? AND host = ? AND day = ?)
+                OR EXISTS (SELECT 1 FROM clone_beacon_hosts WHERE org_id = ? AND brand_id = ? AND host = ?)
+                OR (SELECT COUNT(*) FROM (SELECT DISTINCT host FROM clone_beacon_hits
+                                           WHERE beacon_id = ? AND day = ? AND host NOT IN (?, ?, ?)
+                                           LIMIT ?)) < ?
+              THEN ? ELSE '${CLONE_BEACON_OTHER_HOST}' END,
+         ?, ?, ?, ?, ?, MIN(?, ?)
+   WHERE 1
+  ${CLONE_BEACON_HITS_ON_CONFLICT}`;
 
 export interface CloneBeaconHitsDelta {
   beaconId: string;
@@ -412,14 +561,43 @@ export interface CloneBeaconHitsDelta {
   lastSeen: string;
   /** NEW distinct visitor buckets in this delta. */
   visitorBuckets: number;
+  /** The beacon's owner, carried through the coalescer so a flush can act
+   *  on any key it writes (not bound by the upsert). */
+  owner?: CloneBeaconOwner;
+}
+
+/** What a flush needs to know about a key's beacon. */
+export interface CloneBeaconOwner {
+  orgId: number;
+  brandId: string;
+  label: string | null;
 }
 
 /** Add a coalesced delta to its daily row. visitor_buckets sums deltas up
  *  to VISITOR_BUCKET_CAP — an upper bound (the same visitor seen by two
- *  isolates, or after the coalescer forgot a key, counts twice). */
-export function cloneBeaconHitsUpsertStmt(db: Pick<D1Database, "prepare">, d: CloneBeaconHitsDelta): D1PreparedStatement {
-  return db.prepare(CLONE_BEACON_HITS_UPSERT_SQL).bind(
-    d.beaconId, d.host, d.day, d.kind, d.hits, d.firstSeen, d.lastSeen,
+ *  isolates, or after the coalescer forgot a key, counts twice; NOT a
+ *  security signal). A host past the beacon's daily distinct-host cap is
+ *  folded into `(other)` (CLONE_BEACON_HITS_CAPPED_UPSERT_SQL); reserved
+ *  hosts use the plain upsert. */
+export function cloneBeaconHitsUpsertStmt(
+  db: Pick<D1Database, "prepare">,
+  d: CloneBeaconHitsDelta,
+  hostCap: number = CLONE_BEACON_HITS_DAILY_HOST_CAP,
+): D1PreparedStatement {
+  if (HITS_HOST_CAP_EXEMPT.has(d.host)) {
+    return db.prepare(CLONE_BEACON_HITS_UPSERT_SQL).bind(
+      d.beaconId, d.host, d.day, d.kind, d.hits, d.firstSeen, d.lastSeen,
+      d.visitorBuckets, VISITOR_BUCKET_CAP, VISITOR_BUCKET_CAP,
+    );
+  }
+  const cap = HITS_NEVER_FOLD_KINDS.has(d.kind) ? Math.max(hostCap, CLONE_BEACON_HITS_DAILY_HOST_CEILING) : hostCap;
+  return db.prepare(CLONE_BEACON_HITS_CAPPED_UPSERT_SQL).bind(
+    d.beaconId,
+    d.beaconId, d.host, d.day,
+    d.owner?.orgId ?? null, d.owner?.brandId ?? null, d.host,
+    d.beaconId, d.day, ...HITS_RESERVED_HOSTS, cap, cap,
+    d.host,
+    d.day, d.kind, d.hits, d.firstSeen, d.lastSeen,
     d.visitorBuckets, VISITOR_BUCKET_CAP, VISITOR_BUCKET_CAP,
   );
 }
@@ -440,8 +618,8 @@ const CLONE_HOSTS_DAY_COUNT_SUBQUERY = `(SELECT COUNT(*) FROM (
      WHERE beacon_id = ? AND first_seen >= ? AND first_seen < ? LIMIT ?))`;
 
 export const CLONE_BEACON_HOST_CLAIM_SQL = `INSERT INTO clone_beacon_hosts
-    (org_id, brand_id, host, beacon_id, first_seen)
-  SELECT ?, ?, ?, ?, ?
+    (org_id, brand_id, host, beacon_id, first_seen, display_host)
+  SELECT ?, ?, ?, ?, ?, ?
    WHERE ${CLONE_HOSTS_DAY_COUNT_SUBQUERY} < ?
   ON CONFLICT(org_id, brand_id, host) DO NOTHING`;
 
@@ -454,14 +632,18 @@ export const CLONE_BEACON_HOST_CLAIM_SQL = `INSERT INTO clone_beacon_hosts
  */
 export function cloneBeaconHostClaimStmt(
   db: Pick<D1Database, "prepare">,
-  c: { orgId: number; brandId: string; host: string; beaconId: string; firstSeen: string; dailyCap?: number },
+  c: {
+    orgId: number; brandId: string; host: string; beaconId: string; firstSeen: string;
+    /** As the visitor's browser sent it (`www.` kept); default `host`. */
+    displayHost?: string;
+    dailyCap?: number;
+  },
 ): D1PreparedStatement {
-  const cap = c.dailyCap ?? CLONE_HOST_DAILY_CAP;
-  const { start, end } = utcDayBounds(c.firstSeen.slice(0, 10));
-  return db.prepare(CLONE_BEACON_HOST_CLAIM_SQL).bind(
-    c.orgId, c.brandId, c.host, c.beaconId, c.firstSeen,
-    c.beaconId, start, end, cap, cap,
-  );
+  const base = c.dailyCap ?? CLONE_HOST_DAILY_CAP;
+  const day = c.firstSeen.slice(0, 10);
+  const { start, end } = utcDayBounds(day);
+  const head = [c.orgId, c.brandId, c.host, c.beaconId, c.firstSeen, c.displayHost ?? c.host];
+  return db.prepare(CLONE_BEACON_HOST_CLAIM_SQL).bind(...head, c.beaconId, start, end, base, base);
 }
 
 export const CLONE_HOSTS_DAY_COUNT_SQL = `SELECT ${CLONE_HOSTS_DAY_COUNT_SUBQUERY} AS n`;
@@ -536,6 +718,36 @@ export async function purgeExpiredCloneBeaconHits(
   return { deleted, batches, more: true };
 }
 
+/** Rows per DELETE for Navigator's hour-0 clone_beacon_hits sweep. */
+export const CLONE_BEACON_HITS_PURGE_BATCH = 1000;
+
+export interface CloneBeaconHitsRetentionResult {
+  deleted: number;
+  batches: number;
+  more_remaining: boolean;
+  error: string | null;
+}
+
+/**
+ * Navigator's hour-0 clone_beacon_hits retention (next to the contact-rate
+ * purge): one indexed seek on idx_clone_beacon_hits_day when nothing is due,
+ * at most CLONE_BEACON_HITS_PURGE_MAX_BATCHES bounded DELETEs otherwise; a
+ * backlog continues on the next hour-0 tick. Writes through `db` (the
+ * primary). Never throws.
+ */
+export async function runCloneBeaconHitsRetention(
+  db: Pick<D1Database, "prepare">,
+  nowIso: string,
+  batch: number = CLONE_BEACON_HITS_PURGE_BATCH,
+): Promise<CloneBeaconHitsRetentionResult> {
+  try {
+    const r = await purgeExpiredCloneBeaconHits(db, nowIso, batch);
+    return { deleted: r.deleted, batches: r.batches, more_remaining: r.more, error: null };
+  } catch (err) {
+    return { deleted: 0, batches: 0, more_remaining: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 // ─── In-isolate coalescing ────────────────────────────────────────────
 
 /** Minimum gap between two flushes of one key. */
@@ -563,6 +775,7 @@ interface CoalesceEntry {
   newBuckets: number;
   /** -Infinity = never flushed → due at once. */
   lastFlushMs: number;
+  owner?: CloneBeaconOwner;
 }
 
 export interface CoalesceHit {
@@ -573,6 +786,8 @@ export interface CoalesceHit {
   kind: BeaconHitKind;
   /** visitorBucketHash result, or null when unknown. */
   bucket: string | null;
+  /** Carried onto the key's deltas (CloneBeaconHitsDelta.owner). */
+  owner?: CloneBeaconOwner;
 }
 
 export interface CoalesceAddResult {
@@ -639,6 +854,7 @@ export class CloneBeaconHitCoalescer {
         beaconId: hit.beaconId, host: hit.host, day: hit.day, kind: hit.kind,
         hits: 0, firstSeenMs: nowMs, lastSeenMs: nowMs,
         seenBuckets: new Set(), newBuckets: 0, lastFlushMs: Number.NEGATIVE_INFINITY,
+        owner: hit.owner,
       };
       this.entries.set(key, e);
     }
@@ -653,18 +869,25 @@ export class CloneBeaconHitCoalescer {
   }
 
   /**
-   * Take the pending deltas of every key due at `nowMs`, resetting their
-   * counters; idle keys are forgotten. With `force`, every key with pending
-   * hits is drained AND evicted (memory released), and empty keys are
-   * evicted too.
+   * Take the pending deltas of EVERY key due at `nowMs` (not only the key of
+   * the current hit: a burst's tail on a key that then goes quiet is written
+   * by the next hit to any key in the isolate), resetting their counters;
+   * idle keys are forgotten. `max` bounds the deltas taken per call (the
+   * rest stay pending, due, for the next call). With `force`, every key with
+   * pending hits is drained AND evicted (memory released), and empty keys
+   * are evicted too.
    */
-  drain(nowMs: number, opts: { force?: boolean } = {}): CloneBeaconHitsDelta[] {
+  drain(nowMs: number, opts: { force?: boolean; max?: number } = {}): CloneBeaconHitsDelta[] {
     const out: CloneBeaconHitsDelta[] = [];
-    for (const [key, e] of [...this.entries]) {
+    const max = opts.max ?? Number.POSITIVE_INFINITY;
+    // Deleting the current entry while iterating a Map is safe in JS.
+    for (const [key, e] of this.entries) {
       if (e.hits > 0 && (opts.force || nowMs - e.lastFlushMs >= COALESCE_FLUSH_INTERVAL_MS)) {
+        if (out.length >= max) continue;
         out.push({
           beaconId: e.beaconId, host: e.host, day: e.day, kind: e.kind, hits: e.hits,
           firstSeen: sqliteUtc(e.firstSeenMs), lastSeen: sqliteUtc(e.lastSeenMs), visitorBuckets: e.newBuckets,
+          ...(e.owner ? { owner: e.owner } : {}),
         });
         e.hits = 0;
         e.newBuckets = 0;
@@ -766,7 +989,7 @@ export async function visitorBucketHash(
 ): Promise<string | null> {
   const prefix = visitorBucketPrefix(ip);
   if (!prefix) return null;
-  const subkey = await deriveSubkey(env, `averrow:clone-beacon:visitor:v1:${day}`);
+  const subkey = await cachedSubkey(env, `averrow:clone-beacon:visitor:v1:${day}`);
   if (!subkey) return null;
   return (await subkeyDigest(subkey, prefix)).slice(0, 32);
 }
@@ -778,14 +1001,24 @@ export interface CloneBeaconRecord {
   org_id: number;
   brand_id: string;
   allowed_hosts: string[];
+  /** clone_beacons.label (≤ 100 chars), cached with the record. */
+  label: string | null;
 }
+
+/** Max label length carried in the record / alert details. */
+export const BEACON_LABEL_MAX = 100;
 
 interface CloneBeaconRow {
   id: string;
   org_id: number;
   brand_id: string;
+  label: string | null;
   allowed_hosts_json: string | null;
   revoked_at: string | null;
+}
+
+function clipLabel(v: unknown): string | null {
+  return typeof v === "string" && v.length > 0 ? v.slice(0, BEACON_LABEL_MAX) : null;
 }
 
 /** KV TTL of a live beacon's cached record. */
@@ -801,7 +1034,7 @@ export const BEACON_INVALIDATION_TTL_S = 600;
 const KV_SAME_KEY_WRITE_GAP_MS = 1_100;
 
 export const CLONE_BEACON_LOOKUP_SQL =
-  `SELECT id, org_id, brand_id, allowed_hosts_json, revoked_at FROM clone_beacons WHERE id = ?`;
+  `SELECT id, org_id, brand_id, label, allowed_hosts_json, revoked_at FROM clone_beacons WHERE id = ?`;
 
 export function cloneBeaconKvKey(token: string): string {
   return `clone_beacon:v1:${token}`;
@@ -829,6 +1062,7 @@ export function resetCloneBeaconLookupCache(): void {
   inflight.clear();
   lastKvWriteMs.clear();
   capReachedMemo.clear();
+  subkeyCache.clear();
 }
 
 function boundedSet<T>(map: Map<string, T>, key: string, value: T): void {
@@ -850,7 +1084,11 @@ function parseCachedPositive(raw: string | null): { value: CloneBeaconRecord; re
       return null;
     }
     return {
-      value: { id: b.id, org_id: b.org_id, brand_id: b.brand_id, allowed_hosts: b.allowed_hosts.filter((h): h is string => typeof h === "string") },
+      value: {
+        id: b.id, org_id: b.org_id, brand_id: b.brand_id,
+        allowed_hosts: b.allowed_hosts.filter((h): h is string => typeof h === "string"),
+        label: clipLabel(b.label),
+      },
       readAt: v.readAt,
     };
   } catch {
@@ -924,6 +1162,7 @@ export async function lookupCloneBeacon(deps: CloneBeaconLookupDeps, token: stri
     }
     const value: CloneBeaconRecord = {
       id: row.id, org_id: Number(row.org_id), brand_id: row.brand_id, allowed_hosts: parseAllowedHosts(row.allowed_hosts_json),
+      label: clipLabel(row.label),
     };
     negativeMemo.delete(token);
     boundedSet(positiveMemo, token, { value, expiresAt: t + BEACON_MEMO_TTL_MS });

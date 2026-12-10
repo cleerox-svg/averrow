@@ -243,23 +243,87 @@ export interface AutoCaptureItem {
  *     threat id with no threats row yet is not refused by this guard.
  * The partial unique index (one open row per threat) still backstops races —
  * hence INSERT OR IGNORE. 10 + NO_AUTO_CAPTURE_FEEDS.size binds.
+ *
+ * `threatId` null = a TARGET-ONLY capture (the clone beacon's unverified
+ * first sighting, handlers/cloneBeaconHit.ts, and lib/clone-beacon-sweeps.ts'
+ * re-checks / overflow captures): the two threat probes match nothing
+ * (`= NULL`), so only the target dedup applies — against a recent capture
+ * whose verdict has `brandId` in context (TARGET_ONLY_REUSABLE_SQL). The row
+ * has no re-capture chain and is never takedown evidence: a target-only row
+ * neither suppresses a threat's enqueue (the threat path's target dedup
+ * ignores `threat_id IS NULL` rows) nor links to takedowns
+ * (linkCaptureEvidence / CATCHUP_SQL skip it). `id` lets a caller know the
+ * new row's id. `targetDedupHours` overrides the target dedup window
+ * (default CAPTURE_TARGET_DEDUP_DAYS) — the beacon's re-check asks for a
+ * fresh capture of a page last rendered days ago.
  */
 export function enqueueAutoCaptureStmt(
   db: D1Database,
-  threatId: string,
+  threatId: string | null,
   targetUrl: string,
   now: Date = new Date(),
+  id: string = newCaptureId(),
+  targetDedupHours: number = CAPTURE_TARGET_DEDUP_DAYS * 24,
+  brandId: string | null = null,
 ): D1PreparedStatement {
   const ts = d1Ts(now);
   const key = captureTargetKey(targetUrl) ?? targetUrl;
-  const dedupSince = d1Ts(addDays(now, -CAPTURE_TARGET_DEDUP_DAYS));
+  const dedupSince = d1Ts(new Date(now.getTime() - targetDedupHours * 3_600_000));
+  // Threat path: only threat-backed captures dedup the target (a residual
+  // filter on the idx_page_captures_target_created walk). Target-only path:
+  // TARGET_ONLY_REUSABLE_SQL (1 bind: the beacon's brand).
+  const targetFilter = threatId === null ? ` AND ${TARGET_ONLY_REUSABLE_SQL}` : " AND pc.threat_id IS NOT NULL";
+  const targetBinds: unknown[] = threatId === null ? [key, dedupSince, brandId] : [key, dedupSince];
   return db.prepare(
     `INSERT OR IGNORE INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at)
      SELECT ?, ?, ?, ?, 'queued', 0, ?, ?
       WHERE NOT EXISTS (SELECT 1 FROM page_captures WHERE threat_id = ?)
-        AND NOT EXISTS (SELECT 1 FROM page_captures WHERE target_key = ? AND created_at >= ?)
+        AND NOT EXISTS (SELECT 1 FROM page_captures pc WHERE pc.target_key = ? AND pc.created_at >= ?${targetFilter})
         AND NOT EXISTS (SELECT 1 FROM threats WHERE id = ? AND source_feed IN (${NO_AUTO_CAPTURE_FEED_LIST.map(() => "?").join(",")}))`,
-  ).bind(newCaptureId(), threatId, targetUrl, key, ts, ts, threatId, key, dedupSince, threatId, ...NO_AUTO_CAPTURE_FEED_LIST);
+  ).bind(id, threatId, targetUrl, key, ts, ts, threatId, ...targetBinds, threatId, ...NO_AUTO_CAPTURE_FEED_LIST);
+}
+
+/**
+ * Which existing capture `pc` of a target a TARGET-ONLY (clone-beacon)
+ * enqueue may reuse instead of queueing its own: never a failed one, and
+ * only one whose verdict will be (or was) computed with the beacon's brand
+ * in context —
+ *   - a target-only capture still QUEUED / CAPTURING: its impersonation
+ *     context is read at finalize from every beacon row pointing at it
+ *     (page-capture-impersonation BEACON_IMPERSONATION_SQL), the caller's
+ *     included once it points there;
+ *   - a feed capture (any non-failed status) whose threat targets the
+ *     beacon's brand.
+ * A FINISHED target-only capture (judged against other beacons' brands) or a
+ * feed capture of another brand is never reused. 1 bind: the brand id (NULL
+ * → only in-flight target-only captures).
+ */
+export const TARGET_ONLY_REUSABLE_SQL =
+  `pc.status <> 'failed'
+   AND ((pc.threat_id IS NULL AND pc.status IN ('queued', 'capturing'))
+        OR (pc.threat_id IS NOT NULL
+            AND EXISTS (SELECT 1 FROM threats t WHERE t.id = pc.threat_id AND t.target_brand_id = ?)))`;
+
+/**
+ * The newest capture of `targetUrl`'s target created within the last
+ * `withinHours` that a target-only enqueue for `brandId` may reuse (the row
+ * a deduped enqueue lost to — the same TARGET_ONLY_REUSABLE_SQL filter), or
+ * null. One seek on idx_page_captures_target_created.
+ */
+export async function recentCaptureIdForTarget(
+  db: Pick<D1Database, "prepare">,
+  targetUrl: string,
+  now: Date = new Date(),
+  withinHours: number = CAPTURE_TARGET_DEDUP_DAYS * 24,
+  brandId: string | null = null,
+): Promise<string | null> {
+  const key = captureTargetKey(targetUrl) ?? targetUrl;
+  const since = d1Ts(new Date(now.getTime() - withinHours * 3_600_000));
+  const row = await db.prepare(
+    `SELECT pc.id FROM page_captures pc WHERE pc.target_key = ? AND pc.created_at >= ? AND ${TARGET_ONLY_REUSABLE_SQL}
+      ORDER BY pc.created_at DESC LIMIT 1`,
+  ).bind(key, since, brandId).first<{ id: string }>();
+  return row?.id ?? null;
 }
 
 /** Record that `threatId` was reported for `targetKey` — whether or not the
@@ -370,7 +434,12 @@ export function recaptureReservedSlots(limit: number): number {
  *           oldest-due first, so this is oldest-due first);
  *   tier 2  first captures, newest first (a fresh kit is the evidence most
  *           likely to vanish);
- *   tier 3  the remaining re-captures, oldest first.
+ *   tier 3  the remaining re-captures, oldest first;
+ *   tier 4  automatic TARGET-ONLY captures (threat_id NULL — the clone
+ *           beacon's leads), OLDEST first (FIFO, so a flood of newer leads
+ *           can't keep an older one waiting forever): behind every feed
+ *           first capture and re-capture, so a flood of beacon leads can't
+ *           starve them.
  * So up to `reserved` slots go to re-captures whenever any are queued, a
  * slot they don't need goes to first captures, and re-captures fill any slot
  * first captures leave. 3 binds: claimed_at, reserved, limit.
@@ -383,6 +452,7 @@ export const CLAIM_SQL =
         SELECT id FROM (
           SELECT id, queued_at,
                  CASE WHEN requested_by IS NOT NULL THEN 0
+                      WHEN threat_id IS NULL THEN 4
                       WHEN IFNULL(recapture_seq, 0) > 0 THEN 1
                       ELSE 2 END AS cls,
                  ROW_NUMBER() OVER (
@@ -391,7 +461,7 @@ export const CLAIM_SQL =
             FROM page_captures
            WHERE status = 'queued') q
          ORDER BY CASE WHEN q.cls = 1 AND q.rn > ? THEN 3 ELSE q.cls END,
-                  CASE WHEN q.cls = 1 THEN q.queued_at END ASC,
+                  CASE WHEN q.cls IN (1, 4) THEN q.queued_at END ASC,
                   q.queued_at DESC, q.id
          LIMIT ?)
     RETURNING id, threat_id, target_url, attempts, requested_by, queued_at, target_key,
@@ -1228,7 +1298,9 @@ export async function linkCaptureEvidence(
   now: Date = new Date(),
   targetKey: string | null = null,
 ): Promise<number> {
-  if (!threatId && !targetKey) return 0;
+  // A target-only capture (threat_id NULL — the clone beacon's unverified
+  // lead) is never takedown evidence, not even through target aliases.
+  if (!threatId) return 0;
   const ev = evidencePayload(captureId, stored);
   if (!ev) return 0;
   const { apiPath, storageKey, metaJson, title } = ev;
@@ -1318,6 +1390,7 @@ export const CATCHUP_SQL =
             (SELECT pc.id FROM page_capture_targets pt
                CROSS JOIN page_captures pc ON pc.target_key = pt.target_key
               WHERE pt.threat_id = tr.source_id AND +pc.status IN ('captured', 'blocked')
+                AND +pc.threat_id IS NOT NULL
                 AND ${NOT_DECOY_SQL}
               ORDER BY ${CATCHUP_ORDER_SQL} LIMIT 1)
           ) AS capture_id
@@ -1910,7 +1983,7 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
         let impersonation: ImpersonationContext | null = null;
         if ((raw.passwordFields ?? 0) > 0) {
           const { loadImpersonationContext } = await import("./page-capture-impersonation");
-          const imp = await loadImpersonationContext(db, row.threat_id);
+          const imp = await loadImpersonationContext(db, row.threat_id, row.id);
           if (imp.error) stats.impersonation_errors++;
           impersonation = imp.context;
         }
@@ -1933,6 +2006,25 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
           stats.evidence_linked += await linkCaptureEvidence(db, row.id, row.threat_id, { ...stored, pageState: state, pageStateReason: reason }, clock(), row.target_key);
         } catch (err) {
           console.warn(`[page-capture] evidence link failed for ${row.id}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        // A LIVE login page naming the brand (live_login / password_field —
+        // for a target-only capture the clone beacon's brand) may be a clone-beacon host's latest capture
+        // (usually its own target-only capture; sometimes a feed capture a
+        // beacon enqueue was deduped to) or an overflow slot's capture: act
+        // on that host's alert (lib/clone-beacon-alerts.ts). Nothing at all
+        // for other pages; else two seeks on partial indexes (empty for any
+        // capture no beacon host / slot points at). Its retry deadline is
+        // clipped to what is left of this run's budget. Never throws.
+        if (isCloneLoginCapture(state, reason)) {
+          try {
+            const nowMs = clock().getTime();
+            const { onCloneBeaconCaptureFinalized } = await import("./clone-beacon-alerts");
+            await onCloneBeaconCaptureFinalized(env, db, row.id, state, reason, {
+              now: nowMs,
+              deadline: cloneHookDeadline(nowMs, startedAt.getTime()),
+              threatId: row.threat_id,
+            });
+          } catch { /* best effort: the capture is stored */ }
         }
         await afterCapture(db, row, state, reason, clock(), stats);
       } catch (err) {
@@ -1962,6 +2054,25 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
     } catch { /* already gone */ }
   }
   return stats;
+}
+
+/** Does a finalized capture count as a clone-beacon LOGIN page (the gate of
+ *  every beacon alert driven by a capture, re-exported as clone-beacon-alerts
+ *  isCloneLoginEvidence)? live_login / password_field only: a password field
+ *  on a page naming the impersonated brand (for a target-only capture, the
+ *  beacon's brand — page-capture-impersonation loadImpersonationContext).
+ *  A kit match (live_login / kit_match) is NOT enough: IOK rules don't name
+ *  the brand a kit targets, so a generic kit on a page that never names the
+ *  beacon's brand proves nothing about it. other / login_page (a password
+ *  field on a page naming nobody) never counts. Pure. */
+export function isCloneLoginCapture(state: string | null | undefined, reason: string | null | undefined): boolean {
+  return state === "live_login" && reason === "password_field";
+}
+
+/** The clone-beacon finalize hook's retry deadline: 20 s, clipped to the end
+ *  of the capture run's budget (CAPTURE_RUN_BUDGET_MS from `runStartMs`). */
+export function cloneHookDeadline(nowMs: number, runStartMs: number): number {
+  return Math.min(nowMs + 20_000, runStartMs + CAPTURE_RUN_BUDGET_MS);
 }
 
 /** Telemetry-only completion event (target_agent NULL — no dispatch). */
@@ -2038,6 +2149,10 @@ export interface CaptureRow {
   credential_inputs?: number | null;
   recapture_seq?: number | null;
   next_recapture_at?: string | null;
+  /** NULL = a target-only capture (clone-beacon lead): never selected as a
+   *  threat's evidence (selectPrimaryCapture / orderCaptureDetail). Optional
+   *  for rows built without it. */
+  threat_id?: string | null;
 }
 
 export interface CaptureView {
@@ -2099,7 +2214,7 @@ export const CAPTURE_DETAIL_SQL =
           desktop_key, mobile_key, html_key, desktop_sha256, mobile_sha256, html_sha256,
           kit_ruleset_commit, kit_evaluated_at, kit_eval_status, created_at,
           page_state, page_state_reason, has_password_field, credential_inputs,
-          recapture_seq, next_recapture_at
+          recapture_seq, next_recapture_at, threat_id
      FROM page_captures
     WHERE id IN (
             SELECT id FROM (SELECT id FROM page_captures
@@ -2108,7 +2223,7 @@ export const CAPTURE_DETAIL_SQL =
              UNION
             SELECT id FROM (SELECT pc.id FROM page_capture_targets pt
                               CROSS JOIN page_captures pc ON pc.target_key = pt.target_key
-                             WHERE pt.threat_id = ?
+                             WHERE pt.threat_id = ? AND +pc.threat_id IS NOT NULL
                              ORDER BY pc.created_at DESC, pc.id DESC LIMIT ?)
              UNION
             SELECT id FROM (SELECT id FROM page_captures
@@ -2117,7 +2232,7 @@ export const CAPTURE_DETAIL_SQL =
              UNION
             SELECT id FROM (SELECT pc.id FROM page_capture_targets pt
                               CROSS JOIN page_captures pc ON pc.target_key = pt.target_key
-                             WHERE pt.threat_id = ? AND ${LIVE_WITH_SCREENSHOT_SQL("pc.")}
+                             WHERE pt.threat_id = ? AND +pc.threat_id IS NOT NULL AND ${LIVE_WITH_SCREENSHOT_SQL("pc.")}
                              ORDER BY pc.created_at ASC, pc.id ASC LIMIT 1)
           )
     ORDER BY created_at DESC, id DESC`;
@@ -2157,7 +2272,9 @@ function newerFirst(a: Pick<CaptureRow, "created_at" | "id">, b: Pick<CaptureRow
  * else null.
  */
 export function selectPrimaryCapture(rows: CaptureRow[]): CaptureRow | null {
-  const shots = rows.filter(hasScreenshot);
+  // A target-only capture (threat_id NULL — a clone-beacon lead) is never a
+  // threat's evidence, even if a caller's rows include one.
+  const shots = rows.filter((r) => hasScreenshot(r) && r.threat_id !== null);
   const rank = (r: CaptureRow): number => primaryRank(r.status, r.page_state, r.page_state_reason);
   return [...shots].sort((a, b) => {
     const d = rank(a) - rank(b);
@@ -2175,6 +2292,7 @@ export function selectPrimaryCapture(rows: CaptureRow[]): CaptureRow | null {
  */
 export function orderCaptureDetail(rows: CaptureRow[], limit: number = CAPTURE_DETAIL_LIMIT): { rows: CaptureRow[]; primaryId: string | null } {
   const max = Math.max(1, limit);
+  rows = rows.filter((r) => r.threat_id !== null);
   const primary = selectPrimaryCapture(rows);
   const rest = rows.filter((r) => r !== primary).sort(newerFirst);
   if (!primary) return { rows: rest.slice(0, max), primaryId: null };
