@@ -35,10 +35,8 @@ import {
   BEACON_TOKEN_LENGTH,
   CLONE_BEACON_HITS_CAPPED_UPSERT_SQL,
   CLONE_BEACON_HITS_DAILY_HOST_CAP,
-  CLONE_BEACON_HOST_CORROBORATED_CLAIM_SQL,
-  CLONE_HOST_CORROBORATED_EXTRA,
-  CORROBORATION_MIN_BUCKETS,
-  cloneHostCorroborated,
+  CLONE_BEACON_HITS_DAILY_HOST_CEILING,
+  HITS_RESERVED_HOSTS,
   hostMatchesAllowlist,
   invalidateCloneBeaconCache,
   isLikelyBrowserImageFetch,
@@ -456,14 +454,33 @@ describe("statement builders", () => {
     expect(calls[0]!.binds.slice(6)).toEqual([TOKEN, "2026-12-10 00:00:00", "2026-12-11 00:00:00", CLONE_HOST_DAILY_CAP, CLONE_HOST_DAILY_CAP]);
     expect(placeholders(CLONE_HOSTS_DAY_COUNT_SQL)).toBe(4);
     cloneBeaconHostClaimStmt(db, {
-      orgId: 1, brandId: "b", host: "h", displayHost: "www.h", beaconId: TOKEN, firstSeen: "2026-12-10 05:00:00", corroborated: true,
+      orgId: 1, brandId: "b", host: "h", displayHost: "www.h", beaconId: TOKEN, firstSeen: "2026-12-10 05:00:00",
     });
-    expect(calls[1]!.sql).toBe(CLONE_BEACON_HOST_CORROBORATED_CLAIM_SQL);
-    expect(calls[1]!.binds).toHaveLength(placeholders(CLONE_BEACON_HOST_CORROBORATED_CLAIM_SQL));
-    const cap = CLONE_HOST_DAILY_CAP + CLONE_HOST_CORROBORATED_EXTRA;
-    expect(calls[1]!.binds.slice(5)).toEqual([
-      "www.h", TOKEN, "2026-12-10 00:00:00", "2026-12-11 00:00:00", cap, cap, TOKEN, "h", "2026-12-10", CORROBORATION_MIN_BUCKETS,
-    ]);
+    expect(calls[1]!.sql).toBe(CLONE_BEACON_HOST_CLAIM_SQL);
+    expect(calls[1]!.binds[5]).toBe("www.h");
+  });
+
+  it("there is no visitor-bucket 'corroborated' budget any more (round 2, forgeable)", async () => {
+    const lib = await import("../src/lib/clone-beacon");
+    for (const name of ["CLONE_BEACON_HOST_CORROBORATED_CLAIM_SQL", "CLONE_HOST_CORROBORATED_EXTRA", "CORROBORATION_MIN_BUCKETS", "cloneHostCorroborated"]) {
+      expect(name in lib).toBe(false);
+    }
+  });
+
+  it("capped hits upsert binds the owner for the claimed-host exemption, the reserved hosts, and the per-kind cap", () => {
+    const { db, calls } = recordingDb();
+    const d = {
+      beaconId: TOKEN, host: "h", day: "2026-12-10", kind: "clone" as const, hits: 1,
+      firstSeen: "2026-12-10 00:00:00", lastSeen: "2026-12-10 00:00:00", visitorBuckets: 0,
+      owner: { orgId: 7, brandId: "b1", label: null },
+    };
+    cloneBeaconHitsUpsertStmt(db, d);
+    expect(calls[0]!.binds).toHaveLength(23);
+    expect(calls[0]!.binds.slice(4, 7)).toEqual([7, "b1", "h"]);
+    expect(calls[0]!.binds.slice(9, 14)).toEqual([...HITS_RESERVED_HOSTS, CLONE_BEACON_HITS_DAILY_HOST_CAP, CLONE_BEACON_HITS_DAILY_HOST_CAP]);
+    cloneBeaconHitsUpsertStmt(db, { ...d, owner: undefined, kind: "official" });
+    expect(calls[1]!.binds.slice(4, 7)).toEqual([null, null, "h"]);
+    expect(calls[1]!.binds.slice(12, 14)).toEqual([CLONE_BEACON_HITS_DAILY_HOST_CEILING, CLONE_BEACON_HITS_DAILY_HOST_CEILING]);
   });
 
   it("purge binds (cutoff day, batch) and the cutoff is 180 days back", () => {
@@ -676,7 +693,7 @@ describe.skipIf(!hasSqlite())("migration 0351_clone_beacons", () => {
   beforeEach(() => resetCloneBeaconLookupCache());
 
   it("applies on top of every earlier migration and is idempotent", () => {
-    const raw = openMigratedDb({ exclude: [FILE, "0352_clone_beacon_hardening.sql"] });
+    const raw = openMigratedDb({ exclude: [FILE, "0352_clone_beacon_hardening.sql", "0353_clone_beacon_capture_state.sql"] });
     for (const stmt of splitStatements(MIGRATION)) raw.exec(stmt);
     for (const stmt of splitStatements(MIGRATION)) raw.exec(stmt);
     const tables = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'clone_beacon%' ORDER BY name").all() as Array<{ name: string }>).map((r) => r.name);
@@ -774,30 +791,87 @@ describe.skipIf(!hasSqlite())("migration 0352_clone_beacon_hardening", () => {
   it("the cap check is index-bounded (no table scan)", () => {
     const raw = openMigratedDb();
     const plan = (raw.prepare(`EXPLAIN QUERY PLAN ${CLONE_BEACON_HITS_CAPPED_UPSERT_SQL}`)
-      .all(TOKEN, TOKEN, "h", "2026-12-10", TOKEN, "2026-12-10", 200, 200, "h", "2026-12-10", "clone", 1, "x", "x", 1, 1000, 1000) as Array<{ detail: string }>)
+      .all(TOKEN, TOKEN, "h", "2026-12-10", 7, "b1", "h", TOKEN, "2026-12-10", "", "(non-public)", "(other)", 200, 200, "h", "2026-12-10", "clone", 1, "x", "x", 1, 1000, 1000) as Array<{ detail: string }>)
       .map((r) => r.detail).join("\n");
     expect(plan).not.toMatch(/SCAN clone_beacon_hits(?! USING)/);
+    expect(plan).not.toMatch(/SCAN clone_beacon_hosts(?! USING)/);
     expect(plan).toMatch(/idx_clone_beacon_hits_beacon_day_host/);
   });
 
-  it("corroborated claim: only past the cap with >= 2 visitor buckets today, within the extra budget", async () => {
+  it("reserved hosts never count toward the distinct-host cap", async () => {
     const raw = openMigratedDb();
     const d1 = d1FromSqlite(raw);
-    const fs = "2026-12-10 10:00:00";
-    const claim = (host: string, corroborated: boolean) =>
-      cloneBeaconHostClaimStmt(d1, { orgId: 7, brandId: "b1", host, beaconId: TOKEN, firstSeen: fs, dailyCap: 1, corroborated }).run();
-    expect((await claim("a.example", false)).meta.changes).toBe(1);
-    expect((await claim("b.example", false)).meta.changes).toBe(0); // base cap (1) reached
-    expect((await claim("b.example", true)).meta.changes).toBe(0); // not corroborated
-    raw.exec(`INSERT INTO clone_beacon_hits (beacon_id, host, day, kind, hits, first_seen, last_seen, visitor_buckets)
-      VALUES ('${TOKEN}', 'b.example', '2026-12-10', 'clone', 3, '${fs}', '${fs}', ${CORROBORATION_MIN_BUCKETS})`);
-    expect(await cloneHostCorroborated(d1, TOKEN, "b.example", "2026-12-10")).toBe(true);
-    expect(await cloneHostCorroborated(d1, TOKEN, "b.example", "2026-12-11")).toBe(false);
-    expect((await claim("b.example", true)).meta.changes).toBe(1);
-    expect(raw.prepare("SELECT host, display_host FROM clone_beacon_hosts ORDER BY host").all()).toEqual([
-      { host: "a.example", display_host: "a.example" },
-      { host: "b.example", display_host: "b.example" },
+    const day = "2026-12-10";
+    const up = (host: string, kind: "clone" | "no_referrer" | "ignored" = "clone") =>
+      cloneBeaconHitsUpsertStmt(d1, {
+        beaconId: TOKEN, host, day, kind, hits: 1, firstSeen: `${day} 10:00:00`, lastSeen: `${day} 10:00:00`, visitorBuckets: 0,
+      }, 2).run();
+    await up("", "no_referrer");
+    await up("(non-public)", "ignored");
+    await up("a.example");
+    await up("b.example"); // 2 real hosts: the reserved rows above did not use the cap
+    await up("c.example"); // folded
+    await up("d.example"); // folded; the (other) row itself is not counted either
+    const hosts = (raw.prepare("SELECT host FROM clone_beacon_hits WHERE kind = 'clone' ORDER BY host").all() as Array<{ host: string }>).map((r) => r.host);
+    expect(hosts).toEqual(["(other)", "a.example", "b.example"]);
+  });
+
+  it("official / allowlisted hosts never fold below the storage ceiling", async () => {
+    const raw = openMigratedDb();
+    const d1 = d1FromSqlite(raw);
+    const day = "2026-12-10";
+    const up = (host: string, kind: "clone" | "official" | "allowlisted") =>
+      cloneBeaconHitsUpsertStmt(d1, {
+        beaconId: TOKEN, host, day, kind, hits: 1, firstSeen: `${day} 10:00:00`, lastSeen: `${day} 10:00:00`, visitorBuckets: 0,
+      }, 1).run();
+    await up("forged1.example", "clone");
+    await up("forged2.example", "clone"); // folded at cap 1
+    await up("login.acme.com", "official");
+    await up("partner.example", "allowlisted");
+    const rows = raw.prepare("SELECT host, kind FROM clone_beacon_hits ORDER BY host").all();
+    expect(rows).toEqual([
+      { host: "(other)", kind: "clone" },
+      { host: "forged1.example", kind: "clone" },
+      { host: "login.acme.com", kind: "official" },
+      { host: "partner.example", kind: "allowlisted" },
     ]);
+    expect(CLONE_BEACON_HITS_DAILY_HOST_CEILING).toBe(1000);
+  });
+
+  it("a host already claimed for the beacon's org + brand never folds", async () => {
+    const raw = openMigratedDb();
+    const d1 = d1FromSqlite(raw);
+    const day = "2026-12-10";
+    await cloneBeaconHostClaimStmt(d1, { orgId: 7, brandId: "b1", host: "real-clone.example", beaconId: TOKEN, firstSeen: `${day} 09:00:00` }).run();
+    const up = (host: string, owner?: { orgId: number; brandId: string; label: null }) =>
+      cloneBeaconHitsUpsertStmt(d1, {
+        beaconId: TOKEN, host, day, kind: "clone", hits: 1, firstSeen: `${day} 10:00:00`, lastSeen: `${day} 10:00:00`, visitorBuckets: 0, owner,
+      }, 1).run();
+    const owner = { orgId: 7, brandId: "b1", label: null };
+    await up("forged.example", owner); // fills the cap
+    await up("real-clone.example", owner); // claimed: kept
+    await up("real-clone.example", { orgId: 8, brandId: "b1", label: null }); // other org: not claimed for it, but today's row already exists (PK seek) → kept
+    await up("other.example", owner); // folded
+    const hosts = (raw.prepare("SELECT host, hits FROM clone_beacon_hits ORDER BY host").all());
+    expect(hosts).toEqual([
+      { host: "(other)", hits: 1 },
+      { host: "forged.example", hits: 1 },
+      { host: "real-clone.example", hits: 2 },
+    ]);
+  });
+});
+
+describe.skipIf(!hasSqlite())("migration 0353_clone_beacon_capture_state", () => {
+  it("adds capture_id / last_recapture_at / login_notified_capture_id and two partial indexes (additive)", () => {
+    const raw = openMigratedDb();
+    const cols = (raw.prepare("PRAGMA table_info(clone_beacon_hosts)").all() as Array<{ name: string }>).map((c) => c.name);
+    expect(cols).toEqual(expect.arrayContaining(["capture_id", "last_recapture_at", "login_notified_capture_id", "realerted_at"]));
+    const idx = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'clone_beacon_hosts' ORDER BY name").all() as Array<{ name: string }>).map((r) => r.name);
+    expect(idx).toEqual(expect.arrayContaining(["idx_clone_beacon_hosts_beacon_recapture", "idx_clone_beacon_hosts_capture"]));
+    const sql = readFileSync(resolve(__dirname, "..", "migrations", "0353_clone_beacon_capture_state.sql"), "utf8");
+    expect(sql).not.toMatch(/\bDROP\b|\bRENAME\b|ALTER\s+COLUMN/i);
+    // Idempotent indexes; the ADD COLUMNs run once (migration runner).
+    for (const stmt of splitStatements(sql).filter((x) => /CREATE INDEX/i.test(x))) raw.exec(stmt);
   });
 });
 

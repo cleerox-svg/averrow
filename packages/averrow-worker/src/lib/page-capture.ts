@@ -406,7 +406,10 @@ export function recaptureReservedSlots(limit: number): number {
  *           oldest-due first, so this is oldest-due first);
  *   tier 2  first captures, newest first (a fresh kit is the evidence most
  *           likely to vanish);
- *   tier 3  the remaining re-captures, oldest first.
+ *   tier 3  the remaining re-captures, oldest first;
+ *   tier 4  automatic TARGET-ONLY captures (threat_id NULL — the clone
+ *           beacon's leads), newest first: behind every feed first capture
+ *           and re-capture, so a flood of beacon leads can't starve them.
  * So up to `reserved` slots go to re-captures whenever any are queued, a
  * slot they don't need goes to first captures, and re-captures fill any slot
  * first captures leave. 3 binds: claimed_at, reserved, limit.
@@ -419,6 +422,7 @@ export const CLAIM_SQL =
         SELECT id FROM (
           SELECT id, queued_at,
                  CASE WHEN requested_by IS NOT NULL THEN 0
+                      WHEN threat_id IS NULL THEN 4
                       WHEN IFNULL(recapture_seq, 0) > 0 THEN 1
                       ELSE 2 END AS cls,
                  ROW_NUMBER() OVER (
@@ -1356,7 +1360,7 @@ export const CATCHUP_SQL =
             (SELECT pc.id FROM page_capture_targets pt
                CROSS JOIN page_captures pc ON pc.target_key = pt.target_key
               WHERE pt.threat_id = tr.source_id AND +pc.status IN ('captured', 'blocked')
-                AND pc.threat_id IS NOT NULL
+                AND +pc.threat_id IS NOT NULL
                 AND ${NOT_DECOY_SQL}
               ORDER BY ${CATCHUP_ORDER_SQL} LIMIT 1)
           ) AS capture_id
@@ -1973,6 +1977,18 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
         } catch (err) {
           console.warn(`[page-capture] evidence link failed for ${row.id}: ${err instanceof Error ? err.message : String(err)}`);
         }
+        // A capture that shows a login form may be a clone-beacon host's
+        // latest capture (usually its own target-only capture; sometimes a
+        // feed capture a beacon enqueue was deduped to): re-check that host's
+        // alert (lib/clone-beacon-alerts.ts). Nothing at all for pages without
+        // a login form; else one seek on the partial idx_clone_beacon_hosts_capture
+        // (empty for any capture no beacon host points at). Never throws.
+        if (isCloneLoginCapture(state, reason, raw.passwordFields ?? 0)) {
+          try {
+            const { onCloneBeaconCaptureFinalized } = await import("./clone-beacon-alerts");
+            await onCloneBeaconCaptureFinalized(env, db, row.id, state, reason, raw.passwordFields ?? 0, { now: clock().getTime() });
+          } catch { /* best effort: the capture is stored */ }
+        }
         await afterCapture(db, row, state, reason, clock(), stats);
       } catch (err) {
         if (err instanceof CaptureSupersededError) {
@@ -2001,6 +2017,14 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
     } catch { /* already gone */ }
   }
   return stats;
+}
+
+/** Does a finalized TARGET-ONLY capture show a login form (the clone-beacon
+ *  re-check gate, re-exported as clone-beacon-alerts isCloneLoginEvidence)?
+ *  live_login, or other / login_page with a password field; other /
+ *  redirected_to_official_idp (the vendor's own page) never counts. Pure. */
+export function isCloneLoginCapture(state: string | null | undefined, reason: string | null | undefined, passwordFields: number): boolean {
+  return state === "live_login" || (state === "other" && reason === "login_page" && passwordFields > 0);
 }
 
 /** Telemetry-only completion event (target_agent NULL — no dispatch). */
@@ -2077,6 +2101,10 @@ export interface CaptureRow {
   credential_inputs?: number | null;
   recapture_seq?: number | null;
   next_recapture_at?: string | null;
+  /** NULL = a target-only capture (clone-beacon lead): never selected as a
+   *  threat's evidence (selectPrimaryCapture / orderCaptureDetail). Optional
+   *  for rows built without it. */
+  threat_id?: string | null;
 }
 
 export interface CaptureView {
@@ -2138,7 +2166,7 @@ export const CAPTURE_DETAIL_SQL =
           desktop_key, mobile_key, html_key, desktop_sha256, mobile_sha256, html_sha256,
           kit_ruleset_commit, kit_evaluated_at, kit_eval_status, created_at,
           page_state, page_state_reason, has_password_field, credential_inputs,
-          recapture_seq, next_recapture_at
+          recapture_seq, next_recapture_at, threat_id
      FROM page_captures
     WHERE id IN (
             SELECT id FROM (SELECT id FROM page_captures
@@ -2147,7 +2175,7 @@ export const CAPTURE_DETAIL_SQL =
              UNION
             SELECT id FROM (SELECT pc.id FROM page_capture_targets pt
                               CROSS JOIN page_captures pc ON pc.target_key = pt.target_key
-                             WHERE pt.threat_id = ?
+                             WHERE pt.threat_id = ? AND +pc.threat_id IS NOT NULL
                              ORDER BY pc.created_at DESC, pc.id DESC LIMIT ?)
              UNION
             SELECT id FROM (SELECT id FROM page_captures
@@ -2156,7 +2184,7 @@ export const CAPTURE_DETAIL_SQL =
              UNION
             SELECT id FROM (SELECT pc.id FROM page_capture_targets pt
                               CROSS JOIN page_captures pc ON pc.target_key = pt.target_key
-                             WHERE pt.threat_id = ? AND ${LIVE_WITH_SCREENSHOT_SQL("pc.")}
+                             WHERE pt.threat_id = ? AND +pc.threat_id IS NOT NULL AND ${LIVE_WITH_SCREENSHOT_SQL("pc.")}
                              ORDER BY pc.created_at ASC, pc.id ASC LIMIT 1)
           )
     ORDER BY created_at DESC, id DESC`;
@@ -2196,7 +2224,9 @@ function newerFirst(a: Pick<CaptureRow, "created_at" | "id">, b: Pick<CaptureRow
  * else null.
  */
 export function selectPrimaryCapture(rows: CaptureRow[]): CaptureRow | null {
-  const shots = rows.filter(hasScreenshot);
+  // A target-only capture (threat_id NULL — a clone-beacon lead) is never a
+  // threat's evidence, even if a caller's rows include one.
+  const shots = rows.filter((r) => hasScreenshot(r) && r.threat_id !== null);
   const rank = (r: CaptureRow): number => primaryRank(r.status, r.page_state, r.page_state_reason);
   return [...shots].sort((a, b) => {
     const d = rank(a) - rank(b);
@@ -2214,6 +2244,7 @@ export function selectPrimaryCapture(rows: CaptureRow[]): CaptureRow | null {
  */
 export function orderCaptureDetail(rows: CaptureRow[], limit: number = CAPTURE_DETAIL_LIMIT): { rows: CaptureRow[]; primaryId: string | null } {
   const max = Math.max(1, limit);
+  rows = rows.filter((r) => r.threat_id !== null);
   const primary = selectPrimaryCapture(rows);
   const rest = rows.filter((r) => r !== primary).sort(newerFirst);
   if (!primary) return { rows: rest.slice(0, max), primaryId: null };

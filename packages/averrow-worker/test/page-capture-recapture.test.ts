@@ -30,7 +30,9 @@ import {
 } from "../src/lib/page-capture";
 import type { Env } from "../src/types";
 
-const TABLES = ["page_captures", "page_capture_targets", "page_capture_kit_matches", "threats", "takedown_requests", "takedown_evidence", "brands", "brand_safe_domains"];
+const TABLES = ["page_captures", "page_capture_targets", "page_capture_kit_matches", "threats", "takedown_requests", "takedown_evidence", "brands", "brand_safe_domains",
+  // The clone-beacon login-form hook reads these after a login-form capture (lib/clone-beacon-alerts.ts).
+  "clone_beacon_hosts", "clone_beacons", "alerts"];
 const MIGRATIONS = ["0290_page_captures.sql", "0342_page_capture_state.sql"].map((f) => resolve(__dirname, "..", "migrations", f));
 const T0 = new Date("2026-12-01T00:05:00Z");
 const hours = (h: number): Date => new Date(T0.getTime() + h * 3_600_000);
@@ -447,6 +449,20 @@ describe.skipIf(!hasSqlite())("page state + scheduled re-captures (real SQLite)"
       for (let i = 0; i < 12; i++) ins(`re_${String(i).padStart(2, "0")}`, { seq: 1, at: ts(-48 + i) });
       const got = (await claimCaptures(db, CAPTURE_BATCH, hours(1))).map((c) => c.id).sort();
       expect(got).toEqual(["re_00", "re_01", "re_02", "re_03", "re_04", "re_05", "re_06", "re_07"]);
+    });
+
+    it("target-only (clone-beacon) captures are the LAST class: behind first captures and re-captures", async () => {
+      const insTarget = (id: string, at: string): void => {
+        rawDb.prepare(`INSERT INTO page_captures (id, threat_id, target_url, status, queued_at, created_at)
+          VALUES (?, NULL, 'https://clone.example/', 'queued', ?, ?)`).run(id, at, at);
+      };
+      for (let i = 0; i < 10; i++) insTarget(`beacon_${i}`, ts(-0.5 + i * 0.01)); // newest of all
+      for (let i = 0; i < 4; i++) ins(`first_${i}`, { at: ts(-5 + i * 0.1) });
+      for (let i = 0; i < 2; i++) ins(`re_${i}`, { seq: 1, at: ts(-48 + i) });
+      const got = (await claimCaptures(db, CAPTURE_BATCH, hours(1))).map((c) => c.id).sort();
+      expect(got).toEqual(["beacon_8", "beacon_9", "first_0", "first_1", "first_2", "first_3", "re_0", "re_1"]);
+      // Only beacon rows left: they are still claimed (newest first).
+      expect((await claimCaptures(db, 2, hours(1))).map((c) => c.id).sort()).toEqual(["beacon_6", "beacon_7"]);
     });
 
     it("a non-cron claim of 1 still prefers manual, then first captures", async () => {

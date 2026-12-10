@@ -38,6 +38,7 @@ import {
   sweepExpiredCaptures,
   type CaptureDriver,
   type CaptureRequest,
+  type CaptureRow,
   type RawCapture,
 } from "../src/lib/page-capture";
 import { registerThreatRoutes } from "../src/routes/threats";
@@ -75,7 +76,9 @@ vi.mock("../src/lib/alerts", async (importOriginal) => {
   return { ...mod, createAlert: (...args: Parameters<typeof mod.createAlert>) => { createAlertSpy(...args); return mod.createAlert(...args); } };
 });
 
-const TABLES = ["page_captures", "page_capture_targets", "page_capture_kit_matches", "threats", "takedown_requests", "takedown_evidence", "brands", "brand_safe_domains"];
+const TABLES = ["page_captures", "page_capture_targets", "page_capture_kit_matches", "threats", "takedown_requests", "takedown_evidence", "brands", "brand_safe_domains",
+  // The clone-beacon login-form hook reads these after a login-form capture (lib/clone-beacon-alerts.ts).
+  "clone_beacon_hosts", "clone_beacons", "alerts"];
 const MIGRATION = resolve(__dirname, "..", "migrations", "0290_page_captures.sql");
 const NOW = new Date("2026-10-12T00:05:00Z");
 const PNG_D = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
@@ -321,6 +324,27 @@ describe.skipIf(!hasSqlite())("page capture pipeline (real SQLite)", () => {
       rawDb.exec(`UPDATE page_captures SET threat_id = 't_owner' WHERE id = 'pc_beacon'`);
       await env.CACHE.delete(CATCHUP_CURSOR_KEY);
       expect((await catchUpCaptureEvidence(env, NOW)).linked).toBe(1);
+    });
+
+    it("the capture detail never lists or picks a target-only capture through the alias branches", async () => {
+      const { CAPTURE_DETAIL_SQL, captureDetailBinds, orderCaptureDetail, selectPrimaryCapture } = await import("../src/lib/page-capture");
+      rawDb.exec(`INSERT INTO page_capture_targets (target_key, threat_id, created_at) VALUES ('evil-clone.example/', 't_alias', '${d1Ts(NOW)}')`);
+      // A target-only beacon capture with a strong live login + screenshot, and an older threat capture of the same page.
+      rawDb.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at, desktop_key, page_state, page_state_reason)
+        VALUES ('pc_beacon', NULL, 'https://evil-clone.example/', 'evil-clone.example/', 'captured', 1, '2026-10-12 10:00:00', '2026-10-12 10:00:00', 'k/b.png', 'live_login', 'password_field'),
+               ('pc_feed', 't_feed', 'https://evil-clone.example/', 'evil-clone.example/', 'captured', 1, '2026-10-11 10:00:00', '2026-10-11 10:00:00', 'k/f.png', 'other', 'rendered')`);
+      const res = await db.prepare(CAPTURE_DETAIL_SQL).bind(...captureDetailBinds("t_alias")).all<CaptureRow>();
+      const ids = (res.results ?? []).map((r) => r.id);
+      expect(ids).toEqual(["pc_feed"]);
+      expect(orderCaptureDetail(res.results ?? []).primaryId).toBe("pc_feed");
+      // Even a caller that hands it a target-only row never picks it.
+      const fake = { id: "x", status: "captured", desktop_key: "k", mobile_key: null, threat_id: null, page_state: "live_login", page_state_reason: "password_field", created_at: "2026-10-12 10:00:00" } as unknown as CaptureRow;
+      expect(selectPrimaryCapture([fake])).toBeNull();
+      expect(orderCaptureDetail([fake]).rows).toEqual([]);
+    });
+
+    it("CATCHUP_SQL's alias residual keeps threat_id off any index (unary +)", () => {
+      expect(CATCHUP_SQL).toMatch(/AND \+pc\.threat_id IS NOT NULL/);
     });
 
     it("captureTargetUrl prefers an http(s) URL, else the domain", () => {

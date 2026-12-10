@@ -38,6 +38,11 @@
  *   the IPv4 /24 or IPv6 /48 under a per-day key from `deriveSubkey`
  *   (lib/contact-rate.ts; no new secret). With JWT_SECRET unset bucketing
  *   fails closed (no bucket counted).
+ * - KEY ROTATION: beacon tokens are MAC'd under a subkey of JWT_SECRET
+ *   (BEACON_TOKEN_KEY_LABEL). Rotating JWT_SECRET therefore INVALIDATES EVERY
+ *   EMBEDDED BEACON TOKEN: each one then fails verifyBeaconToken and is
+ *   treated as unknown (no lookup, no alert) until the customer re-embeds a
+ *   newly minted token. A dedicated beacon secret is a later follow-up.
  * - Abuse bounds: tokens are self-authenticating (random part + HMAC,
  *   verifyBeaconToken), so malformed AND forged tokens never reach KV / D1;
  *   unknown (validly MAC'd) tokens are cached only in the isolate (no KV
@@ -45,10 +50,13 @@
  *   (BeaconRequestLimiter); the coalescer caps keys and hosts per beacon in
  *   memory, and clone_beacon_hits stores at most
  *   CLONE_BEACON_HITS_DAILY_HOST_CAP distinct hosts per beacon per UTC day
- *   (the rest fold into `(other)`); new clone hosts are capped per beacon per
- *   UTC day (CLONE_HOST_DAILY_CAP, enforced inside the claim statement), with
- *   a separate budget for corroborated hosts (CLONE_HOST_CORROBORATED_EXTRA)
- *   so a flood of forged hosts can't blind the beacon.
+ *   (the rest fold into `(other)`; reserved host values don't count, and
+ *   official / allowlisted hosts and hosts already claimed for the beacon's
+ *   org + brand never fold); new clone hosts are capped per beacon per UTC
+ *   day (CLONE_HOST_DAILY_CAP, enforced inside the claim statement). There
+ *   is deliberately no visitor-count "corroborated" budget: visitor buckets
+ *   are per-isolate sums an attacker can mint, so anti-blinding is driven by
+ *   page-capture STATE instead (lib/clone-beacon-alerts.ts).
  * - Deleting a brand cascades to clone_beacons only; hits / hosts rows are
  *   left orphaned (acceptable — see migration 0351).
  */
@@ -498,25 +506,44 @@ export const CLONE_BEACON_HITS_UPSERT_SQL = `INSERT INTO clone_beacon_hits
 export const CLONE_BEACON_HITS_DAILY_HOST_CAP = 200;
 /** Host a hit is folded into past the daily distinct-host cap. */
 export const CLONE_BEACON_OTHER_HOST = "(other)";
-/** Reserved host values (no Referer, non-public, the fold row): never capped. */
-const HITS_HOST_CAP_EXEMPT: ReadonlySet<string> = new Set(["", "(non-public)", CLONE_BEACON_OTHER_HOST]);
+/** Reserved host values (no Referer, non-public, the fold row): never
+ *  capped, never counted toward the cap. */
+export const HITS_RESERVED_HOSTS: readonly string[] = ["", "(non-public)", CLONE_BEACON_OTHER_HOST];
+const HITS_HOST_CAP_EXEMPT: ReadonlySet<string> = new Set(HITS_RESERVED_HOSTS);
+/** Kinds that never fold: the customer's own (official) and allowlisted
+ *  hosts are always stored as themselves. They still count toward the cap
+ *  (an attacker can forge official SUBDOMAINS), but past
+ *  CLONE_BEACON_HITS_DAILY_HOST_CEILING distinct hosts even they fold, so
+ *  storage stays bounded. */
+const HITS_NEVER_FOLD_KINDS: ReadonlySet<BeaconHitKind> = new Set<BeaconHitKind>(["official", "allowlisted"]);
+/** Hard per-beacon per-UTC-day distinct-host ceiling for the never-fold
+ *  kinds (storage bound). */
+export const CLONE_BEACON_HITS_DAILY_HOST_CEILING = 1000;
 
 /**
- * Capped upsert: the host is stored as itself when (beacon, day) already
- * has a row for it (PK seek: beacon_id, host, day) or holds fewer than
- * CLONE_BEACON_HITS_DAILY_HOST_CAP distinct hosts (bounded count: a
- * DISTINCT walk of idx_clone_beacon_hits_beacon_day_host stopping at the
- * cap — at most cap × 7 kinds index entries), else as `(other)`. One
- * statement, so the decision and the write can't be split by a concurrent
- * writer of the same isolate's batch. `WHERE 1` is SQLite's required
- * disambiguator for INSERT … SELECT … ON CONFLICT.
+ * Capped upsert: the host is stored as itself when
+ *   - (beacon, day) already has a row for it (PK seek: beacon_id, host, day),
+ *   - or it is already CLAIMED for the beacon's org + brand
+ *     (clone_beacon_hosts PK seek) — a known clone can't be pushed into
+ *     `(other)` by forged hosts,
+ *   - or (beacon, day) holds fewer than the cap distinct NON-reserved hosts
+ *     (bounded count: a DISTINCT walk of idx_clone_beacon_hits_beacon_day_host
+ *     stopping at the cap — at most cap × 7 kinds + 3 reserved × 7 entries;
+ *     the reserved-host filter is on the index column),
+ * else as `(other)`. The cap is CLONE_BEACON_HITS_DAILY_HOST_CAP, or the
+ * larger CLONE_BEACON_HITS_DAILY_HOST_CEILING for official / allowlisted
+ * hits. One statement, so the decision and the write can't be split by a
+ * concurrent writer of the same isolate's batch. `WHERE 1` is SQLite's
+ * required disambiguator for INSERT … SELECT … ON CONFLICT. 23 binds.
  */
 export const CLONE_BEACON_HITS_CAPPED_UPSERT_SQL = `INSERT INTO clone_beacon_hits
     (beacon_id, host, day, kind, hits, first_seen, last_seen, visitor_buckets)
   SELECT ?,
          CASE WHEN EXISTS (SELECT 1 FROM clone_beacon_hits WHERE beacon_id = ? AND host = ? AND day = ?)
+                OR EXISTS (SELECT 1 FROM clone_beacon_hosts WHERE org_id = ? AND brand_id = ? AND host = ?)
                 OR (SELECT COUNT(*) FROM (SELECT DISTINCT host FROM clone_beacon_hits
-                                           WHERE beacon_id = ? AND day = ? LIMIT ?)) < ?
+                                           WHERE beacon_id = ? AND day = ? AND host NOT IN (?, ?, ?)
+                                           LIMIT ?)) < ?
               THEN ? ELSE '${CLONE_BEACON_OTHER_HOST}' END,
          ?, ?, ?, ?, ?, MIN(?, ?)
    WHERE 1
@@ -548,9 +575,10 @@ export interface CloneBeaconOwner {
 
 /** Add a coalesced delta to its daily row. visitor_buckets sums deltas up
  *  to VISITOR_BUCKET_CAP — an upper bound (the same visitor seen by two
- *  isolates, or after the coalescer forgot a key, counts twice). A host past
- *  the beacon's daily distinct-host cap is folded into `(other)`
- *  (CLONE_BEACON_HITS_CAPPED_UPSERT_SQL); reserved hosts use the plain upsert. */
+ *  isolates, or after the coalescer forgot a key, counts twice; NOT a
+ *  security signal). A host past the beacon's daily distinct-host cap is
+ *  folded into `(other)` (CLONE_BEACON_HITS_CAPPED_UPSERT_SQL); reserved
+ *  hosts use the plain upsert. */
 export function cloneBeaconHitsUpsertStmt(
   db: Pick<D1Database, "prepare">,
   d: CloneBeaconHitsDelta,
@@ -562,9 +590,13 @@ export function cloneBeaconHitsUpsertStmt(
       d.visitorBuckets, VISITOR_BUCKET_CAP, VISITOR_BUCKET_CAP,
     );
   }
+  const cap = HITS_NEVER_FOLD_KINDS.has(d.kind) ? Math.max(hostCap, CLONE_BEACON_HITS_DAILY_HOST_CEILING) : hostCap;
   return db.prepare(CLONE_BEACON_HITS_CAPPED_UPSERT_SQL).bind(
     d.beaconId,
-    d.beaconId, d.host, d.day, d.beaconId, d.day, hostCap, hostCap, d.host,
+    d.beaconId, d.host, d.day,
+    d.owner?.orgId ?? null, d.owner?.brandId ?? null, d.host,
+    d.beaconId, d.day, ...HITS_RESERVED_HOSTS, cap, cap,
+    d.host,
     d.day, d.kind, d.hits, d.firstSeen, d.lastSeen,
     d.visitorBuckets, VISITOR_BUCKET_CAP, VISITOR_BUCKET_CAP,
   );
@@ -572,12 +604,6 @@ export function cloneBeaconHitsUpsertStmt(
 
 /** New clone hosts one beacon may claim per UTC day (abuse bound). */
 export const CLONE_HOST_DAILY_CAP = 20;
-/** Extra claims per beacon per UTC day for CORROBORATED hosts only (seen by
- *  ≥ CORROBORATION_MIN_BUCKETS distinct visitor buckets today), so flooding
- *  the cap with forged hosts can't blind the beacon to a real clone. */
-export const CLONE_HOST_CORROBORATED_EXTRA = 20;
-/** Distinct visitor buckets that corroborate a host. */
-export const CORROBORATION_MIN_BUCKETS = 2;
 
 /** `[YYYY-MM-DD 00:00:00, next day 00:00:00)` for a `YYYY-MM-DD` day. */
 export function utcDayBounds(day: string): { start: string; end: string } {
@@ -597,18 +623,6 @@ export const CLONE_BEACON_HOST_CLAIM_SQL = `INSERT INTO clone_beacon_hosts
    WHERE ${CLONE_HOSTS_DAY_COUNT_SUBQUERY} < ?
   ON CONFLICT(org_id, brand_id, host) DO NOTHING`;
 
-/** The corroborated claim: the same insert against the larger budget
- *  (cap + CLONE_HOST_CORROBORATED_EXTRA), only when today's clone hits row
- *  for (beacon, host) shows ≥ CORROBORATION_MIN_BUCKETS visitor buckets
- *  (PK seek). Count, corroboration and insert are one statement. */
-export const CLONE_BEACON_HOST_CORROBORATED_CLAIM_SQL = `INSERT INTO clone_beacon_hosts
-    (org_id, brand_id, host, beacon_id, first_seen, display_host)
-  SELECT ?, ?, ?, ?, ?, ?
-   WHERE ${CLONE_HOSTS_DAY_COUNT_SUBQUERY} < ?
-     AND EXISTS (SELECT 1 FROM clone_beacon_hits
-                  WHERE beacon_id = ? AND host = ? AND day = ? AND kind = 'clone' AND visitor_buckets >= ?)
-  ON CONFLICT(org_id, brand_id, host) DO NOTHING`;
-
 /**
  * Claim the first clone sighting of `host` for (org, brand). The caller that
  * sees `meta.changes === 1` owns the alert / threat for this host. 0 changes
@@ -623,38 +637,13 @@ export function cloneBeaconHostClaimStmt(
     /** As the visitor's browser sent it (`www.` kept); default `host`. */
     displayHost?: string;
     dailyCap?: number;
-    /** Use the corroborated budget (see CLONE_BEACON_HOST_CORROBORATED_CLAIM_SQL). */
-    corroborated?: boolean;
   },
 ): D1PreparedStatement {
   const base = c.dailyCap ?? CLONE_HOST_DAILY_CAP;
   const day = c.firstSeen.slice(0, 10);
   const { start, end } = utcDayBounds(day);
   const head = [c.orgId, c.brandId, c.host, c.beaconId, c.firstSeen, c.displayHost ?? c.host];
-  if (!c.corroborated) {
-    return db.prepare(CLONE_BEACON_HOST_CLAIM_SQL).bind(...head, c.beaconId, start, end, base, base);
-  }
-  const cap = base + CLONE_HOST_CORROBORATED_EXTRA;
-  return db.prepare(CLONE_BEACON_HOST_CORROBORATED_CLAIM_SQL).bind(
-    ...head, c.beaconId, start, end, cap, cap,
-    c.beaconId, c.host, day, CORROBORATION_MIN_BUCKETS,
-  );
-}
-
-/** Today's clone visitor buckets for (beacon, host) — PK seek. */
-export const CLONE_HOST_DAY_BUCKETS_SQL =
-  `SELECT visitor_buckets FROM clone_beacon_hits WHERE beacon_id = ? AND host = ? AND day = ? AND kind = 'clone'`;
-
-/** Is `host` corroborated for `beaconId` on `day` (≥ CORROBORATION_MIN_BUCKETS
- *  distinct visitor buckets in its flushed clone row)? One PK read. */
-export async function cloneHostCorroborated(
-  db: Pick<D1Database, "prepare">,
-  beaconId: string,
-  host: string,
-  day: string,
-): Promise<boolean> {
-  const row = await db.prepare(CLONE_HOST_DAY_BUCKETS_SQL).bind(beaconId, host, day).first<{ visitor_buckets: number }>();
-  return Number(row?.visitor_buckets ?? 0) >= CORROBORATION_MIN_BUCKETS;
+  return db.prepare(CLONE_BEACON_HOST_CLAIM_SQL).bind(...head, c.beaconId, start, end, base, base);
 }
 
 export const CLONE_HOSTS_DAY_COUNT_SQL = `SELECT ${CLONE_HOSTS_DAY_COUNT_SUBQUERY} AS n`;

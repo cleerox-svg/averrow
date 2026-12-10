@@ -28,31 +28,42 @@
  *      (bounded per call and by the work deadline) through the hits upsert
  *      on the PRIMARY (never a read session), overload-only retry. Past
  *      200 distinct hosts per beacon per UTC day a host is folded into
- *      `(other)`;
- *   7. kind `clone` only: static SSRF host block → the beacon's brand must be
- *      in org_brands for its org (else `brand_not_owned`, nothing claimed) →
- *      per-beacon daily new-host cap (20; a host corroborated by ≥ 2
- *      distinct visitor buckets today may use 20 more; the first time a
- *      beacon hits its cap in a UTC day one staff diagnostic is written to
- *      agent_outputs) → atomic claim; the claim winner records the first
- *      sighting (recordFirstCloneSighting). The alert fires on the FIRST
- *      visit of a clone host (owner decision): no second visitor is needed.
- *      If no alert is created (no member, createAlert null or a throw) the
- *      claim is RELEASED so a later hit retries; dedupeBySource stays the
- *      double-alert guard. A claim whose own response is lost is left in
- *      place (alert_id NULL, no alert) — a lost claim response is
- *      indistinguishable from a lost race, and retrying it could
- *      double-alert;
- *   8. re-alert once: for every CLONE key the flush wrote, when that host is
- *      already claimed, its alert was closed by the customer
- *      (resolved / false_positive), and today (a later UTC day than its
- *      first sighting) ≥ 2 distinct visitor buckets reached it, ONE new alert
- *      ("the host you closed is being visited again") and a fresh capture
- *      (maybeRealertCloneHost; at most once per host via
- *      clone_beacon_hosts.realerted_at).
+ *      `(other)` — reserved host values don't count, and official /
+ *      allowlisted hosts and hosts already claimed for the org + brand never
+ *      fold (official / allowlisted up to a 1000-host storage ceiling);
+ *   7. kind `clone` only: static SSRF host block → a 10-min in-isolate
+ *      back-off after a released claim (`claim_backoff`) → the beacon's
+ *      brand must be in org_brands for its org (else `brand_not_owned`,
+ *      nothing claimed) → per-beacon daily new-host cap (20, read on the
+ *      PRIMARY; the first time a beacon hits its cap in a UTC day one staff
+ *      diagnostic is written to agent_outputs) → atomic claim. A claim that
+ *      changes 0 rows is told apart by one PK read: the host already claimed
+ *      (`claim_not_won`, memoized) vs the cap filled by a concurrent isolate
+ *      (`claim_cap_reached`, not memoized). The claim winner records the
+ *      first sighting (recordFirstCloneSighting). The alert fires on the
+ *      FIRST visit of a clone host (owner decision). When createAlert dedupes
+ *      (an alert for the host already exists — e.g. an earlier insert whose
+ *      response was lost) that alert is looked up and stamped, and the claim
+ *      KEPT. Only a thrown error or an org with no active member RELEASES the
+ *      claim (then the host backs off 10 min in the isolate). A claim whose
+ *      own response is lost is left in place (alert_id NULL, no alert) — a
+ *      lost claim response is indistinguishable from a lost race;
+ *   8. re-check closed hosts (bounded): for every CLONE key the flush wrote
+ *      whose host is already claimed and whose alert the customer closed
+ *      (resolved / false_positive), queue a fresh target-only capture — at
+ *      most once per host per 72 h and at most 10 per beacon per UTC day,
+ *      both inside one atomic UPDATE (CLONE_HOST_RECHECK_CLAIM_SQL). Whether
+ *      the host alerts again is decided by what that capture SHOWS, not by
+ *      how many hits arrive: lib/clone-beacon-alerts.ts raises ONE new alert
+ *      per capture that finds a login form (an attacker can't burn it
+ *      without serving a phishing page).
  * Visitor buckets are HMAC digests of the /24 or /48, counted per isolate and
- * summed across isolates — an UPPER bound (one visitor seen by two isolates
- * counts twice), so "≥ 2 buckets" is a heuristic, not proof of two people.
+ * summed across isolates — an UPPER bound that one attacker can inflate, so
+ * they are counters only and gate nothing.
+ *
+ * Rotating JWT_SECRET invalidates every embedded beacon token (they are MAC'd
+ * under a JWT_SECRET subkey — lib/clone-beacon.ts): each then reads as an
+ * unknown token until the customer re-embeds a new one.
  *
  * First sighting — deliberately NO threats row. A beacon hit is a lead, not
  * a verdict: the Referer is forgeable, so anyone who copies the snippet can
@@ -80,9 +91,7 @@ import type { Env } from "../types";
 import {
   BeaconRequestLimiter,
   CLONE_BEACON_OTHER_HOST,
-  CLONE_HOST_CORROBORATED_EXTRA,
   CLONE_HOST_DAILY_CAP,
-  CORROBORATION_MIN_BUCKETS,
   CloneBeaconHitCoalescer,
   type BeaconHitKind,
   type CloneBeaconHitsDelta,
@@ -90,7 +99,6 @@ import {
   classifyBeaconHit,
   cloneBeaconHitsUpsertStmt,
   cloneBeaconHostClaimStmt,
-  cloneHostCorroborated,
   cloneHostDailyCapReached,
   extractRequestHosts,
   isIgnoredHost,
@@ -99,21 +107,41 @@ import {
   lookupCloneBeacon,
   parseBeaconPath,
   preclassifyBeaconHit,
+  utcDayBounds,
   verifyBeaconToken,
   visitorBucketHash,
   type BrandOfficialRow,
 } from "../lib/clone-beacon";
+import {
+  CLONE_BEACON_ALERT_TYPE,
+  CLONE_BEACON_SOURCE_TYPE,
+  CLOSED_ALERT_STATUSES,
+  buildCloneBeaconAlertContent,
+  cloneBeaconEventData,
+  cloneCaptureNote,
+  errMsg,
+  evaluateFinishedCloneCapture,
+  findExistingCloneAlert,
+  overloadOnly,
+  queueCloneTargetCapture,
+  type CloneCaptureLoginResult,
+} from "../lib/clone-beacon-alerts";
 import { sqliteUtc } from "../lib/contact-rate";
-import { D1_OVERLOAD_RETRY_BASE_MS, isD1OverloadError, withD1Retry } from "../lib/d1-retry";
 import { getReadSession, getWriteDb } from "../lib/db";
 import { pageFetchHostStaticBlockReason } from "../lib/url-guard";
-import { captureTargetUrl, enqueueAutoCaptureStmt, newCaptureId, recentCaptureIdForTarget } from "../lib/page-capture";
 import { createAlert } from "../lib/alerts";
 import { resolveAlertUserForOrg } from "../lib/alert-recipient";
 import { agentOutputsStore } from "../db/agent-outputs";
 
-// ─── Constant response ────────────────────────────────────────────────
+export {
+  CLONE_BEACON_SOURCE_TYPE,
+  CLOSED_ALERT_STATUSES,
+  buildCloneBeaconAlertContent,
+  defangHost,
+  type CloneBeaconAlertDetails,
+} from "../lib/clone-beacon-alerts";
 
+// ─── Constant response ────────────────────────────────────────────────
 /** 1×1 transparent GIF89a (43 bytes). */
 export const BEACON_GIF_BYTES: Uint8Array = new Uint8Array([
   0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -141,24 +169,24 @@ export const CLONE_BEACON_SERVE_HOSTS: ReadonlySet<string> = new Set(["averrow.c
 
 const defaultState = { limiter: new BeaconRequestLimiter(), coalescer: new CloneBeaconHitCoalescer() };
 
-/** (org|brand|host) keys whose claim already ran in this isolate (either
- *  outcome), so a busy clone costs no cap read / claim per hit. Cleared for
- *  a key whose claim was released (no alert created). */
+/** (org|brand|host) keys whose claim was WON in this isolate or found
+ *  already claimed (never a cap-race miss), so a busy clone costs no cap
+ *  read / claim per hit. */
 const claimMemo = new Map<string, number>();
 const CLAIM_MEMO_TTL_MS = 60 * 60_000;
 
-/** (beacon|host|day) → time a capped host was found NOT corroborated: it is
- *  re-checked at most once per flush interval, not on every hit. */
-const notCorroboratedMemo = new Map<string, number>();
-const NOT_CORROBORATED_MEMO_MS = 60_000;
+/** (org|brand|host) whose claim was RELEASED (no alert could be created):
+ *  backed off in the isolate so retries are bounded. */
+const releasedMemo = new Map<string, number>();
+export const CLAIM_RELEASE_BACKOFF_MS = 10 * 60_000;
 
 /** (org|brand) → { owned, at }: org_brands ownership, cached 10 min. */
 const ownershipMemo = new Map<string, { owned: boolean; at: number }>();
 const OWNERSHIP_MEMO_TTL_MS = 10 * 60_000;
 
-/** (org|brand|host) whose re-alert is settled (done, or the host can never
- *  re-alert again): never re-evaluated in this isolate. */
-const realertSettled = new Set<string>();
+/** (org|brand|host) → last re-check evaluation in this isolate. */
+const recheckMemo = new Map<string, number>();
+const RECHECK_MEMO_TTL_MS = 10 * 60_000;
 
 /** (beacon|day) whose daily-cap diagnostic was handled in this isolate. */
 const capDiagMemo = new Set<string>();
@@ -177,9 +205,9 @@ function boundedAdd<K>(s: Set<K>, k: K): void {
 /** Test hook: reset the limiter / coalescer / memos. */
 export function resetCloneBeaconHitState(): void {
   claimMemo.clear();
-  notCorroboratedMemo.clear();
+  releasedMemo.clear();
   ownershipMemo.clear();
-  realertSettled.clear();
+  recheckMemo.clear();
   capDiagMemo.clear();
   defaultState.limiter = new BeaconRequestLimiter();
   defaultState.coalescer = new CloneBeaconHitCoalescer();
@@ -187,28 +215,18 @@ export function resetCloneBeaconHitState(): void {
 
 // ─── Processing ───────────────────────────────────────────────────────
 
-/** Overload-only retry: D1 rejects an overloaded statement before running
- *  it, so a retry can't double-apply the (non-idempotent) hits upsert or
- *  lose a claim whose response was lost. Bounded to the waitUntil budget. */
-function overloadOnly<T>(fn: () => Promise<T>, deadline: number): Promise<T> {
-  return withD1Retry(fn, {
-    retries: 2,
-    overloadBaseMs: D1_OVERLOAD_RETRY_BASE_MS,
-    shouldRetry: (err) => isD1OverloadError(err instanceof Error ? err.message : String(err)),
-    deadline,
-  });
-}
-
 /** Wall-clock budget for one hit's background work (waitUntil ≈ 30 s). */
 export const CLONE_BEACON_WORK_BUDGET_MS = 20_000;
 /** Deltas written per flush (one D1 batch); the rest stay due for the next hit. */
 export const CLONE_BEACON_FLUSH_MAX_DELTAS = 50;
-/** Flushed clone keys evaluated for a re-alert per call. */
-export const REALERT_EVAL_MAX_PER_FLUSH = 5;
-/** The re-alert's capture ignores captures of the page older than this. */
-export const REALERT_CAPTURE_DEDUP_HOURS = 12;
-/** Alert statuses that mean the customer closed the alert. */
-export const CLOSED_ALERT_STATUSES: readonly string[] = ["resolved", "false_positive"];
+/** Flushed clone keys evaluated for a re-check per call. */
+export const RECHECK_EVAL_MAX_PER_FLUSH = 5;
+/** A host is re-checked (re-captured) at most once per this many hours. */
+export const RECHECK_HOST_INTERVAL_HOURS = 72;
+/** Re-check captures per beacon per UTC day. */
+export const RECHECK_DAILY_CAP_PER_BEACON = 10;
+/** The re-check's capture ignores captures of the page older than this. */
+export const RECHECK_CAPTURE_DEDUP_HOURS = 12;
 
 export type CloneBeaconHitOutcome =
   | "rate_limited"
@@ -219,6 +237,7 @@ export type CloneBeaconHitOutcome =
   | "dropped"
   | "counted"
   | "claim_blocked_host"
+  | "claim_backoff"
   | "brand_not_owned"
   | "claim_cap_reached"
   | "claim_not_won"
@@ -233,10 +252,8 @@ export interface CloneBeaconHitResult {
   /** Deltas written by this call's flush. */
   flushed?: number;
   flushError?: string;
-  /** The claim used the corroborated budget (the beacon was at its cap). */
-  corroborated?: boolean;
   firstSighting?: FirstSightingResult;
-  realerts?: RealertResult[];
+  rechecks?: RecheckResult[];
 }
 
 export interface CloneBeaconHitDeps {
@@ -368,24 +385,26 @@ export async function processCloneBeaconHit(
     if (kind === "clone") {
       const claim = await claimCloneHost(env, writeDb, readDb, beacon, host, displayHost || host, day, now, deadline, deps.waitUntil);
       result.outcome = claim.outcome ?? result.outcome;
-      if (claim.corroborated) result.corroborated = true;
       if (claim.firstSighting) result.firstSighting = claim.firstSighting;
       if (claim.outcome === "claimed") claimedKey = `${beacon.org_id}|${beacon.brand_id}|${host}`;
     }
 
-    // 8. Re-alert once for closed hosts visited again (flushed clone keys only).
-    const realerts: RealertResult[] = [];
+    // 8. Re-check closed hosts that keep receiving clone hits (flushed clone keys only).
+    const rechecks: RecheckResult[] = [];
     let evaluated = 0;
     for (const d of f.written) {
-      if (evaluated >= REALERT_EVAL_MAX_PER_FLUSH || clock() >= deadline) break;
+      if (evaluated >= RECHECK_EVAL_MAX_PER_FLUSH || clock() >= deadline) break;
       if (d.kind !== "clone" || !d.owner || d.host === CLONE_BEACON_OTHER_HOST || !d.host) continue;
       const key = `${d.owner.orgId}|${d.owner.brandId}|${d.host}`;
-      if (key === claimedKey || realertSettled.has(key)) continue;
+      if (key === claimedKey) continue;
+      const at = recheckMemo.get(key);
+      if (at !== undefined && now - at < RECHECK_MEMO_TTL_MS) continue;
+      boundedPut(recheckMemo, key, now);
       evaluated++;
-      const r = await maybeRealertCloneHost(env, writeDb, d, now, deadline, deps.waitUntil);
-      if (r) realerts.push(r);
+      const r = await maybeRecheckCloneHost(env, writeDb, d, now, deadline);
+      if (r) rechecks.push(r);
     }
-    if (realerts.length > 0) result.realerts = realerts;
+    if (rechecks.length > 0) result.rechecks = rechecks;
     return result;
   } catch {
     return { outcome: "error" };
@@ -397,7 +416,6 @@ export async function processCloneBeaconHit(
 interface ClaimOutcome {
   /** undefined = nothing decided (a read failed): the hit stays `counted`. */
   outcome?: CloneBeaconHitOutcome;
-  corroborated?: boolean;
   firstSighting?: FirstSightingResult;
 }
 
@@ -420,6 +438,8 @@ async function claimCloneHost(
     const memoKey = `${beacon.org_id}|${beacon.brand_id}|${host}`;
     const memoAt = claimMemo.get(memoKey);
     if (memoAt !== undefined && now - memoAt < CLAIM_MEMO_TTL_MS) return { outcome: "claim_not_won" };
+    const relAt = releasedMemo.get(memoKey);
+    if (relAt !== undefined && now - relAt < CLAIM_RELEASE_BACKOFF_MS) return { outcome: "claim_backoff" };
 
     // The beacon is the ORG's opt-in for ITS brand: a beacon row pointing at
     // a brand the org does not hold raises nothing.
@@ -429,24 +449,13 @@ async function claimCloneHost(
       return {}; // can't check ownership → don't claim
     }
 
-    let corroborated = false;
+    // Pre-check on the PRIMARY (a lagging replica could under-count and the
+    // "reached" answer is memoized for the day). The claim enforces the cap
+    // again atomically.
     try {
-      if (await cloneHostDailyCapReached(readDb, beacon.id, day)) {
+      if (await cloneHostDailyCapReached(writeDb, beacon.id, day)) {
         await noteCloneBeaconCapReached(env, beacon, day);
-        // Anti-blinding: a host corroborated by ≥ 2 visitor buckets today may
-        // still claim, from a separate bounded budget.
-        const nk = `${beacon.id}|${host}|${day}`;
-        const nAt = notCorroboratedMemo.get(nk);
-        if (nAt !== undefined && now - nAt < NOT_CORROBORATED_MEMO_MS) return { outcome: "claim_cap_reached" };
-        if (await cloneHostDailyCapReached(readDb, beacon.id, day, CLONE_HOST_DAILY_CAP + CLONE_HOST_CORROBORATED_EXTRA)) {
-          return { outcome: "claim_cap_reached" };
-        }
-        // Primary: the flush that may have just written the second bucket.
-        if (!(await cloneHostCorroborated(writeDb, beacon.id, host, day))) {
-          boundedPut(notCorroboratedMemo, nk, now);
-          return { outcome: "claim_cap_reached" };
-        }
-        corroborated = true;
+        return { outcome: "claim_cap_reached" };
       }
     } catch {
       return {}; // can't check the cap → don't claim
@@ -457,8 +466,7 @@ async function claimCloneHost(
       const firstSeen = sqliteUtc(now);
       const r = await overloadOnly(
         () => cloneBeaconHostClaimStmt(writeDb, {
-          orgId: beacon.org_id, brandId: beacon.brand_id, host, beaconId: beacon.id, firstSeen,
-          displayHost, corroborated,
+          orgId: beacon.org_id, brandId: beacon.brand_id, host, beaconId: beacon.id, firstSeen, displayHost,
         }).run(),
         deadline,
       );
@@ -468,16 +476,33 @@ async function claimCloneHost(
       // with alert_id NULL and no alert — see the module doc). A later hit retries.
       return {};
     }
+    if (changes !== 1) {
+      // 0 rows: the host is already claimed (a genuine conflict — memoize)
+      // or the cap filled between pre-check and claim (not memoized).
+      try {
+        const existing = await writeDb.prepare(
+          `SELECT 1 AS ok FROM clone_beacon_hosts WHERE org_id = ? AND brand_id = ? AND host = ?`,
+        ).bind(beacon.org_id, beacon.brand_id, host).first<{ ok: number }>();
+        if (existing) {
+          boundedPut(claimMemo, memoKey, now);
+          return { outcome: "claim_not_won" };
+        }
+      } catch {
+        return {};
+      }
+      await noteCloneBeaconCapReached(env, beacon, day);
+      return { outcome: "claim_cap_reached" };
+    }
     boundedPut(claimMemo, memoKey, now);
-    if (changes !== 1) return { outcome: corroborated ? "claim_cap_reached" : "claim_not_won" };
 
     const firstSighting = await recordFirstCloneSighting(env, writeDb, beacon, host, displayHost, sqliteUtc(now), {
       now: new Date(now), deadline, waitUntil,
     });
     if (!firstSighting.alertId) {
-      // No alert → release the claim so a later hit retries (createAlert's
-      // dedupeBySource still prevents a double alert).
+      // No alert and none to resolve (no active member, or a write error) →
+      // release the claim so a later hit retries, after a 10-min back-off.
       claimMemo.delete(memoKey);
+      boundedPut(releasedMemo, memoKey, now);
       try {
         await overloadOnly(
           () => writeDb.prepare(
@@ -487,11 +512,11 @@ async function claimCloneHost(
         );
         firstSighting.released = true;
       } catch (err) {
-        firstSighting.errors.push(`release: ${msg(err)}`);
+        firstSighting.errors.push(`release: ${errMsg(err)}`);
       }
-      return { outcome: "claim_released", corroborated, firstSighting };
+      return { outcome: "claim_released", firstSighting };
     }
-    return { outcome: "claimed", corroborated, firstSighting };
+    return { outcome: "claimed", firstSighting };
   } catch {
     return {};
   }
@@ -523,12 +548,11 @@ export async function noteCloneBeaconCapReached(env: Env, beacon: CloneBeaconRec
     const label = beacon.label ? `"${beacon.label}"` : "(no label)";
     const summary =
       `Clone beacon ${label} (org ${beacon.org_id}, brand ${beacon.brand_id}, token ${tokenPrefix}…) reached its daily cap of ` +
-      `${CLONE_HOST_DAILY_CAP} new clone hosts on ${day}. Further new hosts today are counted but raise no alert unless ` +
-      `${CORROBORATION_MIN_BUCKETS}+ distinct visitors reach them (up to ${CLONE_HOST_CORROBORATED_EXTRA} more). ` +
-      `A flood of forged Referers can cause this.`;
+      `${CLONE_HOST_DAILY_CAP} new clone hosts on ${day}. Further new hosts today are counted but raise no alert. ` +
+      `A flood of forged Referers can cause this; hosts already claimed are still counted and re-checked.`;
     const details = JSON.stringify({
       org_id: beacon.org_id, brand_id: beacon.brand_id, token_prefix: tokenPrefix, label: beacon.label, day,
-      daily_cap: CLONE_HOST_DAILY_CAP, corroborated_extra: CLONE_HOST_CORROBORATED_EXTRA,
+      daily_cap: CLONE_HOST_DAILY_CAP,
     });
     const db = await agentOutputsStore(env);
     await db.prepare(
@@ -543,112 +567,27 @@ export async function noteCloneBeaconCapReached(env: Env, beacon: CloneBeaconRec
 
 // ─── First sighting ───────────────────────────────────────────────────
 
-export const CLONE_BEACON_SOURCE_TYPE = "clone_beacon";
-
 export interface FirstSightingResult {
   alertId: string | null;
+  /** The alert already existed (createAlert deduped; resolved by lookup). */
+  existingAlert?: boolean;
   /** The capture queued by this sighting. */
   captureId: string | null;
   /** The existing capture of the page when the enqueue was deduped. */
   existingCaptureId?: string | null;
-  /** The claim was released because no alert was created. */
+  /** The claim was released because no alert was created or found. */
   released?: boolean;
+  /** Login-form verdicts acted on at once (an already-finished existing capture). */
+  loginChecks?: CloneCaptureLoginResult[];
   errors: string[];
-}
-
-export interface CloneBeaconAlertDetails {
-  host: string;
-  first_seen: string;
-  beacon_label: string | null;
-  verification: "unverified";
-  /** Present on the one-time re-alert only. */
-  visited_again?: true;
-  previous_alert_id?: string;
-}
-
-/** Customer-visible alert text. Names the host (as visitors' browsers sent
- *  it) and that it is unverified; never the token or how the signal is
- *  produced. */
-export function buildCloneBeaconAlertContent(host: string, firstSeen: string, label: string | null): {
-  title: string;
-  summary: string;
-  details: CloneBeaconAlertDetails;
-} {
-  return {
-    title: `Possible copy of your login page on ${host}`,
-    summary:
-      `A visitor's browser reported that your login page was served from ${host}, a host that is not one of your verified domains. ` +
-      `The host was reported by the visitor's browser and has not been verified: treat this as a lead to verify, not a confirmed phishing site.`,
-    details: { host, first_seen: firstSeen, beacon_label: label, verification: "unverified" },
-  };
-}
-
-/** The one-time re-alert's text: the host the customer closed is being
- *  visited again. */
-export function buildCloneBeaconRealertContent(host: string, firstSeen: string, label: string | null, previousAlertId: string): {
-  title: string;
-  summary: string;
-  details: CloneBeaconAlertDetails;
-} {
-  return {
-    title: `Possible copy of your login page on ${host} is being visited again`,
-    summary:
-      `You closed an earlier alert for ${host}, but visitors' browsers are again reporting your login page served from that host, ` +
-      `which is not one of your verified domains. The host was reported by visitors' browsers and has not been verified: ` +
-      `treat this as a lead to verify, not a confirmed phishing site.`,
-    details: {
-      host, first_seen: firstSeen, beacon_label: label, verification: "unverified",
-      visited_again: true, previous_alert_id: previousAlertId,
-    },
-  };
-}
-
-function msg(err: unknown): string {
-  return (err instanceof Error ? err.message : String(err)).slice(0, 200);
-}
-
-/** Queue a target-only capture of https://<displayHost>/; on a dedup (0
- *  changes) report the existing capture of the page instead. Never throws. */
-async function queueTargetCapture(
-  writeDb: D1Database,
-  displayHost: string,
-  now: Date,
-  deadline: number,
-  out: { captureId: string | null; existingCaptureId?: string | null; errors: string[] },
-  dedupHours?: number,
-): Promise<string | null> {
-  const url = captureTargetUrl(null, displayHost);
-  if (!url) return null;
-  try {
-    const id = newCaptureId();
-    const r = await overloadOnly(() => enqueueAutoCaptureStmt(writeDb, null, url, now, id, dedupHours).run(), deadline);
-    if (Number(r.meta?.changes ?? 0) === 1) {
-      out.captureId = id;
-    } else {
-      out.existingCaptureId = await recentCaptureIdForTarget(writeDb, url, now, dedupHours);
-    }
-  } catch (err) {
-    out.errors.push(`capture: ${msg(err)}`);
-  }
-  return url;
-}
-
-function captureNote(prefix: string, url: string | null, captureId: string | null, existingId: string | null | undefined): string | null {
-  if (captureId) {
-    return `${prefix} Page capture ${captureId} queued for ${url}; screenshot at /api/intel/captures/${captureId}/screenshot once captured.`;
-  }
-  if (existingId) {
-    return `${prefix} Existing page capture ${existingId} covers ${url} (no new capture queued); ` +
-      `screenshot at /api/intel/captures/${existingId}/screenshot.`;
-  }
-  return null;
 }
 
 /**
  * The claim winner's work: alert, target-only capture, stamps. Never throws.
- * The alert comes first: when it is not created (no active member, a
- * duplicate per dedupeBySource, a write error) nothing else is done and the
- * caller releases the claim. The capture and stamps are best effort.
+ * The alert comes first. When createAlert dedupes (an alert for this org /
+ * brand / host already exists) that alert is looked up and used. When there
+ * is no alert to use (no active member, a write error) nothing else is done
+ * and the caller releases the claim. The capture and stamps are best effort.
  */
 export async function recordFirstCloneSighting(
   env: Env,
@@ -672,7 +611,7 @@ export async function recordFirstCloneSighting(
           brandId: beacon.brand_id,
           userId,
           orgId: beacon.org_id,
-          alertType: "phishing_detected",
+          alertType: CLONE_BEACON_ALERT_TYPE,
           severity: "high",
           title: content.title,
           summary: content.summary,
@@ -683,197 +622,175 @@ export async function recordFirstCloneSighting(
           // by the caller): a tracked-tier brand still alerts.
           bypassTierGate: true,
           dedupeBySource: { excludeStatuses: [], matchOrgAndBrand: true },
-          eventData: { host: displayHost, verification: "unverified" },
+          eventData: cloneBeaconEventData(displayHost, "unverified"),
         }, { env, waitUntil: opts.waitUntil }),
         opts.deadline,
       );
-      if (!out.alertId) out.errors.push("alert: not created (an alert for this host already exists)");
+      if (!out.alertId) {
+        // Deduped: resolve the existing alert instead of releasing + looping.
+        out.alertId = await findExistingCloneAlert(writeDb, beacon.org_id, beacon.brand_id, host, []);
+        if (out.alertId) out.existingAlert = true;
+        else out.errors.push("alert: not created and no existing alert found");
+      }
     }
   } catch (err) {
-    out.errors.push(`alert: ${msg(err)}`);
+    out.errors.push(`alert: ${errMsg(err)}`);
   }
   if (!out.alertId) return out;
 
   // Target-only page capture (no threats row — see the module doc).
-  const url = await queueTargetCapture(writeDb, displayHost, opts.now, opts.deadline, out);
+  const url = await queueCloneTargetCapture(writeDb, displayHost, opts.now, opts.deadline, out);
+  const captureRef = out.captureId ?? out.existingCaptureId ?? null;
 
-  // Stamps: the host row's alert id; the capture id in the STAFF-ONLY note.
+  // Stamps: the host row's alert id + capture id; the capture id in the
+  // STAFF-ONLY note.
   try {
     const stmts: D1PreparedStatement[] = [
       writeDb.prepare(
-        `UPDATE clone_beacon_hosts SET alert_id = ? WHERE org_id = ? AND brand_id = ? AND host = ?`,
-      ).bind(out.alertId, beacon.org_id, beacon.brand_id, host),
+        `UPDATE clone_beacon_hosts SET alert_id = ?, capture_id = COALESCE(?, capture_id)
+          WHERE org_id = ? AND brand_id = ? AND host = ?`,
+      ).bind(out.alertId, captureRef, beacon.org_id, beacon.brand_id, host),
     ];
-    const note = captureNote("Clone beacon lead (unverified Referer).", url, out.captureId, out.existingCaptureId);
+    const note = cloneCaptureNote("Clone beacon lead (unverified Referer).", url, out.captureId, out.existingCaptureId);
     if (note) {
       stmts.push(writeDb.prepare(
         `UPDATE alerts SET staff_notes = ? WHERE id = ? AND staff_notes IS NULL`,
       ).bind(note, out.alertId));
     }
     await overloadOnly(() => writeDb.batch(stmts), opts.deadline);
+    // An already-finished existing capture never runs its finalize hook
+    // again: evaluate its stored verdict now.
+    if (!out.captureId && out.existingCaptureId) {
+      const checks = await evaluateFinishedCloneCapture(env, writeDb, out.existingCaptureId, opts.now.getTime(), opts.deadline);
+      if (checks.length > 0) out.loginChecks = checks;
+    }
   } catch (err) {
-    out.errors.push(`stamp: ${msg(err)}`);
+    out.errors.push(`stamp: ${errMsg(err)}`);
   }
   return out;
 }
 
-// ─── Re-alert once ────────────────────────────────────────────────────
+// ─── Re-check closed hosts (bounded) ──────────────────────────────────
 
-export interface RealertResult {
+export interface RecheckResult {
   host: string;
-  outcome: "not_eligible" | "not_won" | "realerted" | "failed";
-  alertId?: string | null;
+  outcome: "not_due" | "queued" | "failed";
   captureId?: string | null;
   existingCaptureId?: string | null;
+  loginChecks?: CloneCaptureLoginResult[];
   errors?: string[];
 }
 
-interface RealertRow {
-  first_seen: string;
-  alert_id: string | null;
-  realerted_at: string | null;
-  display_host: string;
-  alert_status: string | null;
-  buckets: number | null;
+/**
+ * Claim a re-check for one claimed host, atomically: the host's alert is
+ * CLOSED by the customer, its last re-check (if any) is ≥ 72 h old, and the
+ * host's beacon has queued fewer than RECHECK_DAILY_CAP_PER_BEACON re-checks
+ * this UTC day (bounded range seek on idx_clone_beacon_hosts_beacon_recapture,
+ * correlated on the row's own beacon_id). One statement, so concurrent
+ * isolates can't overshoot either bound. 11 binds: stamp, org, brand, host,
+ * the two closed statuses, the 72 h cutoff, day start, day end, cap, cap.
+ */
+export const CLONE_HOST_RECHECK_CLAIM_SQL =
+  `UPDATE clone_beacon_hosts SET last_recapture_at = ?
+    WHERE org_id = ? AND brand_id = ? AND host = ?
+      AND alert_id IS NOT NULL
+      AND (SELECT a.status FROM alerts a WHERE a.id = clone_beacon_hosts.alert_id) IN (?, ?)
+      AND (last_recapture_at IS NULL OR last_recapture_at <= ?)
+      AND (SELECT COUNT(*) FROM (
+             SELECT 1 FROM clone_beacon_hosts x
+              WHERE x.beacon_id = clone_beacon_hosts.beacon_id
+                AND x.last_recapture_at >= ? AND x.last_recapture_at < ?
+              LIMIT ?)) < ?`;
+
+export function cloneHostRecheckClaimStmt(
+  db: Pick<D1Database, "prepare">,
+  c: { orgId: number; brandId: string; host: string; now: number; dailyCap?: number; intervalHours?: number },
+): D1PreparedStatement {
+  const cap = c.dailyCap ?? RECHECK_DAILY_CAP_PER_BEACON;
+  const stamp = sqliteUtc(c.now);
+  const cutoff = sqliteUtc(c.now - (c.intervalHours ?? RECHECK_HOST_INTERVAL_HOURS) * 3_600_000);
+  const { start, end } = utcDayBounds(stamp.slice(0, 10));
+  const [closedA, closedB] = CLOSED_ALERT_STATUSES;
+  return db.prepare(CLONE_HOST_RECHECK_CLAIM_SQL).bind(
+    stamp, c.orgId, c.brandId, c.host, closedA, closedB, cutoff, start, end, cap, cap,
+  );
 }
 
-/** One PK read: the claimed host's state, its first alert's status (only
- *  evaluated when the host row exists) and today's clone visitor buckets. */
-export const REALERT_STATE_SQL =
-  `SELECT h.first_seen, h.alert_id, h.realerted_at, COALESCE(h.display_host, h.host) AS display_host,
-          (SELECT a.status FROM alerts a WHERE a.id = h.alert_id) AS alert_status,
-          (SELECT x.visitor_buckets FROM clone_beacon_hits x
-            WHERE x.beacon_id = ? AND x.host = ? AND x.day = ? AND x.kind = 'clone') AS buckets
-     FROM clone_beacon_hosts h
-    WHERE h.org_id = ? AND h.brand_id = ? AND h.host = ?`;
-
 /**
- * Re-alert once (anti-blinding): a host whose first alert the customer closed
- * (resolved / false_positive) and that ≥ CORROBORATION_MIN_BUCKETS distinct
- * visitor buckets reach again on a LATER UTC day than its first sighting gets
- * ONE new alert and a fresh capture. Called only for clone keys a flush just
- * wrote; claims via `UPDATE … SET realerted_at WHERE realerted_at IS NULL`
- * (at most once per host, across isolates). When the alert is not created the
- * stamp is cleared so a later flush retries. Returns null when the host is
- * not claimed. Never throws.
+ * A flush wrote a clone row for `d.host`. If the host is claimed, its alert
+ * closed, and the re-check bounds allow (CLONE_HOST_RECHECK_CLAIM_SQL), queue
+ * a fresh target-only capture and point the host row at it — whether the
+ * host alerts again is decided when THAT capture finalizes
+ * (lib/clone-beacon-alerts.ts). Returns null when nothing was due (most
+ * calls). When the capture can't be queued the stamp is cleared so a later
+ * flush retries. Never throws.
  */
-export async function maybeRealertCloneHost(
+export async function maybeRecheckCloneHost(
   env: Env,
   writeDb: D1Database,
   d: CloneBeaconHitsDelta,
   now: number,
   deadline: number,
-  waitUntil?: (p: Promise<unknown>) => void,
-): Promise<RealertResult | null> {
+): Promise<RecheckResult | null> {
   const owner = d.owner;
   if (!owner) return null;
-  const key = `${owner.orgId}|${owner.brandId}|${d.host}`;
+  let stampedAt: string;
   try {
-    const row = await writeDb.prepare(REALERT_STATE_SQL)
-      .bind(d.beaconId, d.host, d.day, owner.orgId, owner.brandId, d.host).first<RealertRow>();
-    if (!row) return null;
-    if (row.realerted_at) {
-      boundedAdd(realertSettled, key);
-      return { host: d.host, outcome: "not_eligible" };
-    }
-    const eligible =
-      !!row.alert_id &&
-      row.alert_status !== null && CLOSED_ALERT_STATUSES.includes(row.alert_status) &&
-      String(row.first_seen).slice(0, 10) < d.day &&
-      Number(row.buckets ?? 0) >= CORROBORATION_MIN_BUCKETS;
-    if (!eligible || !row.alert_id) return { host: d.host, outcome: "not_eligible" };
-    const previousAlertId = row.alert_id;
+    const stmt = cloneHostRecheckClaimStmt(writeDb, { orgId: owner.orgId, brandId: owner.brandId, host: d.host, now });
+    stampedAt = sqliteUtc(now);
+    const r = await overloadOnly(() => stmt.run(), deadline);
+    if (Number(r.meta?.changes ?? 0) !== 1) return null;
+  } catch (err) {
+    return { host: d.host, outcome: "failed", errors: [`claim: ${errMsg(err)}`] };
+  }
 
-    const stampedAt = sqliteUtc(now);
-    const claim = await overloadOnly(
-      () => writeDb.prepare(
-        `UPDATE clone_beacon_hosts SET realerted_at = ?
-          WHERE org_id = ? AND brand_id = ? AND host = ? AND realerted_at IS NULL`,
-      ).bind(stampedAt, owner.orgId, owner.brandId, d.host).run(),
-      deadline,
-    );
-    if (Number(claim.meta?.changes ?? 0) !== 1) {
-      boundedAdd(realertSettled, key);
-      return { host: d.host, outcome: "not_won" };
-    }
+  const out: RecheckResult & { captureId: string | null; errors: string[] } = {
+    host: d.host, outcome: "failed", captureId: null, errors: [],
+  };
+  let displayHost = d.host;
+  try {
+    const row = await writeDb.prepare(
+      `SELECT COALESCE(display_host, host) AS display_host FROM clone_beacon_hosts WHERE org_id = ? AND brand_id = ? AND host = ?`,
+    ).bind(owner.orgId, owner.brandId, d.host).first<{ display_host: string }>();
+    if (row?.display_host) displayHost = row.display_host;
+  } catch { /* fall back to the matching host */ }
 
-    const out: RealertResult & { captureId: string | null; errors: string[] } = {
-      host: d.host, outcome: "failed", alertId: null, captureId: null, errors: [],
-    };
+  await queueCloneTargetCapture(writeDb, displayHost, new Date(now), deadline, out, RECHECK_CAPTURE_DEDUP_HOURS);
+  const captureRef = out.captureId ?? out.existingCaptureId ?? null;
+  if (!captureRef) {
+    // Nothing to watch: un-stamp so a later flush retries (bounded by the
+    // in-isolate re-check memo).
     try {
-      const owned = await brandOwnedByOrg(writeDb, owner.orgId, owner.brandId, now);
-      const userId = owned ? await resolveAlertUserForOrg(env, owner.orgId) : null;
-      if (!owned) out.errors.push("alert: brand not owned by the org");
-      else if (!userId) out.errors.push("alert: org has no active member");
-      else {
-        const content = buildCloneBeaconRealertContent(row.display_host, stampedAt, owner.label, previousAlertId);
-        out.alertId = await overloadOnly(
-          () => createAlert(writeDb, {
-            brandId: owner.brandId,
-            userId,
-            orgId: owner.orgId,
-            alertType: "phishing_detected",
-            severity: "high",
-            title: content.title,
-            summary: content.summary,
-            details: content.details,
-            sourceType: CLONE_BEACON_SOURCE_TYPE,
-            sourceId: d.host,
-            bypassTierGate: true,
-            // Only an OPEN alert for the host blocks it (the closed one is the point).
-            dedupeBySource: { excludeStatuses: [...CLOSED_ALERT_STATUSES], matchOrgAndBrand: true },
-            eventData: { host: row.display_host, verification: "unverified", visited_again: true },
-          }, { env, waitUntil }),
-          deadline,
-        );
-        if (!out.alertId) out.errors.push("alert: not created (an open alert for this host exists)");
-      }
-    } catch (err) {
-      out.errors.push(`alert: ${msg(err)}`);
-    }
-
-    if (!out.alertId) {
-      // Un-claim so a later flush retries.
-      try {
-        await overloadOnly(
-          () => writeDb.prepare(
-            `UPDATE clone_beacon_hosts SET realerted_at = NULL
-              WHERE org_id = ? AND brand_id = ? AND host = ? AND realerted_at = ? AND realert_alert_id IS NULL`,
-          ).bind(owner.orgId, owner.brandId, d.host, stampedAt).run(),
-          deadline,
-        );
-      } catch (err) {
-        out.errors.push(`release: ${msg(err)}`);
-      }
-      return out;
-    }
-
-    out.outcome = "realerted";
-    boundedAdd(realertSettled, key);
-    const url = await queueTargetCapture(writeDb, row.display_host, new Date(now), deadline, out, REALERT_CAPTURE_DEDUP_HOURS);
-    try {
-      const stmts: D1PreparedStatement[] = [
-        writeDb.prepare(
-          `UPDATE clone_beacon_hosts SET realert_alert_id = ? WHERE org_id = ? AND brand_id = ? AND host = ?`,
-        ).bind(out.alertId, owner.orgId, owner.brandId, d.host),
-      ];
-      const note = captureNote(
-        `Clone beacon lead (unverified Referer), visited again after alert ${previousAlertId} was closed.`,
-        url, out.captureId, out.existingCaptureId,
+      await overloadOnly(
+        () => writeDb.prepare(
+          `UPDATE clone_beacon_hosts SET last_recapture_at = NULL
+            WHERE org_id = ? AND brand_id = ? AND host = ? AND last_recapture_at = ?`,
+        ).bind(owner.orgId, owner.brandId, d.host, stampedAt).run(),
+        deadline,
       );
-      if (note) {
-        stmts.push(writeDb.prepare(
-          `UPDATE alerts SET staff_notes = ? WHERE id = ? AND staff_notes IS NULL`,
-        ).bind(note, out.alertId));
-      }
-      await overloadOnly(() => writeDb.batch(stmts), deadline);
     } catch (err) {
-      out.errors.push(`stamp: ${msg(err)}`);
+      out.errors.push(`release: ${errMsg(err)}`);
     }
     return out;
-  } catch (err) {
-    return { host: d.host, outcome: "failed", errors: [msg(err)] };
   }
+  try {
+    await overloadOnly(
+      () => writeDb.prepare(
+        `UPDATE clone_beacon_hosts SET capture_id = ? WHERE org_id = ? AND brand_id = ? AND host = ?`,
+      ).bind(captureRef, owner.orgId, owner.brandId, d.host).run(),
+      deadline,
+    );
+    out.outcome = "queued";
+  } catch (err) {
+    out.errors.push(`stamp: ${errMsg(err)}`);
+    return out;
+  }
+  if (!out.captureId && out.existingCaptureId) {
+    const checks = await evaluateFinishedCloneCapture(env, writeDb, out.existingCaptureId, now, deadline);
+    if (checks.length > 0) out.loginChecks = checks;
+  }
+  const { errors, ...rest } = out;
+  return errors.length > 0 ? out : rest;
 }
 
 // ─── Route handler ────────────────────────────────────────────────────

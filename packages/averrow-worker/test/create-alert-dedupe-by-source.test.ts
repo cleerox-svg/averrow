@@ -39,6 +39,7 @@ describe("dedupeBySource is opt-in and used by the app-store scanner + org-priva
     expect(users.sort()).toEqual([
       join("handlers", "cloneBeaconHit.ts"),
       join("lib", "alert-fanout.ts"),
+      join("lib", "clone-beacon-alerts.ts"), // capture-state re-alert (round 2)
       join("lib", "operation-movement-alerts.ts"),
       join("lib", "threat-actor-alerts.ts"),
       join("scanners", "app-store-monitor.ts"),
