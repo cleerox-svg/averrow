@@ -6,7 +6,7 @@
 -- deleted: our urlscan.io plan refuses searching every `verdicts.*` field
 -- (HTTP 403), so the old query never had a successful pull. The module is
 -- restored with a verdict-free query on public-submitter tags
--- (`task.tags:(phishing OR malicious) AND date:>now-2h`), verified to answer
+-- (`task.tags:(phishing OR malicious) AND date:>now-3h`), verified (with a 2 h window) to answer
 -- HTTP 200 on the live search API; a 403 on the search fails the pull with a
 -- "plan restriction" error so the circuit breaker backs off.
 --

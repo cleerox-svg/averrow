@@ -2,6 +2,7 @@ import type { FeedModule, FeedContext, FeedResult, ThreatRow } from "./types";
 import { threatId64, extractDomain } from "./types";
 import { bulkInsertThreats } from "../lib/feedRunner";
 import { readCappedText } from "../lib/capped-body";
+import { loadOfficialDomainMatches, resolveOfficialDomain } from "../lib/safeDomains";
 
 /**
  * urlscan.io public search feed — verdict-free (restored 2026-12-10).
@@ -28,8 +29,24 @@ import { readCappedText } from "../lib/capped-body";
  * Paging: the search returns ≤ 100 results per page without a key (its
  * `has_more` reads false even when `total` is larger), so the module follows
  * `search_after` (the last result's `sort` key) while pages come back full,
- * up to URLSCAN_MAX_PAGES. The 2 h window overlaps the hourly schedule;
- * dedup is the deterministic per-feed id (`threatId64`) + INSERT OR IGNORE.
+ * up to URLSCAN_MAX_PAGES (a full last page is reported as a pull warning:
+ * the cap was hit and matches may have been missed). The 3 h window overlaps
+ * the hourly schedule by two runs; dedup is the deterministic per-feed id
+ * (`threatId64`) + INSERT OR IGNORE, so the overlap costs no writes.
+ *
+ * What is stored — the SUBMITTED URL, never the landing page. Phishing kits
+ * redirect scanners to the real site (www.microsoft.com), and anyone can
+ * submit and tag any URL. So `malicious_url` / `malicious_domain` come from
+ * `task.url` only; `page.ip` / `page.asn` / `page.country` describe the
+ * FINAL page and are kept only when `page.domain` is the submitted host
+ * (case-insensitive, leading `www.` ignored), else null. A different landing
+ * domain is recorded only as context in `ioc_value.landing_domain`. A
+ * submission whose host is a TRUSTED official domain (lib/safeDomains.ts
+ * `loadOfficialDomainMatches` + `resolveOfficialDomain`, the same trusted
+ * set alert triage uses) is skipped, never inserted; the lookup is indexed,
+ * ≤ 99 binds per statement, and fails open (nothing skipped) on error.
+ * New rows are never auto-enqueued for page capture (NO_AUTO_CAPTURE_FEEDS,
+ * lib/feedRunner.ts): urlscan already holds the screenshot.
  *
  * Failure handling: any non-2xx on the search THROWS, so the pull is
  * recorded `failed` and the circuit breaker backs off. A 401/403 names the
@@ -42,7 +59,7 @@ import { readCappedText } from "../lib/capped-body";
  */
 export const URLSCAN_API = "https://urlscan.io/api/v1/search/";
 /** Public-submitter tags only — never a `verdicts.*` field (plan-restricted). */
-export const URLSCAN_QUERY = "task.tags:(phishing OR malicious) AND date:>now-2h";
+export const URLSCAN_QUERY = "task.tags:(phishing OR malicious) AND date:>now-3h";
 export const URLSCAN_PAGE_SIZE = 100;
 export const URLSCAN_MAX_PAGES = 5;
 export const URLSCAN_MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -82,26 +99,34 @@ export function pickThreatType(tags: unknown): ThreatRow["threat_type"] {
   return "phishing";
 }
 
+const bareHost = (h: string): string => h.trim().toLowerCase().replace(/\.+$/, "").replace(/^www\./, "");
+
 /** Map one search result to a threat row (without id); null when unusable. */
 export function parseUrlscanResult(r: unknown): Omit<ThreatRow, "id"> | null {
   if (r === null || typeof r !== "object" || Array.isArray(r)) return null;
   const rec = r as UrlscanResult;
-  const url = str(rec.task?.url) ?? str(rec.page?.url);
+  // The SUBMITTED URL only — never page.url (the landing page after redirects).
+  const url = str(rec.task?.url);
   if (!url || url.length > MAX_URL_LENGTH || !/^https?:\/\//i.test(url)) return null;
-  const domain = str(rec.page?.domain)?.toLowerCase() ?? extractDomain(url);
+  const domain = extractDomain(url)?.toLowerCase() ?? null;
   if (!domain || !domain.includes(".") || /\s/.test(domain)) return null;
 
-  const ip = str(rec.page?.ip);
-  const asnMatch = str(rec.page?.asn)?.match(ASN_RE) ?? null;
-  const country = str(rec.page?.country)?.toUpperCase() ?? null;
+  // page.* describes the final page: trust it only when it is the same host.
+  const landing = str(rec.page?.domain)?.toLowerCase() ?? null;
+  const samePage = landing !== null && bareHost(landing) === bareHost(domain);
+  const ip = samePage ? str(rec.page?.ip) : null;
+  const asnMatch = samePage ? str(rec.page?.asn)?.match(ASN_RE) ?? null : null;
+  const country = samePage ? str(rec.page?.country)?.toUpperCase() ?? null : null;
   const uuid = str(rec.task?.uuid) ?? str(rec._id);
   const scanId = uuid && UUID_RE.test(uuid) ? uuid.toLowerCase() : null;
-  // Same ioc_value shape as the pre-2026-12-01 module: the URL plus the scan
-  // id and screenshot (both derived from a validated uuid, never echoed).
+  // ioc_value: the submitted URL, the scan id + screenshot (derived from a
+  // validated uuid, never echoed) and — context only — a landing domain that
+  // differs from the submitted one.
   const iocValue = JSON.stringify({
     url,
     urlscan_id: scanId,
     screenshot: scanId ? `https://urlscan.io/screenshots/${scanId}.png` : null,
+    landing_domain: landing !== null && !samePage && /^[a-z0-9.-]{1,253}$/.test(landing) ? landing : null,
   });
   return {
     source_feed: "urlscanio",
@@ -116,6 +141,28 @@ export function parseUrlscanResult(r: unknown): Omit<ThreatRow, "id"> | null {
     confidence_score: URLSCAN_CONFIDENCE,
     status: "active",
   };
+}
+
+/**
+ * Drop rows whose submitted host is a TRUSTED official domain (exact, or a
+ * subdomain of a non-shared-hosting trusted key). One indexed lookup per
+ * 33 distinct keys (≤ 99 binds). Fails open: a lookup error keeps every row.
+ */
+export async function dropTrustedOfficialDomains(
+  db: Pick<D1Database, "prepare">,
+  rows: ThreatRow[],
+): Promise<{ kept: ThreatRow[]; skipped: number; lookupError: string | null }> {
+  const hosts = [...new Set(rows.map((r) => r.malicious_domain).filter((d): d is string => !!d))];
+  if (hosts.length === 0) return { kept: rows, skipped: 0, lookupError: null };
+  let matches;
+  try {
+    matches = await loadOfficialDomainMatches(db, hosts);
+  } catch (err) {
+    return { kept: rows, skipped: 0, lookupError: err instanceof Error ? err.message : String(err) };
+  }
+  const trusted = new Set(hosts.filter((h) => resolveOfficialDomain(h, matches).trusted !== null));
+  const kept = rows.filter((r) => !(r.malicious_domain && trusted.has(r.malicious_domain)));
+  return { kept, skipped: rows.length - kept.length, lookupError: null };
 }
 
 /** The `search_after` cursor of a page's last result, or null. */
@@ -178,6 +225,7 @@ export const urlscanio: FeedModule = {
     let skipped = 0;
     let warning: string | undefined;
     let cursor: string | null = null;
+    let capHit = false;
 
     for (let page = 0; page < URLSCAN_MAX_PAGES; page++) {
       let results: unknown[];
@@ -198,14 +246,21 @@ export const urlscanio: FeedModule = {
         rows.push({ ...row, id: await threatId64("urlscanio", "url", url) });
       }
       if (results.length < URLSCAN_PAGE_SIZE) break;
+      if (page === URLSCAN_MAX_PAGES - 1) { capHit = true; break; }
       cursor = cursorOf(results);
       if (!cursor) break;
     }
 
-    const { itemsNew, itemsDuplicate, itemsError } = await bulkInsertThreats(ctx.env.DB, rows);
-    const result: FeedResult = { itemsFetched: rows.length, itemsNew, itemsDuplicate, itemsError };
-    const notes = [warning, skipped > 0 ? `urlscan.io: ${skipped} result(s) without a usable URL skipped` : undefined]
-      .filter((x): x is string => !!x);
+    const { kept, skipped: official, lookupError } = await dropTrustedOfficialDomains(ctx.env.DB, rows);
+    const { itemsNew, itemsDuplicate, itemsError } = await bulkInsertThreats(ctx.env.DB, kept);
+    const result: FeedResult = { itemsFetched: kept.length, itemsNew, itemsDuplicate, itemsError };
+    const notes = [
+      warning,
+      capHit ? `urlscan.io: page cap hit (${URLSCAN_MAX_PAGES} full pages of ${URLSCAN_PAGE_SIZE}) — older matches in the window were not read` : undefined,
+      skipped > 0 ? `urlscan.io: ${skipped} result(s) without a usable URL skipped` : undefined,
+      official > 0 ? `urlscan.io: ${official} submission(s) of a trusted official domain skipped` : undefined,
+      lookupError ? `urlscan.io: official-domain lookup failed, nothing skipped: ${lookupError.slice(0, 200)}` : undefined,
+    ].filter((x): x is string => !!x);
     if (notes.length > 0) result.warning = notes.join("; ");
     return result;
   },

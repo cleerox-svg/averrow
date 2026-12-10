@@ -32,6 +32,14 @@ import { withD1Meter } from "./d1-meter";
 import { familyStore, resolveFamily, telemetryDbFor, telemetryStore, type TelemetryHandle, type TelemetryRoute } from "./db-route";
 import { byDesc, historyParts, unionFirst } from "./telemetry-read";
 
+/**
+ * Feeds whose NEW rows are never auto-enqueued for page capture: the source
+ * already holds rendered evidence (urlscan.io keeps its own screenshot / DOM,
+ * referenced from the row's ioc_value), so a capture would spend Browser
+ * Rendering time and a CAPTURE_BATCH slot on a page someone already rendered.
+ */
+export const NO_AUTO_CAPTURE_FEEDS: ReadonlySet<string> = new Set(["urlscanio"]);
+
 // ─── Deduplication ───────────────────────────────────────────────
 
 /** Check if an IOC was already seen (KV-based, 24h TTL) */
@@ -165,7 +173,7 @@ export async function insertThreat(db: D1Database, threat: ThreatRow): Promise<b
   // Phishing page capture (lib/page-capture.ts): a NEW IdP-family threat is
   // queued for a headless-browser capture. One cheap INSERT … WHERE NOT
   // EXISTS; never awaits the browser; never throws.
-  if (inserted && isIdpFamilyTag(tagThreat(threat, brandTokens))) {
+  if (inserted && !NO_AUTO_CAPTURE_FEEDS.has(threat.source_feed) && isIdpFamilyTag(tagThreat(threat, brandTokens))) {
     await enqueueAutoCaptures(db, [{
       threatId: threat.id, maliciousUrl: threat.malicious_url, maliciousDomain: threat.malicious_domain,
     }]);
@@ -270,7 +278,9 @@ export async function bulkInsertThreats(
           const brandId = rows[i + k]?.target_brand_id;
           if (brandId) brandBumps.set(brandId, (brandBumps.get(brandId) ?? 0) + changed);
           const row = rows[i + k];
-          if (row && isIdpFamilyTag(tagThreat(row, rowTokens[i + k]))) captureCandidates.push(row);
+          if (row && !NO_AUTO_CAPTURE_FEEDS.has(row.source_feed) && isIdpFamilyTag(tagThreat(row, rowTokens[i + k]))) {
+            captureCandidates.push(row);
+          }
         }
       }
     } catch (err) {

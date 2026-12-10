@@ -863,6 +863,27 @@ export const cartographerAgent: AgentModule = {
       console.error("[cartographer] geo enrichment error:", err);
     }
 
+    // ─── Phase 1b: provider fill for rows that already have coordinates ───
+    // Phases 0 / 0.5 / 1 never revisit a row with lat set but no
+    // hosting_provider_id (lib/provider-fill.ts). Bounded keyset page over
+    // idx_threats_ip_no_provider + ≤10 ipinfo lookups; KV cursor so an
+    // unfixable row is not re-picked every run. Never throws.
+    if (budgetSpent()) {
+      budgetSkipped.push("phase1b provider fill");
+    } else {
+      const { fillMissingProviders } = await import("../lib/provider-fill");
+      const fill = await fillMissingProviders(env);
+      itemsUpdated += fill.filled;
+      if (fill.looked_up > 0 || fill.error) {
+        outputs.push({
+          type: "diagnostic",
+          summary: `provider fill: ${fill.filled} provider(s) set from ${fill.looked_up} ipinfo lookups over ${fill.scanned} index rows${fill.wrapped ? " (wrapped)" : ""}${fill.error ? ` — error: ${fill.error.slice(0, 120)}` : ""}`,
+          severity: fill.error ? "medium" : "info",
+          details: { ...fill },
+        });
+      }
+    }
+
     // ─── Phase 2: Score hosting providers (deterministic heuristic) ───
     // `last_score` (migration 0078) is the score this provider got on its
     // previous scoring pass — the hosting_providers write further down sets reputation_score
