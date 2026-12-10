@@ -15,7 +15,8 @@
  *    route offers a host once per isolate), plus one slot upsert for the
  *    first 10 hosts and with probability 10 / n after that.
  *
- * 2. OVERFLOW SWEEP (Navigator, UTC hours 1 and 2, hour-only gate). For each
+ * 2. OVERFLOW SWEEP (Navigator, UTC hours 1 and 2, hour-only gate — every
+ *    5-minute tick of those hours, 24 ticks a day). For each
  *    FINISHED day's reservoir (yesterday and the day before), picks up to
  *    CLONE_OVERFLOW_CAPTURES_PER_DAY (5) slots per beacon-day at random and
  *    queues a target-only page capture for each (a capture of the same target
@@ -29,11 +30,14 @@
  *    not count), lib/clone-beacon-alerts.ts claims the host (bypassing the
  *    cap) and raises the first-sighting alert. A rescue that fails (owner
  *    check, claim or alert write) is left `rescue_pending` and retried by the
- *    next sweep tick (≤ 5 per tick, CLONE_OVERFLOW_RESCUE_MAX_ATTEMPTS = 3
- *    attempts, then settled `failed`). Rows older than 14 days are deleted
+ *    next sweep tick (≤ 5 per tick, ≥ 6 h between attempts of a slot —
+ *    rescue_last_attempt_at, partial idx_clone_beacon_overflow_rescue_pending;
+ *    CLONE_OVERFLOW_RESCUE_MAX_ATTEMPTS = 3 attempts, then settled
+ *    `failed`). Rows older than 14 days are deleted
  *    (bounded).
  *
- * 3. RE-CHECK SWEEP (Navigator, UTC hours 4 / 10 / 16 / 22, hour-only gate).
+ * 3. RE-CHECK SWEEP (Navigator, UTC hours 4 / 10 / 16 / 22, hour-only gate —
+ *    every 5-minute tick of those hours, 48 ticks a day).
  *    Replaces the old hit-triggered re-check: claimed hosts whose alert the
  *    customer CLOSED and that had clone hits in the last 72 h get a fresh
  *    target-only capture; whether one alerts again is decided by what that
@@ -42,12 +46,17 @@
  *    so one busy beacon can't starve another org's. A beacon already at
  *    today's re-check cap (10 per UTC day) is skipped without reading its
  *    hosts. Within a beacon, a per-beacon KV keyset cursor walks
- *    ≤ 200 alerted hosts per tick in COALESCE(last_recapture_at, first_seen)
- *    order (index idx_clone_beacon_hosts_beacon_recheck_key, migration 0355),
+ *    ≤ 200 alerted hosts per visit in COALESCE(last_recapture_at, first_seen)
+ *    order as a true keyset seek (index idx_clone_beacon_hosts_beacon_recheck_key,
+ *    migration 0355),
  *    so a never-re-checked host does not permanently outrank one re-checked
  *    long ago, and the cost per tick does not grow with every host ever
  *    alerted; hosts whose last two captures were unreachable / parked go
- *    last within the window. Each is claimed by one atomic UPDATE (≤ 10 per
+ *    last within the window (their history is read lazily, for at most
+ *    3 × the visit's remaining budget). Every visit makes at least one claim
+ *    attempt, so a short deadline can't stall a beacon. Worst case per day:
+ *    48 ticks × (≤ 5 beacons × (1 cap count + ≤ 200 window rows) + ≤ 10
+ *    claims) — ~48K rows read, 480 re-checks; normally far less. Each is claimed by one atomic UPDATE (≤ 10 per
  *    beacon per UTC day, ≥ 72 h between re-checks of a host —
  *    CLONE_HOST_RECHECK_CLAIM_SQL). Hits never trigger a re-check directly,
  *    so a busy forged host can't jump the queue.
@@ -70,8 +79,8 @@
  * offered after its beacon-day's slots were captured is not sampled; past
  * OVERFLOW_SWEEP_MAX_GROUPS_PER_TICK × the hour-1/2 ticks a backlog of
  * beacon-days waits for the next day's window and is otherwise dropped.
- * Re-check cadence: with B beacons holding due hosts, a beacon is visited
- * about every B / 5 ticks (4 ticks a day).
+ * Re-check cadence: with B live beacons, a beacon is visited about every
+ * B / 5 ticks (48 ticks a day), bounded by its 10 re-checks per UTC day.
  */
 
 import type { Env } from "../types";
@@ -380,7 +389,7 @@ export async function runCloneOverflowSweep(
     out.errors.push(`groups: ${errMsg(err)}`);
   }
   if (clock() < opts.deadline) {
-    const rr = await retryPendingRescues(env, writeDb, now, opts.deadline);
+    const rr = await retryPendingRescues(env, writeDb, now, opts.deadline, clock);
     out.rescue_retries += rr.retried;
     out.errors.push(...rr.errors);
   }
@@ -506,6 +515,22 @@ async function sweepOverflowGroup(
 
 // ─── Failed-rescue retries (both sweeps) ──────────────────────────────
 
+/** Minimum gap between two rescue attempts of one slot, so a persistent
+ *  cause (no active member, D1 trouble) gets time to clear. */
+export const CLONE_OVERFLOW_RESCUE_RETRY_GAP_HOURS = 6;
+
+/** Pending rescues due for a retry, on the partial
+ *  idx_clone_beacon_overflow_rescue_pending (pinned: an empty seek when idle).
+ *  3 binds: retention day cutoff, last-attempt cutoff, limit. */
+export const RESCUE_PENDING_SQL =
+  `SELECT o.beacon_id, o.day, o.slot, o.capture_id, o.rescue_attempts,
+          p.status, p.page_state, p.page_state_reason, p.threat_id
+     FROM clone_beacon_overflow o INDEXED BY idx_clone_beacon_overflow_rescue_pending
+     LEFT JOIN page_captures p ON p.id = o.capture_id
+    WHERE o.outcome = 'rescue_pending' AND o.day >= ?
+      AND (o.rescue_last_attempt_at IS NULL OR o.rescue_last_attempt_at <= ?)
+    LIMIT ?`;
+
 /**
  * Re-run the finalize hook for overflow slots whose rescue failed
  * (outcome `rescue_pending`, within retention). The hook's own guard and
@@ -518,22 +543,18 @@ export async function retryPendingRescues(
   writeDb: D1Database,
   now: Date,
   deadline: number,
+  clock: () => number = Date.now,
 ): Promise<{ retried: number; errors: string[] }> {
   const out = { retried: 0, errors: [] as string[] };
   try {
     const since = dayOffset(sqliteUtc(now.getTime()).slice(0, 10), -CLONE_OVERFLOW_RETENTION_DAYS);
-    const res = await writeDb.prepare(
-      `SELECT o.beacon_id, o.day, o.slot, o.capture_id, o.rescue_attempts,
-              p.status, p.page_state, p.page_state_reason, p.threat_id
-         FROM clone_beacon_overflow o LEFT JOIN page_captures p ON p.id = o.capture_id
-        WHERE o.day >= ? AND o.outcome = 'rescue_pending'
-        LIMIT ?`,
-    ).bind(since, RESCUE_RETRY_MAX_PER_TICK).all<{
+    const lastBefore = sqliteUtc(now.getTime() - CLONE_OVERFLOW_RESCUE_RETRY_GAP_HOURS * 3_600_000);
+    const res = await writeDb.prepare(RESCUE_PENDING_SQL).bind(since, lastBefore, RESCUE_RETRY_MAX_PER_TICK).all<{
       beacon_id: string; day: string; slot: number; capture_id: string | null; rescue_attempts: number;
       status: string | null; page_state: string | null; page_state_reason: string | null; threat_id: string | null;
     }>();
     for (const r of res.results ?? []) {
-      if (Date.now() >= deadline) break;
+      if (clock() >= deadline) break;
       const done = r.status === "captured" || r.status === "blocked";
       if (!r.capture_id || !done || !isCloneLoginEvidence(r.page_state, r.page_state_reason)
         || Number(r.rescue_attempts) >= CLONE_OVERFLOW_RESCUE_MAX_ATTEMPTS) {
@@ -572,6 +593,9 @@ export const RECHECK_RECENT_HITS_HOURS = 72;
 export const RECHECK_SWEEP_BEACONS_PER_TICK = 5;
 /** Host rows read per beacon visit (keyset window). */
 export const RECHECK_SWEEP_ROWS_PER_BEACON = 200;
+/** Dead-history reads per visit, per re-check slot left in the visit's
+ *  budget (≈ 3 × budget). */
+export const RECHECK_HISTORY_READS_PER_SLOT = 3;
 /** Re-checks queued per tick (all beacons). */
 export const RECHECK_SWEEP_MAX_PER_TICK = 10;
 /** KV: the last beacon id visited; the per-beacon host keyset cursor. */
@@ -637,8 +661,11 @@ export const RECHECK_BEACON_TODAY_SQL =
  * RECHECK_SWEEP_ROWS_PER_BEACON rows read per visit, whatever the beacon's
  * history). Each row says whether it is a candidate: alert CLOSED, not
  * re-checked in 72 h, a clone hit since the hits-day cutoff (PK seek on
- * clone_beacon_hits). 9 binds: the two closed statuses, 72 h cutoff,
- * hits-day cutoff, beacon, cursor key ×2, cursor host, limit.
+ * clone_beacon_hits). The keyset is a leading range conjunct
+ * (`key >= cursor`, a SEARCH on (beacon_id, key)) plus the tie-break on host,
+ * so a visit never walks the rows before its cursor. 9 binds: the two closed
+ * statuses, 72 h cutoff, hits-day cutoff, beacon, cursor key ×2, cursor host,
+ * limit.
  */
 export const RECHECK_BEACON_WINDOW_SQL =
   `SELECT h.org_id, h.brand_id, h.host, h.beacon_id, COALESCE(h.display_host, h.host) AS display_host,
@@ -649,8 +676,8 @@ export const RECHECK_BEACON_WINDOW_SQL =
                         WHERE x.beacon_id = h.beacon_id AND x.host = h.host AND x.day >= ? AND x.kind = 'clone')) AS candidate
      FROM clone_beacon_hosts h INDEXED BY idx_clone_beacon_hosts_beacon_recheck_key
     WHERE h.beacon_id = ? AND h.alert_id IS NOT NULL
-      AND (COALESCE(h.last_recapture_at, h.first_seen) > ?
-           OR (COALESCE(h.last_recapture_at, h.first_seen) = ? AND h.host > ?))
+      AND COALESCE(h.last_recapture_at, h.first_seen) >= ?
+      AND (COALESCE(h.last_recapture_at, h.first_seen) > ? OR h.host > ?)
     ORDER BY COALESCE(h.last_recapture_at, h.first_seen), h.host
     LIMIT ?`;
 
@@ -772,7 +799,7 @@ export async function runCloneRecheckSweep(
   if (lastBeacon) await kvPut(env, RECHECK_BEACON_CURSOR_KEY, JSON.stringify({ id: lastBeacon }));
 
   if (clock() < opts.deadline) {
-    const rr = await retryPendingRescues(env, writeDb, now, opts.deadline);
+    const rr = await retryPendingRescues(env, writeDb, now, opts.deadline, clock);
     out.rescue_retries = rr.retried;
     out.errors.push(...rr.errors);
   }
@@ -815,40 +842,64 @@ async function recheckBeacon(
   const cands = rows.filter((r) => Number(r.candidate) === 1);
   out.candidates += cands.length;
 
-  // Lower priority for hosts whose last two captures found nothing.
-  const dead = new Set<WindowRow>();
-  for (const c of cands) {
-    if (clock() >= deadline) break;
+  // Hosts whose last two captures found nothing go after the others. Their
+  // capture history is read lazily, and only for the first
+  // RECHECK_HISTORY_READS_PER_SLOT × budget candidates (the rest keep normal
+  // priority), so a visit never reads the history of a whole window before
+  // queueing anything.
+  const budget = Math.min(dayBudget, tickBudget);
+  let historyReads = 0;
+  const isDead = async (c: WindowRow): Promise<boolean> => {
+    if (historyReads >= RECHECK_HISTORY_READS_PER_SLOT * budget) return false;
+    historyReads++;
     try {
       const url = captureTargetUrl(null, c.display_host);
       const key = url ? captureTargetKey(url) : null;
-      if (!key) continue;
+      if (!key) return false;
       const caps = (await writeDb.prepare(RECHECK_LAST_CAPTURES_SQL).bind(key).all<{ page_state: string | null }>()).results ?? [];
-      if (caps.length === 2 && caps.every((r) => r.page_state !== null && DEAD_PAGE_STATES.includes(r.page_state))) dead.add(c);
-    } catch { /* unknown history: normal priority */ }
-  }
-  out.deprioritized += dead.size;
-  const ordered = [...cands.filter((c) => !dead.has(c)), ...cands.filter((c) => dead.has(c))];
+      return caps.length === 2 && caps.every((r) => r.page_state !== null && DEAD_PAGE_STATES.includes(r.page_state));
+    } catch {
+      return false; // unknown history: normal priority
+    }
+  };
 
   const handled = new Set<WindowRow>();
+  const deferred: WindowRow[] = [];
   let queued = 0;
+  let attempts = 0;
   let stoppedEarly = false;
-  for (const c of ordered) {
-    if (queued >= Math.min(dayBudget, tickBudget) || clock() >= deadline) {
-      stoppedEarly = true;
-      break;
-    }
-    const r = await recheckCloneHost(env, writeDb, c, nowMs, deadline, dead.has(c));
+  // One claim attempt per visit is always made, deadline or not, so a short
+  // tick can't stall a beacon forever (the attempt's own retries stop at the
+  // deadline).
+  const mayContinue = (): boolean => queued < budget && (attempts === 0 || clock() < deadline);
+  const attempt = async (c: WindowRow, deprioritized: boolean): Promise<boolean> => {
+    attempts++;
+    const r = await recheckCloneHost(env, writeDb, c, nowMs, deadline, deprioritized);
     handled.add(c);
     if (r === null) {
       // Not claimed: the beacon's daily cap filled concurrently, or the host
       // changed under us. Stop this beacon for this tick.
       out.not_due++;
-      stoppedEarly = true;
-      break;
+      return false;
     }
     out.results.push({ ...r, beaconId });
     if (r.outcome === "queued") queued++;
+    return true;
+  };
+  for (const c of cands) {
+    if (!mayContinue()) { stoppedEarly = true; break; }
+    if (await isDead(c)) {
+      out.deprioritized++;
+      deferred.push(c);
+      continue;
+    }
+    if (!(await attempt(c, false))) { stoppedEarly = true; break; }
+  }
+  if (!stoppedEarly) {
+    for (const c of deferred) {
+      if (!mayContinue()) { stoppedEarly = true; break; }
+      if (!(await attempt(c, true))) { stoppedEarly = true; break; }
+    }
   }
 
   // Cursor: past the whole window when every candidate in it was handled;

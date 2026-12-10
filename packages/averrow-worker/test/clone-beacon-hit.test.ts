@@ -25,6 +25,8 @@ import {
   RECHECK_BEACON_TODAY_SQL,
   RECHECK_BEACON_WINDOW_SQL,
   RECHECK_DAILY_CAP_PER_BEACON,
+  RECHECK_LAST_CAPTURES_SQL,
+  RESCUE_PENDING_SQL,
   recheckHostCursorKey,
   retryPendingRescues,
   cloneHostRecheckClaimStmt,
@@ -693,7 +695,10 @@ describe.skipIf(!hasSqlite())("processCloneBeaconHit — hardening", () => {
     expect(r.firstSighting?.refreshedCaptureId).toBeUndefined();
     expect(r.firstSighting?.loginChecks?.[0]?.outcome).toBe("noted"); // judged with this brand in context; the alert is open
     expect(rows(f.raw, "SELECT capture_id, login_notified_capture_id FROM clone_beacon_hosts")).toEqual([{ capture_id: "pc_feed", login_notified_capture_id: "pc_feed" }]);
-    expect(rows<{ staff_notes: string }>(f.raw, "SELECT staff_notes FROM alerts")[0]!.staff_notes).toMatch(/pc_feed[\s\S]*shows a login form/);
+    const feedNotes = rows<{ staff_notes: string }>(f.raw, "SELECT staff_notes FROM alerts")[0]!.staff_notes.split("\n");
+    expect(feedNotes).toHaveLength(2);
+    expect(feedNotes[0]).toMatch(/^Clone beacon lead \(unverified Referer\)\. Existing page capture pc_feed/);
+    expect(feedNotes[1]).toMatch(/pc_feed[\s\S]*shows a login form/);
     expect(rows(f.raw, "SELECT COUNT(*) AS n FROM page_captures")).toEqual([{ n: 1 }]);
   });
 
@@ -760,6 +765,10 @@ describe.skipIf(!hasSqlite())("processCloneBeaconHit — hardening", () => {
     expect(fresh).not.toBe("pc_race");
     expect(r.firstSighting?.loginChecks).toBeUndefined();
     expect(rows(f.raw, "SELECT capture_id FROM clone_beacon_hosts")).toEqual([{ capture_id: fresh }]);
+    // The staff note names the FRESH capture (written after the follow-up), never the stale one.
+    const notes = rows<{ staff_notes: string }>(f.raw, "SELECT staff_notes FROM alerts")[0]!.staff_notes;
+    expect(notes).toContain(`Page capture ${fresh!} queued`);
+    expect(notes).not.toContain("pc_race");
   });
 
   // ── Hits never re-check (round 3 item 3: the sweep does) ──
@@ -866,11 +875,13 @@ describe.skipIf(!hasSqlite())("re-check sweep (runCloneRecheckSweep)", () => {
         VALUES ('pc_dead${i}', NULL, 'https://dead.example/', 'dead.example/', 'captured', 1, '2026-12-0${i + 1} 00:00:00', '2026-12-0${i + 1} 00:00:00', '${st}')`);
     }
     const picked: string[] = [];
+    let dep = 0;
     for (let k = 0; k < 4; k++) {
       const r = await sweep(f, T0 + k * 60_000, 1);
       picked.push(...r.results.map((x) => x.host));
-      if (k === 0) expect(r.deprioritized).toBe(1);
+      dep += r.deprioritized;
     }
+    expect(dep).toBeGreaterThanOrEqual(1);
     // older (11-30) < old (12-01) < dead = never (first seen today; dead is
     // deprioritized inside its window).
     expect(picked).toEqual(["older.example", "old.example", "never.example", "dead.example"]);
@@ -954,6 +965,43 @@ describe.skipIf(!hasSqlite())("re-check sweep (runCloneRecheckSweep)", () => {
     expect(r.errors[0]).toMatch(/boom/);
   });
 
+  it("dead-history reads are lazy and bounded (≈ 3 × the visit's budget), not one per window candidate", async () => {
+    const f = fixture();
+    for (let i = 0; i < 40; i++) closedHost(f, `c${String(i).padStart(2, "0")}.example`);
+    const before = f.log.length;
+    const r = await sweep(f, T0, 1);
+    expect(r.candidates).toBe(40);
+    expect(r.results).toHaveLength(1);
+    expect(f.log.slice(before).filter((e) => e.sql === RECHECK_LAST_CAPTURES_SQL).length).toBeLessThanOrEqual(3);
+    // Dead hosts beyond the read bound keep normal priority; the first dead ones are deferred.
+    f.raw.exec(`DELETE FROM clone_beacon_hosts; DELETE FROM clone_beacon_hits; DELETE FROM alerts; DELETE FROM page_captures`);
+    await f.kv.delete(recheckHostCursorKey(TOKEN));
+    for (const h of ["d1.example", "d2.example", "d3.example", "d4.example", "live.example"]) {
+      closedHost(f, h);
+      if (h === "live.example") continue;
+      for (const [i, st] of ["unreachable", "parked_or_empty"].entries()) {
+        f.raw.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at, page_state)
+          VALUES ('pc_${h}_${i}', NULL, 'https://${h}/', '${h}/', 'captured', 1, '2026-12-0${i + 1} 00:00:00', '2026-12-0${i + 1} 00:00:00', '${st}')`);
+      }
+    }
+    const r2 = await sweep(f, T0, 1);
+    // d1..d3 read as dead (3 reads = 3 × budget 1); d4 is past the read bound → attempted.
+    expect(r2.deprioritized).toBe(3);
+    expect(r2.results.map((x) => x.host)).toEqual(["d4.example"]);
+  });
+
+  it("one claim attempt per visit even when the deadline has already passed (a short tick can't stall a beacon)", async () => {
+    const f = fixture();
+    closedHost(f, "a.example");
+    closedHost(f, "b.example");
+    let t = 0;
+    const r = await runCloneRecheckSweep(f.env, f.db, at(T0), {
+      deadline: 1_000, clock: () => (t++ === 0 ? 0 : 2_000), // past the deadline after the first read
+    });
+    expect(r.results.map((x) => x.host)).toEqual(["a.example"]);
+    expect(r.results[0]!.outcome).toBe("queued");
+  });
+
   it("claim binds its placeholders and seeks the per-beacon re-check index; the window walks the per-beacon key index", () => {
     const f = fixture();
     const seen: string[] = [];
@@ -969,7 +1017,8 @@ describe.skipIf(!hasSqlite())("re-check sweep (runCloneRecheckSweep)", () => {
     const wplan = (f.raw.prepare(`EXPLAIN QUERY PLAN ${RECHECK_BEACON_WINDOW_SQL}`)
       .all("resolved", "false_positive", "c", "2026-12-07", TOKEN, "", "", "", 200) as Array<{ detail: string }>).map((x) => x.detail).join("\n");
     expect((RECHECK_BEACON_WINDOW_SQL.match(/\?/g) ?? []).length).toBe(9);
-    expect(wplan).toMatch(/SEARCH h USING INDEX idx_clone_beacon_hosts_beacon_recheck_key/);
+    // A real keyset seek: the cursor is a range on the index expression, not a residual filter.
+    expect(wplan).toMatch(/SEARCH h USING INDEX idx_clone_beacon_hosts_beacon_recheck_key \(beacon_id=\? AND <expr>>\?\)/);
     expect(wplan).toMatch(/clone_beacon_hits USING PRIMARY KEY|sqlite_autoindex_clone_beacon_hits/);
     expect(wplan).not.toMatch(/TEMP B-TREE/);
     const tplan = (f.raw.prepare(`EXPLAIN QUERY PLAN ${RECHECK_BEACON_TODAY_SQL}`)
@@ -1135,7 +1184,10 @@ describe.skipIf(!hasSqlite())("overflow reservoir", () => {
     f.raw.exec(`UPDATE org_members SET status = 'removed'`);
     expect((await onCloneBeaconCaptureFinalized(f.env, f.db, capId, "live_login", "password_field", { now: T0 + DAY }))[0]!.outcome).toBe("failed");
     f.raw.exec(`UPDATE org_members SET status = 'active'`);
-    const rr = await retryPendingRescues(f.env, f.db, new Date(T0 + DAY + 3_600_000), Date.now() + 30_000);
+    expect(rows(f.raw, "SELECT rescue_last_attempt_at FROM clone_beacon_overflow")).toEqual([{ rescue_last_attempt_at: "2026-12-11 10:00:00" }]);
+    // Inside the 6 h gap: not retried yet.
+    expect(await retryPendingRescues(f.env, f.db, new Date(T0 + DAY + 5 * 3_600_000), Date.now() + 30_000)).toEqual({ retried: 0, errors: [] });
+    const rr = await retryPendingRescues(f.env, f.db, new Date(T0 + DAY + 6 * 3_600_000), Date.now() + 30_000);
     expect(rr).toEqual({ retried: 1, errors: [] });
     expect(rows(f.raw, "SELECT outcome, handled_capture_id, rescue_attempts FROM clone_beacon_overflow")).toEqual([
       { outcome: "rescued", handled_capture_id: capId, rescue_attempts: 1 },
@@ -1155,7 +1207,7 @@ describe.skipIf(!hasSqlite())("overflow reservoir", () => {
     f.raw.exec(`UPDATE org_members SET status = 'removed'`);
     await onCloneBeaconCaptureFinalized(f.env, f.db, capId, "live_login", "password_field", { now: T0 + DAY });
     for (let i = 1; i < CLONE_OVERFLOW_RESCUE_MAX_ATTEMPTS; i++) {
-      expect((await retryPendingRescues(f.env, f.db, new Date(T0 + DAY + i * 3_600_000), Date.now() + 30_000)).retried).toBe(1);
+      expect((await retryPendingRescues(f.env, f.db, new Date(T0 + DAY + i * 7 * 3_600_000), Date.now() + 30_000)).retried).toBe(1);
     }
     expect(rows(f.raw, "SELECT outcome, handled_capture_id, rescue_attempts FROM clone_beacon_overflow")).toEqual([
       { outcome: "failed", handled_capture_id: capId, rescue_attempts: CLONE_OVERFLOW_RESCUE_MAX_ATTEMPTS },
@@ -1164,6 +1216,22 @@ describe.skipIf(!hasSqlite())("overflow reservoir", () => {
     expect((await onCloneBeaconCaptureFinalized(f.env, f.db, capId, "live_login", "password_field", { now: T0 + 2 * DAY }))[0]!.outcome).toBe("already_handled");
     expect(rows(f.raw, "SELECT COUNT(*) AS n FROM alerts")).toEqual([{ n: 0 }]);
     for (const b of f.binds) expect(b.binds, b.sql).toBe(b.placeholders);
+  });
+
+  it("the pending-rescue read is a seek on the partial rescue_pending index; the retry loop stops on the injected clock", async () => {
+    const f = fixture();
+    const plan = (f.raw.prepare(`EXPLAIN QUERY PLAN ${RESCUE_PENDING_SQL}`).all("2026-11-26", "2026-12-10 04:00:00", 5) as Array<{ detail: string }>)
+      .map((x) => x.detail).join("\n");
+    expect(plan).toMatch(/SEARCH o USING INDEX idx_clone_beacon_overflow_rescue_pending/);
+    await sample(f, "late.example");
+    await runCloneOverflowSweep(f.env, f.db, new Date(T0 + DAY), { deadline: Date.now() + 30_000 });
+    f.raw.exec(`UPDATE clone_beacon_overflow SET outcome = 'rescue_pending', rescue_attempts = 1`);
+    f.raw.exec(`UPDATE page_captures SET status = 'captured', page_state = 'live_login', page_state_reason = 'password_field'`);
+    expect(await retryPendingRescues(f.env, f.db, new Date(T0 + DAY), 1_000, () => 5_000)).toEqual({ retried: 0, errors: [] });
+    expect(rows(f.raw, "SELECT outcome FROM clone_beacon_overflow")).toEqual([{ outcome: "rescue_pending" }]);
+    const src = readFileSync(resolve(__dirname, "../src/lib/clone-beacon-sweeps.ts"), "utf8");
+    const body = src.slice(src.indexOf("export async function retryPendingRescues"), src.indexOf("// ─── Re-check sweep (Navigator)"));
+    expect(body).not.toMatch(/Date\.now\(\)/);
   });
 
   it("a pending rescue whose capture is no longer login evidence is settled `failed` without a retry", async () => {

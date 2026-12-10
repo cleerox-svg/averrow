@@ -1057,13 +1057,15 @@ async function runNavigatorImpl(
     }
 
     // ── 2f3. clone beacon sweeps (lib/clone-beacon-sweeps.ts) ──
-    // Hour-only gates (cron-audit rule): the overflow sweep on the UTC hour-1
-    // and hour-2 ticks (finished days' reservoir samples → ≤ 5 target-only
+    // Hour-only gates (cron-audit rule), so each sweep runs on EVERY */5 tick
+    // of its hours: the overflow sweep on the 24 UTC hour-1 / hour-2 ticks a
+    // day (finished days' reservoir samples → ≤ 5 target-only
     // captures per beacon-day, the cap diagnostic's sampled hosts, 14-day
-    // retention), the re-check sweep on the UTC hour-4 / 10 / 16 / 22 ticks
-    // (round-robin over beacons via a KV cursor, ≤ 5 beacons and ≤ 200 host
+    // retention), the re-check sweep on the 48 UTC hour-4 / 10 / 16 / 22
+    // ticks a day (round-robin over beacons via a KV cursor, ≤ 5 beacons and ≤ 200 host
     // rows per beacon per tick; closed hosts with recent clone hits, oldest
-    // first; ≤ 10 per beacon per day). Both retry failed overflow rescues. Both bounded per tick, on the primary, overload-only
+    // first; ≤ 10 per beacon per day). Both retry failed overflow rescues (≤ 5
+    // per tick, ≥ 6 h apart per slot). Both bounded per tick, on the primary, overload-only
     // retries, stop ≤ 8 s or at the soft cap, skipped over it. Never throw.
     {
       const hour = scheduledTime.getUTCHours();

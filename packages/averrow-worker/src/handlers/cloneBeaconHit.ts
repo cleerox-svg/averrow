@@ -638,41 +638,55 @@ export async function recordFirstCloneSighting(
   const url = await queueCloneTargetCapture(writeDb, displayHost, beacon.brand_id, opts.now, opts.deadline, out);
   const captureRef = out.captureId ?? out.existingCaptureId ?? null;
 
-  // Stamps: the host row's alert id + capture id; the capture id in the
-  // STAFF-ONLY note.
+  // Stamps: the host row's alert id + capture id; then (once a deduped
+  // capture is resolved, so the note names the capture that will actually
+  // judge the page) the capture id in the STAFF-ONLY note.
   try {
-    const stmts: D1PreparedStatement[] = [
-      writeDb.prepare(
-        `UPDATE clone_beacon_hosts SET alert_id = ?, capture_id = COALESCE(?, capture_id)
-          WHERE org_id = ? AND brand_id = ? AND host = ?`,
-      ).bind(out.alertId, captureRef, beacon.org_id, beacon.brand_id, host),
-    ];
-    const note = cloneCaptureNote("Clone beacon lead (unverified Referer).", url, out.captureId, out.existingCaptureId);
-    if (note) {
-      stmts.push(writeDb.prepare(
-        `UPDATE alerts SET staff_notes = ? WHERE id = ? AND staff_notes IS NULL`,
-      ).bind(note, out.alertId));
-    }
-    await overloadOnly(() => writeDb.batch(stmts), opts.deadline);
-    // An already-finished existing capture never runs its finalize hook
-    // again: a feed capture of this brand is evaluated now; a target-only
-    // one judged without this brand is replaced by a fresh capture.
-    if (!out.captureId && out.existingCaptureId) {
-      const f = await followDedupedCapture(env, writeDb, out.existingCaptureId, {
-        displayHost, brandId: beacon.brand_id, now: opts.now.getTime(), deadline: opts.deadline,
-        restamp: (id) => writeDb.prepare(
-          `UPDATE clone_beacon_hosts SET capture_id = ? WHERE org_id = ? AND brand_id = ? AND host = ?`,
-        ).bind(id, beacon.org_id, beacon.brand_id, host),
-      });
-      if (f.checks && f.checks.length > 0) out.loginChecks = f.checks;
-      if (f.freshCaptureId) out.refreshedCaptureId = f.freshCaptureId;
-      if (f.errors) out.errors.push(...f.errors);
-    }
+    await overloadOnly(() => writeDb.prepare(
+      `UPDATE clone_beacon_hosts SET alert_id = ?, capture_id = COALESCE(?, capture_id)
+        WHERE org_id = ? AND brand_id = ? AND host = ?`,
+    ).bind(out.alertId, captureRef, beacon.org_id, beacon.brand_id, host).run(), opts.deadline);
   } catch (err) {
     out.errors.push(`stamp: ${errMsg(err)}`);
+    return out;
+  }
+  // An already-finished existing capture never runs its finalize hook
+  // again: a feed capture of this brand is evaluated now; a target-only
+  // one judged without this brand is replaced by a fresh capture.
+  if (!out.captureId && out.existingCaptureId) {
+    const f = await followDedupedCapture(env, writeDb, out.existingCaptureId, {
+      displayHost, brandId: beacon.brand_id, now: opts.now.getTime(), deadline: opts.deadline,
+      restamp: (id) => writeDb.prepare(
+        `UPDATE clone_beacon_hosts SET capture_id = ? WHERE org_id = ? AND brand_id = ? AND host = ?`,
+      ).bind(id, beacon.org_id, beacon.brand_id, host),
+    });
+    if (f.checks && f.checks.length > 0) out.loginChecks = f.checks;
+    if (f.freshCaptureId) out.refreshedCaptureId = f.freshCaptureId;
+    if (f.errors) out.errors.push(...f.errors);
+  }
+  const note = out.refreshedCaptureId
+    ? cloneCaptureNote(CLONE_LEAD_NOTE_PREFIX, url, out.refreshedCaptureId, null)
+    : cloneCaptureNote(CLONE_LEAD_NOTE_PREFIX, url, out.captureId, out.existingCaptureId);
+  if (note) {
+    try {
+      // The lead note goes FIRST: the evaluation above may already have
+      // appended a "shows a login form" note. Written once per alert.
+      await overloadOnly(() => writeDb.prepare(CLONE_LEAD_NOTE_SQL).bind(note, note, out.alertId, CLONE_LEAD_NOTE_PREFIX).run(), opts.deadline);
+    } catch (err) {
+      out.errors.push(`note: ${errMsg(err)}`);
+    }
   }
   return out;
 }
+
+/** Prefix of the first-sighting staff note. */
+const CLONE_LEAD_NOTE_PREFIX = "Clone beacon lead (unverified Referer).";
+/** Put the lead note at the head of staff_notes, once per alert. 4 binds:
+ *  note ×2, alert id, prefix. */
+export const CLONE_LEAD_NOTE_SQL =
+  `UPDATE alerts SET staff_notes = CASE WHEN staff_notes IS NULL OR staff_notes = '' THEN ?
+                                       ELSE ? || char(10) || staff_notes END
+    WHERE id = ? AND (staff_notes IS NULL OR instr(staff_notes, ?) = 0)`;
 
 // ─── Route handler ────────────────────────────────────────────────────
 

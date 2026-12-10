@@ -373,11 +373,13 @@ export const CLONE_OVERFLOW_RESCUE_MAX_ATTEMPTS = 3;
  *  (the per-capture guard is released, so a sweep retry can run) or, on the
  *  last attempt, settle it `failed` and KEEP the guard (a late re-finalize of
  *  the same capture can't start a fourth attempt). SET expressions read the
- *  pre-update row. 7 binds: max attempts, previous guard, max attempts,
- *  beacon, day, slot, capture id. */
+ *  pre-update row. rescue_last_attempt_at spaces the sweeps' retries
+ *  (CLONE_OVERFLOW_RESCUE_RETRY_GAP_HOURS). 8 binds: attempt stamp, max
+ *  attempts, previous guard, max attempts, beacon, day, slot, capture id. */
 export const CLONE_OVERFLOW_RESCUE_FAILED_SQL =
   `UPDATE clone_beacon_overflow
-      SET handled_capture_id = CASE WHEN rescue_attempts + 1 >= ? THEN handled_capture_id ELSE ? END,
+      SET rescue_last_attempt_at = ?,
+          handled_capture_id = CASE WHEN rescue_attempts + 1 >= ? THEN handled_capture_id ELSE ? END,
           rescue_attempts = rescue_attempts + 1,
           outcome = CASE WHEN rescue_attempts + 1 >= ? THEN 'failed' ELSE 'rescue_pending' END
     WHERE beacon_id = ? AND day = ? AND slot = ? AND handled_capture_id = ?`;
@@ -670,7 +672,7 @@ async function rescueOverflowHost(
   const release = async (): Promise<void> => {
     try {
       await overloadOnly(() => db.prepare(CLONE_OVERFLOW_RESCUE_FAILED_SQL)
-        .bind(CLONE_OVERFLOW_RESCUE_MAX_ATTEMPTS, row.handled_capture_id, CLONE_OVERFLOW_RESCUE_MAX_ATTEMPTS, row.beacon_id, row.day, row.slot, captureId).run(), deadline);
+        .bind(sqliteUtc(now), CLONE_OVERFLOW_RESCUE_MAX_ATTEMPTS, row.handled_capture_id, CLONE_OVERFLOW_RESCUE_MAX_ATTEMPTS, row.beacon_id, row.day, row.slot, captureId).run(), deadline);
     } catch (err) {
       errors.push(`release: ${errMsg(err)}`);
     }

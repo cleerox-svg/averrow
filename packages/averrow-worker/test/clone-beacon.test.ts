@@ -896,7 +896,7 @@ describe.skipIf(!hasSqlite())("migration 0354_clone_beacon_overflow", () => {
 });
 
 describe.skipIf(!hasSqlite())("migration 0355_clone_beacon_recheck_rr", () => {
-  it("adds the per-beacon re-check key index (partial, expression) and overflow rescue_attempts (additive, idempotent index)", () => {
+  it("adds the per-beacon re-check key index, the rescue_pending partial index and the rescue_attempts / rescue_last_attempt_at columns (additive, idempotent indexes)", () => {
     const raw = openMigratedDb();
     const idx = raw.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_clone_beacon_hosts_beacon_recheck_key'").get() as { sql: string } | undefined;
     expect(idx?.sql).toMatch(/beacon_id,\s*COALESCE\(last_recapture_at,\s*first_seen\),\s*host/);
@@ -904,6 +904,9 @@ describe.skipIf(!hasSqlite())("migration 0355_clone_beacon_recheck_rr", () => {
     const cols = raw.prepare("PRAGMA table_info(clone_beacon_overflow)").all() as Array<{ name: string; dflt_value: string | null; notnull: number }>;
     const ra = cols.find((c) => c.name === "rescue_attempts");
     expect(ra).toMatchObject({ dflt_value: "0", notnull: 1 });
+    expect(cols.map((c) => c.name)).toContain("rescue_last_attempt_at");
+    const pidx = raw.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_clone_beacon_overflow_rescue_pending'").get() as { sql: string } | undefined;
+    expect(pidx?.sql).toMatch(/WHERE outcome = 'rescue_pending'/);
     const sql = readFileSync(resolve(__dirname, "..", "migrations", "0355_clone_beacon_recheck_rr.sql"), "utf8");
     expect(sql).not.toMatch(/\bDROP\b|\bRENAME\b|ALTER\s+COLUMN/i);
     for (const stmt of splitStatements(sql).filter((x) => /CREATE INDEX/i.test(x))) raw.exec(stmt);
