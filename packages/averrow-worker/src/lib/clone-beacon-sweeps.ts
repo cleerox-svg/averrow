@@ -1,0 +1,640 @@
+/**
+ * Clone beacon — the overflow reservoir and the two Navigator sweeps (the hit
+ * route is handlers/cloneBeaconHit.ts, the capture-state alerts
+ * lib/clone-beacon-alerts.ts, migrations 0351 – 0354).
+ *
+ * 1. OVERFLOW RESERVOIR (anti-blinding of NEW hosts). A beacon claims at most
+ *    CLONE_HOST_DAILY_CAP (20) new clone hosts per UTC day; past it a new host
+ *    raises no alert. An attacker who burns the cap with forged Referers would
+ *    otherwise hide a real clone that appears later that day. So every further
+ *    new host is offered to a reservoir sample of CLONE_OVERFLOW_RESERVOIR_SLOTS
+ *    (10) slots per (beacon, UTC day) — Algorithm R with a crypto-random
+ *    index, so the attacker can't choose which hosts are kept: each host
+ *    offered that day has the same chance (≈ 10 / hosts offered).
+ *    sampleCloneOverflowHost: one counter upsert per offered host (the hit
+ *    route offers a host once per isolate), plus one slot upsert for the
+ *    first 10 hosts and with probability 10 / n after that.
+ *
+ * 2. OVERFLOW SWEEP (Navigator, UTC hours 1 and 2, hour-only gate). For each
+ *    FINISHED day's reservoir (yesterday and the day before), picks up to
+ *    CLONE_OVERFLOW_CAPTURES_PER_DAY (5) slots per beacon-day at random and
+ *    queues a target-only page capture for each; the rest are marked
+ *    `not_selected`. It also rewrites the beacon's daily-cap staff diagnostic
+ *    (agent_outputs) to list up to 10 sampled hosts and the number offered.
+ *    When such a capture is live_login, lib/clone-beacon-alerts.ts claims the
+ *    host (bypassing the cap) and raises the first-sighting alert. Rows older
+ *    than 14 days are deleted (bounded).
+ *
+ * 3. RE-CHECK SWEEP (Navigator, UTC hours 4 / 10 / 16 / 22, hour-only gate).
+ *    Replaces the old hit-triggered re-check: claimed hosts whose alert the
+ *    customer CLOSED and that had clone hits in the last 72 h, walked oldest
+ *    re-check first (never re-checked first), hosts whose last two captures
+ *    were unreachable / parked last. Each is claimed by one atomic UPDATE
+ *    (≤ 10 per beacon per UTC day, ≥ 72 h between re-checks of a host —
+ *    CLONE_HOST_RECHECK_CLAIM_SQL) and gets a fresh target-only capture;
+ *    whether it alerts again is decided by what that capture shows. Hits never
+ *    trigger a re-check directly, so a busy forged host can't jump the queue.
+ *
+ * Both sweeps are bounded per tick, retry D1 overload only, stop at the
+ * caller's deadline and never throw.
+ *
+ * Residuals (honest): the overflow capture runs after the day ends, so a
+ * rescued host alerts up to ~a day late; the reservoir counts a host once
+ * per isolate, so the same forged host reaching several isolates is offered
+ * several times (an attacker can lower a real host's odds by flooding, but
+ * not pick which hosts are kept); a host offered after its beacon-day's
+ * slots were captured is not sampled; past OVERFLOW_SWEEP_MAX_GROUPS_PER_TICK
+ * × the hour-1/2 ticks a backlog of beacon-days waits for the next day's
+ * window (which covers the day before as well) and is otherwise dropped.
+ */
+
+import type { Env } from "../types";
+import { agentOutputsStore } from "../db/agent-outputs";
+import {
+  CLOSED_ALERT_STATUSES,
+  errMsg,
+  evaluateFinishedCloneCapture,
+  overloadOnly,
+  queueCloneTargetCapture,
+  type CloneCaptureLoginResult,
+} from "./clone-beacon-alerts";
+import { CLONE_HOST_DAILY_CAP, utcDayBounds } from "./clone-beacon";
+import { sqliteUtc } from "./contact-rate";
+import { captureTargetKey, captureTargetUrl } from "./page-capture";
+
+// ─── Overflow reservoir ───────────────────────────────────────────────
+
+/** Reservoir slots per (beacon, UTC day). */
+export const CLONE_OVERFLOW_RESERVOIR_SLOTS = 10;
+/** Overflow captures queued per (beacon, UTC day). */
+export const CLONE_OVERFLOW_CAPTURES_PER_DAY = 5;
+/** Overflow rows kept this many days. */
+export const CLONE_OVERFLOW_RETENTION_DAYS = 14;
+
+/** Uniform integer in [0, n) from the platform CSPRNG (rejection sampling,
+ *  no modulo bias). */
+export function cryptoRandomBelow(n: number): number {
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`bad bound: ${n}`);
+  if (n === 1) return 0;
+  const limit = Math.floor(0x1_0000_0000 / n) * n;
+  const buf = new Uint32Array(1);
+  for (;;) {
+    crypto.getRandomValues(buf);
+    const v = buf[0]!;
+    if (v < limit) return v % n;
+  }
+}
+
+/** Count one offered host for (beacon, day); returns the new count. 2 binds. */
+export const CLONE_OVERFLOW_SEEN_SQL =
+  `INSERT INTO clone_beacon_overflow_seen (beacon_id, day, seen) VALUES (?, ?, 1)
+   ON CONFLICT(beacon_id, day) DO UPDATE SET seen = seen + 1
+   RETURNING seen`;
+
+/** Put a host in a slot (insert, or replace the slot's occupant) unless the
+ *  host is already in a slot of that beacon-day, and never once the slot's
+ *  capture was queued / settled. 11 binds. */
+export const CLONE_OVERFLOW_SLOT_UPSERT_SQL =
+  `INSERT INTO clone_beacon_overflow (beacon_id, day, slot, org_id, brand_id, host, display_host, sampled_at)
+   SELECT ?, ?, ?, ?, ?, ?, ?, ?
+    WHERE NOT EXISTS (SELECT 1 FROM clone_beacon_overflow x WHERE x.beacon_id = ? AND x.day = ? AND x.host = ?)
+   ON CONFLICT(beacon_id, day, slot) DO UPDATE SET
+     org_id = excluded.org_id, brand_id = excluded.brand_id, host = excluded.host,
+     display_host = excluded.display_host, sampled_at = excluded.sampled_at
+    WHERE clone_beacon_overflow.capture_queued_at IS NULL AND clone_beacon_overflow.outcome IS NULL`;
+
+export interface OverflowSampleInput {
+  beaconId: string;
+  orgId: number;
+  brandId: string;
+  /** Matching host (no leading www.). */
+  host: string;
+  /** As the browser sent it. */
+  displayHost: string;
+  day: string;
+  now: number;
+  deadline: number;
+}
+
+export interface OverflowSampleResult {
+  /** Hosts offered for the beacon-day so far (this one included); 0 = failed. */
+  seen: number;
+  /** Slot the host was offered to (null = not selected). */
+  slot: number | null;
+  /** The slot write changed a row. */
+  stored: boolean;
+  error?: string;
+}
+
+/**
+ * Offer one past-the-cap new host to its beacon-day's reservoir (Algorithm
+ * R): the n-th host offered goes to slot n-1 while n ≤ K, else to slot r for
+ * a crypto-random r in [0, n) when r < K. Never throws.
+ */
+export async function sampleCloneOverflowHost(
+  writeDb: Pick<D1Database, "prepare">,
+  s: OverflowSampleInput,
+  randomBelow: (n: number) => number = cryptoRandomBelow,
+): Promise<OverflowSampleResult> {
+  const out: OverflowSampleResult = { seen: 0, slot: null, stored: false };
+  try {
+    const row = await overloadOnly(
+      () => writeDb.prepare(CLONE_OVERFLOW_SEEN_SQL).bind(s.beaconId, s.day).first<{ seen: number }>(),
+      s.deadline,
+    );
+    const n = Number(row?.seen ?? 0);
+    out.seen = n;
+    if (n <= 0) return out;
+    const k = CLONE_OVERFLOW_RESERVOIR_SLOTS;
+    const slot = n <= k ? n - 1 : randomBelow(n);
+    if (slot >= k) return out;
+    out.slot = slot;
+    const r = await overloadOnly(
+      () => writeDb.prepare(CLONE_OVERFLOW_SLOT_UPSERT_SQL).bind(
+        s.beaconId, s.day, slot, s.orgId, s.brandId, s.host, s.displayHost, sqliteUtc(s.now),
+        s.beaconId, s.day, s.host,
+      ).run(),
+      s.deadline,
+    );
+    out.stored = Number(r.meta?.changes ?? 0) > 0;
+  } catch (err) {
+    out.error = errMsg(err);
+  }
+  return out;
+}
+
+// ─── Daily-cap staff diagnostic ───────────────────────────────────────
+
+/** Sampled overflow hosts listed in the diagnostic. */
+export const CLONE_CAP_DIAG_MAX_HOSTS = 10;
+
+export interface CloneCapDiagInput {
+  beaconId: string;
+  orgId: number;
+  brandId: string;
+  label: string | null;
+  day: string;
+  /** Overflow hosts sampled that day (display form), once the day is over. */
+  sampledHosts?: string[];
+  /** New hosts offered past the cap that day. */
+  overflowSeen?: number;
+}
+
+/** The deterministic agent_outputs row of a beacon's daily-cap diagnostic. */
+export function cloneBeaconCapDiagRow(d: CloneCapDiagInput): { id: string; summary: string; details: string; brandIds: string } {
+  const tokenPrefix = d.beaconId.slice(0, 8);
+  const label = d.label ? `"${d.label}"` : "(no label)";
+  const hosts = (d.sampledHosts ?? []).slice(0, CLONE_CAP_DIAG_MAX_HOSTS);
+  let summary =
+    `Clone beacon ${label} (org ${d.orgId}, brand ${d.brandId}, token ${tokenPrefix}…) reached its daily cap of ` +
+    `${CLONE_HOST_DAILY_CAP} new clone hosts on ${d.day}. Further new hosts that day raise no alert of their own; ` +
+    `a random sample of them (up to ${CLONE_OVERFLOW_RESERVOIR_SLOTS}) is kept and up to ${CLONE_OVERFLOW_CAPTURES_PER_DAY} ` +
+    `are captured after the day ends, alerting if the page is a live login. A flood of forged Referers can cause this.`;
+  if (d.sampledHosts !== undefined) {
+    summary += ` ${d.overflowSeen ?? 0} new host(s) offered past the cap; sampled: ${hosts.length > 0 ? hosts.join(", ") : "none"}.`;
+  }
+  const details = JSON.stringify({
+    org_id: d.orgId, brand_id: d.brandId, token_prefix: tokenPrefix, label: d.label, day: d.day,
+    daily_cap: CLONE_HOST_DAILY_CAP,
+    ...(d.sampledHosts !== undefined ? { overflow_seen: d.overflowSeen ?? 0, sampled_overflow_hosts: hosts } : {}),
+  });
+  return {
+    id: `diag_clone_beacon_cap_${d.day}_${d.orgId}_${tokenPrefix}`,
+    summary,
+    details,
+    brandIds: JSON.stringify([d.brandId]),
+  };
+}
+
+/** Insert (first sighting of the cap) or rewrite (the overflow sweep) the
+ *  daily-cap diagnostic. Throws on a D1 error. */
+export async function writeCloneBeaconCapDiag(env: Env, d: CloneCapDiagInput, mode: "insert" | "upsert"): Promise<void> {
+  const r = cloneBeaconCapDiagRow(d);
+  const db = await agentOutputsStore(env);
+  const conflict = mode === "insert"
+    ? "ON CONFLICT(id) DO NOTHING"
+    : "ON CONFLICT(id) DO UPDATE SET summary = excluded.summary, details = excluded.details";
+  await db.prepare(
+    `INSERT INTO agent_outputs (id, agent_id, type, summary, severity, details, related_brand_ids, created_at)
+     VALUES (?, 'clone_beacon', 'diagnostic', ?, 'medium', ?, ?, datetime('now'))
+     ${conflict}`,
+  ).bind(r.id, r.summary, r.details, r.brandIds).run();
+}
+
+// ─── Overflow sweep (Navigator) ───────────────────────────────────────
+
+/** UTC hours whose Navigator ticks run the overflow sweep (hour-only gate). */
+export const OVERFLOW_SWEEP_HOURS: readonly number[] = [1, 2];
+export function isCloneOverflowSweepHour(hour: number): boolean {
+  return OVERFLOW_SWEEP_HOURS.includes(hour);
+}
+/** Beacon-days handled per tick (≤ 5 captures each). */
+export const OVERFLOW_SWEEP_MAX_GROUPS_PER_TICK = 4;
+/** Rows deleted per table per tick by the retention step. */
+export const OVERFLOW_RETENTION_BATCH = 500;
+
+interface OverflowSlotRow {
+  beacon_id: string;
+  day: string;
+  slot: number;
+  org_id: number;
+  brand_id: string;
+  host: string;
+  display_host: string;
+  capture_queued_at: string | null;
+  outcome: string | null;
+}
+
+export interface CloneOverflowSweepResult {
+  groups: number;
+  queued: number;
+  deduped: number;
+  not_selected: number;
+  already_claimed: number;
+  revoked: number;
+  diagnostics: number;
+  login_checks: number;
+  purged: number;
+  errors: string[];
+}
+
+function dayOffset(today: string, days: number): string {
+  return new Date(Date.parse(`${today}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+}
+
+/** Fisher–Yates with the CSPRNG. */
+function shuffle<T>(xs: T[], randomBelow: (n: number) => number): T[] {
+  const a = xs.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = randomBelow(i + 1);
+    [a[i], a[j]] = [a[j]!, a[i]!];
+  }
+  return a;
+}
+
+/**
+ * One tick of the overflow sweep: for finished beacon-days (yesterday and
+ * the day before) with unsettled slots, pick up to 5 slots at random per
+ * beacon-day and queue their captures, settle the rest, rewrite the cap
+ * diagnostic; then bounded retention. Never throws.
+ */
+export async function runCloneOverflowSweep(
+  env: Env,
+  writeDb: D1Database,
+  now: Date,
+  opts: { deadline: number; maxGroups?: number; randomBelow?: (n: number) => number; clock?: () => number },
+): Promise<CloneOverflowSweepResult> {
+  const out: CloneOverflowSweepResult = {
+    groups: 0, queued: 0, deduped: 0, not_selected: 0, already_claimed: 0, revoked: 0, diagnostics: 0, login_checks: 0, purged: 0, errors: [],
+  };
+  const clock = opts.clock ?? Date.now;
+  const rand = opts.randomBelow ?? cryptoRandomBelow;
+  const today = sqliteUtc(now.getTime()).slice(0, 10);
+  try {
+    const groups = await writeDb.prepare(
+      `SELECT DISTINCT beacon_id, day FROM clone_beacon_overflow
+        WHERE day >= ? AND day < ? AND outcome IS NULL
+        ORDER BY day, beacon_id LIMIT ?`,
+    ).bind(dayOffset(today, -2), today, opts.maxGroups ?? OVERFLOW_SWEEP_MAX_GROUPS_PER_TICK)
+      .all<{ beacon_id: string; day: string }>();
+    for (const g of groups.results ?? []) {
+      if (clock() >= opts.deadline) break;
+      out.groups++;
+      await sweepOverflowGroup(env, writeDb, g.beacon_id, g.day, now, opts.deadline, rand, out);
+    }
+  } catch (err) {
+    out.errors.push(`groups: ${errMsg(err)}`);
+  }
+  if (clock() < opts.deadline) {
+    const cutoff = dayOffset(today, -CLONE_OVERFLOW_RETENTION_DAYS);
+    for (const table of ["clone_beacon_overflow", "clone_beacon_overflow_seen"] as const) {
+      try {
+        const r = await overloadOnly(() => writeDb.prepare(
+          `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE day < ? LIMIT ?)`,
+        ).bind(cutoff, OVERFLOW_RETENTION_BATCH).run(), opts.deadline);
+        out.purged += Number(r.meta?.changes ?? 0);
+      } catch (err) {
+        out.errors.push(`purge ${table}: ${errMsg(err)}`);
+      }
+    }
+  }
+  return out;
+}
+
+async function sweepOverflowGroup(
+  env: Env,
+  writeDb: D1Database,
+  beaconId: string,
+  day: string,
+  now: Date,
+  deadline: number,
+  rand: (n: number) => number,
+  out: CloneOverflowSweepResult,
+): Promise<void> {
+  const settle = (slot: number, outcome: string): D1PreparedStatement =>
+    writeDb.prepare(
+      `UPDATE clone_beacon_overflow SET outcome = ? WHERE beacon_id = ? AND day = ? AND slot = ? AND outcome IS NULL`,
+    ).bind(outcome, beaconId, day, slot);
+  try {
+    const slots = (await writeDb.prepare(
+      `SELECT beacon_id, day, slot, org_id, brand_id, host, display_host, capture_queued_at, outcome
+         FROM clone_beacon_overflow WHERE beacon_id = ? AND day = ? ORDER BY slot`,
+    ).bind(beaconId, day).all<OverflowSlotRow>()).results ?? [];
+    const beacon = await writeDb.prepare(
+      `SELECT label, revoked_at FROM clone_beacons WHERE id = ?`,
+    ).bind(beaconId).first<{ label: string | null; revoked_at: string | null }>();
+    const pending = slots.filter((s) => s.outcome === null);
+    if (!beacon || beacon.revoked_at !== null) {
+      if (pending.length > 0) await overloadOnly(() => writeDb.batch(pending.map((s) => settle(s.slot, "beacon_revoked"))), deadline);
+      out.revoked += pending.length;
+      return;
+    }
+
+    // Staff diagnostic: the sampled hosts and how many were offered.
+    const first = slots[0];
+    if (first) {
+      try {
+        const seen = await writeDb.prepare(
+          `SELECT seen FROM clone_beacon_overflow_seen WHERE beacon_id = ? AND day = ?`,
+        ).bind(beaconId, day).first<{ seen: number }>();
+        await writeCloneBeaconCapDiag(env, {
+          beaconId, orgId: Number(first.org_id), brandId: first.brand_id, label: beacon.label, day,
+          sampledHosts: slots.map((s) => s.display_host), overflowSeen: Number(seen?.seen ?? slots.length),
+        }, "upsert");
+        out.diagnostics++;
+      } catch (err) {
+        out.errors.push(`diagnostic: ${errMsg(err)}`);
+      }
+    }
+
+    let budget = CLONE_OVERFLOW_CAPTURES_PER_DAY - slots.filter((s) => s.capture_queued_at !== null).length;
+    for (const s of shuffle(pending, rand)) {
+      if (budget <= 0) {
+        await overloadOnly(() => settle(s.slot, "not_selected").run(), deadline);
+        out.not_selected++;
+        continue;
+      }
+      // A host claimed since (e.g. the next day, under the cap) is handled by
+      // its own row.
+      const claimed = await writeDb.prepare(
+        `SELECT 1 AS ok FROM clone_beacon_hosts WHERE org_id = ? AND brand_id = ? AND host = ?`,
+      ).bind(s.org_id, s.brand_id, s.host).first<{ ok: number }>();
+      if (claimed) {
+        await overloadOnly(() => settle(s.slot, "already_claimed").run(), deadline);
+        out.already_claimed++;
+        continue;
+      }
+      const q: { captureId: string | null; existingCaptureId?: string | null; errors: string[] } = { captureId: null, errors: [] };
+      await queueCloneTargetCapture(writeDb, s.display_host, now, deadline, q);
+      const ref = q.captureId ?? q.existingCaptureId ?? null;
+      if (!ref) {
+        if (q.errors.length === 0) {
+          // No capturable URL for the host: settle it (never retried).
+          await overloadOnly(() => settle(s.slot, "invalid_host").run(), deadline);
+          continue;
+        }
+        // Not queued (an error): left unsettled, so a later tick retries.
+        out.errors.push(...q.errors.map((e) => `${s.host}: ${e}`));
+        continue;
+      }
+      await overloadOnly(() => writeDb.prepare(
+        `UPDATE clone_beacon_overflow SET capture_id = ?, capture_queued_at = ?, outcome = 'queued'
+          WHERE beacon_id = ? AND day = ? AND slot = ?`,
+      ).bind(ref, sqliteUtc(now.getTime()), beaconId, day, s.slot).run(), deadline);
+      budget--;
+      if (q.captureId) {
+        out.queued++;
+      } else {
+        // Deduped to an existing capture of the page: it may have finished.
+        out.deduped++;
+        const checks: CloneCaptureLoginResult[] = await evaluateFinishedCloneCapture(env, writeDb, ref, now.getTime(), deadline);
+        out.login_checks += checks.length;
+      }
+    }
+  } catch (err) {
+    out.errors.push(`${beaconId.slice(0, 8)}/${day}: ${errMsg(err)}`);
+  }
+}
+
+// ─── Re-check sweep (Navigator) ───────────────────────────────────────
+
+/** UTC hours whose Navigator ticks run the re-check sweep (hour-only gate). */
+export const RECHECK_SWEEP_HOURS: readonly number[] = [4, 10, 16, 22];
+export function isCloneRecheckSweepHour(hour: number): boolean {
+  return RECHECK_SWEEP_HOURS.includes(hour);
+}
+/** A host is re-checked (re-captured) at most once per this many hours. */
+export const RECHECK_HOST_INTERVAL_HOURS = 72;
+/** Re-check captures per beacon per UTC day. */
+export const RECHECK_DAILY_CAP_PER_BEACON = 10;
+/** The re-check's capture ignores captures of the page older than this. */
+export const RECHECK_CAPTURE_DEDUP_HOURS = 12;
+/** Only hosts with clone hits in this window are re-checked. */
+export const RECHECK_RECENT_HITS_HOURS = 72;
+/** Candidates read per tick, and re-checks queued per tick. */
+export const RECHECK_SWEEP_CANDIDATES = 30;
+export const RECHECK_SWEEP_MAX_PER_TICK = 10;
+
+/**
+ * Claim a re-check for one claimed host, atomically: the host's alert is
+ * CLOSED by the customer, its last re-check (if any) is ≥ 72 h old, and the
+ * host's beacon has queued fewer than RECHECK_DAILY_CAP_PER_BEACON re-checks
+ * this UTC day (bounded range seek on idx_clone_beacon_hosts_beacon_recapture,
+ * correlated on the row's own beacon_id). One statement, so concurrent
+ * ticks can't overshoot either bound. 11 binds: stamp, org, brand, host,
+ * the two closed statuses, the 72 h cutoff, day start, day end, cap, cap.
+ */
+export const CLONE_HOST_RECHECK_CLAIM_SQL =
+  `UPDATE clone_beacon_hosts SET last_recapture_at = ?
+    WHERE org_id = ? AND brand_id = ? AND host = ?
+      AND alert_id IS NOT NULL
+      AND (SELECT a.status FROM alerts a WHERE a.id = clone_beacon_hosts.alert_id) IN (?, ?)
+      AND (last_recapture_at IS NULL OR last_recapture_at <= ?)
+      AND (SELECT COUNT(*) FROM (
+             SELECT 1 FROM clone_beacon_hosts x
+              WHERE x.beacon_id = clone_beacon_hosts.beacon_id
+                AND x.last_recapture_at >= ? AND x.last_recapture_at < ?
+              LIMIT ?)) < ?`;
+
+export function cloneHostRecheckClaimStmt(
+  db: Pick<D1Database, "prepare">,
+  c: { orgId: number; brandId: string; host: string; now: number; dailyCap?: number; intervalHours?: number },
+): D1PreparedStatement {
+  const cap = c.dailyCap ?? RECHECK_DAILY_CAP_PER_BEACON;
+  const stamp = sqliteUtc(c.now);
+  const cutoff = sqliteUtc(c.now - (c.intervalHours ?? RECHECK_HOST_INTERVAL_HOURS) * 3_600_000);
+  const { start, end } = utcDayBounds(stamp.slice(0, 10));
+  const [closedA, closedB] = CLOSED_ALERT_STATUSES;
+  return db.prepare(CLONE_HOST_RECHECK_CLAIM_SQL).bind(
+    stamp, c.orgId, c.brandId, c.host, closedA, closedB, cutoff, start, end, cap, cap,
+  );
+}
+
+/**
+ * Re-check candidates: claimed hosts with a CLOSED alert, not re-checked in
+ * 72 h, with clone hits since the hits-day cutoff (PK seek on
+ * clone_beacon_hits). Walked in last_recapture_at order on the partial
+ * idx_clone_beacon_hosts_recheck (NULL — never re-checked — first), pinned
+ * so the LIMIT stops the walk. 6 binds: 72 h cutoff, the two closed
+ * statuses, hits-day cutoff, limit.
+ */
+export const RECHECK_SWEEP_CANDIDATES_SQL =
+  `SELECT h.org_id, h.brand_id, h.host, h.beacon_id, COALESCE(h.display_host, h.host) AS display_host,
+          h.last_recapture_at
+     FROM clone_beacon_hosts h INDEXED BY idx_clone_beacon_hosts_recheck
+    WHERE h.alert_id IS NOT NULL
+      AND (h.last_recapture_at IS NULL OR h.last_recapture_at <= ?)
+      AND (SELECT a.status FROM alerts a WHERE a.id = h.alert_id) IN (?, ?)
+      AND EXISTS (SELECT 1 FROM clone_beacon_hits x
+                   WHERE x.beacon_id = h.beacon_id AND x.host = h.host AND x.day >= ? AND x.kind = 'clone')
+    ORDER BY h.last_recapture_at ASC
+    LIMIT ?`;
+
+/** The host's last two captures (idx_page_captures_target_created). */
+export const RECHECK_LAST_CAPTURES_SQL =
+  `SELECT page_state FROM page_captures WHERE target_key = ? ORDER BY created_at DESC LIMIT 2`;
+
+/** Page states that mean "nothing there": a host whose last two captures were
+ *  one of these is re-checked after every other candidate. */
+const DEAD_PAGE_STATES: readonly string[] = ["unreachable", "parked_or_empty"];
+
+interface RecheckCandidate {
+  org_id: number;
+  brand_id: string;
+  host: string;
+  beacon_id: string;
+  display_host: string;
+  last_recapture_at: string | null;
+}
+
+export interface RecheckResult {
+  host: string;
+  outcome: "queued" | "failed";
+  captureId?: string | null;
+  existingCaptureId?: string | null;
+  deprioritized?: boolean;
+  loginChecks?: CloneCaptureLoginResult[];
+  errors?: string[];
+}
+
+export interface CloneRecheckSweepResult {
+  candidates: number;
+  deprioritized: number;
+  not_due: number;
+  results: RecheckResult[];
+  errors: string[];
+}
+
+/**
+ * One tick of the re-check sweep. Never throws.
+ */
+export async function runCloneRecheckSweep(
+  env: Env,
+  writeDb: D1Database,
+  now: Date,
+  opts: { deadline: number; maxPerTick?: number; clock?: () => number },
+): Promise<CloneRecheckSweepResult> {
+  const out: CloneRecheckSweepResult = { candidates: 0, deprioritized: 0, not_due: 0, results: [], errors: [] };
+  const clock = opts.clock ?? Date.now;
+  const nowMs = now.getTime();
+  const max = opts.maxPerTick ?? RECHECK_SWEEP_MAX_PER_TICK;
+  let cands: RecheckCandidate[];
+  try {
+    const [closedA, closedB] = CLOSED_ALERT_STATUSES;
+    const res = await writeDb.prepare(RECHECK_SWEEP_CANDIDATES_SQL).bind(
+      sqliteUtc(nowMs - RECHECK_HOST_INTERVAL_HOURS * 3_600_000), closedA, closedB,
+      sqliteUtc(nowMs - RECHECK_RECENT_HITS_HOURS * 3_600_000).slice(0, 10), RECHECK_SWEEP_CANDIDATES,
+    ).all<RecheckCandidate>();
+    cands = res.results ?? [];
+  } catch (err) {
+    out.errors.push(`candidates: ${errMsg(err)}`);
+    return out;
+  }
+  out.candidates = cands.length;
+
+  // Lower priority for hosts whose last two captures found nothing.
+  const dead = new Set<RecheckCandidate>();
+  for (const c of cands) {
+    if (clock() >= opts.deadline) break;
+    try {
+      const url = captureTargetUrl(null, c.display_host);
+      const key = url ? captureTargetKey(url) : null;
+      if (!key) continue;
+      const rows = (await writeDb.prepare(RECHECK_LAST_CAPTURES_SQL).bind(key).all<{ page_state: string | null }>()).results ?? [];
+      if (rows.length === 2 && rows.every((r) => r.page_state !== null && DEAD_PAGE_STATES.includes(r.page_state))) dead.add(c);
+    } catch { /* unknown history: normal priority */ }
+  }
+  out.deprioritized = dead.size;
+  const ordered = [...cands.filter((c) => !dead.has(c)), ...cands.filter((c) => dead.has(c))];
+
+  const capped = new Set<string>();
+  let queued = 0;
+  for (const c of ordered) {
+    if (queued >= max || clock() >= opts.deadline) break;
+    if (capped.has(c.beacon_id)) continue;
+    const r = await recheckCloneHost(env, writeDb, c, nowMs, opts.deadline, dead.has(c));
+    if (r === null) {
+      // Not claimed: the beacon's daily cap (or a concurrent tick). Either
+      // way nothing more for this beacon in this tick.
+      out.not_due++;
+      capped.add(c.beacon_id);
+      continue;
+    }
+    out.results.push(r);
+    if (r.outcome === "queued") queued++;
+  }
+  return out;
+}
+
+/** Claim, queue the capture, point the host row at it (or un-stamp so a
+ *  later tick retries). null = not claimed. Never throws. */
+async function recheckCloneHost(
+  env: Env,
+  writeDb: D1Database,
+  c: RecheckCandidate,
+  now: number,
+  deadline: number,
+  deprioritized: boolean,
+): Promise<RecheckResult | null> {
+  const stampedAt = sqliteUtc(now);
+  try {
+    const r = await overloadOnly(
+      () => cloneHostRecheckClaimStmt(writeDb, { orgId: Number(c.org_id), brandId: c.brand_id, host: c.host, now }).run(),
+      deadline,
+    );
+    if (Number(r.meta?.changes ?? 0) !== 1) return null;
+  } catch (err) {
+    return { host: c.host, outcome: "failed", errors: [`claim: ${errMsg(err)}`] };
+  }
+  const out: RecheckResult & { captureId: string | null; errors: string[] } = {
+    host: c.host, outcome: "failed", captureId: null, errors: [], ...(deprioritized ? { deprioritized } : {}),
+  };
+  await queueCloneTargetCapture(writeDb, c.display_host, new Date(now), deadline, out, RECHECK_CAPTURE_DEDUP_HOURS);
+  const ref = out.captureId ?? out.existingCaptureId ?? null;
+  if (!ref) {
+    try {
+      await overloadOnly(() => writeDb.prepare(
+        `UPDATE clone_beacon_hosts SET last_recapture_at = ?
+          WHERE org_id = ? AND brand_id = ? AND host = ? AND last_recapture_at = ?`,
+      ).bind(c.last_recapture_at, c.org_id, c.brand_id, c.host, stampedAt).run(), deadline);
+    } catch (err) {
+      out.errors.push(`release: ${errMsg(err)}`);
+    }
+    return out;
+  }
+  try {
+    await overloadOnly(() => writeDb.prepare(
+      `UPDATE clone_beacon_hosts SET capture_id = ? WHERE org_id = ? AND brand_id = ? AND host = ?`,
+    ).bind(ref, c.org_id, c.brand_id, c.host).run(), deadline);
+    out.outcome = "queued";
+  } catch (err) {
+    out.errors.push(`stamp: ${errMsg(err)}`);
+    return out;
+  }
+  if (!out.captureId && out.existingCaptureId) {
+    const checks = await evaluateFinishedCloneCapture(env, writeDb, out.existingCaptureId, now, deadline);
+    if (checks.length > 0) out.loginChecks = checks;
+  }
+  const { errors, ...rest } = out;
+  return errors.length > 0 ? out : rest;
+}

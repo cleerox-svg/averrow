@@ -47,6 +47,15 @@ import { purgeExpiredEmailRoutingEvents, type EmailRoutingPurgeResult } from '..
 import { purgeExpiredContactRate, type ContactRatePurgeResult } from '../lib/contact-rate';
 import { runCloneBeaconHitsRetention, type CloneBeaconHitsRetentionResult } from '../lib/clone-beacon';
 import { store } from '../lib/db-registry';
+import { getWriteDb } from '../lib/db';
+import {
+  isCloneOverflowSweepHour,
+  isCloneRecheckSweepHour,
+  runCloneOverflowSweep,
+  runCloneRecheckSweep,
+  type CloneOverflowSweepResult,
+  type CloneRecheckSweepResult,
+} from '../lib/clone-beacon-sweeps';
 import { runDmarcRollupCatchUp, type DmarcRollupCatchUpResult } from '../lib/dmarc-source-rollup';
 import { purgeExpiredDmarcData, type DmarcPurgeResult } from '../lib/dmarc-retention';
 import { drainAlertBackfillQueue, type AlertBackfillDrainResult } from '../lib/alert-backfill';
@@ -797,6 +806,10 @@ interface NavigatorImplResult {
   contactRatePurgeResult: ContactRatePurgeResult | null;
   /** clone_beacon_hits 180-day retention — hour-0 ticks only. */
   cloneBeaconHitsPurgeResult: CloneBeaconHitsRetentionResult | null;
+  /** Clone-beacon overflow sweep — UTC hours 1 and 2 only. */
+  cloneOverflowSweepResult: CloneOverflowSweepResult | null;
+  /** Clone-beacon re-check sweep — UTC hours 4 / 10 / 16 / 22 only. */
+  cloneRecheckSweepResult: CloneRecheckSweepResult | null;
   /** DMARC rollup catch-up — every tick; null when skipped (soft cap). */
   dmarcRollupCatchUpResult: DmarcRollupCatchUpResult | null;
   /** DMARC aggregate-report retention — every tick; null when skipped. */
@@ -828,6 +841,8 @@ async function runNavigatorImpl(
   let emailRoutingPurgeResult: EmailRoutingPurgeResult | null = null;
   let contactRatePurgeResult: ContactRatePurgeResult | null = null;
   let cloneBeaconHitsPurgeResult: CloneBeaconHitsRetentionResult | null = null;
+  let cloneOverflowSweepResult: CloneOverflowSweepResult | null = null;
+  let cloneRecheckSweepResult: CloneRecheckSweepResult | null = null;
   let dmarcRollupCatchUpResult: DmarcRollupCatchUpResult | null = null;
   let dmarcPurgeResult: DmarcPurgeResult | null = null;
   let alertBackfillDrainResult: AlertBackfillDrainResult | null = null;
@@ -1039,6 +1054,25 @@ async function runNavigatorImpl(
     // the primary otherwise; a backlog continues next hour-0 tick. Never throws.
     if (scheduledTime.getUTCHours() === 0 && !isOverCap()) {
       cloneBeaconHitsPurgeResult = await runCloneBeaconHitsRetention(store(env, 'core'), scheduledTime.toISOString());
+    }
+
+    // ── 2f3. clone beacon sweeps (lib/clone-beacon-sweeps.ts) ──
+    // Hour-only gates (cron-audit rule): the overflow sweep on the UTC hour-1
+    // and hour-2 ticks (finished days' reservoir samples → ≤ 5 target-only
+    // captures per beacon-day, the cap diagnostic's sampled hosts, 14-day
+    // retention), the re-check sweep on the UTC hour-4 / 10 / 16 / 22 ticks
+    // (closed hosts with recent clone hits, oldest re-check first, ≤ 10 per
+    // beacon per day). Both bounded per tick, on the primary, overload-only
+    // retries, stop ≤ 8 s or at the soft cap, skipped over it. Never throw.
+    {
+      const hour = scheduledTime.getUTCHours();
+      const sweepDeadline = () => Math.min(Date.now() + 8_000, start + NAVIGATOR_SOFT_CAP_MS);
+      if (isCloneOverflowSweepHour(hour) && !isOverCap()) {
+        cloneOverflowSweepResult = await runCloneOverflowSweep(env, getWriteDb(env, { bookmark: null }), scheduledTime, { deadline: sweepDeadline() });
+      }
+      if (isCloneRecheckSweepHour(hour) && !isOverCap()) {
+        cloneRecheckSweepResult = await runCloneRecheckSweep(env, getWriteDb(env, { bookmark: null }), scheduledTime, { deadline: sweepDeadline() });
+      }
     }
 
     // ── 2g. DMARC aggregate-report retention (reports/records/sources 180d,
@@ -1574,6 +1608,8 @@ async function runNavigatorImpl(
     emailRoutingPurgeResult,
     contactRatePurgeResult,
     cloneBeaconHitsPurgeResult,
+    cloneOverflowSweepResult,
+    cloneRecheckSweepResult,
     dmarcRollupCatchUpResult,
     dmarcPurgeResult,
     alertBackfillDrainResult,
@@ -1849,6 +1885,26 @@ export const navigatorAgent: AgentModule = {
         summary: `clone-beacon-hits-expiry: deleted=${cb.deleted} batches=${cb.batches} more=${cb.more_remaining ? 'yes' : 'no'}${cb.error ? ` err="${cb.error.slice(0, 120)}"` : ''}`,
         severity: cb.error ? 'medium' : 'info',
         details: { ...cb },
+      });
+    }
+
+    // Clone beacon sweeps — only when they did something or failed.
+    const co = result.cloneOverflowSweepResult;
+    if (co && (co.groups + co.purged > 0 || co.errors.length > 0)) {
+      agentOutputs.push({
+        type: 'diagnostic',
+        summary: `clone-beacon-overflow-sweep: groups=${co.groups} queued=${co.queued} deduped=${co.deduped} not_selected=${co.not_selected} purged=${co.purged}${co.errors.length ? ` err="${co.errors[0]!.slice(0, 120)}"` : ''}`,
+        severity: co.errors.length ? 'medium' : 'info',
+        details: { ...co, errors: co.errors.slice(0, 10) },
+      });
+    }
+    const cr = result.cloneRecheckSweepResult;
+    if (cr && (cr.results.length > 0 || cr.errors.length > 0)) {
+      agentOutputs.push({
+        type: 'diagnostic',
+        summary: `clone-beacon-recheck-sweep: candidates=${cr.candidates} queued=${cr.results.filter((r) => r.outcome === 'queued').length} deprioritized=${cr.deprioritized} not_due=${cr.not_due}${cr.errors.length ? ` err="${cr.errors[0]!.slice(0, 120)}"` : ''}`,
+        severity: cr.errors.length || cr.results.some((r) => r.outcome === 'failed') ? 'medium' : 'info',
+        details: { candidates: cr.candidates, deprioritized: cr.deprioritized, not_due: cr.not_due, results: cr.results.slice(0, 10), errors: cr.errors.slice(0, 10) },
       });
     }
 

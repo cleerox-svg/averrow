@@ -6,6 +6,7 @@
 import { describe, it, expect } from "vitest";
 import { classifyCapturePage, containsWordOutsideFederated, LOGIN_PAGE_REASON, type PageStateInput } from "../src/lib/page-capture-state";
 import {
+  BEACON_IMPERSONATION_SQL,
   IMPERSONATION_SQL,
   TITLE_ONLY_BRAND_WORDS,
   brandImpersonationTarget,
@@ -94,6 +95,28 @@ describe.skipIf(!hasSqlite())("loadImpersonationContext (real SQLite)", () => {
     // Index-only access: threats PK, brands PK, idx_safe_domains_brand.
     const plan = raw.prepare(`EXPLAIN QUERY PLAN ${IMPERSONATION_SQL}`).all("t1").map((x) => String((x as { detail: string }).detail)).join(" | ");
     expect(plan).not.toMatch(/SCAN (t|b|s)\b/);
+  });
+
+  it("a TARGET-ONLY capture (no threat) is judged against the clone beacon's brand — host row or overflow slot", async () => {
+    const raw = openDerivedDb(["threats", "brands", "brand_safe_domains", "clone_beacon_hosts", "clone_beacon_overflow"],
+      { indexes: ["idx_clone_beacon_hosts_capture", "idx_clone_beacon_overflow_capture", "idx_safe_domains_brand"] });
+    raw.exec(`INSERT INTO brands (id, name, canonical_domain, source, tier) VALUES
+      ('b1', 'Acme', 'acme.com', 'manual', 'customer'), ('b2', 'Globex', 'globex.com', 'manual', 'customer')`);
+    raw.exec(`INSERT INTO clone_beacon_hosts (org_id, brand_id, host, beacon_id, first_seen, capture_id) VALUES (7, 'b1', 'evil.example', 'bk', '2026-12-10 00:00:00', 'pc_host')`);
+    raw.exec(`INSERT INTO clone_beacon_overflow (beacon_id, day, slot, org_id, brand_id, host, display_host, sampled_at, capture_id)
+      VALUES ('bk', '2026-12-10', 0, 8, 'b2', 'late.example', 'late.example', '2026-12-10 05:00:00', 'pc_slot')`);
+    const db = d1FromSqlite(raw);
+    const host = await loadImpersonationContext(db, null, "pc_host");
+    expect(host.error).toBeNull();
+    expect(host.context.targets).toHaveLength(1);
+    expect(host.context.targets[0]).toMatchObject({ kind: "brand", officialHosts: ["acme.com"] });
+    expect((await loadImpersonationContext(db, null, "pc_slot")).context.targets[0]).toMatchObject({ names: expect.arrayContaining(["globex.com"]) });
+    expect((await loadImpersonationContext(db, null, "pc_none")).context).toEqual({ targets: [] });
+    // A threat capture still reads the threat's brand, never the beacon's.
+    expect((await loadImpersonationContext(db, "t_missing", "pc_host")).context).toEqual({ targets: [] });
+    const plan = raw.prepare(`EXPLAIN QUERY PLAN ${BEACON_IMPERSONATION_SQL}`).all("pc_host", "pc_host", 5).map((x) => String((x as { detail: string }).detail)).join(" | ");
+    expect(plan).toMatch(/idx_clone_beacon_hosts_capture/);
+    expect(plan).toMatch(/idx_clone_beacon_overflow_capture/);
   });
 });
 

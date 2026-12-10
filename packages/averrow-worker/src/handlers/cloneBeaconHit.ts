@@ -1,6 +1,8 @@
 /**
  * GET /r/<token>.gif — the clone beacon hit route (the detection library is
- * lib/clone-beacon.ts, migrations 0351 + 0352).
+ * lib/clone-beacon.ts, the capture-state alerts lib/clone-beacon-alerts.ts,
+ * the overflow reservoir + Navigator sweeps lib/clone-beacon-sweeps.ts,
+ * migrations 0351 – 0354).
  *
  * Response contract (security review, mandatory): EVERY request — a live
  * token, an unknown, revoked or malformed one, a rate-limited client —
@@ -36,7 +38,13 @@
  *      brand must be in org_brands for its org (else `brand_not_owned`,
  *      nothing claimed) → per-beacon daily new-host cap (20, read on the
  *      PRIMARY; the first time a beacon hits its cap in a UTC day one staff
- *      diagnostic is written to agent_outputs) → atomic claim. A claim that
+ *      diagnostic is written to agent_outputs; every further new host of the
+ *      day is offered ONCE per isolate to the beacon-day's reservoir sample —
+ *      sampleCloneOverflowHost, 10 slots, crypto-random, so an attacker who
+ *      burns the cap can't pick which later hosts are kept; Navigator's
+ *      overflow sweep captures up to 5 of them after the day ends and a
+ *      live_login capture claims the host past the cap and alerts) → atomic
+ *      claim. A claim that
  *      changes 0 rows is told apart by one PK read: the host already claimed
  *      (`claim_not_won`, memoized) vs the cap filled by a concurrent isolate
  *      (`claim_cap_reached`, not memoized). The claim winner records the
@@ -48,15 +56,11 @@
  *      claim (then the host backs off 10 min in the isolate). A claim whose
  *      own response is lost is left in place (alert_id NULL, no alert) — a
  *      lost claim response is indistinguishable from a lost race;
- *   8. re-check closed hosts (bounded): for every CLONE key the flush wrote
- *      whose host is already claimed and whose alert the customer closed
- *      (resolved / false_positive), queue a fresh target-only capture — at
- *      most once per host per 72 h and at most 10 per beacon per UTC day,
- *      both inside one atomic UPDATE (CLONE_HOST_RECHECK_CLAIM_SQL). Whether
- *      the host alerts again is decided by what that capture SHOWS, not by
- *      how many hits arrive: lib/clone-beacon-alerts.ts raises ONE new alert
- *      per capture that finds a login form (an attacker can't burn it
- *      without serving a phishing page).
+ *   8. hits never re-check a host. Claimed hosts whose alert the customer
+ *      closed are re-checked by Navigator's re-check sweep
+ *      (lib/clone-beacon-sweeps.ts: round-robin, ≤ 10 per beacon per UTC
+ *      day, ≥ 72 h apart), and whether a host alerts again is decided by what
+ *      that capture SHOWS (live_login), not by how many hits arrive.
  * Visitor buckets are HMAC digests of the /24 or /48, counted per isolate and
  * summed across isolates — an UPPER bound that one attacker can inflate, so
  * they are counters only and gate nothing.
@@ -90,8 +94,6 @@
 import type { Env } from "../types";
 import {
   BeaconRequestLimiter,
-  CLONE_BEACON_OTHER_HOST,
-  CLONE_HOST_DAILY_CAP,
   CloneBeaconHitCoalescer,
   type BeaconHitKind,
   type CloneBeaconHitsDelta,
@@ -107,7 +109,6 @@ import {
   lookupCloneBeacon,
   parseBeaconPath,
   preclassifyBeaconHit,
-  utcDayBounds,
   verifyBeaconToken,
   visitorBucketHash,
   type BrandOfficialRow,
@@ -115,7 +116,6 @@ import {
 import {
   CLONE_BEACON_ALERT_TYPE,
   CLONE_BEACON_SOURCE_TYPE,
-  CLOSED_ALERT_STATUSES,
   buildCloneBeaconAlertContent,
   cloneBeaconEventData,
   cloneCaptureNote,
@@ -126,16 +126,15 @@ import {
   queueCloneTargetCapture,
   type CloneCaptureLoginResult,
 } from "../lib/clone-beacon-alerts";
+import { sampleCloneOverflowHost, writeCloneBeaconCapDiag, type OverflowSampleResult } from "../lib/clone-beacon-sweeps";
 import { sqliteUtc } from "../lib/contact-rate";
 import { getReadSession, getWriteDb } from "../lib/db";
 import { pageFetchHostStaticBlockReason } from "../lib/url-guard";
 import { createAlert } from "../lib/alerts";
 import { resolveAlertUserForOrg } from "../lib/alert-recipient";
-import { agentOutputsStore } from "../db/agent-outputs";
 
 export {
   CLONE_BEACON_SOURCE_TYPE,
-  CLOSED_ALERT_STATUSES,
   buildCloneBeaconAlertContent,
   defangHost,
   type CloneBeaconAlertDetails,
@@ -184,9 +183,8 @@ export const CLAIM_RELEASE_BACKOFF_MS = 10 * 60_000;
 const ownershipMemo = new Map<string, { owned: boolean; at: number }>();
 const OWNERSHIP_MEMO_TTL_MS = 10 * 60_000;
 
-/** (org|brand|host) → last re-check evaluation in this isolate. */
-const recheckMemo = new Map<string, number>();
-const RECHECK_MEMO_TTL_MS = 10 * 60_000;
+/** (beacon|day|host) already offered to the overflow reservoir in this isolate. */
+const overflowMemo = new Set<string>();
 
 /** (beacon|day) whose daily-cap diagnostic was handled in this isolate. */
 const capDiagMemo = new Set<string>();
@@ -207,7 +205,7 @@ export function resetCloneBeaconHitState(): void {
   claimMemo.clear();
   releasedMemo.clear();
   ownershipMemo.clear();
-  recheckMemo.clear();
+  overflowMemo.clear();
   capDiagMemo.clear();
   defaultState.limiter = new BeaconRequestLimiter();
   defaultState.coalescer = new CloneBeaconHitCoalescer();
@@ -219,14 +217,6 @@ export function resetCloneBeaconHitState(): void {
 export const CLONE_BEACON_WORK_BUDGET_MS = 20_000;
 /** Deltas written per flush (one D1 batch); the rest stay due for the next hit. */
 export const CLONE_BEACON_FLUSH_MAX_DELTAS = 50;
-/** Flushed clone keys evaluated for a re-check per call. */
-export const RECHECK_EVAL_MAX_PER_FLUSH = 5;
-/** A host is re-checked (re-captured) at most once per this many hours. */
-export const RECHECK_HOST_INTERVAL_HOURS = 72;
-/** Re-check captures per beacon per UTC day. */
-export const RECHECK_DAILY_CAP_PER_BEACON = 10;
-/** The re-check's capture ignores captures of the page older than this. */
-export const RECHECK_CAPTURE_DEDUP_HOURS = 12;
 
 export type CloneBeaconHitOutcome =
   | "rate_limited"
@@ -253,7 +243,8 @@ export interface CloneBeaconHitResult {
   flushed?: number;
   flushError?: string;
   firstSighting?: FirstSightingResult;
-  rechecks?: RecheckResult[];
+  /** A past-the-cap new host offered to the overflow reservoir. */
+  overflow?: OverflowSampleResult;
 }
 
 export interface CloneBeaconHitDeps {
@@ -380,31 +371,13 @@ export async function processCloneBeaconHit(
     if (f.written.length > 0 || f.error) result.flushed = f.written.length;
     if (f.error) result.flushError = f.error;
 
-    // 7. First clone sighting.
-    let claimedKey: string | null = null;
+    // 7. First clone sighting (or, past the daily cap, the overflow reservoir).
     if (kind === "clone") {
       const claim = await claimCloneHost(env, writeDb, readDb, beacon, host, displayHost || host, day, now, deadline, deps.waitUntil);
       result.outcome = claim.outcome ?? result.outcome;
       if (claim.firstSighting) result.firstSighting = claim.firstSighting;
-      if (claim.outcome === "claimed") claimedKey = `${beacon.org_id}|${beacon.brand_id}|${host}`;
+      if (claim.overflow) result.overflow = claim.overflow;
     }
-
-    // 8. Re-check closed hosts that keep receiving clone hits (flushed clone keys only).
-    const rechecks: RecheckResult[] = [];
-    let evaluated = 0;
-    for (const d of f.written) {
-      if (evaluated >= RECHECK_EVAL_MAX_PER_FLUSH || clock() >= deadline) break;
-      if (d.kind !== "clone" || !d.owner || d.host === CLONE_BEACON_OTHER_HOST || !d.host) continue;
-      const key = `${d.owner.orgId}|${d.owner.brandId}|${d.host}`;
-      if (key === claimedKey) continue;
-      const at = recheckMemo.get(key);
-      if (at !== undefined && now - at < RECHECK_MEMO_TTL_MS) continue;
-      boundedPut(recheckMemo, key, now);
-      evaluated++;
-      const r = await maybeRecheckCloneHost(env, writeDb, d, now, deadline);
-      if (r) rechecks.push(r);
-    }
-    if (rechecks.length > 0) result.rechecks = rechecks;
     return result;
   } catch {
     return { outcome: "error" };
@@ -417,6 +390,29 @@ interface ClaimOutcome {
   /** undefined = nothing decided (a read failed): the hit stays `counted`. */
   outcome?: CloneBeaconHitOutcome;
   firstSighting?: FirstSightingResult;
+  overflow?: OverflowSampleResult;
+}
+
+/** Past the daily cap: note the cap (once per beacon-day) and offer the host
+ *  to the reservoir once per isolate. Never throws. */
+async function capReached(
+  env: Env,
+  writeDb: D1Database,
+  beacon: CloneBeaconRecord,
+  host: string,
+  displayHost: string,
+  day: string,
+  now: number,
+  deadline: number,
+): Promise<ClaimOutcome> {
+  await noteCloneBeaconCapReached(env, beacon, day);
+  const key = `${beacon.id}|${day}|${host}`;
+  if (overflowMemo.has(key)) return { outcome: "claim_cap_reached" };
+  boundedAdd(overflowMemo, key);
+  const overflow = await sampleCloneOverflowHost(writeDb, {
+    beaconId: beacon.id, orgId: beacon.org_id, brandId: beacon.brand_id, host, displayHost, day, now, deadline,
+  });
+  return { outcome: "claim_cap_reached", overflow };
 }
 
 /** Steps 7a-7f for a `clone` hit. Never throws. */
@@ -454,8 +450,7 @@ async function claimCloneHost(
     // again atomically.
     try {
       if (await cloneHostDailyCapReached(writeDb, beacon.id, day)) {
-        await noteCloneBeaconCapReached(env, beacon, day);
-        return { outcome: "claim_cap_reached" };
+        return await capReached(env, writeDb, beacon, host, displayHost, day, now, deadline);
       }
     } catch {
       return {}; // can't check the cap → don't claim
@@ -490,8 +485,7 @@ async function claimCloneHost(
       } catch {
         return {};
       }
-      await noteCloneBeaconCapReached(env, beacon, day);
-      return { outcome: "claim_cap_reached" };
+      return await capReached(env, writeDb, beacon, host, displayHost, day, now, deadline);
     }
     boundedPut(claimMemo, memoKey, now);
 
@@ -531,10 +525,12 @@ export function cloneBeaconCapDiagKvKey(beaconId: string, day: string): string {
 /**
  * The first time a beacon reaches its daily new-host cap in a UTC day, write
  * ONE staff-visible diagnostic (agent_outputs, agents telemetry family via
- * agentOutputsStore). At most once per beacon per day: an in-isolate memo,
- * then a KV stamp (2-day TTL), then a deterministic row id with INSERT OR
- * IGNORE. Best effort; never throws. Names the beacon by label + org + brand
- * and only the first 8 token characters.
+ * agentOutputsStore; row built by lib/clone-beacon-sweeps.ts
+ * cloneBeaconCapDiagRow — Navigator's overflow sweep later rewrites it with
+ * up to 10 sampled overflow hosts). At most once per beacon per day: an
+ * in-isolate memo, then a KV stamp (2-day TTL), then a deterministic row id
+ * with ON CONFLICT DO NOTHING. Best effort; never throws. Names the beacon by
+ * label + org + brand and only the first 8 token characters.
  */
 export async function noteCloneBeaconCapReached(env: Env, beacon: CloneBeaconRecord, day: string): Promise<boolean> {
   const memo = `${beacon.id}|${day}`;
@@ -544,21 +540,9 @@ export async function noteCloneBeaconCapReached(env: Env, beacon: CloneBeaconRec
     const kvKey = cloneBeaconCapDiagKvKey(beacon.id, day);
     if ((await env.CACHE.get(kvKey)) !== null) return false;
     await env.CACHE.put(kvKey, "1", { expirationTtl: 2 * 86_400 });
-    const tokenPrefix = beacon.id.slice(0, 8);
-    const label = beacon.label ? `"${beacon.label}"` : "(no label)";
-    const summary =
-      `Clone beacon ${label} (org ${beacon.org_id}, brand ${beacon.brand_id}, token ${tokenPrefix}…) reached its daily cap of ` +
-      `${CLONE_HOST_DAILY_CAP} new clone hosts on ${day}. Further new hosts today are counted but raise no alert. ` +
-      `A flood of forged Referers can cause this; hosts already claimed are still counted and re-checked.`;
-    const details = JSON.stringify({
-      org_id: beacon.org_id, brand_id: beacon.brand_id, token_prefix: tokenPrefix, label: beacon.label, day,
-      daily_cap: CLONE_HOST_DAILY_CAP,
-    });
-    const db = await agentOutputsStore(env);
-    await db.prepare(
-      `INSERT OR IGNORE INTO agent_outputs (id, agent_id, type, summary, severity, details, related_brand_ids, created_at)
-       VALUES (?, 'clone_beacon', 'diagnostic', ?, 'medium', ?, ?, datetime('now'))`,
-    ).bind(`diag_clone_beacon_cap_${day}_${beacon.org_id}_${tokenPrefix}`, summary, details, JSON.stringify([beacon.brand_id])).run();
+    await writeCloneBeaconCapDiag(env, {
+      beaconId: beacon.id, orgId: beacon.org_id, brandId: beacon.brand_id, label: beacon.label, day,
+    }, "insert");
     return true;
   } catch {
     return false;
@@ -668,129 +652,6 @@ export async function recordFirstCloneSighting(
     out.errors.push(`stamp: ${errMsg(err)}`);
   }
   return out;
-}
-
-// ─── Re-check closed hosts (bounded) ──────────────────────────────────
-
-export interface RecheckResult {
-  host: string;
-  outcome: "not_due" | "queued" | "failed";
-  captureId?: string | null;
-  existingCaptureId?: string | null;
-  loginChecks?: CloneCaptureLoginResult[];
-  errors?: string[];
-}
-
-/**
- * Claim a re-check for one claimed host, atomically: the host's alert is
- * CLOSED by the customer, its last re-check (if any) is ≥ 72 h old, and the
- * host's beacon has queued fewer than RECHECK_DAILY_CAP_PER_BEACON re-checks
- * this UTC day (bounded range seek on idx_clone_beacon_hosts_beacon_recapture,
- * correlated on the row's own beacon_id). One statement, so concurrent
- * isolates can't overshoot either bound. 11 binds: stamp, org, brand, host,
- * the two closed statuses, the 72 h cutoff, day start, day end, cap, cap.
- */
-export const CLONE_HOST_RECHECK_CLAIM_SQL =
-  `UPDATE clone_beacon_hosts SET last_recapture_at = ?
-    WHERE org_id = ? AND brand_id = ? AND host = ?
-      AND alert_id IS NOT NULL
-      AND (SELECT a.status FROM alerts a WHERE a.id = clone_beacon_hosts.alert_id) IN (?, ?)
-      AND (last_recapture_at IS NULL OR last_recapture_at <= ?)
-      AND (SELECT COUNT(*) FROM (
-             SELECT 1 FROM clone_beacon_hosts x
-              WHERE x.beacon_id = clone_beacon_hosts.beacon_id
-                AND x.last_recapture_at >= ? AND x.last_recapture_at < ?
-              LIMIT ?)) < ?`;
-
-export function cloneHostRecheckClaimStmt(
-  db: Pick<D1Database, "prepare">,
-  c: { orgId: number; brandId: string; host: string; now: number; dailyCap?: number; intervalHours?: number },
-): D1PreparedStatement {
-  const cap = c.dailyCap ?? RECHECK_DAILY_CAP_PER_BEACON;
-  const stamp = sqliteUtc(c.now);
-  const cutoff = sqliteUtc(c.now - (c.intervalHours ?? RECHECK_HOST_INTERVAL_HOURS) * 3_600_000);
-  const { start, end } = utcDayBounds(stamp.slice(0, 10));
-  const [closedA, closedB] = CLOSED_ALERT_STATUSES;
-  return db.prepare(CLONE_HOST_RECHECK_CLAIM_SQL).bind(
-    stamp, c.orgId, c.brandId, c.host, closedA, closedB, cutoff, start, end, cap, cap,
-  );
-}
-
-/**
- * A flush wrote a clone row for `d.host`. If the host is claimed, its alert
- * closed, and the re-check bounds allow (CLONE_HOST_RECHECK_CLAIM_SQL), queue
- * a fresh target-only capture and point the host row at it — whether the
- * host alerts again is decided when THAT capture finalizes
- * (lib/clone-beacon-alerts.ts). Returns null when nothing was due (most
- * calls). When the capture can't be queued the stamp is cleared so a later
- * flush retries. Never throws.
- */
-export async function maybeRecheckCloneHost(
-  env: Env,
-  writeDb: D1Database,
-  d: CloneBeaconHitsDelta,
-  now: number,
-  deadline: number,
-): Promise<RecheckResult | null> {
-  const owner = d.owner;
-  if (!owner) return null;
-  let stampedAt: string;
-  try {
-    const stmt = cloneHostRecheckClaimStmt(writeDb, { orgId: owner.orgId, brandId: owner.brandId, host: d.host, now });
-    stampedAt = sqliteUtc(now);
-    const r = await overloadOnly(() => stmt.run(), deadline);
-    if (Number(r.meta?.changes ?? 0) !== 1) return null;
-  } catch (err) {
-    return { host: d.host, outcome: "failed", errors: [`claim: ${errMsg(err)}`] };
-  }
-
-  const out: RecheckResult & { captureId: string | null; errors: string[] } = {
-    host: d.host, outcome: "failed", captureId: null, errors: [],
-  };
-  let displayHost = d.host;
-  try {
-    const row = await writeDb.prepare(
-      `SELECT COALESCE(display_host, host) AS display_host FROM clone_beacon_hosts WHERE org_id = ? AND brand_id = ? AND host = ?`,
-    ).bind(owner.orgId, owner.brandId, d.host).first<{ display_host: string }>();
-    if (row?.display_host) displayHost = row.display_host;
-  } catch { /* fall back to the matching host */ }
-
-  await queueCloneTargetCapture(writeDb, displayHost, new Date(now), deadline, out, RECHECK_CAPTURE_DEDUP_HOURS);
-  const captureRef = out.captureId ?? out.existingCaptureId ?? null;
-  if (!captureRef) {
-    // Nothing to watch: un-stamp so a later flush retries (bounded by the
-    // in-isolate re-check memo).
-    try {
-      await overloadOnly(
-        () => writeDb.prepare(
-          `UPDATE clone_beacon_hosts SET last_recapture_at = NULL
-            WHERE org_id = ? AND brand_id = ? AND host = ? AND last_recapture_at = ?`,
-        ).bind(owner.orgId, owner.brandId, d.host, stampedAt).run(),
-        deadline,
-      );
-    } catch (err) {
-      out.errors.push(`release: ${errMsg(err)}`);
-    }
-    return out;
-  }
-  try {
-    await overloadOnly(
-      () => writeDb.prepare(
-        `UPDATE clone_beacon_hosts SET capture_id = ? WHERE org_id = ? AND brand_id = ? AND host = ?`,
-      ).bind(captureRef, owner.orgId, owner.brandId, d.host).run(),
-      deadline,
-    );
-    out.outcome = "queued";
-  } catch (err) {
-    out.errors.push(`stamp: ${errMsg(err)}`);
-    return out;
-  }
-  if (!out.captureId && out.existingCaptureId) {
-    const checks = await evaluateFinishedCloneCapture(env, writeDb, out.existingCaptureId, now, deadline);
-    if (checks.length > 0) out.loginChecks = checks;
-  }
-  const { errors, ...rest } = out;
-  return errors.length > 0 ? out : rest;
 }
 
 // ─── Route handler ────────────────────────────────────────────────────

@@ -245,15 +245,17 @@ export interface AutoCaptureItem {
  * hence INSERT OR IGNORE. 10 + NO_AUTO_CAPTURE_FEEDS.size binds.
  *
  * `threatId` null = a TARGET-ONLY capture (the clone beacon's unverified
- * first sighting, handlers/cloneBeaconHit.ts): the two threat probes match
- * nothing (`= NULL`), so only the target dedup applies — against ANY recent
- * capture of the target (a feed capture already covers the page). The row
+ * first sighting, handlers/cloneBeaconHit.ts, and lib/clone-beacon-sweeps.ts'
+ * re-checks / overflow captures): the two threat probes match nothing
+ * (`= NULL`), so only the target dedup applies — against any recent capture
+ * of the target that did not FAIL (a feed capture already covers the page;
+ * a failed one showed nothing). The row
  * has no re-capture chain and is never takedown evidence: a target-only row
  * neither suppresses a threat's enqueue (the threat path's target dedup
  * ignores `threat_id IS NULL` rows) nor links to takedowns
  * (linkCaptureEvidence / CATCHUP_SQL skip it). `id` lets a caller know the
  * new row's id. `targetDedupHours` overrides the target dedup window
- * (default CAPTURE_TARGET_DEDUP_DAYS) — the beacon's re-alert asks for a
+ * (default CAPTURE_TARGET_DEDUP_DAYS) — the beacon's re-check asks for a
  * fresh capture of a page last rendered days ago.
  */
 export function enqueueAutoCaptureStmt(
@@ -268,8 +270,9 @@ export function enqueueAutoCaptureStmt(
   const key = captureTargetKey(targetUrl) ?? targetUrl;
   const dedupSince = d1Ts(new Date(now.getTime() - targetDedupHours * 3_600_000));
   // Threat path: only threat-backed captures dedup the target (a residual
-  // filter on the idx_page_captures_target_created walk).
-  const targetOnlyFilter = threatId === null ? "" : " AND threat_id IS NOT NULL";
+  // filter on the idx_page_captures_target_created walk). Target-only path:
+  // a FAILED capture of the page doesn't count (it showed nothing to judge).
+  const targetOnlyFilter = threatId === null ? " AND status <> 'failed'" : " AND threat_id IS NOT NULL";
   return db.prepare(
     `INSERT OR IGNORE INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at)
      SELECT ?, ?, ?, ?, 'queued', 0, ?, ?
@@ -280,9 +283,10 @@ export function enqueueAutoCaptureStmt(
 }
 
 /**
- * The newest capture of `targetUrl`'s target created within the last
- * `withinHours` (the row a deduped target-only enqueue lost to), or null.
- * One seek on idx_page_captures_target_created.
+ * The newest non-failed capture of `targetUrl`'s target created within the
+ * last `withinHours` (the row a deduped target-only enqueue lost to — the
+ * same `status <> 'failed'` filter as that dedup), or null. One seek on
+ * idx_page_captures_target_created.
  */
 export async function recentCaptureIdForTarget(
   db: Pick<D1Database, "prepare">,
@@ -293,7 +297,7 @@ export async function recentCaptureIdForTarget(
   const key = captureTargetKey(targetUrl) ?? targetUrl;
   const since = d1Ts(new Date(now.getTime() - withinHours * 3_600_000));
   const row = await db.prepare(
-    `SELECT id FROM page_captures WHERE target_key = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1`,
+    `SELECT id FROM page_captures WHERE target_key = ? AND created_at >= ? AND status <> 'failed' ORDER BY created_at DESC LIMIT 1`,
   ).bind(key, since).first<{ id: string }>();
   return row?.id ?? null;
 }
@@ -408,8 +412,10 @@ export function recaptureReservedSlots(limit: number): number {
  *           likely to vanish);
  *   tier 3  the remaining re-captures, oldest first;
  *   tier 4  automatic TARGET-ONLY captures (threat_id NULL — the clone
- *           beacon's leads), newest first: behind every feed first capture
- *           and re-capture, so a flood of beacon leads can't starve them.
+ *           beacon's leads), OLDEST first (FIFO, so a flood of newer leads
+ *           can't keep an older one waiting forever): behind every feed
+ *           first capture and re-capture, so a flood of beacon leads can't
+ *           starve them.
  * So up to `reserved` slots go to re-captures whenever any are queued, a
  * slot they don't need goes to first captures, and re-captures fill any slot
  * first captures leave. 3 binds: claimed_at, reserved, limit.
@@ -431,7 +437,7 @@ export const CLAIM_SQL =
             FROM page_captures
            WHERE status = 'queued') q
          ORDER BY CASE WHEN q.cls = 1 AND q.rn > ? THEN 3 ELSE q.cls END,
-                  CASE WHEN q.cls = 1 THEN q.queued_at END ASC,
+                  CASE WHEN q.cls IN (1, 4) THEN q.queued_at END ASC,
                   q.queued_at DESC, q.id
          LIMIT ?)
     RETURNING id, threat_id, target_url, attempts, requested_by, queued_at, target_key,
@@ -1953,7 +1959,7 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
         let impersonation: ImpersonationContext | null = null;
         if ((raw.passwordFields ?? 0) > 0) {
           const { loadImpersonationContext } = await import("./page-capture-impersonation");
-          const imp = await loadImpersonationContext(db, row.threat_id);
+          const imp = await loadImpersonationContext(db, row.threat_id, row.id);
           if (imp.error) stats.impersonation_errors++;
           impersonation = imp.context;
         }
@@ -1977,16 +1983,24 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
         } catch (err) {
           console.warn(`[page-capture] evidence link failed for ${row.id}: ${err instanceof Error ? err.message : String(err)}`);
         }
-        // A capture that shows a login form may be a clone-beacon host's
-        // latest capture (usually its own target-only capture; sometimes a
-        // feed capture a beacon enqueue was deduped to): re-check that host's
-        // alert (lib/clone-beacon-alerts.ts). Nothing at all for pages without
-        // a login form; else one seek on the partial idx_clone_beacon_hosts_capture
-        // (empty for any capture no beacon host points at). Never throws.
-        if (isCloneLoginCapture(state, reason, raw.passwordFields ?? 0)) {
+        // A LIVE login page (live_login: a password field on a page naming
+        // the brand — for a target-only capture the clone beacon's brand —
+        // or a kit match) may be a clone-beacon host's latest capture
+        // (usually its own target-only capture; sometimes a feed capture a
+        // beacon enqueue was deduped to) or an overflow slot's capture: act
+        // on that host's alert (lib/clone-beacon-alerts.ts). Nothing at all
+        // for other pages; else two seeks on partial indexes (empty for any
+        // capture no beacon host / slot points at). Its retry deadline is
+        // clipped to what is left of this run's budget. Never throws.
+        if (isCloneLoginCapture(state)) {
           try {
+            const nowMs = clock().getTime();
             const { onCloneBeaconCaptureFinalized } = await import("./clone-beacon-alerts");
-            await onCloneBeaconCaptureFinalized(env, db, row.id, state, reason, raw.passwordFields ?? 0, { now: clock().getTime() });
+            await onCloneBeaconCaptureFinalized(env, db, row.id, state, reason, {
+              now: nowMs,
+              deadline: cloneHookDeadline(nowMs, startedAt.getTime()),
+              threatId: row.threat_id,
+            });
           } catch { /* best effort: the capture is stored */ }
         }
         await afterCapture(db, row, state, reason, clock(), stats);
@@ -2019,12 +2033,21 @@ export async function runPageCapture(env: Env, opts: PageCaptureRunOptions = {})
   return stats;
 }
 
-/** Does a finalized TARGET-ONLY capture show a login form (the clone-beacon
- *  re-check gate, re-exported as clone-beacon-alerts isCloneLoginEvidence)?
- *  live_login, or other / login_page with a password field; other /
- *  redirected_to_official_idp (the vendor's own page) never counts. Pure. */
-export function isCloneLoginCapture(state: string | null | undefined, reason: string | null | undefined, passwordFields: number): boolean {
-  return state === "live_login" || (state === "other" && reason === "login_page" && passwordFields > 0);
+/** Does a finalized capture count as a clone-beacon LOGIN page (the gate of
+ *  every beacon alert driven by a capture, re-exported as clone-beacon-alerts
+ *  isCloneLoginEvidence)? live_login only: a password field on a page naming
+ *  the impersonated brand (for a target-only capture, the beacon's brand —
+ *  page-capture-impersonation loadImpersonationContext), or a kit match.
+ *  other / login_page (a password field on a page naming nobody) never
+ *  counts. Pure. */
+export function isCloneLoginCapture(state: string | null | undefined): boolean {
+  return state === "live_login";
+}
+
+/** The clone-beacon finalize hook's retry deadline: 20 s, clipped to the end
+ *  of the capture run's budget (CAPTURE_RUN_BUDGET_MS from `runStartMs`). */
+export function cloneHookDeadline(nowMs: number, runStartMs: number): number {
+  return Math.min(nowMs + 20_000, runStartMs + CAPTURE_RUN_BUDGET_MS);
 }
 
 /** Telemetry-only completion event (target_agent NULL — no dispatch). */

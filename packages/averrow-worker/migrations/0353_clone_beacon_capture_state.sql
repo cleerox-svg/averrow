@@ -2,8 +2,7 @@
 -- to 0351 / 0352; still no creation route, so no clone_beacons rows exist in
 -- prod). Additive only: three ADD COLUMNs and two indexes on
 -- clone_beacon_hosts. Core tables only (not telemetry), so no
--- migrations-telemetry/ mirror. 0352's realerted_at / realert_alert_id are
--- no longer written (left in place, never dropped).
+-- migrations-telemetry/ mirror.
 
 -- The host's latest page capture (page_captures.id): normally its own
 -- target-only capture (threat_id NULL), or the existing capture of the page a

@@ -1,36 +1,52 @@
 /**
  * Clone beacon — alert text, alert lookups and the CAPTURE-STATE-driven
- * re-alert (the hit route is handlers/cloneBeaconHit.ts, the detection
- * helpers lib/clone-beacon.ts, migrations 0351 / 0352 / 0353).
+ * alerts (the hit route is handlers/cloneBeaconHit.ts, the detection helpers
+ * lib/clone-beacon.ts, the Navigator sweeps lib/clone-beacon-sweeps.ts,
+ * migrations 0351 – 0354).
  *
  * Why capture state, not visitor counts: a beacon hit's Referer, IP and
  * User-Agent are all attacker-controlled, and visitor buckets are per-isolate
  * sums that one attacker can mint. A signal an attacker can burn cheaply
- * (forged hits) must never decide whether a closed host can alert again.
- * What an attacker can't fake without actually serving a phishing page is
- * what Averrow's own browser sees when it renders https://<host>/. So:
+ * (forged hits) must never decide whether a host alerts beyond its first
+ * sighting. What an attacker can't fake without actually serving a phishing
+ * page is what Averrow's own browser sees when it renders https://<host>/:
  *
- *   - every clone host's TARGET-ONLY page capture id is stored on its
+ *   - the only capture verdict that counts is `live_login`
+ *     (isCloneLoginEvidence): a password field on a page that names the
+ *     beacon's brand — a target-only capture is judged against the beacon's
+ *     brand (page-capture-impersonation loadImpersonationContext) — or a
+ *     phishing-kit rule match. A bare password field (other / login_page)
+ *     never counts. When a host points at a FEED capture (an enqueue that
+ *     deduped to it), that capture counts only if its threat targets the
+ *     host row's brand;
+ *   - every clone host's latest TARGET-ONLY page capture id is stored on its
  *     clone_beacon_hosts row (capture_id, migration 0353): at the first
- *     sighting, and at every bounded re-check (the hit route queues one when
- *     a claimed host whose alert the customer closed keeps receiving clone
- *     hits — at most once per host per 72 h, at most 10 per beacon per UTC
- *     day; CLONE_HOST_RECHECK_CLAIM_SQL);
- *   - when such a capture finalizes (lib/page-capture.ts runPageCapture calls
- *     onCloneBeaconCaptureFinalized for any capture whose page shows a login
- *     form — isCloneLoginEvidence; normally the host's own target-only
- *     capture, but a beacon enqueue deduped to an in-flight feed capture
- *     points the host at that one), the host rows
- *     pointing at it are found by one partial-index seek and, at most once per
- *     capture (login_notified_capture_id):
- *       * the host's alert is still OPEN → a staff note is appended to it
- *         (severity is not changed: these alerts are already `high`);
- *       * the customer CLOSED it (resolved / false_positive), or there is
- *         none → ONE new alert "the host you closed now serves a login form".
- *         A later capture can alert again; there is no lifetime one-shot.
- *         When createAlert dedupes (an open alert for the host already
- *         exists, e.g. one whose insert response was lost) the existing alert
- *         is resolved by a bounded idx_alerts_source read and noted instead.
+ *     sighting, and at every re-check (Navigator's re-check sweep — closed
+ *     hosts that keep receiving clone hits; lib/clone-beacon-sweeps.ts);
+ *   - every overflow slot (a new host past the daily cap, reservoir-sampled;
+ *     clone_beacon_overflow, migration 0354) that the overflow sweep picked
+ *     stores its capture id the same way;
+ *   - when a live_login capture finalizes (lib/page-capture.ts runPageCapture
+ *     → onCloneBeaconCaptureFinalized), the host rows and overflow slots
+ *     pointing at it are found by two partial-index seeks and, at most once
+ *     per capture (login_notified_capture_id / handled_capture_id):
+ *       * host alert still OPEN → a staff note is appended to it (severity
+ *         is not changed: these alerts are already `high`);
+ *       * host alert CLOSED by the customer (resolved / false_positive) →
+ *         ONE new alert "the host you closed now serves a login form". A
+ *         later capture can alert again; there is no lifetime one-shot;
+ *       * host alert MISSING (no alert row) → ONE alert with first-sighting
+ *         wording ("copy of your login page found on …");
+ *       * overflow slot → the host is claimed (bypassing the daily cap; the
+ *         claim's first_seen is the slot's sampled_at, so it never uses a
+ *         slot of today's cap) and the same first-sighting alert is raised.
+ *     When createAlert dedupes (an open alert for the host already exists,
+ *     e.g. one whose insert response was lost) the existing alert is
+ *     resolved by a bounded idx_alerts_source read and noted instead.
+ *
+ * Residual: when one target-only capture is shared by host rows of several
+ * brands (two orgs claimed the same host), a page naming ANY of those brands
+ * is live_login for all of them.
  *
  * Customer-facing text defangs the host (`evil[.]com`): title, summary and
  * the event data createAlert hands to webhooks / integrations. The raw host
@@ -121,6 +137,24 @@ export function buildCloneBeaconLoginAlertContent(
       `You closed an earlier alert for ${shown}. Visitors' browsers keep reporting your login page there, and Averrow's own ` +
       `capture of the page now shows a login form. ${shown} is not one of your verified domains: review it as a likely copy of your login page.`,
     details,
+  };
+}
+
+/** First-sighting text backed by Averrow's own capture: a host whose alert
+ *  row is missing, and an overflow host rescued past the daily cap. The page
+ *  capture showed a live login form for the brand. */
+export function buildCloneBeaconCapturedLoginContent(
+  host: string,
+  firstSeen: string,
+  label: string | null,
+): { title: string; summary: string; details: CloneBeaconAlertDetails } {
+  const shown = defangHost(host);
+  return {
+    title: `Copy of your login page found on ${shown}`,
+    summary:
+      `A visitor's browser reported that your login page was served from ${shown}, and Averrow's own capture of the page shows ` +
+      `a login form for your brand. ${shown} is not one of your verified domains: review it as a likely copy of your login page.`,
+    details: { host, first_seen: firstSeen, beacon_label: label, verification: "login_form_captured" },
   };
 }
 
@@ -220,37 +254,57 @@ export function cloneCaptureNote(prefix: string, url: string | null, captureId: 
 export async function evaluateFinishedCloneCapture(env: Env, db: D1Database, captureId: string, now: number, deadline: number): Promise<CloneCaptureLoginResult[]> {
   try {
     const row = await db.prepare(
-      `SELECT status, page_state, page_state_reason, has_password_field FROM page_captures WHERE id = ?`,
-    ).bind(captureId).first<{ status: string; page_state: string | null; page_state_reason: string | null; has_password_field: number | null }>();
+      `SELECT status, page_state, page_state_reason, threat_id FROM page_captures WHERE id = ?`,
+    ).bind(captureId).first<{ status: string; page_state: string | null; page_state_reason: string | null; threat_id: string | null }>();
     if (!row || (row.status !== "captured" && row.status !== "blocked")) return [];
-    return await onCloneBeaconCaptureFinalized(env, db, captureId, row.page_state, row.page_state_reason, Number(row.has_password_field ?? 0), {
-      now, deadline,
+    return await onCloneBeaconCaptureFinalized(env, db, captureId, row.page_state, row.page_state_reason, {
+      now, deadline, threatId: row.threat_id,
     });
   } catch {
     return [];
   }
 }
 
-// ─── Capture-state re-alert ───────────────────────────────────────────
+// ─── Capture-state alerts ─────────────────────────────────────────────
 
-/** Does a finalized capture show a login form? live_login, or other /
- *  login_page with a password field (other / redirected_to_official_idp —
- *  the vendor's own sign-in page — never counts). One definition, in
- *  page-capture.ts, so the finalize loop's gate and this module agree. */
+/** Does a finalized capture count as a clone login page? live_login only
+ *  (a password field on a page naming the brand, or a kit match). One
+ *  definition, in page-capture.ts, so the finalize loop's gate and this
+ *  module agree. */
 export const isCloneLoginEvidence = isCloneLoginCapture;
 
+/** A FEED capture (threat_id set) counts for a beacon row only when its
+ *  threat targets that row's brand; a target-only capture (threat NULL) was
+ *  already judged against the beacon's brand. 2 binds: threat id ×2. */
+function threatBrandMatchSql(alias: string): string {
+  return `(? IS NULL OR EXISTS (SELECT 1 FROM threats t WHERE t.id = ? AND t.target_brand_id = ${alias}.brand_id))`;
+}
+
 /** Host rows whose latest capture is `capture_id` (partial index
- *  idx_clone_beacon_hosts_capture), with their alert's status. */
+ *  idx_clone_beacon_hosts_capture), with their alert's status. 4 binds:
+ *  capture id, threat id ×2, limit. */
 export const CLONE_HOSTS_BY_CAPTURE_SQL =
   `SELECT h.org_id, h.brand_id, h.host, COALESCE(h.display_host, h.host) AS display_host, h.first_seen,
           h.alert_id, h.login_notified_capture_id,
           (SELECT b.label FROM clone_beacons b WHERE b.id = h.beacon_id) AS label,
           (SELECT a.status FROM alerts a WHERE a.id = h.alert_id) AS alert_status
      FROM clone_beacon_hosts h
-    WHERE h.capture_id = ?
+    WHERE h.capture_id = ? AND ${threatBrandMatchSql("h")}
     LIMIT ?`;
 /** Host rows acted on per capture (one URL can be claimed by a few orgs). */
 export const CLONE_HOSTS_BY_CAPTURE_MAX = 10;
+
+/** Overflow slots whose capture is `capture_id` (partial index
+ *  idx_clone_beacon_overflow_capture), with the beacon's label and whether
+ *  it is still live. 4 binds: capture id, threat id ×2, limit. */
+export const CLONE_OVERFLOW_BY_CAPTURE_SQL =
+  `SELECT o.beacon_id, o.day, o.slot, o.org_id, o.brand_id, o.host, o.display_host, o.sampled_at,
+          o.handled_capture_id,
+          (SELECT b.label FROM clone_beacons b WHERE b.id = o.beacon_id) AS label,
+          (SELECT 1 FROM clone_beacons b WHERE b.id = o.beacon_id AND b.revoked_at IS NULL) AS beacon_live
+     FROM clone_beacon_overflow o
+    WHERE o.capture_id = ? AND ${threatBrandMatchSql("o")}
+    LIMIT ?`;
 
 /** Claim "act on this capture" for one host row: at most once per capture. */
 export const CLONE_HOST_LOGIN_GUARD_SQL =
@@ -258,10 +312,28 @@ export const CLONE_HOST_LOGIN_GUARD_SQL =
     WHERE org_id = ? AND brand_id = ? AND host = ? AND capture_id = ?
       AND (login_notified_capture_id IS NULL OR login_notified_capture_id <> ?)`;
 
+/** Claim "act on this capture" for one overflow slot: at most once per capture. */
+export const CLONE_OVERFLOW_GUARD_SQL =
+  `UPDATE clone_beacon_overflow SET handled_capture_id = ?
+    WHERE beacon_id = ? AND day = ? AND slot = ? AND capture_id = ?
+      AND (handled_capture_id IS NULL OR handled_capture_id <> ?)`;
+
+/** Rescue claim of an overflow host: no daily cap (the cap is what the
+ *  reservoir works around). first_seen = the slot's sampled_at, so it never
+ *  takes a slot of the day the rescue runs on. */
+export const CLONE_OVERFLOW_RESCUE_CLAIM_SQL =
+  `INSERT INTO clone_beacon_hosts (org_id, brand_id, host, beacon_id, first_seen, display_host, capture_id, login_notified_capture_id)
+   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+   ON CONFLICT(org_id, brand_id, host) DO NOTHING`;
+
 export interface CloneCaptureLoginResult {
   host: string;
   orgId: number;
-  outcome: "noted" | "realerted" | "existing_noted" | "already_handled" | "not_owned" | "failed";
+  /** "host" = a claimed host's row; "overflow" = an overflow slot. */
+  source?: "host" | "overflow";
+  outcome:
+    | "noted" | "alerted" | "existing_noted" | "rescued" | "already_claimed"
+    | "already_handled" | "not_owned" | "beacon_revoked" | "failed";
   alertId?: string | null;
   errors?: string[];
 }
@@ -278,13 +350,36 @@ interface HostByCaptureRow {
   alert_status: string | null;
 }
 
+interface OverflowByCaptureRow {
+  beacon_id: string;
+  day: string;
+  slot: number;
+  org_id: number;
+  brand_id: string;
+  host: string;
+  display_host: string;
+  sampled_at: string;
+  handled_capture_id: string | null;
+  label: string | null;
+  beacon_live: number | null;
+}
+
+export interface CloneCaptureHookOptions {
+  now?: number;
+  /** Retry deadline (runPageCapture clips it to its run budget). */
+  deadline?: number;
+  waitUntil?: (p: Promise<unknown>) => void;
+  /** The capture's threat (null = target-only). */
+  threatId?: string | null;
+}
+
 /**
- * A capture finalized (runPageCapture). Returns
- * at once (no D1) unless the page shows a login form; then one partial-index
- * seek for the host rows that point at it, and per row the at-most-once
- * guard, then the staff note or the new alert (see the module doc). When the
- * new alert can't be created or resolved (no active member, a write error)
- * the guard is released. Never throws.
+ * A capture finalized (runPageCapture, or an already-finished capture a
+ * beacon row just pointed at). Returns at once (no D1) unless it is
+ * live_login; then one partial-index seek each for the host rows and the
+ * overflow slots that point at it, and per row the at-most-once guard and
+ * the action (see the module doc). A failed action releases its guard.
+ * Never throws.
  */
 export async function onCloneBeaconCaptureFinalized(
   env: Env,
@@ -292,22 +387,87 @@ export async function onCloneBeaconCaptureFinalized(
   captureId: string,
   pageState: string | null | undefined,
   reason: string | null | undefined,
-  passwordFields: number,
-  opts: { now?: number; deadline?: number; waitUntil?: (p: Promise<unknown>) => void } = {},
+  opts: CloneCaptureHookOptions = {},
 ): Promise<CloneCaptureLoginResult[]> {
-  if (!isCloneLoginEvidence(pageState, reason, passwordFields)) return [];
+  if (!isCloneLoginEvidence(pageState)) return [];
   const results: CloneCaptureLoginResult[] = [];
+  const now = opts.now ?? Date.now();
+  const deadline = opts.deadline ?? now + 20_000;
+  const threatId = opts.threatId ?? null;
+  const verdict = reason ? `${pageState} / ${reason}` : String(pageState);
   try {
-    const now = opts.now ?? Date.now();
-    const deadline = opts.deadline ?? now + 20_000;
-    const res = await db.prepare(CLONE_HOSTS_BY_CAPTURE_SQL).bind(captureId, CLONE_HOSTS_BY_CAPTURE_MAX).all<HostByCaptureRow>();
+    const res = await db.prepare(CLONE_HOSTS_BY_CAPTURE_SQL)
+      .bind(captureId, threatId, threatId, CLONE_HOSTS_BY_CAPTURE_MAX).all<HostByCaptureRow>();
     for (const row of res.results ?? []) {
-      results.push(await actOnLoginCapture(env, db, row, captureId, String(pageState), String(reason ?? ""), now, deadline, opts.waitUntil));
+      results.push(await actOnLoginCapture(env, db, row, captureId, verdict, now, deadline, opts.waitUntil));
     }
   } catch {
     // Best effort: the capture itself is already stored.
   }
+  try {
+    const res = await db.prepare(CLONE_OVERFLOW_BY_CAPTURE_SQL)
+      .bind(captureId, threatId, threatId, CLONE_HOSTS_BY_CAPTURE_MAX).all<OverflowByCaptureRow>();
+    for (const row of res.results ?? []) {
+      results.push(await rescueOverflowHost(env, db, row, captureId, verdict, now, deadline, opts.waitUntil));
+    }
+  } catch {
+    // Best effort.
+  }
   return results;
+}
+
+/** createAlert for a capture-backed clone alert: only an OPEN alert for the
+ *  host blocks it (a closed one is the point). Deduped → the open alert is
+ *  resolved instead. Returns null + an error when no alert can be used. */
+async function createCaptureBackedAlert(
+  env: Env,
+  db: D1Database,
+  t: { orgId: number; brandId: string; host: string; displayHost: string },
+  content: { title: string; summary: string; details: CloneBeaconAlertDetails },
+  deadline: number,
+  waitUntil: ((p: Promise<unknown>) => void) | undefined,
+  errors: string[],
+): Promise<{ alertId: string | null; existing: boolean }> {
+  try {
+    const userId = await resolveAlertUserForOrg(env, t.orgId);
+    if (!userId) {
+      errors.push("alert: org has no active member");
+      return { alertId: null, existing: false };
+    }
+    const alertId = await overloadOnly(
+      () => createAlert(db, {
+        brandId: t.brandId,
+        userId,
+        orgId: t.orgId,
+        alertType: CLONE_BEACON_ALERT_TYPE,
+        severity: "high",
+        title: content.title,
+        summary: content.summary,
+        details: content.details,
+        sourceType: CLONE_BEACON_SOURCE_TYPE,
+        sourceId: t.host,
+        bypassTierGate: true,
+        dedupeBySource: { excludeStatuses: [...CLOSED_ALERT_STATUSES], matchOrgAndBrand: true },
+        eventData: cloneBeaconEventData(t.displayHost, "login_form_captured"),
+      }, { env, waitUntil }),
+      deadline,
+    );
+    if (alertId) return { alertId, existing: false };
+    // Deduped: an open alert for the host exists (e.g. a lost insert
+    // response) — resolve it instead of looping.
+    const found = await findExistingCloneAlert(db, t.orgId, t.brandId, t.host, CLOSED_ALERT_STATUSES);
+    if (!found) errors.push("alert: not created and no open alert found");
+    return { alertId: found, existing: !!found };
+  } catch (err) {
+    errors.push(`alert: ${errMsg(err)}`);
+    return { alertId: null, existing: false };
+  }
+}
+
+async function orgOwnsBrand(db: Pick<D1Database, "prepare">, orgId: number, brandId: string): Promise<boolean> {
+  const owned = await db.prepare(`SELECT 1 AS ok FROM org_brands WHERE org_id = ? AND brand_id = ? LIMIT 1`)
+    .bind(orgId, brandId).first<{ ok: number }>();
+  return !!owned;
 }
 
 async function actOnLoginCapture(
@@ -315,13 +475,12 @@ async function actOnLoginCapture(
   db: D1Database,
   row: HostByCaptureRow,
   captureId: string,
-  pageState: string,
-  reason: string,
+  verdict: string,
   now: number,
   deadline: number,
   waitUntil: ((p: Promise<unknown>) => void) | undefined,
 ): Promise<CloneCaptureLoginResult> {
-  const base = { host: row.host, orgId: Number(row.org_id) };
+  const base = { host: row.host, orgId: Number(row.org_id), source: "host" as const };
   const errors: string[] = [];
   if (row.login_notified_capture_id === captureId) return { ...base, outcome: "already_handled" };
   try {
@@ -335,7 +494,6 @@ async function actOnLoginCapture(
     return { ...base, outcome: "failed", errors: [`guard: ${errMsg(err)}`] };
   }
 
-  const verdict = reason ? `${pageState} / ${reason}` : pageState;
   const shot = `/api/intel/captures/${captureId}/screenshot`;
   const isOpen = !!row.alert_id && row.alert_status !== null && !CLOSED_ALERT_STATUSES.includes(row.alert_status);
 
@@ -351,48 +509,21 @@ async function actOnLoginCapture(
     }
   }
 
-  // Closed (or no alert): ONE new alert for this capture.
-  let alertId: string | null = null;
-  let existing = false;
+  // Closed, or the alert row is missing: ONE new alert for this capture.
+  const closed = row.alert_status !== null; // a status row exists → the customer closed it
   try {
-    const owned = await db.prepare(`SELECT 1 AS ok FROM org_brands WHERE org_id = ? AND brand_id = ? LIMIT 1`)
-      .bind(row.org_id, row.brand_id).first<{ ok: number }>();
-    if (!owned) return { ...base, outcome: "not_owned" }; // settled: guard kept
-    const userId = await resolveAlertUserForOrg(env, Number(row.org_id));
-    if (!userId) {
-      errors.push("alert: org has no active member");
-    } else {
-      const content = buildCloneBeaconLoginAlertContent(row.display_host, sqliteUtc(now), row.label, row.alert_id);
-      alertId = await overloadOnly(
-        () => createAlert(db, {
-          brandId: row.brand_id,
-          userId,
-          orgId: Number(row.org_id),
-          alertType: CLONE_BEACON_ALERT_TYPE,
-          severity: "high",
-          title: content.title,
-          summary: content.summary,
-          details: content.details,
-          sourceType: CLONE_BEACON_SOURCE_TYPE,
-          sourceId: row.host,
-          bypassTierGate: true,
-          // Only an OPEN alert for the host blocks it (the closed one is the point).
-          dedupeBySource: { excludeStatuses: [...CLOSED_ALERT_STATUSES], matchOrgAndBrand: true },
-          eventData: cloneBeaconEventData(row.display_host, "login_form_captured"),
-        }, { env, waitUntil }),
-        deadline,
-      );
-      if (!alertId) {
-        // Deduped: an open alert for the host exists (e.g. a lost insert
-        // response) — resolve it instead of looping.
-        alertId = await findExistingCloneAlert(db, Number(row.org_id), row.brand_id, row.host, CLOSED_ALERT_STATUSES);
-        existing = !!alertId;
-        if (!alertId) errors.push("alert: not created and no open alert found");
-      }
-    }
+    if (!(await orgOwnsBrand(db, Number(row.org_id), row.brand_id))) return { ...base, outcome: "not_owned" }; // settled: guard kept
   } catch (err) {
-    errors.push(`alert: ${errMsg(err)}`);
+    errors.push(`owner: ${errMsg(err)}`);
+    await releaseLoginGuard(db, row, captureId, deadline, errors);
+    return { ...base, outcome: "failed", errors };
   }
+  const content = closed
+    ? buildCloneBeaconLoginAlertContent(row.display_host, sqliteUtc(now), row.label, row.alert_id)
+    : buildCloneBeaconCapturedLoginContent(row.display_host, row.first_seen, row.label);
+  const { alertId, existing } = await createCaptureBackedAlert(env, db, {
+    orgId: Number(row.org_id), brandId: row.brand_id, host: row.host, displayHost: row.display_host,
+  }, content, deadline, waitUntil, errors);
   if (!alertId) {
     await releaseLoginGuard(db, row, captureId, deadline, errors);
     return { ...base, outcome: "failed", errors };
@@ -400,18 +531,21 @@ async function actOnLoginCapture(
 
   const note = existing
     ? `Clone beacon: page capture ${captureId} of ${row.display_host} shows a login form (${verdict}); screenshot at ${shot}.`
-    : `Clone beacon re-alert: page capture ${captureId} of ${row.display_host} shows a login form (${verdict}) after ` +
-      `${row.alert_id ? `alert ${row.alert_id} was closed` : "the host's alert was missing"}; screenshot at ${shot}.`;
+    : closed
+      ? `Clone beacon re-alert: page capture ${captureId} of ${row.display_host} shows a login form (${verdict}) after ` +
+        `alert ${row.alert_id} was closed; screenshot at ${shot}.`
+      : `Clone beacon: page capture ${captureId} of ${row.display_host} shows a login form (${verdict}); the host's earlier ` +
+        `alert was missing; screenshot at ${shot}.`;
   try {
     await overloadOnly(() => db.batch([
       db.prepare(`UPDATE clone_beacon_hosts SET alert_id = ? WHERE org_id = ? AND brand_id = ? AND host = ?`)
         .bind(alertId, row.org_id, row.brand_id, row.host),
-      appendStaffNoteStmt(db, alertId!, note),
+      appendStaffNoteStmt(db, alertId, note),
     ]), deadline);
   } catch (err) {
     errors.push(`stamp: ${errMsg(err)}`);
   }
-  return { ...base, outcome: existing ? "existing_noted" : "realerted", alertId, ...(errors.length ? { errors } : {}) };
+  return { ...base, outcome: existing ? "existing_noted" : "alerted", alertId, ...(errors.length ? { errors } : {}) };
 }
 
 async function releaseLoginGuard(db: D1Database, row: HostByCaptureRow, captureId: string, deadline: number, errors: string[]): Promise<void> {
@@ -426,4 +560,117 @@ async function releaseLoginGuard(db: D1Database, row: HostByCaptureRow, captureI
   } catch (err) {
     errors.push(`release: ${errMsg(err)}`);
   }
+}
+
+/**
+ * An overflow slot's capture is live_login: claim the host for the beacon's
+ * org + brand (no daily cap) and raise the first-sighting alert. Guarded at
+ * most once per capture; a failure deletes the claim (only while it has no
+ * alert) and releases the guard. A host claimed meanwhile by the hit route
+ * is left to its own row (`already_claimed`).
+ */
+async function rescueOverflowHost(
+  env: Env,
+  db: D1Database,
+  row: OverflowByCaptureRow,
+  captureId: string,
+  verdict: string,
+  now: number,
+  deadline: number,
+  waitUntil: ((p: Promise<unknown>) => void) | undefined,
+): Promise<CloneCaptureLoginResult> {
+  const base = { host: row.host, orgId: Number(row.org_id), source: "overflow" as const };
+  const errors: string[] = [];
+  if (row.handled_capture_id === captureId) return { ...base, outcome: "already_handled" };
+  try {
+    const g = await overloadOnly(
+      () => db.prepare(CLONE_OVERFLOW_GUARD_SQL)
+        .bind(captureId, row.beacon_id, row.day, row.slot, captureId, captureId).run(),
+      deadline,
+    );
+    if (Number(g.meta?.changes ?? 0) !== 1) return { ...base, outcome: "already_handled" };
+  } catch (err) {
+    return { ...base, outcome: "failed", errors: [`guard: ${errMsg(err)}`] };
+  }
+  const settle = async (outcome: string): Promise<void> => {
+    try {
+      await overloadOnly(() => db.prepare(
+        `UPDATE clone_beacon_overflow SET outcome = ? WHERE beacon_id = ? AND day = ? AND slot = ?`,
+      ).bind(outcome, row.beacon_id, row.day, row.slot).run(), deadline);
+    } catch (err) {
+      errors.push(`outcome: ${errMsg(err)}`);
+    }
+  };
+  const release = async (): Promise<void> => {
+    try {
+      await overloadOnly(() => db.prepare(
+        `UPDATE clone_beacon_overflow SET handled_capture_id = ?
+          WHERE beacon_id = ? AND day = ? AND slot = ? AND handled_capture_id = ?`,
+      ).bind(row.handled_capture_id, row.beacon_id, row.day, row.slot, captureId).run(), deadline);
+    } catch (err) {
+      errors.push(`release: ${errMsg(err)}`);
+    }
+  };
+
+  if (row.beacon_live !== 1) {
+    await settle("beacon_revoked");
+    return { ...base, outcome: "beacon_revoked" };
+  }
+  try {
+    if (!(await orgOwnsBrand(db, Number(row.org_id), row.brand_id))) {
+      await settle("not_owned");
+      return { ...base, outcome: "not_owned" };
+    }
+  } catch (err) {
+    errors.push(`owner: ${errMsg(err)}`);
+    await release();
+    return { ...base, outcome: "failed", errors };
+  }
+
+  let changes = 0;
+  try {
+    const r = await overloadOnly(() => db.prepare(CLONE_OVERFLOW_RESCUE_CLAIM_SQL).bind(
+      row.org_id, row.brand_id, row.host, row.beacon_id, row.sampled_at, row.display_host, captureId, captureId,
+    ).run(), deadline);
+    changes = Number(r.meta?.changes ?? 0);
+  } catch (err) {
+    errors.push(`claim: ${errMsg(err)}`);
+    await release();
+    return { ...base, outcome: "failed", errors };
+  }
+  if (changes !== 1) {
+    await settle("already_claimed");
+    return { ...base, outcome: "already_claimed", ...(errors.length ? { errors } : {}) };
+  }
+
+  const content = buildCloneBeaconCapturedLoginContent(row.display_host, row.sampled_at, row.label);
+  const { alertId, existing } = await createCaptureBackedAlert(env, db, {
+    orgId: Number(row.org_id), brandId: row.brand_id, host: row.host, displayHost: row.display_host,
+  }, content, deadline, waitUntil, errors);
+  if (!alertId) {
+    try {
+      await overloadOnly(() => db.prepare(
+        `DELETE FROM clone_beacon_hosts WHERE org_id = ? AND brand_id = ? AND host = ? AND alert_id IS NULL`,
+      ).bind(row.org_id, row.brand_id, row.host).run(), deadline);
+    } catch (err) {
+      errors.push(`unclaim: ${errMsg(err)}`);
+    }
+    await release();
+    return { ...base, outcome: "failed", errors };
+  }
+  const note =
+    `Clone beacon overflow host (past the beacon's daily new-host cap on ${row.day}, reservoir-sampled): page capture ` +
+    `${captureId} of ${row.display_host} shows a login form (${verdict}); screenshot at /api/intel/captures/${captureId}/screenshot.`;
+  try {
+    await overloadOnly(() => db.batch([
+      db.prepare(`UPDATE clone_beacon_hosts SET alert_id = ? WHERE org_id = ? AND brand_id = ? AND host = ?`)
+        .bind(alertId, row.org_id, row.brand_id, row.host),
+      db.prepare(`UPDATE clone_beacon_overflow SET outcome = 'rescued' WHERE beacon_id = ? AND day = ? AND slot = ?`)
+        .bind(row.beacon_id, row.day, row.slot),
+      appendStaffNoteStmt(db, alertId, note),
+    ]), deadline);
+  } catch (err) {
+    errors.push(`stamp: ${errMsg(err)}`);
+  }
+  return { ...base, outcome: existing ? "existing_noted" : "rescued", alertId, ...(errors.length ? { errors } : {}) };
 }

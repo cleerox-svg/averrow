@@ -693,7 +693,7 @@ describe.skipIf(!hasSqlite())("migration 0351_clone_beacons", () => {
   beforeEach(() => resetCloneBeaconLookupCache());
 
   it("applies on top of every earlier migration and is idempotent", () => {
-    const raw = openMigratedDb({ exclude: [FILE, "0352_clone_beacon_hardening.sql", "0353_clone_beacon_capture_state.sql"] });
+    const raw = openMigratedDb({ exclude: [FILE, "0352_clone_beacon_hardening.sql", "0353_clone_beacon_capture_state.sql", "0354_clone_beacon_overflow.sql"] });
     for (const stmt of splitStatements(MIGRATION)) raw.exec(stmt);
     for (const stmt of splitStatements(MIGRATION)) raw.exec(stmt);
     const tables = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'clone_beacon%' ORDER BY name").all() as Array<{ name: string }>).map((r) => r.name);
@@ -753,14 +753,17 @@ describe.skipIf(!hasSqlite())("migration 0351_clone_beacons", () => {
 describe.skipIf(!hasSqlite())("migration 0352_clone_beacon_hardening", () => {
   beforeEach(() => resetCloneBeaconLookupCache());
 
-  it("adds display_host / realerted_at / realert_alert_id and the beacon-day-host index (additive)", () => {
+  it("adds display_host and the beacon-day-host index (additive); no realert columns", () => {
     const raw = openMigratedDb();
     const cols = (raw.prepare("PRAGMA table_info(clone_beacon_hosts)").all() as Array<{ name: string }>).map((c) => c.name);
-    expect(cols).toEqual(expect.arrayContaining(["display_host", "realerted_at", "realert_alert_id", "alert_id", "first_seen"]));
+    expect(cols).toEqual(expect.arrayContaining(["display_host", "alert_id", "first_seen"]));
+    expect(cols).not.toContain("realerted_at");
+    expect(cols).not.toContain("realert_alert_id");
     const idx = raw.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_clone_beacon_hits_beacon_day_host'").all();
     expect(idx).toHaveLength(1);
     const sql = readFileSync(resolve(__dirname, "..", "migrations", "0352_clone_beacon_hardening.sql"), "utf8");
     expect(sql).not.toMatch(/\bDROP\b|\bRENAME\b|ALTER\s+COLUMN/i);
+    expect(sql).not.toMatch(/realert/);
   });
 
   it("per-beacon per-day distinct-host cap: hosts past the cap fold into (other); known hosts keep counting", async () => {
@@ -865,13 +868,28 @@ describe.skipIf(!hasSqlite())("migration 0353_clone_beacon_capture_state", () =>
   it("adds capture_id / last_recapture_at / login_notified_capture_id and two partial indexes (additive)", () => {
     const raw = openMigratedDb();
     const cols = (raw.prepare("PRAGMA table_info(clone_beacon_hosts)").all() as Array<{ name: string }>).map((c) => c.name);
-    expect(cols).toEqual(expect.arrayContaining(["capture_id", "last_recapture_at", "login_notified_capture_id", "realerted_at"]));
+    expect(cols).toEqual(expect.arrayContaining(["capture_id", "last_recapture_at", "login_notified_capture_id"]));
     const idx = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'clone_beacon_hosts' ORDER BY name").all() as Array<{ name: string }>).map((r) => r.name);
     expect(idx).toEqual(expect.arrayContaining(["idx_clone_beacon_hosts_beacon_recapture", "idx_clone_beacon_hosts_capture"]));
     const sql = readFileSync(resolve(__dirname, "..", "migrations", "0353_clone_beacon_capture_state.sql"), "utf8");
     expect(sql).not.toMatch(/\bDROP\b|\bRENAME\b|ALTER\s+COLUMN/i);
     // Idempotent indexes; the ADD COLUMNs run once (migration runner).
     for (const stmt of splitStatements(sql).filter((x) => /CREATE INDEX/i.test(x))) raw.exec(stmt);
+  });
+});
+
+describe.skipIf(!hasSqlite())("migration 0354_clone_beacon_overflow", () => {
+  it("adds the overflow reservoir tables and the re-check / capture indexes (additive, idempotent)", () => {
+    const raw = openMigratedDb();
+    const tables = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'clone_beacon_overflow%' ORDER BY name").all() as Array<{ name: string }>).map((r) => r.name);
+    expect(tables).toEqual(["clone_beacon_overflow", "clone_beacon_overflow_seen"]);
+    const idx = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_clone_beacon_%' ORDER BY name").all() as Array<{ name: string }>).map((r) => r.name);
+    expect(idx).toEqual(expect.arrayContaining([
+      "idx_clone_beacon_hosts_recheck", "idx_clone_beacon_overflow_capture", "idx_clone_beacon_overflow_day", "idx_clone_beacon_overflow_seen_day",
+    ]));
+    const sql = readFileSync(resolve(__dirname, "..", "migrations", "0354_clone_beacon_overflow.sql"), "utf8");
+    expect(sql).not.toMatch(/\bDROP\b|\bRENAME\b|ALTER\s+COLUMN/i);
+    for (const stmt of splitStatements(sql)) raw.exec(stmt);
   });
 });
 

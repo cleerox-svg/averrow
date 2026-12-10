@@ -78,7 +78,7 @@ vi.mock("../src/lib/alerts", async (importOriginal) => {
 
 const TABLES = ["page_captures", "page_capture_targets", "page_capture_kit_matches", "threats", "takedown_requests", "takedown_evidence", "brands", "brand_safe_domains",
   // The clone-beacon login-form hook reads these after a login-form capture (lib/clone-beacon-alerts.ts).
-  "clone_beacon_hosts", "clone_beacons", "alerts"];
+  "clone_beacon_hosts", "clone_beacons", "clone_beacon_overflow", "alerts"];
 const MIGRATION = resolve(__dirname, "..", "migrations", "0290_page_captures.sql");
 const NOW = new Date("2026-10-12T00:05:00Z");
 const PNG_D = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
@@ -305,6 +305,16 @@ describe.skipIf(!hasSqlite())("page capture pipeline (real SQLite)", () => {
       expect((await enqueueAutoCaptureStmt(db, null, "https://evil-clone.example/", later, "pc_fresh", 12).run()).meta.changes).toBe(1);
       expect(await recentCaptureIdForTarget(db, "https://evil-clone.example/", NOW, 1)).not.toBeNull();
       expect(rows(`SELECT threat_id FROM page_captures ORDER BY id`).map((r) => r["threat_id"]).sort()).toEqual([null, null, "t_feed"].sort());
+    });
+
+    it("a FAILED capture of the page never dedups a target-only enqueue, and the dedup lookup skips it", async () => {
+      rawDb.exec(`INSERT INTO page_captures (id, threat_id, target_url, target_key, status, attempts, queued_at, created_at)
+        VALUES ('pc_failed', NULL, 'https://evil-clone.example/', 'evil-clone.example/', 'failed', 3, '${d1Ts(NOW)}', '${d1Ts(NOW)}')`);
+      expect(await recentCaptureIdForTarget(db, "https://evil-clone.example/", NOW)).toBeNull();
+      expect((await enqueueAutoCaptureStmt(db, null, "https://evil-clone.example/", NOW, "pc_new").run()).meta.changes).toBe(1);
+      expect(await recentCaptureIdForTarget(db, "https://evil-clone.example/", NOW)).toBe("pc_new");
+      // A non-failed capture still dedups.
+      expect((await enqueueAutoCaptureStmt(db, null, "https://evil-clone.example/", NOW).run()).meta.changes).toBe(0);
     });
 
     it("a target-only capture is never takedown evidence (no direct or alias linking, no catch-up)", async () => {

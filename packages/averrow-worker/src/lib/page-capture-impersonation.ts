@@ -150,25 +150,58 @@ export function buildImpersonationContext(row: ImpersonationRow | null): Imperso
   return { targets };
 }
 
-/** One row: the threat, its target brand (PK) and up to 20 trusted safe
- *  domains (idx_safe_domains_brand). 1 bind. */
-export const IMPERSONATION_SQL =
-  `SELECT t.technique, t.impersonated_idp, b.name AS brand_name, b.canonical_domain,
+/** The brand's trusted-canonical flag and up to 20 trusted safe domains
+ *  (idx_safe_domains_brand), as columns over a `brands b` row. */
+const BRAND_COLUMNS_SQL =
+  `b.name AS brand_name, b.canonical_domain,
           CASE WHEN b.id IS NULL THEN 0 ELSE ${TRUSTED_BRAND_CANONICAL_SQL} END AS canonical_trusted,
           (SELECT group_concat(sd.domain, ' ')
              FROM (SELECT s.domain FROM brand_safe_domains s
                     WHERE s.brand_id = b.id AND s.source IN (${TRUSTED_SAFE_DOMAIN_SOURCES.map((x) => `'${x}'`).join(", ")})
-                    LIMIT ${MAX_SAFE_DOMAINS}) sd) AS safe_domains
+                    LIMIT ${MAX_SAFE_DOMAINS}) sd) AS safe_domains`;
+
+/** One row: the threat, its target brand (PK) and up to 20 trusted safe
+ *  domains (idx_safe_domains_brand). 1 bind. */
+export const IMPERSONATION_SQL =
+  `SELECT t.technique, t.impersonated_idp, ${BRAND_COLUMNS_SQL}
      FROM threats t LEFT JOIN brands b ON b.id = t.target_brand_id
     WHERE t.id = ?`;
 
-/** The capture's impersonation context. A threat-less capture or a failed
- *  read → no targets (the page can then only be live through a kit match). */
-export async function loadImpersonationContext(db: D1Database, threatId: string | null): Promise<{ context: ImpersonationContext; error: string | null }> {
-  if (!threatId) return { context: { targets: [] }, error: null };
+/** Brands a clone beacon points this TARGET-ONLY capture at: the brands of
+ *  the clone_beacon_hosts rows and overflow slots whose capture it is (two
+ *  seeks on the partial capture_id indexes; empty for any other capture).
+ *  Normally one brand. 3 binds: capture id ×2, limit. */
+export const BEACON_IMPERSONATION_SQL =
+  `SELECT NULL AS technique, NULL AS impersonated_idp, ${BRAND_COLUMNS_SQL}
+     FROM brands b
+    WHERE b.id IN (SELECT h.brand_id FROM clone_beacon_hosts h WHERE h.capture_id = ?
+                   UNION
+                   SELECT o.brand_id FROM clone_beacon_overflow o WHERE o.capture_id = ?)
+    LIMIT ?`;
+/** Brands read for one target-only capture. */
+export const BEACON_IMPERSONATION_MAX_BRANDS = 5;
+
+/** The capture's impersonation context: the threat's target brand / IdP
+ *  vendor; for a TARGET-ONLY capture (no threat) the brand of the clone
+ *  beacon that queued it, so a password field counts as a live login only
+ *  when the page names that brand (or a kit rule matched). A capture with
+ *  neither, or a failed read → no targets (the page can then only be live
+ *  through a kit match). */
+export async function loadImpersonationContext(
+  db: D1Database,
+  threatId: string | null,
+  captureId: string | null = null,
+): Promise<{ context: ImpersonationContext; error: string | null }> {
+  if (!threatId && !captureId) return { context: { targets: [] }, error: null };
   try {
-    const row = await db.prepare(IMPERSONATION_SQL).bind(threatId).first<ImpersonationRow>();
-    return { context: buildImpersonationContext(row ?? null), error: null };
+    if (threatId) {
+      const row = await db.prepare(IMPERSONATION_SQL).bind(threatId).first<ImpersonationRow>();
+      return { context: buildImpersonationContext(row ?? null), error: null };
+    }
+    const res = await db.prepare(BEACON_IMPERSONATION_SQL)
+      .bind(captureId, captureId, BEACON_IMPERSONATION_MAX_BRANDS).all<ImpersonationRow>();
+    const targets = (res.results ?? []).flatMap((r) => buildImpersonationContext(r).targets);
+    return { context: { targets }, error: null };
   } catch (err) {
     return { context: { targets: [] }, error: err instanceof Error ? err.message : String(err) };
   }
