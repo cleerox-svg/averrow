@@ -16,6 +16,7 @@
 // so a row can't be reversed to an address or linked across windows.
 
 import type { Env } from "../types";
+import { ipv6PrefixString } from "./ipv6";
 
 export const CONTACT_RATE_INCREMENT_SQL = `INSERT INTO contact_rate (key, n, expires_at) VALUES (?, 1, ?)
   ON CONFLICT(key) DO UPDATE SET n = n + 1
@@ -64,21 +65,7 @@ export async function refundContactRate(db: D1Database, key: string): Promise<vo
 export function contactRateIpPrefix(ip: string): string {
   const raw = ip.trim().toLowerCase();
   if (!raw.includes(":")) return raw;
-  const addr = raw.split("%")[0] ?? raw; // drop a zone id
-  const halves = addr.split("::");
-  if (halves.length > 2) return raw;
-  const head = halves[0] ? halves[0].split(":") : [];
-  const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
-  // An embedded IPv4 tail (::ffff:1.2.3.4) is two groups; it sits in the
-  // low 64 bits either way, so only its group count matters here.
-  const groupCount = (gs: string[]) => gs.reduce((n, g) => n + (g.includes(".") ? 2 : 1), 0);
-  const missing = 8 - groupCount(head) - groupCount(tail);
-  if (halves.length === 1 && missing !== 0) return raw;
-  if (halves.length === 2 && missing < 1) return raw;
-  const groups = [...head, ...Array<string>(Math.max(0, missing)).fill("0"), ...tail];
-  const first4 = groups.slice(0, 4);
-  if (first4.length < 4 || first4.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return raw;
-  return `${first4.map((g) => parseInt(g, 16).toString(16)).join(":")}::/64`;
+  return ipv6PrefixString(raw, 4) ?? raw;
 }
 
 async function hmacHex(secret: string, data: string): Promise<string> {
@@ -91,6 +78,25 @@ async function hmacHex(secret: string, data: string): Promise<string> {
   );
   const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(data));
   return Array.from(new Uint8Array(sig), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * A purpose-specific key derived from JWT_SECRET: HMAC-SHA-256(JWT_SECRET,
+ * label). The only JWT_SECRET access for derived keys outside the contact
+ * form's own key; callers never see the secret, and a digest made with one
+ * label says nothing about another label or the JWT key. `label` must start
+ * with `averrow:` (domain separation). Returns null when JWT_SECRET is unset
+ * — callers fail closed (no public fallback key).
+ */
+export async function deriveSubkey(env: Pick<Env, "JWT_SECRET">, label: string): Promise<string | null> {
+  if (!label.startsWith("averrow:")) throw new Error("deriveSubkey: label must start with 'averrow:'");
+  if (!env.JWT_SECRET) return null;
+  return hmacHex(env.JWT_SECRET, label);
+}
+
+/** HMAC-SHA-256 hex digest of `data` under a key from `deriveSubkey`. */
+export async function subkeyDigest(subkey: string, data: string): Promise<string> {
+  return hmacHex(subkey, data);
 }
 
 /**
