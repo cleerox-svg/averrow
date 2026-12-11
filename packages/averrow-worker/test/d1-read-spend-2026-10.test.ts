@@ -225,9 +225,15 @@ describe.skipIf(!hasSqlite())("#3 GSB queries use idx_threats_gsb_pending", () =
   });
 
   const feedSql = sqlContaining(src("feeds/googleSafeBrowsing.ts"), ["gsb_checked = 0", "FROM threats"]);
-  const backlogSql = sqlContaining(src("agents/flightControl.ts"), ["gsb_checked = 0", "COUNT(*)"]);
 
-  for (const [name, sql] of [["feed candidate SELECT", feedSql], ["FC backlog.gsb count", backlogSql]] as const) {
+  // FC's backlog.gsb COUNT(*) was retired 2026-12 (the 7-day unchecked set is
+  // coverage, not a drainable queue — FC reads the Web Risk allowance pace
+  // from api_quota_counters instead).
+  it("Flight Control no longer counts gsb_checked = 0 over threats", () => {
+    expect(src("agents/flightControl.ts")).not.toMatch(/gsb_checked\s*=\s*0/);
+  });
+
+  for (const [name, sql] of [["feed candidate SELECT", feedSql]] as const) {
     it(`${name} is a range SEARCH on the partial index`, () => {
       const p = plan(db, sql);
       expect(p.join(" | ")).toMatch(/SEARCH threats USING INDEX idx_threats_gsb_pending \(first_seen>\?\)/);

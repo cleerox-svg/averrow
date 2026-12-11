@@ -42,7 +42,7 @@ function fakeDb() {
 function backlog(over: Partial<Backlog>): Backlog {
   return {
     cartographer: 0, analyst: 0, totalUnlinked: 0, totalNoGeo: 0,
-    surblUnchecked: 0, vtUnchecked: 0, gsbUnchecked: 0, dblUnchecked: 0,
+    surblUnchecked: 0, vtUnchecked: 0, webRiskAllowance: null, dblUnchecked: 0,
     abuseipdbUnchecked: 0, pdnsUnchecked: 0, greynoiseUnchecked: 0,
     seclookupUnchecked: 0, watchdog: 0, domainGeoBacklog: 0,
     domainGeoDrainable: 0, brandEnrichBacklog: 0, lookalikeDnsDue: 0,
