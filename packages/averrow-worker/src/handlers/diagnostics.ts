@@ -27,9 +27,9 @@ import { notRetiredClusterSql, retiredClusterSql } from "../lib/cluster-status";
 import { SHADOW_SIGNAL_WEIGHTS, shadowScoreDelta } from "../lib/page-phishing-scorer";
 import { NRD_RETENTION_LAST_RESULT_KEY, parseNrdRetentionLastResult } from "../lib/nrd-retention";
 import type { Env } from "../types";
-import { labelPerDatabase, store } from "../lib/db-registry";
+import { labelPerDatabase } from "../lib/db-registry";
 import { RETIRED_BACKLOG_SERIES } from "../lib/backlog-series";
-import { MONTH_BUCKET, READ_USED_SQL, monthPeriod, webRiskAllowancePace, webRiskLookupMonthlyCap, type WebRiskAllowancePace } from "../lib/web-risk-lookup";
+import { readWebRiskAllowanceStatusOrThrow, type WebRiskAllowanceStatus } from "../lib/web-risk-lookup";
 import { getDatabasesPayload, type DatabasesPayload } from "../lib/db-health";
 import { getWorkflowAgentStats } from "../lib/workflow-agent-stats";
 import { familyStore, telemetryStore } from "../lib/db-route";
@@ -2527,14 +2527,13 @@ export async function handlePlatformDiagnostics(request: Request, env: Env): Pro
     const velocityT = soft<VelocityDiag | null>("velocity", null, () => buildVelocityDiag(env));
     const pausedAgentsT = () => fetchPausedAgentsSafe(env.DB, Date.now(), env);
     const dmarcIngestT = soft<DmarcIngestDiag | null>("dmarc_ingest", null, () => buildDmarcIngestDiag(env));
-    // Web Risk monthly allowance pace (google_safe_browsing feed): one
-    // primary-key read of api_quota_counters. Coverage, not a backlog.
-    const webRiskAllowanceT = soft<WebRiskAllowancePace | null>("web_risk_allowance", null, async () => {
-      const now = new Date();
-      const row = await store(env, "core").prepare(READ_USED_SQL)
-        .bind(MONTH_BUCKET, monthPeriod(now)).first<{ n: number }>();
-      return webRiskAllowancePace(row?.n ?? 0, webRiskLookupMonthlyCap(env), now);
-    });
+    // Web Risk monthly allowance (google_safe_browsing feed): one PK read
+    // of feed_configs (manual pause) + one of api_quota_counters, through
+    // the same gate as Flight Control and the pipeline card. Throws on a D1
+    // error, so soft() reports web_risk_allowance_error. Coverage, not a
+    // backlog.
+    const webRiskAllowanceT = soft<WebRiskAllowanceStatus | null>("web_risk_allowance", null,
+      () => readWebRiskAllowanceStatusOrThrow(env));
 
     // ── Main-DB reads, one at a time ────────────────────────────────
     // Order: cheap live reads first, the cached full-scan sections last,
@@ -2935,8 +2934,8 @@ export async function handlePlatformDiagnostics(request: Request, env: Env): Pro
           // summed over ALL warm labels before the top-N cut (`rollup: true`,
           // `targets`). It overlaps endpoints / by_endpoint: never sum both.
           // No field removed.
-          // 21: additive `web_risk_allowance` (Web Risk monthly allowance
-          // pace, one PK read); `backlog_trends` drops retired series
+          // 21: additive `web_risk_allowance` ({ disabled_reason, pace }:
+          // Web Risk monthly allowance pace, PK reads); `backlog_trends` drops retired series
           // (lib/backlog-series.ts — `gsb`, whose 7-day unchecked count was
           // never a drainable queue).
           endpoint_version: 21,
@@ -3074,9 +3073,12 @@ export async function handlePlatformDiagnostics(request: Request, env: Env): Pro
         dmarc_ingest: dmarcIngest,
 
         // Web Risk lookup allowance this UTC month (google_safe_browsing
-        // feed + contact form): used vs cap vs an even spend
-        // (expected_by_now). `behind` = past 48 h and < 50% of expected —
-        // the feed is not spending (stalled). Coverage, not a backlog.
+        // feed + contact form): { disabled_reason, pace }. disabled_reason
+        // 'feed_manually_disabled' | 'no_service_account' = off on purpose
+        // (pace null, never behind). pace: used vs cap vs an even spend of
+        // the feed's spendable allowance (expected_by_now); `behind` = past
+        // 48 h and < 50% of expected — the feed is not spending (stalled).
+        // Coverage, not a backlog.
         web_risk_allowance: webRiskAllowance,
 
         // Per-store database health (sizes, growth, reads/writes, overloads,

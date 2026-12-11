@@ -32,7 +32,8 @@ import {
   countArcsCubeForHour,
 } from "../../lib/cube-builder";
 import { RETIRED_BACKLOG_SERIES } from "../../lib/backlog-series";
-import { readWebRiskAllowancePace, type WebRiskAllowancePace } from "../../lib/web-risk-lookup";
+import { readWebRiskAllowanceStatus, type WebRiskAllowanceStatus } from "../../lib/web-risk-lookup";
+import { GSB_RUN_TARGET_MAX } from "../../feeds/googleSafeBrowsing";
 import { byDesc, historyParts, preferFinalizedRun, unionAggregateFirst, unionFirst, unionRows } from '../../lib/telemetry-read';
 
 
@@ -167,10 +168,12 @@ const PIPELINE_META: Record<string, PipelineMeta> = {
       'Each hourly run spends what is left of the monthly allowance ' +
       '(90,000 by default, WEB_RISK_LOOKUP_MONTHLY_CAP — inside the ' +
       '100,000 free tier), minus a contact-form reserve, spread over the ' +
-      'hours left in the UTC month (≤ 400 per run). The card shows ' +
+      `hours left in the UTC month (≤ ${GSB_RUN_TARGET_MAX} per run). The card shows ` +
       'lookups used this month. BEHIND PACE (past the first 48 h, under ' +
-      'half of an even spend) means the feed is not running: check the ' +
-      'service account and its Web Risk access, and the feed breaker.',
+      'half of an even spend of the allowance left after the contact-form ' +
+      'reserve) means the feed is not running: check the service account ' +
+      'and its Web Risk access, and the feed breaker. DISABLED means the ' +
+      'feed is manually paused or no service account is configured.',
   },
   dbl: {
     label: 'Spamhaus DBL',
@@ -253,16 +256,23 @@ function computeBacklogVerdict(
   }
 }
 
-/** Web Risk monthly allowance → card verdict. */
-export function webRiskAllowanceVerdict(wr: WebRiskAllowancePace | null): Verdict {
+/** Web Risk monthly allowance → card verdict. A deliberately disabled feed
+ *  (manual pause / no service account) is DISABLED with a neutral tone,
+ *  never BEHIND PACE. */
+export function webRiskAllowanceVerdict(status: WebRiskAllowanceStatus | null): Verdict {
+  if (status?.disabled_reason) return { label: 'DISABLED', tone: 'inactive' };
+  const wr = status?.pace ?? null;
   if (!wr) return { label: 'UNKNOWN', tone: 'pending' };
   if (wr.cap > 0 && wr.used >= wr.cap) return { label: 'CAPPED', tone: 'warning' };
   if (wr.behind) return { label: 'BEHIND PACE', tone: 'failed' };
   return { label: 'ON PACE', tone: 'success' };
 }
 
-function webRiskDescription(wr: WebRiskAllowancePace | null): string {
+function webRiskDescription(status: WebRiskAllowanceStatus): string {
   const base = PIPELINE_META.gsb?.description ?? '';
+  if (status.disabled_reason === 'feed_manually_disabled') return `${base} Feed manually disabled.`;
+  if (status.disabled_reason === 'no_service_account') return `${base} No Google service account configured.`;
+  const wr = status.pace;
   if (!wr) return `${base} Monthly allowance unavailable.`;
   return `${base} ${wr.used.toLocaleString('en-US')} of ${wr.cap.toLocaleString('en-US')} ` +
     `monthly lookups used (~${wr.expected_by_now.toLocaleString('en-US')} expected by now).`;
@@ -412,7 +422,7 @@ export async function handlePipelineStatus(request: Request, env: Env): Promise<
 
   // Web Risk coverage — synthetic: an allowance, not a backlog.
   {
-    const wr = await readWebRiskAllowancePace(env);
+    const wr = await readWebRiskAllowanceStatus(env);
     const meta = PIPELINE_META.gsb!;
     const agentRun = agentLastRun.get(meta.agent);
     pipelines.push({
@@ -422,7 +432,7 @@ export async function handlePipelineStatus(request: Request, env: Env): Promise<
       agent: meta.agent,
       schedule: meta.schedule,
       endpoints: meta.endpoints ?? null,
-      count: wr?.used ?? 0,
+      count: wr.pace?.used ?? 0,
       prev_count: null,
       trend: null,
       trend_direction: 'unknown',
@@ -579,14 +589,16 @@ export async function handlePipelineDetail(
   // Web Risk coverage is an allowance, not a backlog: its card reads the
   // monthly counter (one PK read), never backlog_history.
   const isWebRisk = pipelineId === 'gsb';
-  const webRisk = isWebRisk ? await readWebRiskAllowancePace(env) : null;
+  const webRisk = isWebRisk ? await readWebRiskAllowanceStatus(env) : null;
 
   // Parallel queries — all index-driven, all bounded.
   const [history, agentRun, feedStats] = await Promise.all([
     // 24h sparkline. Each pipeline gets ~12 samples/24h (FC writes
     // backlog snapshots roughly hourly), so this returns at most
-    // ~30 rows.
-    env.DB.prepare(`
+    // ~30 rows. Skipped for Web Risk (no backlog series).
+    isWebRisk
+      ? Promise.resolve({ results: [] as Array<{ count: number; recorded_at: string }> })
+      : env.DB.prepare(`
       SELECT count, recorded_at
         FROM backlog_history
        WHERE backlog_name = ?
@@ -641,7 +653,7 @@ export async function handlePipelineDetail(
       : Promise.resolve(null),
   ]);
 
-  const sparkline = isWebRisk ? [] : history.results.map((r) => ({
+  const sparkline = history.results.map((r) => ({
     count: r.count,
     recorded_at: r.recorded_at,
   }));
@@ -654,7 +666,7 @@ export async function handlePipelineDetail(
     (s) => Math.abs(Date.parse(s.recorded_at + 'Z') - oneHourAgoMs) < 30 * 60 * 1000,
   );
   const currentCount = isWebRisk
-    ? (webRisk?.used ?? null)
+    ? (webRisk?.pace?.used ?? null)
     : sparkline[sparkline.length - 1]?.count ?? null;
   const drainedLastHour =
     currentCount !== null && hourAgoSample
@@ -697,8 +709,9 @@ export async function handlePipelineDetail(
       : currentCount === null
         ? { label: 'STALE', tone: 'pending' as const }
         : computeBacklogVerdict(currentCount, trendDirection),
-    // Web Risk only: the monthly allowance pace behind the card.
-    ...(isWebRisk ? { allowance: webRisk } : {}),
+    // Web Risk only: the monthly allowance pace behind the card (null when
+    // disabled or unreadable) and why it is disabled.
+    ...(isWebRisk ? { allowance: webRisk?.pace ?? null, allowance_disabled_reason: webRisk?.disabled_reason ?? null } : {}),
     last_run: agentRun
       ? {
           started_at:        agentRun.started_at,

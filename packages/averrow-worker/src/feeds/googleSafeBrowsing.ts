@@ -1,7 +1,7 @@
 import type { FeedModule, FeedContext, FeedResult } from "./types";
 import type { Env } from "../types";
 import { logger } from "../lib/logger";
-import { store, type StoreDb } from "../lib/db-registry";
+import { store } from "../lib/db-registry";
 import { hasServiceAccount } from "../lib/google-service-account";
 import {
   webRiskLookup, webRiskLookupsRemaining, webRiskLookupContactDailyCap,
@@ -38,9 +38,11 @@ import {
  * cached, and the feed never marks its threat gsb_checked — a later run
  * retries it. A URI Google rejects (HTTP 400/404) is stamped gsb_checked = 2
  * ("attempted, unanswerable"): out of the work queue, never read as clean
- * (readers test gsb_checked = 1). No token, a 401/403, or a run where every
- * call was rejected makes ingest() throw, so the breaker and "Feed degraded"
- * fire; a quota stop does not.
+ * (readers test gsb_checked = 1). No token, a 401/403, a run where every
+ * call was rejected, or a run where every call failed (≥ 5 calls, or stopped
+ * by a 429 — LookupRunStats.systemicError) makes ingest() throw, so the
+ * breaker and "Feed degraded" fire; a quota stop (our cap, the contact
+ * reserve, an unreadable counter) does not.
  */
 
 export interface GSBResult {
@@ -52,23 +54,36 @@ export interface GSBResult {
   checked?: boolean;
 }
 
-/** Wall-clock budget for one feed run's lookups — inside the feed's 150 s
- *  per-pull timeout (FEED_RUN_TIMEOUT_OVERRIDES_MS), leaving room for the
- *  threats UPDATEs. URLs not reached stay unchecked for the next run. */
+/** Wall-clock budget for one feed run's lookups (token mint, reservation and
+ *  the uris.search calls). The clock starts AFTER the KV cache pass, so a
+ *  slow cache cannot eat it. URLs not reached stay unchecked for the next
+ *  run. */
 export const GSB_FEED_LOOKUP_BUDGET_MS = 100_000;
 
+/** Threat UPDATEs per db.batch() in the write tail (one batch = one D1
+ *  round trip; each statement binds ≤ 4 values, far below D1's limits). */
+export const GSB_UPDATE_BATCH_SIZE = 50;
+
 /**
- * Most threats one run selects. LOOKUP_CONCURRENCY (4) workers × 100 calls
- * each fit GSB_FEED_LOOKUP_BUDGET_MS (100 s) only if a uris.search call
- * averages ≤ 1 s; typical latency is a few hundred ms, so ~3x margin. It
- * also bounds the run's per-threat UPDATEs (≤ 400 single-row PK writes) to
- * well inside the ~50 s left of the 150 s pull timeout. The whole run is
- * reserved up front and a deadline-skipped reservation is never refunded,
- * so an oversized run would waste allowance — which is why the ceiling is
- * sized to the budget, not to the allowance. Normal pacing (~125/run) stays
- * well below it; it binds only when a month's allowance was under-spent.
+ * Most threats one run selects. The 150 s pull timeout
+ * (FEED_RUN_TIMEOUT_OVERRIDES_MS) has to hold, in order:
+ *   1. the KV cache pass — ≤ 250 parallel gets (unbounded in time, but the
+ *      lookup clock below starts after it);
+ *   2. the lookup phase — capped at GSB_FEED_LOOKUP_BUDGET_MS (100 s): 4
+ *      workers × ~63 calls each fit only if a uris.search call averages
+ *      ≤ ~1.6 s (typical latency is a few hundred ms);
+ *   3. the write tail — ≤ 250 parallel KV puts, then ≤ 250 clean / rejected
+ *      UPDATEs (+ one escalation UPDATE per flagged threat) in
+ *      GSB_UPDATE_BATCH_SIZE batches: ≤ 10 D1 round trips.
+ * That leaves ~50 s for (1) and (3) together. Real run durations have not
+ * been measured yet (2026-12), so the ceiling stays at 250 until they are;
+ * raise it only with that data. The whole run is reserved up front and a
+ * deadline-skipped reservation is never refunded, so an oversized run would
+ * waste allowance — the ceiling is sized to the time budget, not the
+ * allowance. Normal pacing (~113–140/run) stays well below it; it binds only
+ * when a month's allowance was under-spent.
  */
-export const GSB_RUN_TARGET_MAX = 400;
+export const GSB_RUN_TARGET_MAX = 250;
 
 export interface GsbRunPace {
   /** Threats this run selects (0 = skip the run). */
@@ -111,6 +126,9 @@ export interface CheckOptions {
   useCache?: boolean;
   /** Epoch ms; no lookup is started after it. */
   deadline?: number;
+  /** Lookup budget in ms, started after the KV cache pass (wins over
+   *  `deadline`). */
+  lookupBudgetMs?: number;
   /** Which quota buckets to reserve from (lib/web-risk-lookup.ts). */
   purpose?: LookupPurpose;
 }
@@ -138,12 +156,15 @@ async function checkUrlsWithStats(
   const unique = [...new Set(urls)];
   const toLookUp: string[] = [];
 
-  for (const url of unique) {
-    let cached: string | null = null;
-    if (useCache) {
-      try { cached = await env.CACHE.get(`gsb:${url}`); } catch { cached = null; }
-    }
-    if (cached !== null) {
+  // Cache pass: all gets in parallel (the runtime queues past its
+  // connection limit), so it costs one round trip, not one per URL.
+  const cachedValues = useCache
+    ? await Promise.all(unique.map((url) => env.CACHE.get(`gsb:${url}`).catch(() => null)))
+    : unique.map(() => null);
+  for (let i = 0; i < unique.length; i++) {
+    const url = unique[i]!;
+    const cached = cachedValues[i];
+    if (cached !== null && cached !== undefined) {
       try { byUrl.set(url, JSON.parse(cached) as GSBResult); continue; } catch { /* re-check */ }
     }
     toLookUp.push(url);
@@ -152,8 +173,11 @@ async function checkUrlsWithStats(
   let stats: LookupRunStats | null = null;
   const rejected = new Set<string>();
   if (toLookUp.length > 0) {
-    const run = await webRiskLookup(env, toLookUp, { deadline: opts.deadline, purpose: opts.purpose });
+    // The lookup clock starts here, after the cache pass.
+    const deadline = opts.lookupBudgetMs !== undefined ? Date.now() + opts.lookupBudgetMs : opts.deadline;
+    const run = await webRiskLookup(env, toLookUp, { deadline, purpose: opts.purpose });
     stats = run.stats;
+    const puts: Promise<unknown>[] = [];
     for (let i = 0; i < toLookUp.length; i++) {
       const url = toLookUp[i]!;
       const v = run.verdicts[i]!;
@@ -161,11 +185,11 @@ async function checkUrlsWithStats(
       byUrl.set(url, result);
       if (v.rejected) rejected.add(url);
       if (v.checked && useCache) {
-        try {
-          await env.CACHE.put(`gsb:${url}`, JSON.stringify(result), { expirationTtl: 86400 });
-        } catch { /* cache is best-effort */ }
+        // Best-effort, in parallel.
+        puts.push(env.CACHE.put(`gsb:${url}`, JSON.stringify(result), { expirationTtl: 86400 }).catch(() => undefined));
       }
     }
+    await Promise.all(puts);
   }
 
   return {
@@ -176,30 +200,20 @@ async function checkUrlsWithStats(
 }
 
 /**
- * Cross-feed escalation: when 3+ enrichment sources agree, auto-escalate to critical.
+ * Cross-feed escalation: when 3+ enrichment sources agree, auto-escalate to
+ * critical. One statement (no read-then-write) so it batches with the
+ * threat's gsb UPDATE, which runs before it in the same batch; RETURNING id
+ * reports the rows it escalated.
  */
-async function checkCrossFeedEscalation(db: StoreDb, threatId: string): Promise<void> {
-  const row = await db.prepare(`
-    SELECT
-      (CASE WHEN surbl_listed = 1 THEN 1 ELSE 0 END) +
-      (CASE WHEN vt_malicious >= 3 THEN 1 ELSE 0 END) +
-      (CASE WHEN gsb_flagged = 1 THEN 1 ELSE 0 END) +
-      (CASE WHEN dbl_listed = 1 THEN 1 ELSE 0 END) as signals
-    FROM threats WHERE id = ?
-  `).bind(threatId).first<{ signals: number }>();
-
-  if (row && row.signals >= 3) {
-    await db.prepare(`
-      UPDATE threats SET severity = 'critical', confidence_score = 99
-      WHERE id = ? AND (severity != 'critical' OR confidence_score < 99)
-    `).bind(threatId).run();
-    logger.info("enrichment_cross_feed_escalation", {
-      threat_id: threatId,
-      signals: row.signals,
-      message: `Threat ${threatId} confirmed by ${row.signals} independent sources — critical`,
-    });
-  }
-}
+export const CROSS_FEED_ESCALATION_SQL = `
+  UPDATE threats SET severity = 'critical', confidence_score = 99
+  WHERE id = ?
+    AND (severity != 'critical' OR confidence_score < 99)
+    AND (CASE WHEN surbl_listed = 1 THEN 1 ELSE 0 END) +
+        (CASE WHEN vt_malicious >= 3 THEN 1 ELSE 0 END) +
+        (CASE WHEN gsb_flagged = 1 THEN 1 ELSE 0 END) +
+        (CASE WHEN dbl_listed = 1 THEN 1 ELSE 0 END) >= 3
+  RETURNING id`;
 
 export const google_safe_browsing: FeedModule = {
   async ingest(ctx: FeedContext): Promise<FeedResult> {
@@ -278,19 +292,28 @@ export const google_safe_browsing: FeedModule = {
 
     try {
       const { results, stats, rejected } = await checkUrlsWithStats(urls, env, {
-        deadline: Date.now() + GSB_FEED_LOOKUP_BUDGET_MS,
+        lookupBudgetMs: GSB_FEED_LOOKUP_BUDGET_MS,
         purpose: "feed",
       });
       if (stats) {
         itemsError = stats.errors;
-        // Silent-outage guard: a credential / request failure must fail the
-        // pull (breaker + "Feed degraded"). A cap or an unreadable counter is
-        // a deliberate skip and does not.
+        // Silent-outage guard: a credential / request failure, or a run in
+        // which every call failed, must fail the pull (breaker + "Feed
+        // degraded") — its reservation is spent, so the allowance pace alone
+        // would read ON PACE. A cap or an unreadable counter is a deliberate
+        // skip and does not.
         if (stats.noToken) outage = "no Google access token (service-account token exchange failed)";
         else if (stats.authFailed) outage = "Web Risk answered 401/403 — check the service account's Web Risk access";
         else if (stats.systemicReject) outage = `Web Risk rejected every call (${stats.calls}) with 400/404 — request bug`;
+        else if (stats.systemicError) {
+          outage = `every Web Risk call failed (${stats.calls} calls${stats.rateLimited ? ", rate-limited (429)" : ""}) — API unavailable`;
+        }
       }
 
+      // Write tail: one statement list, sent in GSB_UPDATE_BATCH_SIZE
+      // batches (each batch is one D1 round trip, run in order).
+      const stmts: D1PreparedStatement[] = [];
+      const escalationAt = new Set<number>();
       for (let i = 0; i < urls.length; i++) {
         const url = urls[i]!;
         const result = results[i]!;
@@ -301,10 +324,10 @@ export const google_safe_browsing: FeedModule = {
         // gsb_checked = 0 work queue. Every reader treats 2 as NOT clean.
         if (rejected.has(url)) {
           for (const tid of threatIds) {
-            await db.prepare(`
+            stmts.push(db.prepare(`
               UPDATE threats SET gsb_checked = 2
               WHERE id = ? AND gsb_checked = 0
-            `).bind(tid).run();
+            `).bind(tid));
           }
           continue;
         }
@@ -327,7 +350,7 @@ export const google_safe_browsing: FeedModule = {
           const targetRank = SEVERITY_RANK[targetSeverity] ?? 3;
 
           for (const tid of threatIds) {
-            await db.prepare(`
+            stmts.push(db.prepare(`
               UPDATE threats SET
                 gsb_checked = 1,
                 gsb_flagged = 1,
@@ -343,9 +366,9 @@ export const google_safe_browsing: FeedModule = {
                   ELSE severity
                 END
               WHERE id = ?
-            `).bind(result.threatType, targetRank, targetSeverity, tid).run();
-
-            await checkCrossFeedEscalation(db, tid);
+            `).bind(result.threatType, targetRank, targetSeverity, tid));
+            escalationAt.add(stmts.length);
+            stmts.push(db.prepare(CROSS_FEED_ESCALATION_SQL).bind(tid));
           }
 
           logger.info("gsb_threat_confirmed", {
@@ -358,13 +381,26 @@ export const google_safe_browsing: FeedModule = {
         } else {
           // Mark as checked but clean
           for (const tid of threatIds) {
-            await db.prepare(`
+            stmts.push(db.prepare(`
               UPDATE threats SET gsb_checked = 1
               WHERE id = ?
-            `).bind(tid).run();
+            `).bind(tid));
           }
           itemsDuplicate++;
         }
+      }
+
+      for (let start = 0; start < stmts.length; start += GSB_UPDATE_BATCH_SIZE) {
+        const out = await db.batch(stmts.slice(start, start + GSB_UPDATE_BATCH_SIZE));
+        out.forEach((r, j) => {
+          if (!escalationAt.has(start + j)) return;
+          for (const row of (r.results ?? []) as Array<{ id?: unknown }>) {
+            logger.info("enrichment_cross_feed_escalation", {
+              threat_id: row.id,
+              message: `Threat ${String(row.id)} confirmed by 3+ independent sources — critical`,
+            });
+          }
+        });
       }
     } catch (err) {
       logger.error("gsb_enrichment_error", {

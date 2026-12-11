@@ -55,8 +55,7 @@ import { evaluateGeoipStall, type GeoipStallWatch } from "../lib/geoip-stall";
 import { parseCronIntervalMs } from "../lib/feedRunner";
 import { withIndexHintFallback } from "../lib/indexed-by-fallback";
 import { cachedCount } from "../lib/cached-count";
-import { readWebRiskAllowancePace, type WebRiskAllowancePace } from "../lib/web-risk-lookup";
-import { hasServiceAccount } from "../lib/google-service-account";
+import { readWebRiskAllowanceStatus, WEB_RISK_FEED_NAME, type WebRiskAllowancePace } from "../lib/web-risk-lookup";
 import { readObserverScheduledSuccess } from "../lib/observer-schedule-marker";
 import {
   noGeoProbeLabel,
@@ -2592,10 +2591,12 @@ async function measureBacklogs(env: Env, db: D1Database, tdb: D1Database = db, f
     totalNoGeo: totalNoGeoResult.value,
     surblUnchecked: surblResult.value,
     vtUnchecked: vtResult.value,
-    // One PK read; skipped when the feed is retired or unconfigured.
-    webRiskAllowance: retiredFeeds.has('google_safe_browsing') || !hasServiceAccount(env)
-      ? null
-      : await readWebRiskAllowancePace(env),
+    // One PK read; skipped (null) when the feed is manually disabled or has
+    // no service account — the same gate diagnostics and the pipeline card
+    // use (lib/web-risk-lookup.ts readWebRiskAllowanceStatus).
+    webRiskAllowance: (await readWebRiskAllowanceStatus(env, {
+      feedManuallyDisabled: retiredFeeds.has(WEB_RISK_FEED_NAME),
+    })).pace,
     dblUnchecked: dblResult.value,
     abuseipdbUnchecked: abuseipdbResult.value,
     pdnsUnchecked: pdnsResult.value,

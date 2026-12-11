@@ -13,11 +13,36 @@ const src = (rel: string): string => readFileSync(resolve(__dirname, "..", "src"
 const mid = new Date("2026-12-11T13:00:00Z");
 
 describe("webRiskAllowanceVerdict", () => {
+  const on = (pace: ReturnType<typeof webRiskAllowancePace>) => ({ disabled_reason: null, pace });
   it("ON PACE / BEHIND PACE / CAPPED / UNKNOWN", () => {
-    expect(webRiskAllowanceVerdict(webRiskAllowancePace(21_439, 90_000, mid)).label).toBe("ON PACE");
-    expect(webRiskAllowanceVerdict(webRiskAllowancePace(100, 90_000, mid))).toEqual({ label: "BEHIND PACE", tone: "failed" });
-    expect(webRiskAllowanceVerdict(webRiskAllowancePace(90_000, 90_000, mid)).label).toBe("CAPPED");
+    expect(webRiskAllowanceVerdict(on(webRiskAllowancePace(21_439, 90_000, 200, mid))).label).toBe("ON PACE");
+    expect(webRiskAllowanceVerdict(on(webRiskAllowancePace(100, 90_000, 200, mid)))).toEqual({ label: "BEHIND PACE", tone: "failed" });
+    expect(webRiskAllowanceVerdict(on(webRiskAllowancePace(90_000, 90_000, 200, mid))).label).toBe("CAPPED");
     expect(webRiskAllowanceVerdict(null)).toEqual({ label: "UNKNOWN", tone: "pending" });
+    expect(webRiskAllowanceVerdict({ disabled_reason: null, pace: null })).toEqual({ label: "UNKNOWN", tone: "pending" });
+  });
+
+  it("a deliberately disabled feed is DISABLED with a neutral tone, never BEHIND PACE", () => {
+    for (const reason of ["feed_manually_disabled", "no_service_account"] as const) {
+      expect(webRiskAllowanceVerdict({ disabled_reason: reason, pace: null })).toEqual({ label: "DISABLED", tone: "inactive" });
+    }
+  });
+});
+
+describe("one gate for every surface", () => {
+  it("FC, diagnostics and the pipeline card all read through readWebRiskAllowanceStatus*", () => {
+    expect(src("agents/flightControl.ts")).toMatch(/readWebRiskAllowanceStatus\(env, \{\s*feedManuallyDisabled: retiredFeeds\.has\(WEB_RISK_FEED_NAME\)/);
+    expect(src("handlers/diagnostics.ts")).toMatch(/soft<WebRiskAllowanceStatus \| null>\("web_risk_allowance", null,\s*\(\) => readWebRiskAllowanceStatusOrThrow\(env\)\)/);
+    const pipeline = src("handlers/admin/pipeline.ts");
+    expect(pipeline.match(/readWebRiskAllowanceStatus\(env\)/g)).toHaveLength(2);
+    // No surface re-implements the counter read or the gate.
+    for (const f of ["agents/flightControl.ts", "handlers/diagnostics.ts", "handlers/admin/pipeline.ts"]) {
+      expect(src(f)).not.toMatch(/READ_USED_SQL|hasServiceAccount\(|readWebRiskAllowancePace\(/);
+    }
+  });
+
+  it("the pipeline detail does not read backlog_history for the Web Risk card", () => {
+    expect(src("handlers/admin/pipeline.ts")).toMatch(/isWebRisk\s*\?\s*Promise\.resolve\(\{ results: \[\]/);
   });
 });
 

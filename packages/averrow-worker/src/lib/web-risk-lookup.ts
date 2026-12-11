@@ -57,7 +57,7 @@
 // an hour) and PACES itself against this month's allowance
 // (feeds/googleSafeBrowsing.ts `gsbRunTarget`): each run takes
 //   ceil((remaining − contact reserve) / hours left in the UTC month)
-// threats, clamped to GSB_RUN_TARGET_MAX (400), where the contact reserve is
+// threats, clamped to GSB_RUN_TARGET_MAX (250), where the contact reserve is
 // min(remaining, days left incl. today × the contact daily cap). A run that
 // under-spends (URL de-dupe, KV cache hits, deadline) leaves more for later
 // runs, so the month's free allowance is spent roughly evenly and the target
@@ -75,7 +75,8 @@
 
 import type { Env } from "../types";
 import { store } from "./db-registry";
-import { getGoogleAccessToken, invalidateGoogleAccessToken } from "./google-service-account";
+import { familyStore } from "./db-route";
+import { getGoogleAccessToken, hasServiceAccount, invalidateGoogleAccessToken } from "./google-service-account";
 import { logger } from "./logger";
 
 export const WEB_RISK_LOOKUP_MONTHLY_CAP_DEFAULT = 90_000;
@@ -137,6 +138,14 @@ export interface LookupRunStats {
   authFailed: boolean;
   /** Every call (≥ SYSTEMIC_REJECT_MIN_CALLS) was a 400. */
   systemicReject: boolean;
+  /** Google answered 429: the run stopped early. */
+  rateLimited: boolean;
+  /** Every call failed (any non-2xx / network / bad body) and the run was
+   *  big enough to mean it — ≥ SYSTEMIC_REJECT_MIN_CALLS calls, or stopped
+   *  by a 429 — without being an auth failure or an all-400 run (those have
+   *  their own flags). Reservations are never refunded, so without this the
+   *  counter would keep rising on a dead API and pacing would read ON PACE. */
+  systemicError: boolean;
   /** Calls that failed (any non-2xx, network, bad body). */
   errors: number;
   /** URIs answered 400 (terminal; see LookupVerdict.rejected). */
@@ -279,7 +288,13 @@ export interface WebRiskAllowancePace {
   used: number;
   /** Monthly cap in force. */
   cap: number;
-  /** cap × the elapsed fraction of the month (rounded). */
+  /** What the feed paces itself against over the month: cap minus the
+   *  contact form's reserve for the whole month (min(cap, days in month ×
+   *  contact daily cap)) — gsbRunTarget's spendable at the month's start. */
+  spendable_allowance: number;
+  /** spendable_allowance × the elapsed fraction of the month (rounded). A
+   *  lower bound on an on-pace feed's use: `used` also counts contact-form
+   *  lookups, and contact reserve released day by day is spent on top. */
   expected_by_now: number;
   /** used / expected_by_now × 100, or null before any is expected. */
   pct_of_expected: number | null;
@@ -290,36 +305,117 @@ export interface WebRiskAllowancePace {
   behind: boolean;
 }
 
-/** Pure: how this month's use compares with an even spend of the cap. */
-export function webRiskAllowancePace(used: number, cap: number, now: Date): WebRiskAllowancePace {
+/**
+ * Pure: how this month's use compares with an even spend of the allowance
+ * the feed actually targets (cap − the month's contact reserve, as
+ * gsbRunTarget computes it). A cap at or below the contact reserve leaves
+ * the feed nothing to spend, so nothing is expected and it never warns.
+ */
+export function webRiskAllowancePace(used: number, cap: number, contactDailyCap: number, now: Date): WebRiskAllowancePace {
   const hoursInMonth = hoursInUtcMonth(now);
   const hoursElapsed = Math.max(0, (now.getTime() - Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)) / HOUR_MS);
-  const expected = Math.round(cap * Math.min(1, hoursElapsed / hoursInMonth));
+  const daysInMonth = hoursInMonth / 24;
+  const capN = Math.max(0, cap);
+  const spendable = capN - Math.min(capN, daysInMonth * Math.max(0, contactDailyCap));
+  const expected = Math.round(spendable * Math.min(1, hoursElapsed / hoursInMonth));
   return {
     period: monthPeriod(now),
     used,
     cap,
+    spendable_allowance: spendable,
     expected_by_now: expected,
     pct_of_expected: expected > 0 ? Math.round((used / expected) * 1000) / 10 : null,
     hours_elapsed: Math.round(hoursElapsed * 10) / 10,
     hours_in_month: hoursInMonth,
-    behind: cap > 0 && hoursElapsed >= WEB_RISK_PACE_GRACE_HOURS && expected > 0
+    behind: spendable > 0 && hoursElapsed >= WEB_RISK_PACE_GRACE_HOURS && expected > 0
       && used < expected * WEB_RISK_PACE_MIN_FRACTION,
   };
 }
 
 /** This month's allowance pace from ONE primary-key read of
- *  api_quota_counters; null when the counter is unreadable. */
+ *  api_quota_counters. THROWS on a D1 error or a non-numeric counter — for
+ *  callers that report the error themselves (diagnostics' soft()). */
+export async function readWebRiskAllowancePaceOrThrow(env: Env, now: Date = new Date()): Promise<WebRiskAllowancePace> {
+  const row = await store(env, "core").prepare(READ_USED_SQL)
+    .bind(MONTH_BUCKET, monthPeriod(now)).first<{ n: number }>();
+  const used = row?.n ?? 0;
+  if (typeof used !== "number" || !Number.isFinite(used)) {
+    throw new Error(`api_quota_counters ${MONTH_BUCKET} is not a finite number`);
+  }
+  return webRiskAllowancePace(used, webRiskLookupMonthlyCap(env), webRiskLookupContactDailyCap(env), now);
+}
+
+/** readWebRiskAllowancePaceOrThrow, or null when the counter is unreadable. */
 export async function readWebRiskAllowancePace(env: Env, now: Date = new Date()): Promise<WebRiskAllowancePace | null> {
   try {
-    const row = await store(env, "core").prepare(READ_USED_SQL)
-      .bind(MONTH_BUCKET, monthPeriod(now)).first<{ n: number }>();
-    const used = row?.n ?? 0;
-    if (typeof used !== "number" || !Number.isFinite(used)) return null;
-    return webRiskAllowancePace(used, webRiskLookupMonthlyCap(env), now);
+    return await readWebRiskAllowancePaceOrThrow(env, now);
   } catch {
     return null;
   }
+}
+
+// ── allowance status (the one gate every surface uses) ────────────────
+
+/** The feed whose pace this is. */
+export const WEB_RISK_FEED_NAME = "google_safe_browsing";
+
+/** Why the pace is not measured: the feed is deliberately off. */
+export type WebRiskDisabledReason = "feed_manually_disabled" | "no_service_account";
+
+export interface WebRiskAllowanceStatus {
+  /** Non-null = the feed is deliberately off; `pace` is then null and no
+   *  surface may read it as behind pace. */
+  disabled_reason: WebRiskDisabledReason | null;
+  /** null when disabled (not read) or the counter is unreadable. */
+  pace: WebRiskAllowancePace | null;
+}
+
+/** Pure gate shared by Flight Control, diagnostics and the pipeline card:
+ *  a feed paused with a `manual:` reason, or no service account, is off on
+ *  purpose — no pace, no warning. */
+export function webRiskDisabledReason(env: Env, feedManuallyDisabled: boolean): WebRiskDisabledReason | null {
+  if (feedManuallyDisabled) return "feed_manually_disabled";
+  if (!hasServiceAccount(env)) return "no_service_account";
+  return null;
+}
+
+/** One PK read of feed_configs (feeds family store): is the feed disabled
+ *  with a `manual:` paused_reason (the same test as Flight Control's
+ *  loadManuallyDisabledFeeds)? Throws on a D1 error. */
+async function webRiskFeedManuallyDisabled(env: Env): Promise<boolean> {
+  const db = await familyStore(env, "feeds");
+  const row = await db.prepare(
+    `SELECT 1 AS off FROM feed_configs WHERE feed_name = ? AND enabled = 0 AND paused_reason LIKE 'manual:%'`,
+  ).bind(WEB_RISK_FEED_NAME).first<{ off: number }>();
+  return row !== null;
+}
+
+interface StatusOpts {
+  /** Already known (Flight Control loads every manual pause once); when
+   *  absent it is read from feed_configs. */
+  feedManuallyDisabled?: boolean;
+  now?: Date;
+}
+
+/** Allowance status; THROWS on a D1 error (diagnostics' soft() reports it). */
+export async function readWebRiskAllowanceStatusOrThrow(env: Env, opts: StatusOpts = {}): Promise<WebRiskAllowanceStatus> {
+  const manual = opts.feedManuallyDisabled ?? await webRiskFeedManuallyDisabled(env);
+  const disabled = webRiskDisabledReason(env, manual);
+  if (disabled) return { disabled_reason: disabled, pace: null };
+  return { disabled_reason: null, pace: await readWebRiskAllowancePaceOrThrow(env, opts.now) };
+}
+
+/** Allowance status that never throws: an unreadable feed_configs row counts
+ *  as not disabled (as loadManuallyDisabledFeeds does); an unreadable counter
+ *  gives pace null. */
+export async function readWebRiskAllowanceStatus(env: Env, opts: StatusOpts = {}): Promise<WebRiskAllowanceStatus> {
+  let manual = opts.feedManuallyDisabled;
+  if (manual === undefined) {
+    try { manual = await webRiskFeedManuallyDisabled(env); } catch { manual = false; }
+  }
+  const disabled = webRiskDisabledReason(env, manual);
+  if (disabled) return { disabled_reason: disabled, pace: null };
+  return { disabled_reason: null, pace: await readWebRiskAllowancePace(env, opts.now) };
 }
 
 // ── request / response ────────────────────────────────────────────────
@@ -366,7 +462,7 @@ export async function webRiskLookup(
   const verdicts: LookupVerdict[] = uris.map(() => UNCHECKED);
   const stats: LookupRunStats = {
     calls: 0, capped: false, quotaUnavailable: false, noToken: false, authFailed: false,
-    systemicReject: false, errors: 0, rejected: 0, deadlineSkipped: 0,
+    systemicReject: false, rateLimited: false, systemicError: false, errors: 0, rejected: 0, deadlineSkipped: 0,
   };
   if (uris.length === 0) return { verdicts, stats };
 
@@ -423,6 +519,7 @@ export async function webRiskLookup(
             stats.authFailed = true;
             stop = true;
           } else if (res.status === 429) {
+            stats.rateLimited = true;
             stop = true;
           }
           logger.warn("web_risk_lookup_http_error", { status: res.status, purpose });
@@ -451,6 +548,12 @@ export async function webRiskLookup(
       if (verdicts[i]!.rejected) verdicts[i] = UNCHECKED;
     }
     logger.error("web_risk_lookup_systemic_reject", { calls: stats.calls, purpose });
+  } else if (!stats.authFailed && stats.calls > 0 && stats.errors === stats.calls
+    && (stats.calls >= SYSTEMIC_REJECT_MIN_CALLS || stats.rateLimited)) {
+    // Every call failed (5xx / 429 / network): Web Risk is down for us. The
+    // reservation is spent either way; the caller must surface it.
+    stats.systemicError = true;
+    logger.error("web_risk_lookup_systemic_error", { calls: stats.calls, rate_limited: stats.rateLimited, purpose });
   }
 
   if (stats.capped) logStop("cap");

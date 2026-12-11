@@ -160,8 +160,10 @@ describe("handlePlatformDiagnostics overload safety", () => {
     expect(data.feeds.per_feed).toEqual([]);
     expect(data.feeds_error).toBeUndefined();
     expect(data._meta.endpoint_version).toBe(21);
-    // 21: web_risk_allowance — one PK read; no counter row = 0 used.
-    expect(data.web_risk_allowance).toMatchObject({ used: 0, cap: 90_000 });
+    // 21: web_risk_allowance — { disabled_reason, pace }. This env has no
+    // service account, so the shared gate reports it disabled (no pace,
+    // never behind) instead of reading the counter.
+    expect(data.web_risk_allowance).toEqual({ disabled_reason: "no_service_account", pace: null });
     expect(data.web_risk_allowance_error).toBeUndefined();
     // 18: dmarc_ingest present with its zero shape when nothing is stored.
     expect(data.dmarc_ingest).toMatchObject({ reports_24h: 0, enrolled_brands: 0, dropped_unenrolled_24h: 0 });
