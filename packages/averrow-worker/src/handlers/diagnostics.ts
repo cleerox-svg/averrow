@@ -27,7 +27,9 @@ import { notRetiredClusterSql, retiredClusterSql } from "../lib/cluster-status";
 import { SHADOW_SIGNAL_WEIGHTS, shadowScoreDelta } from "../lib/page-phishing-scorer";
 import { NRD_RETENTION_LAST_RESULT_KEY, parseNrdRetentionLastResult } from "../lib/nrd-retention";
 import type { Env } from "../types";
-import { labelPerDatabase } from "../lib/db-registry";
+import { labelPerDatabase, store } from "../lib/db-registry";
+import { RETIRED_BACKLOG_SERIES } from "../lib/backlog-series";
+import { MONTH_BUCKET, READ_USED_SQL, monthPeriod, webRiskAllowancePace, webRiskLookupMonthlyCap, type WebRiskAllowancePace } from "../lib/web-risk-lookup";
 import { getDatabasesPayload, type DatabasesPayload } from "../lib/db-health";
 import { getWorkflowAgentStats } from "../lib/workflow-agent-stats";
 import { familyStore, telemetryStore } from "../lib/db-route";
@@ -2525,6 +2527,14 @@ export async function handlePlatformDiagnostics(request: Request, env: Env): Pro
     const velocityT = soft<VelocityDiag | null>("velocity", null, () => buildVelocityDiag(env));
     const pausedAgentsT = () => fetchPausedAgentsSafe(env.DB, Date.now(), env);
     const dmarcIngestT = soft<DmarcIngestDiag | null>("dmarc_ingest", null, () => buildDmarcIngestDiag(env));
+    // Web Risk monthly allowance pace (google_safe_browsing feed): one
+    // primary-key read of api_quota_counters. Coverage, not a backlog.
+    const webRiskAllowanceT = soft<WebRiskAllowancePace | null>("web_risk_allowance", null, async () => {
+      const now = new Date();
+      const row = await store(env, "core").prepare(READ_USED_SQL)
+        .bind(MONTH_BUCKET, monthPeriod(now)).first<{ n: number }>();
+      return webRiskAllowancePace(row?.n ?? 0, webRiskLookupMonthlyCap(env), now);
+    });
 
     // ── Main-DB reads, one at a time ────────────────────────────────
     // Order: cheap live reads first, the cached full-scan sections last,
@@ -2537,7 +2547,7 @@ export async function handlePlatformDiagnostics(request: Request, env: Env): Pro
       moduleEntitlements, geoCoverage, dnsQueueStability,
       cartoQueue, cartoQueueRaw, cartoExhausted, cartoExhaustedByFeed,
       enrichment, totals, alertsByTier, dnsCandidatesInThreats,
-      pageAnalysis, velocity, dmarcIngest,
+      pageAnalysis, velocity, dmarcIngest, webRiskAllowance,
     ] = await runSequential([
       clockT,
       feedHealthT, feedStatusT, feedErrorsT,
@@ -2546,7 +2556,7 @@ export async function handlePlatformDiagnostics(request: Request, env: Env): Pro
       moduleEntitlementsT, geoCoverageT, dnsQueueStabilityT,
       cartoQueueT, cartoQueueRawT, cartoExhaustedT, cartoExhaustedByFeedT,
       enrichmentT, totalsT, alertsByTierT, dnsCandidatesInThreatsT,
-      pageAnalysisT, velocityT, dmarcIngestT,
+      pageAnalysisT, velocityT, dmarcIngestT, webRiskAllowanceT,
     ]);
 
     const [
@@ -2631,6 +2641,8 @@ export async function handlePlatformDiagnostics(request: Request, env: Env): Pro
     // ── Build backlog trend map ─────────────────────────────────────
     const backlogTrends: Record<string, { current: number; previous: number | null; trend: number | null; measured_at: string | null }> = {};
     for (const row of backlog.results) {
+      // Retired series (e.g. 'gsb'): old samples linger ≤ 7 days.
+      if (RETIRED_BACKLOG_SERIES.has(row.backlog_name)) continue;
       if (row.rn === 1) {
         backlogTrends[row.backlog_name] = {
           current: row.count,
@@ -2923,7 +2935,11 @@ export async function handlePlatformDiagnostics(request: Request, env: Env): Pro
           // summed over ALL warm labels before the top-N cut (`rollup: true`,
           // `targets`). It overlaps endpoints / by_endpoint: never sum both.
           // No field removed.
-          endpoint_version: 20,
+          // 21: additive `web_risk_allowance` (Web Risk monthly allowance
+          // pace, one PK read); `backlog_trends` drops retired series
+          // (lib/backlog-series.ts — `gsb`, whose 7-day unchecked count was
+          // never a drainable queue).
+          endpoint_version: 21,
         },
 
         brand_count_drift: brandCountDrift,
@@ -3056,6 +3072,12 @@ export async function handlePlatformDiagnostics(request: Request, env: Env): Pro
         // rollup_pending = stored reports whose source rollup has not landed
         // (Navigator catches up ≤3 per tick).
         dmarc_ingest: dmarcIngest,
+
+        // Web Risk lookup allowance this UTC month (google_safe_browsing
+        // feed + contact form): used vs cap vs an even spend
+        // (expected_by_now). `behind` = past 48 h and < 50% of expected —
+        // the feed is not spending (stalled). Coverage, not a backlog.
+        web_risk_allowance: webRiskAllowance,
 
         // Per-store database health (sizes, growth, reads/writes, overloads,
         // top tables / jobs) — same payload as GET /api/internal/databases

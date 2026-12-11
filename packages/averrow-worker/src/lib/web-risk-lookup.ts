@@ -52,14 +52,26 @@
 // deadline or a 401/403 only over-counts). The feed reserves its whole run in
 // one statement. Fails CLOSED: any D1 error → no calls.
 //
-// Expected volume (2026-11, from code): the feed runs in the hourly `:07`
+// Expected volume (2026-12, from code): the feed runs in the hourly `:07`
 // enrichment loop (feed_configs `*/30` interval, but the loop only runs once
-// an hour) and checks ≤ 100 threats per run, de-duplicated by URL, minus
-// cache hits → ≤ 24 × 100 = 2,400 calls/day ≈ 74,400 per 31-day month at
-// the very most (plus rare manual enrichment runs). The contact form is held
-// to its own 200/day bucket → ≤ 6,200/month. Worst case combined ≈ 80,600
-// < 90,000; typical far lower. If the monthly cap is ever hit, the feed simply
-// waits (rows stay gsb_checked = 0) until the next month.
+// an hour) and PACES itself against this month's allowance
+// (feeds/googleSafeBrowsing.ts `gsbRunTarget`): each run takes
+//   ceil((remaining − contact reserve) / hours left in the UTC month)
+// threats, clamped to GSB_RUN_TARGET_MAX (400), where the contact reserve is
+// min(remaining, days left incl. today × the contact daily cap). A run that
+// under-spends (URL de-dupe, KV cache hits, deadline) leaves more for later
+// runs, so the month's free allowance is spent roughly evenly and the target
+// resets automatically each month (~90,000 / 720 h ≈ 125 per run). There is
+// no backlog to drain: eligible threats arrive at ~1,300/h, far above what
+// the free tier can check, and rows simply age out of the feed's 7-day
+// window. Worst case: the feed can never take more than cap − contact
+// reserve, and the contact form is held to its own 200/day bucket, so the
+// two together stay within the monthly cap — and reserveLookups() is the
+// hard gate whatever the pacing math says. If the cap is ever hit, the feed
+// simply waits (rows stay gsb_checked = 0) until the next month.
+//
+// Flight Control reads the same counter (webRiskAllowancePace) to tell
+// whether the feed is spending its allowance — never as a backlog.
 
 import type { Env } from "../types";
 import { store } from "./db-registry";
@@ -223,6 +235,88 @@ export async function webRiskLookupsRemaining(env: Env, now: Date = new Date()):
     const used = row?.n ?? 0;
     if (typeof used !== "number" || !Number.isFinite(used)) return null;
     return Math.max(0, cap - used);
+  } catch {
+    return null;
+  }
+}
+
+// ── monthly allowance pacing ──────────────────────────────────────────
+
+const HOUR_MS = 3_600_000;
+
+/** Start of the UTC month after `now`'s. */
+function nextUtcMonthStart(now: Date): number {
+  return Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
+}
+
+/** Hours in `now`'s UTC month (672..744). */
+export function hoursInUtcMonth(now: Date): number {
+  return Math.round((nextUtcMonthStart(now) - Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)) / HOUR_MS);
+}
+
+/** Hourly runs left in `now`'s UTC month, this one included (≥ 1):
+ *  13:07 on the 11th of a 31-day month → 491; 23:07 on the last day → 1. */
+export function hoursLeftInUtcMonth(now: Date): number {
+  return Math.max(1, Math.ceil((nextUtcMonthStart(now) - now.getTime()) / HOUR_MS));
+}
+
+/** UTC days left in `now`'s month, today included (≥ 1). */
+export function daysLeftInUtcMonth(now: Date): number {
+  const daysInMonth = new Date(nextUtcMonthStart(now) - 1).getUTCDate();
+  return Math.max(1, daysInMonth - now.getUTCDate() + 1);
+}
+
+/** Before this many hours into the month, the allowance pace never warns
+ *  (a small sample, and the month's first runs may land late). */
+export const WEB_RISK_PACE_GRACE_HOURS = 48;
+/** Warn when the month's use is below this fraction of the expected use. */
+export const WEB_RISK_PACE_MIN_FRACTION = 0.5;
+
+export interface WebRiskAllowancePace {
+  /** UTC month, YYYY-MM. */
+  period: string;
+  /** Lookups reserved this month (feed + contact form). */
+  used: number;
+  /** Monthly cap in force. */
+  cap: number;
+  /** cap × the elapsed fraction of the month (rounded). */
+  expected_by_now: number;
+  /** used / expected_by_now × 100, or null before any is expected. */
+  pct_of_expected: number | null;
+  hours_elapsed: number;
+  hours_in_month: number;
+  /** Past the grace period and below WEB_RISK_PACE_MIN_FRACTION of the
+   *  expected use: the feed is not spending its allowance (broken / stalled). */
+  behind: boolean;
+}
+
+/** Pure: how this month's use compares with an even spend of the cap. */
+export function webRiskAllowancePace(used: number, cap: number, now: Date): WebRiskAllowancePace {
+  const hoursInMonth = hoursInUtcMonth(now);
+  const hoursElapsed = Math.max(0, (now.getTime() - Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)) / HOUR_MS);
+  const expected = Math.round(cap * Math.min(1, hoursElapsed / hoursInMonth));
+  return {
+    period: monthPeriod(now),
+    used,
+    cap,
+    expected_by_now: expected,
+    pct_of_expected: expected > 0 ? Math.round((used / expected) * 1000) / 10 : null,
+    hours_elapsed: Math.round(hoursElapsed * 10) / 10,
+    hours_in_month: hoursInMonth,
+    behind: cap > 0 && hoursElapsed >= WEB_RISK_PACE_GRACE_HOURS && expected > 0
+      && used < expected * WEB_RISK_PACE_MIN_FRACTION,
+  };
+}
+
+/** This month's allowance pace from ONE primary-key read of
+ *  api_quota_counters; null when the counter is unreadable. */
+export async function readWebRiskAllowancePace(env: Env, now: Date = new Date()): Promise<WebRiskAllowancePace | null> {
+  try {
+    const row = await store(env, "core").prepare(READ_USED_SQL)
+      .bind(MONTH_BUCKET, monthPeriod(now)).first<{ n: number }>();
+    const used = row?.n ?? 0;
+    if (typeof used !== "number" || !Number.isFinite(used)) return null;
+    return webRiskAllowancePace(used, webRiskLookupMonthlyCap(env), now);
   } catch {
     return null;
   }

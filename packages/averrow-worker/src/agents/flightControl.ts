@@ -55,6 +55,8 @@ import { evaluateGeoipStall, type GeoipStallWatch } from "../lib/geoip-stall";
 import { parseCronIntervalMs } from "../lib/feedRunner";
 import { withIndexHintFallback } from "../lib/indexed-by-fallback";
 import { cachedCount } from "../lib/cached-count";
+import { readWebRiskAllowancePace, type WebRiskAllowancePace } from "../lib/web-risk-lookup";
+import { hasServiceAccount } from "../lib/google-service-account";
 import { readObserverScheduledSuccess } from "../lib/observer-schedule-marker";
 import {
   noGeoProbeLabel,
@@ -208,7 +210,12 @@ export interface Backlog {
   totalNoGeo: number;
   surblUnchecked: number;
   vtUnchecked: number;
-  gsbUnchecked: number;
+  /** Web Risk (google_safe_browsing feed) monthly allowance pace — one PK
+   *  read of api_quota_counters. NOT a backlog: eligible threats arrive far
+   *  faster than the free tier can check, so the 7-day unchecked set never
+   *  drains (the old `backlog.gsb` count was retired 2026-12). null = feed
+   *  manually retired, no service account, or the counter is unreadable. */
+  webRiskAllowance: WebRiskAllowancePace | null;
   dblUnchecked: number;
   abuseipdbUnchecked: number;
   pdnsUnchecked: number;
@@ -476,6 +483,9 @@ export const flightControlAgent: AgentModule = {
     // to detect a stalled honeypot planter / stale captures.
     { kind: "d1_table", name: "seed_addresses" },
     { kind: "d1_table", name: "spam_trap_captures" },
+    // (Web Risk coverage, 2026-12: FC also reads api_quota_counters through
+    // lib/web-risk-lookup.ts readWebRiskAllowancePace — a lib read, so not
+    // declared here; the extractor only sees SQL in this file.)
   ],
   writes: [
     { kind: "d1_table", name: "agent_activity_log" },
@@ -1346,10 +1356,14 @@ export const flightControlAgent: AgentModule = {
         `VT enrichment backlog: ${backlogs.vtUnchecked} high-severity threats unchecked`,
         { backlog: 'virustotal', count: backlogs.vtUnchecked }));
     }
-    if (backlogs.gsbUnchecked > 1000) {
-      enrichmentLogStmts.push(logActivityStmt(tdb, 'flight_control', 'warning', 'enrichment_backlog',
-        `GSB enrichment backlog: ${backlogs.gsbUnchecked} URLs/domains unchecked`,
-        { backlog: 'google_safe_browsing', count: backlogs.gsbUnchecked }));
+    // Web Risk coverage: warn only when the feed is clearly NOT spending its
+    // monthly allowance (past the first 48 h, < 50% of an even spend) —
+    // i.e. broken or stalled. The unchecked count is not a queue.
+    const wr = backlogs.webRiskAllowance;
+    if (wr?.behind) {
+      enrichmentLogStmts.push(logActivityStmt(tdb, 'flight_control', 'warning', 'web_risk_allowance_underspent',
+        `Web Risk coverage behind pace: ${wr.used} of ${wr.cap} monthly lookups used, ~${wr.expected_by_now} expected by now (${wr.pct_of_expected ?? 0}%) — the google_safe_browsing feed may be stalled`,
+        { feed: 'google_safe_browsing', ...wr }));
     }
     if (backlogs.dblUnchecked > 1000) {
       enrichmentLogStmts.push(logActivityStmt(tdb, 'flight_control', 'warning', 'enrichment_backlog',
@@ -2124,7 +2138,7 @@ export const flightControlAgent: AgentModule = {
 
     outputs.push({
       type: 'diagnostic',
-      summary: `Platform ${overallStatus} — backlog: cart=${backlogs.cartographer} analyst=${backlogs.analyst} watchdog=${backlogs.watchdog} surbl=${backlogs.surblUnchecked} vt=${backlogs.vtUnchecked} gsb=${backlogs.gsbUnchecked} dbl=${backlogs.dblUnchecked} abuseipdb=${backlogs.abuseipdbUnchecked} pdns=${backlogs.pdnsUnchecked} greynoise=${backlogs.greynoiseUnchecked} seclookup=${backlogs.seclookupUnchecked} domainGeo=${backlogs.domainGeoBacklog}(drainable=${backlogs.domainGeoDrainable}) brandEnrich=${backlogs.brandEnrichBacklog} lookalikeDue=${backlogs.lookalikeDnsDue}(parked=${backlogs.lookalikeParked}) agents=[${agentHealthSummary}] navigator=${navigatorHealth.status} feeds=[${feedHealthSummary}] budget=$${budgetStatus.spent_this_month}/${budgetStatus.config.monthly_limit_usd} (${budgetStatus.throttle_level})`,
+      summary: `Platform ${overallStatus} — backlog: cart=${backlogs.cartographer} analyst=${backlogs.analyst} watchdog=${backlogs.watchdog} surbl=${backlogs.surblUnchecked} vt=${backlogs.vtUnchecked} webRisk=${backlogs.webRiskAllowance ? `${backlogs.webRiskAllowance.used}/${backlogs.webRiskAllowance.cap}(expected=${backlogs.webRiskAllowance.expected_by_now})` : 'n/a'} dbl=${backlogs.dblUnchecked} abuseipdb=${backlogs.abuseipdbUnchecked} pdns=${backlogs.pdnsUnchecked} greynoise=${backlogs.greynoiseUnchecked} seclookup=${backlogs.seclookupUnchecked} domainGeo=${backlogs.domainGeoBacklog}(drainable=${backlogs.domainGeoDrainable}) brandEnrich=${backlogs.brandEnrichBacklog} lookalikeDue=${backlogs.lookalikeDnsDue}(parked=${backlogs.lookalikeParked}) agents=[${agentHealthSummary}] navigator=${navigatorHealth.status} feeds=[${feedHealthSummary}] budget=$${budgetStatus.spent_this_month}/${budgetStatus.config.monthly_limit_usd} (${budgetStatus.throttle_level})`,
       severity: tripped.length > 0 || stalled.length > 0 || navigatorDegraded || budgetStatus.throttle_level === 'emergency' ? 'high' : 'info',
       details: snapshot,
     });
@@ -2331,7 +2345,6 @@ async function measureBacklogs(env: Env, db: D1Database, tdb: D1Database = db, f
     totalNoGeoResult,
     surblResult,
     vtResult,
-    gsbResult,
     dblResult,
     abuseipdbResult,
     pdnsResult,
@@ -2425,12 +2438,9 @@ async function measureBacklogs(env: Env, db: D1Database, tdb: D1Database = db, f
         AND malicious_domain IS NOT NULL
         AND first_seen >= datetime('now', '-7 days')
     `)),
-    gated('google_safe_browsing', () => cacheCount('backlog.gsb', BACKLOG_TTL_MONITORING_S, `
-      SELECT COUNT(*) as count FROM threats
-      WHERE gsb_checked = 0
-        AND (malicious_url IS NOT NULL OR malicious_domain IS NOT NULL)
-        AND first_seen >= datetime('now', '-7 days')
-    `)),
+    // google_safe_browsing: no backlog count (retired 2026-12). See
+    // Backlog.webRiskAllowance — the feed is paced against its monthly
+    // allowance and its 7-day unchecked set is coverage, not a queue.
     gated('spamhaus_dbl', () => cacheCount('backlog.dbl', BACKLOG_TTL_MONITORING_S, `
       SELECT COUNT(*) as count FROM threats
       WHERE dbl_checked = 0
@@ -2582,7 +2592,10 @@ async function measureBacklogs(env: Env, db: D1Database, tdb: D1Database = db, f
     totalNoGeo: totalNoGeoResult.value,
     surblUnchecked: surblResult.value,
     vtUnchecked: vtResult.value,
-    gsbUnchecked: gsbResult.value,
+    // One PK read; skipped when the feed is retired or unconfigured.
+    webRiskAllowance: retiredFeeds.has('google_safe_browsing') || !hasServiceAccount(env)
+      ? null
+      : await readWebRiskAllowancePace(env),
     dblUnchecked: dblResult.value,
     abuseipdbUnchecked: abuseipdbResult.value,
     pdnsUnchecked: pdnsResult.value,
@@ -2620,7 +2633,6 @@ async function measureBacklogs(env: Env, db: D1Database, tdb: D1Database = db, f
     // from comparing old samples with new ones.
     { name: 'surbl_pending', count: backlog.surblUnchecked,       cached: surblResult.wasCached },
     { name: 'virustotal',    count: backlog.vtUnchecked,          cached: vtResult.wasCached },
-    { name: 'gsb',           count: backlog.gsbUnchecked,         cached: gsbResult.wasCached },
     { name: 'dbl',           count: backlog.dblUnchecked,         cached: dblResult.wasCached },
     { name: 'abuseipdb',     count: backlog.abuseipdbUnchecked,   cached: abuseipdbResult.wasCached },
     { name: 'pdns',          count: backlog.pdnsUnchecked,        cached: pdnsResult.wasCached },

@@ -4,7 +4,9 @@ import { logger } from "../lib/logger";
 import { store, type StoreDb } from "../lib/db-registry";
 import { hasServiceAccount } from "../lib/google-service-account";
 import {
-  webRiskLookup, webRiskLookupsRemaining, type LookupPurpose, type LookupRunStats,
+  webRiskLookup, webRiskLookupsRemaining, webRiskLookupContactDailyCap,
+  hoursLeftInUtcMonth, daysLeftInUtcMonth,
+  type LookupPurpose, type LookupRunStats,
 } from "../lib/web-risk-lookup";
 
 /**
@@ -12,15 +14,20 @@ import {
  *
  * The feed keeps its historical name, `google_safe_browsing`, and the
  * threats columns it writes (gsb_checked / gsb_flagged / gsb_threat_type),
- * so alert triage (lib/alert-triage.ts), Flight Control's backlog.gsb and the
- * pipeline handlers keep working. It no longer calls the Safe Browsing v4 API
+ * so alert triage (lib/alert-triage.ts) and the pipeline handlers keep
+ * working. It no longer calls the Safe Browsing v4 API
  * (non-commercial terms): every lookup goes through lib/web-risk-lookup.ts,
  * which holds the monthly free-tier cap, the volume estimate and the
  * NEVER-call-computeDiff/hashes.search rule.
  *
  * Two modes:
- * A) Bulk enrichment (runs on cron via ingest()): ≤ 100 recent unchecked
- *    threats per run, de-duplicated by URL, checked one URL per call.
+ * A) Bulk enrichment (runs on cron via ingest()): recent unchecked threats,
+ *    PACED against the monthly allowance (gsbRunTarget: what is left this
+ *    month, minus a contact-form reserve, spread over the hours left, ≤
+ *    GSB_RUN_TARGET_MAX per run), de-duplicated by URL, one URL per call.
+ *    This is coverage, not a queue: eligible threats arrive far faster than
+ *    the free tier can check them, so the 7-day unchecked set never drains
+ *    and rows simply age out of the window.
  * B) Inline enrichment (exported checkGoogleSafeBrowsing): the contact-form
  *    link scan calls this for immediate URL validation.
  *
@@ -49,6 +56,46 @@ export interface GSBResult {
  *  per-pull timeout (FEED_RUN_TIMEOUT_OVERRIDES_MS), leaving room for the
  *  threats UPDATEs. URLs not reached stay unchecked for the next run. */
 export const GSB_FEED_LOOKUP_BUDGET_MS = 100_000;
+
+/**
+ * Most threats one run selects. LOOKUP_CONCURRENCY (4) workers × 100 calls
+ * each fit GSB_FEED_LOOKUP_BUDGET_MS (100 s) only if a uris.search call
+ * averages ≤ 1 s; typical latency is a few hundred ms, so ~3x margin. It
+ * also bounds the run's per-threat UPDATEs (≤ 400 single-row PK writes) to
+ * well inside the ~50 s left of the 150 s pull timeout. The whole run is
+ * reserved up front and a deadline-skipped reservation is never refunded,
+ * so an oversized run would waste allowance — which is why the ceiling is
+ * sized to the budget, not to the allowance. Normal pacing (~125/run) stays
+ * well below it; it binds only when a month's allowance was under-spent.
+ */
+export const GSB_RUN_TARGET_MAX = 400;
+
+export interface GsbRunPace {
+  /** Threats this run selects (0 = skip the run). */
+  target: number;
+  /** remaining − contactReserve, ≥ 0. */
+  spendable: number;
+  /** Lookups held back for the contact form for the rest of the month. */
+  contactReserve: number;
+  /** Hourly runs left in the UTC month, this one included. */
+  runsLeft: number;
+}
+
+/**
+ * Pure per-run pacing. remaining = monthly lookups left; the contact form
+ * keeps min(remaining, days left incl. today × its daily cap); the rest is
+ * spread evenly over the hourly runs left this month, clamped to
+ * [1, GSB_RUN_TARGET_MAX] (0 only when nothing is spendable).
+ * reserveLookups() remains the hard gate: this can only under-ask.
+ */
+export function gsbRunTarget(remaining: number, now: Date, contactDailyCap: number): GsbRunPace {
+  const rem = Math.max(0, Math.floor(remaining));
+  const contactReserve = Math.min(rem, daysLeftInUtcMonth(now) * Math.max(0, contactDailyCap));
+  const spendable = rem - contactReserve;
+  const runsLeft = hoursLeftInUtcMonth(now);
+  const target = spendable <= 0 ? 0 : Math.min(GSB_RUN_TARGET_MAX, Math.max(1, Math.ceil(spendable / runsLeft)));
+  return { target, spendable, contactReserve, runsLeft };
+}
 
 const SEVERITY_RANK: Record<string, number> = {
   info: 0,
@@ -177,7 +224,26 @@ export const google_safe_browsing: FeedModule = {
       return { itemsFetched: 0, itemsNew: 0, itemsDuplicate: 0, itemsError: 0 };
     }
 
-    // Query threats with unchecked Google SB status (last 7 days, limit 100)
+    // Pace this run against what is left of the month's allowance.
+    const pace = gsbRunTarget(remaining, new Date(), webRiskLookupContactDailyCap(env));
+    logger.info("gsb_run_pace", {
+      target: pace.target,
+      remaining,
+      spendable: pace.spendable,
+      contact_reserve: pace.contactReserve,
+      runs_left: pace.runsLeft,
+      message: `Web Risk coverage: ${pace.target} threats this run (${remaining} lookups left this month, ` +
+        `${pace.contactReserve} reserved for the contact form, ${pace.runsLeft} hourly runs left)`,
+    });
+    if (pace.target === 0) {
+      logger.warn("gsb_quota_stop", {
+        reason: "contact_reserve",
+        message: "Web Risk lookups skipped this run — the rest of this month's allowance is reserved for the contact form",
+      });
+      return { itemsFetched: 0, itemsNew: 0, itemsDuplicate: 0, itemsError: 0 };
+    }
+
+    // Unchecked threats from the last 7 days, most severe and newest first.
     const unchecked = await db.prepare(`
       SELECT id, malicious_url, malicious_domain FROM threats
       WHERE gsb_checked = 0
@@ -186,8 +252,8 @@ export const google_safe_browsing: FeedModule = {
       ORDER BY
         CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,
         first_seen DESC
-      LIMIT 100
-    `).all<{ id: string; malicious_url: string | null; malicious_domain: string | null }>();
+      LIMIT ?
+    `).bind(pace.target).all<{ id: string; malicious_url: string | null; malicious_domain: string | null }>();
 
     const threats = unchecked.results;
     if (threats.length === 0) {

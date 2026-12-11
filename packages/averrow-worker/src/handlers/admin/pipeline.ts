@@ -31,6 +31,8 @@ import {
   countStatusCubeForHour,
   countArcsCubeForHour,
 } from "../../lib/cube-builder";
+import { RETIRED_BACKLOG_SERIES } from "../../lib/backlog-series";
+import { readWebRiskAllowancePace, type WebRiskAllowancePace } from "../../lib/web-risk-lookup";
 import { byDesc, historyParts, preferFinalizedRun, unionAggregateFirst, unionFirst, unionRows } from '../../lib/telemetry-read';
 
 
@@ -149,19 +151,26 @@ const PIPELINE_META: Record<string, PipelineMeta> = {
       'at most once per 24h — repeat lookups are skipped via the ' +
       '`vt_checked_at` stamp.',
   },
+  // Not a backlog card: rendered from the monthly allowance pace
+  // (webRiskPipelineEntry / the detail override below), never from
+  // backlog_history. Kept here for the detail sheet's prose + feed stats.
   gsb: {
-    label: 'Safe Browsing',
-    description: 'Google Web Risk Lookup API (uris.search) checks for malicious URLs.',
+    label: 'Web Risk coverage',
+    description: 'Google Web Risk Lookup API (uris.search) checks of recent threat URLs, paced to the monthly allowance.',
     agent: 'gsb',
     schedule: 'hourly',
     feed_name: 'google_safe_browsing',
     why_grows:
-      'Grows when Web Risk returns transient 5xxs or rate-limits, or once ' +
-      'the self-imposed monthly lookup cap (90,000 by default, ' +
-      'WEB_RISK_LOOKUP_MONTHLY_CAP — inside the 100,000 free tier) is ' +
-      'reached; capped rows wait for the next UTC month. Persistent ' +
-      'backlog early in a month usually means the service account is ' +
-      'missing or lacks Web Risk access.',
+      'Coverage, not a queue: eligible threats arrive far faster than the ' +
+      'free tier can check them, so recent threats are sampled (most ' +
+      'severe and newest first) and the rest age out of the 7-day window. ' +
+      'Each hourly run spends what is left of the monthly allowance ' +
+      '(90,000 by default, WEB_RISK_LOOKUP_MONTHLY_CAP — inside the ' +
+      '100,000 free tier), minus a contact-form reserve, spread over the ' +
+      'hours left in the UTC month (≤ 400 per run). The card shows ' +
+      'lookups used this month. BEHIND PACE (past the first 48 h, under ' +
+      'half of an even spend) means the feed is not running: check the ' +
+      'service account and its Web Risk access, and the feed breaker.',
   },
   dbl: {
     label: 'Spamhaus DBL',
@@ -242,6 +251,21 @@ function computeBacklogVerdict(
     case 'flat':    return { label: 'STEADY',   tone: 'inactive' };
     case 'unknown': return { label: 'STALE',    tone: 'pending' };
   }
+}
+
+/** Web Risk monthly allowance → card verdict. */
+export function webRiskAllowanceVerdict(wr: WebRiskAllowancePace | null): Verdict {
+  if (!wr) return { label: 'UNKNOWN', tone: 'pending' };
+  if (wr.cap > 0 && wr.used >= wr.cap) return { label: 'CAPPED', tone: 'warning' };
+  if (wr.behind) return { label: 'BEHIND PACE', tone: 'failed' };
+  return { label: 'ON PACE', tone: 'success' };
+}
+
+function webRiskDescription(wr: WebRiskAllowancePace | null): string {
+  const base = PIPELINE_META.gsb?.description ?? '';
+  if (!wr) return `${base} Monthly allowance unavailable.`;
+  return `${base} ${wr.used.toLocaleString('en-US')} of ${wr.cap.toLocaleString('en-US')} ` +
+    `monthly lookups used (~${wr.expected_by_now.toLocaleString('en-US')} expected by now).`;
 }
 
 function computeReferenceDatasetVerdict(
@@ -353,7 +377,9 @@ export async function handlePipelineStatus(request: Request, env: Env): Promise<
   const agentLastRun = new Map(agentRuns.results.map(r => [r.agent_id, r]));
 
   // Assemble pipeline entries
-  const pipelines = Object.entries(PIPELINE_META).map(([name, meta]) => {
+  const pipelines = Object.entries(PIPELINE_META)
+    .filter(([name]) => !RETIRED_BACKLOG_SERIES.has(name))
+    .map(([name, meta]) => {
     const latest = latestByName.get(name);
     const previous = previousByName.get(name);
     const agentRun = agentLastRun.get(meta.agent);
@@ -383,6 +409,31 @@ export async function handlePipelineStatus(request: Request, env: Env): Promise<
       sparkline: sparklineByName.get(name) ?? [],
     };
   });
+
+  // Web Risk coverage — synthetic: an allowance, not a backlog.
+  {
+    const wr = await readWebRiskAllowancePace(env);
+    const meta = PIPELINE_META.gsb!;
+    const agentRun = agentLastRun.get(meta.agent);
+    pipelines.push({
+      id: 'gsb',
+      label: meta.label,
+      description: webRiskDescription(wr),
+      agent: meta.agent,
+      schedule: meta.schedule,
+      endpoints: meta.endpoints ?? null,
+      count: wr?.used ?? 0,
+      prev_count: null,
+      trend: null,
+      trend_direction: 'unknown',
+      verdict: webRiskAllowanceVerdict(wr),
+      last_measured_at: null,
+      agent_last_run_at: agentRun?.last_run_at ?? null,
+      agent_last_status: agentRun?.status ?? null,
+      agent_records_processed: agentRun?.records_processed ?? null,
+      sparkline: [],
+    });
+  }
 
   // GeoIP DB pipeline entry — synthetic because GeoIP isn't a
   // backlog (no rows draining toward zero); it's a reference
@@ -525,6 +576,11 @@ export async function handlePipelineDetail(
     return json({ success: false, error: `Unknown pipeline: ${pipelineId}` }, 404, origin);
   }
 
+  // Web Risk coverage is an allowance, not a backlog: its card reads the
+  // monthly counter (one PK read), never backlog_history.
+  const isWebRisk = pipelineId === 'gsb';
+  const webRisk = isWebRisk ? await readWebRiskAllowancePace(env) : null;
+
   // Parallel queries — all index-driven, all bounded.
   const [history, agentRun, feedStats] = await Promise.all([
     // 24h sparkline. Each pipeline gets ~12 samples/24h (FC writes
@@ -585,7 +641,7 @@ export async function handlePipelineDetail(
       : Promise.resolve(null),
   ]);
 
-  const sparkline = history.results.map((r) => ({
+  const sparkline = isWebRisk ? [] : history.results.map((r) => ({
     count: r.count,
     recorded_at: r.recorded_at,
   }));
@@ -597,7 +653,9 @@ export async function handlePipelineDetail(
   const hourAgoSample = sparkline.find(
     (s) => Math.abs(Date.parse(s.recorded_at + 'Z') - oneHourAgoMs) < 30 * 60 * 1000,
   );
-  const currentCount = sparkline[sparkline.length - 1]?.count ?? null;
+  const currentCount = isWebRisk
+    ? (webRisk?.used ?? null)
+    : sparkline[sparkline.length - 1]?.count ?? null;
   const drainedLastHour =
     currentCount !== null && hourAgoSample
       ? hourAgoSample.count - currentCount
@@ -632,11 +690,15 @@ export async function handlePipelineDetail(
     why_grows: meta.why_grows ?? null,
     count: currentCount,
     sparkline,
-    drained_last_hour: drainedLastHour,
+    drained_last_hour: isWebRisk ? null : drainedLastHour,
     trend_direction: trendDirection,
-    verdict: currentCount === null
-      ? { label: 'STALE', tone: 'pending' as const }
-      : computeBacklogVerdict(currentCount, trendDirection),
+    verdict: isWebRisk
+      ? webRiskAllowanceVerdict(webRisk)
+      : currentCount === null
+        ? { label: 'STALE', tone: 'pending' as const }
+        : computeBacklogVerdict(currentCount, trendDirection),
+    // Web Risk only: the monthly allowance pace behind the card.
+    ...(isWebRisk ? { allowance: webRisk } : {}),
     last_run: agentRun
       ? {
           started_at:        agentRun.started_at,

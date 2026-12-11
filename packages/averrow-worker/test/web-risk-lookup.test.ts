@@ -18,8 +18,12 @@ import {
   webRiskLookupMonthlyCap, webRiskLookupContactDailyCap,
   WEB_RISK_LOOKUP_MONTHLY_CAP_DEFAULT, WEB_RISK_LOOKUP_CONTACT_DAILY_CAP_DEFAULT,
   MONTH_BUCKET, CONTACT_DAY_BUCKET, monthPeriod, dayPeriod,
-  mapSearchResponse, reserveLookups, webRiskLookup, webRiskLookupsRemaining, withGsbVerdict } from "../src/lib/web-risk-lookup";
-import { checkGoogleSafeBrowsing, google_safe_browsing } from "../src/feeds/googleSafeBrowsing";
+  mapSearchResponse, reserveLookups, webRiskLookup, webRiskLookupsRemaining, withGsbVerdict,
+  hoursInUtcMonth, hoursLeftInUtcMonth, daysLeftInUtcMonth, webRiskAllowancePace, readWebRiskAllowancePace,
+  LOOKUP_CONCURRENCY, LOOKUP_CALL_TIMEOUT_MS } from "../src/lib/web-risk-lookup";
+import {
+  checkGoogleSafeBrowsing, google_safe_browsing, gsbRunTarget, GSB_RUN_TARGET_MAX, GSB_FEED_LOOKUP_BUDGET_MS,
+} from "../src/feeds/googleSafeBrowsing";
 import { notifyContactSubmission, contactNotifyKey } from "../src/lib/contact-notify";
 import { hasServiceAccount, getGoogleAccessToken, invalidateGoogleAccessToken } from "../src/lib/google-service-account";
 import { hasSqlite, openDerivedDb, d1FromSqlite, type SqliteDb } from "./sqlite-d1-harness";
@@ -56,9 +60,10 @@ interface ThreatRow { id: string; malicious_url: string | null; malicious_domain
 function makeDb(raw: SqliteDb, rows: ThreatRow[] = [], opts: { failQuota?: boolean } = {}) {
   const real = d1FromSqlite(raw);
   const updates: { sql: string; binds: unknown[] }[] = [];
+  const selectBinds: unknown[][] = [];
   let selects = 0;
   const fakeStmt = (sql: string, binds: unknown[]) => ({
-    all: async () => { selects++; return { results: rows }; },
+    all: async () => { selects++; selectBinds.push(binds); return { results: rows }; },
     run: async () => { updates.push({ sql, binds }); return { meta: { changes: 1 } }; },
     first: async () => ({ signals: 0 }),
   });
@@ -74,7 +79,7 @@ function makeDb(raw: SqliteDb, rows: ThreatRow[] = [], opts: { failQuota?: boole
     if (/contact_rate|lookalike_domains|FROM threats\s+WHERE\s+(\+?status)/.test(sql)) return real.prepare(sql);
     return { ...fakeStmt(sql, []), bind: (...binds: unknown[]) => fakeStmt(sql, binds) };
   };
-  return { db: { prepare } as unknown as D1Database, updates, selects: () => selects };
+  return { db: { prepare } as unknown as D1Database, updates, selects: () => selects, selectBinds };
 }
 
 const fetchMock = vi.fn<(input: string, init?: RequestInit) => Promise<Response>>();
@@ -452,10 +457,41 @@ describe.skipIf(!hasSqlite())("google_safe_browsing feed", () => {
 
   it("cap reached mid-run: only answered rows are marked, no throw", async () => {
     setUsed(9);
-    const { env: en, updates } = env({ WEB_RISK_LOOKUP_MONTHLY_CAP: "10" }, ROWS);
+    // Contact cap 0 → no contact reserve, so the 1 lookup left is spendable.
+    const { env: en, updates } = env({ WEB_RISK_LOOKUP_MONTHLY_CAP: "10", WEB_RISK_LOOKUP_CONTACT_DAILY_CAP: "0" }, ROWS);
     await google_safe_browsing.ingest(feedCtx(en));
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(updates.map((u) => u.binds.at(-1))).toEqual(["t1"]);
+  });
+
+  it("binds the paced run target as the SELECT LIMIT", async () => {
+    const now = new Date("2026-12-11T13:07:00Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(now);
+    let selectBinds: unknown[][];
+    try {
+      const e = env({}, ROWS);
+      selectBinds = e.selectBinds;
+      await google_safe_browsing.ingest(feedCtx(e.env));
+    } finally {
+      vi.useRealTimers();
+    }
+    const expected = gsbRunTarget(90_000, now, WEB_RISK_LOOKUP_CONTACT_DAILY_CAP_DEFAULT).target;
+    expect(expected).toBe(Math.ceil((90_000 - 21 * 200) / 491));
+    expect(selectBinds).toHaveLength(1);
+    expect(selectBinds[0]).toEqual([expected]);
+    expect(expected).toBeGreaterThan(0);
+    expect(expected).toBeLessThanOrEqual(GSB_RUN_TARGET_MAX);
+  });
+
+  it("the contact reserve eating the rest of the month: no SELECT, no call, no throw", async () => {
+    setUsed(90_000 - 5); // 5 left, far below days-left × 200
+    const { env: en, updates, selects } = env({}, ROWS);
+    const res = await google_safe_browsing.ingest(feedCtx(en));
+    expect(res.itemsFetched).toBe(0);
+    expect(selects()).toBe(0);
+    expect(updates).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("does nothing without a service account", async () => {
@@ -497,5 +533,134 @@ describe("static guards", () => {
       .filter((f) => /\bt\.gsb_checked\s*,|SUM\(\s*gsb_checked\s*\)/.test(f.text))
       .map((f) => f.rel);
     expect(offenders).toEqual([]);
+  });
+});
+
+// ─── monthly allowance pacing ────────────────────────────────────────
+
+const at = (iso: string): Date => new Date(iso);
+
+describe("UTC month calendar helpers", () => {
+  it("hours in month: 31 / 30 / 28 / 29 days", () => {
+    expect(hoursInUtcMonth(at("2026-12-11T13:07:00Z"))).toBe(744);
+    expect(hoursInUtcMonth(at("2026-11-30T23:59:59Z"))).toBe(720);
+    expect(hoursInUtcMonth(at("2026-02-01T00:00:00Z"))).toBe(672);
+    expect(hoursInUtcMonth(at("2028-02-15T12:00:00Z"))).toBe(696);
+  });
+
+  it("hours left counts the current run; last hour of the month is 1", () => {
+    expect(hoursLeftInUtcMonth(at("2026-12-11T13:07:00Z"))).toBe(491);
+    expect(hoursLeftInUtcMonth(at("2026-12-31T23:07:00Z"))).toBe(1);
+    expect(hoursLeftInUtcMonth(at("2026-12-31T23:59:59.999Z"))).toBe(1);
+    expect(hoursLeftInUtcMonth(at("2027-01-01T00:07:00Z"))).toBe(744);
+    expect(hoursLeftInUtcMonth(at("2026-02-01T00:07:00Z"))).toBe(672);
+    expect(hoursLeftInUtcMonth(at("2026-02-28T23:07:00Z"))).toBe(1);
+  });
+
+  it("days left includes today", () => {
+    expect(daysLeftInUtcMonth(at("2026-12-11T13:07:00Z"))).toBe(21);
+    expect(daysLeftInUtcMonth(at("2026-12-31T23:07:00Z"))).toBe(1);
+    expect(daysLeftInUtcMonth(at("2026-12-01T00:00:00Z"))).toBe(31);
+    expect(daysLeftInUtcMonth(at("2026-02-01T00:07:00Z"))).toBe(28);
+    expect(daysLeftInUtcMonth(at("2028-02-29T10:00:00Z"))).toBe(1);
+    expect(daysLeftInUtcMonth(at("2026-11-30T10:00:00Z"))).toBe(1);
+  });
+});
+
+describe("gsbRunTarget", () => {
+  it("live 2026-12-11 13:07: ~68.5K left → ceil((68,561 − 21×200) / 491) = 132 per run", () => {
+    const p = gsbRunTarget(68_561, at("2026-12-11T13:07:00Z"), 200);
+    expect(p).toEqual({ target: Math.ceil((68_561 - 4_200) / 491), spendable: 64_361, contactReserve: 4_200, runsLeft: 491 });
+    expect(p.target).toBe(132);
+  });
+
+  it("a fresh 31-day month: (90,000 − 31×200) / 744 ≈ 113", () => {
+    expect(gsbRunTarget(90_000, at("2027-01-01T00:07:00Z"), 200).target).toBe(Math.ceil(83_800 / 744));
+  });
+
+  it("a fresh February: (90,000 − 28×200) / 672 ≈ 126", () => {
+    expect(gsbRunTarget(90_000, at("2026-02-01T00:07:00Z"), 200).target).toBe(Math.ceil(84_400 / 672));
+  });
+
+  it("the last hour of the month spends what is left above the last day's reserve, up to the ceiling", () => {
+    expect(gsbRunTarget(350, at("2026-12-31T23:07:00Z"), 200)).toMatchObject({ target: 150, runsLeft: 1, contactReserve: 200 });
+    expect(gsbRunTarget(5_000, at("2026-12-31T23:07:00Z"), 200).target).toBe(GSB_RUN_TARGET_MAX);
+  });
+
+  it("clamps to the ceiling when a month was under-spent", () => {
+    expect(gsbRunTarget(90_000, at("2026-12-28T00:07:00Z"), 200).target).toBe(GSB_RUN_TARGET_MAX);
+  });
+
+  it("remaining 0 → 0", () => {
+    expect(gsbRunTarget(0, at("2026-12-11T13:07:00Z"), 200)).toMatchObject({ target: 0, spendable: 0, contactReserve: 0 });
+  });
+
+  it("the contact reserve eating everything → 0", () => {
+    expect(gsbRunTarget(4_200, at("2026-12-11T13:07:00Z"), 200)).toMatchObject({ target: 0, spendable: 0, contactReserve: 4_200 });
+    expect(gsbRunTarget(1, at("2026-12-31T23:07:00Z"), 200)).toMatchObject({ target: 0, contactReserve: 1 });
+  });
+
+  it("contact cap 0 → no reserve; any spendable lookup gives a target ≥ 1", () => {
+    expect(gsbRunTarget(1, at("2026-12-01T00:07:00Z"), 0)).toMatchObject({ target: 1, contactReserve: 0, spendable: 1 });
+  });
+
+  it("never asks for more than is spendable, and the month's targets never exceed cap − reserve", () => {
+    // Simulate a month in which every run spends its full target.
+    let remaining = 90_000;
+    let spent = 0;
+    for (let h = 0; h < 744; h++) {
+      const now = new Date(Date.UTC(2026, 11, 1, h, 7));
+      const p = gsbRunTarget(remaining, now, 200);
+      expect(p.target).toBeLessThanOrEqual(p.spendable);
+      remaining -= p.target;
+      spent += p.target;
+    }
+    expect(spent).toBeLessThanOrEqual(90_000 - 200);
+    expect(spent).toBeGreaterThan(90_000 - 31 * 200 - 744);
+  });
+
+  it("the ceiling fits the lookup budget at ≤ 1 s per call, well under the per-call timeout", () => {
+    const callsPerWorker = GSB_RUN_TARGET_MAX / LOOKUP_CONCURRENCY;
+    expect(callsPerWorker * 1_000).toBeLessThanOrEqual(GSB_FEED_LOOKUP_BUDGET_MS);
+    expect(LOOKUP_CALL_TIMEOUT_MS).toBeLessThan(GSB_FEED_LOOKUP_BUDGET_MS);
+  });
+});
+
+describe("webRiskAllowancePace", () => {
+  it("expected-by-now is cap × elapsed fraction of the month", () => {
+    const p = webRiskAllowancePace(21_439, 90_000, at("2026-12-11T13:00:00Z"));
+    expect(p.hours_in_month).toBe(744);
+    expect(p.hours_elapsed).toBe(253);
+    expect(p.expected_by_now).toBe(Math.round(90_000 * 253 / 744));
+    expect(p.behind).toBe(false);
+    expect(p.period).toBe("2026-12");
+  });
+
+  it("never behind inside the first 48 h", () => {
+    expect(webRiskAllowancePace(0, 90_000, at("2026-12-02T23:00:00Z")).behind).toBe(false);
+    expect(webRiskAllowancePace(0, 90_000, at("2026-12-03T00:00:00Z")).behind).toBe(true);
+  });
+
+  it("behind below 50% of expected, not at or above it", () => {
+    const now = at("2026-12-11T13:00:00Z");
+    const expected = webRiskAllowancePace(0, 90_000, now).expected_by_now;
+    expect(webRiskAllowancePace(Math.ceil(expected / 2), 90_000, now).behind).toBe(false);
+    expect(webRiskAllowancePace(Math.floor(expected / 2) - 1, 90_000, now).behind).toBe(true);
+  });
+
+  it("cap 0 is never behind and has no pct", () => {
+    const p = webRiskAllowancePace(0, 0, at("2026-12-20T00:00:00Z"));
+    expect(p.behind).toBe(false);
+    expect(p.pct_of_expected).toBeNull();
+  });
+});
+
+describe.skipIf(!hasSqlite())("readWebRiskAllowancePace", () => {
+  it("reads the month counter with one PK read; null when unreadable", async () => {
+    setUsed(1_234);
+    const { env: en } = env();
+    expect(await readWebRiskAllowancePace(en)).toMatchObject({ used: 1_234, cap: 90_000 });
+    const { env: broken } = env({}, [], { failQuota: true });
+    expect(await readWebRiskAllowancePace(broken)).toBeNull();
   });
 });

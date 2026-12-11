@@ -119,7 +119,6 @@ describe.skipIf(!hasSqlite())("#1 migration 0312 restores idx_threats_first_seen
       // their own queries now that a full first_seen index competes.
       const PARTIAL_PINS: Array<[string, string, string[]]> = [
         ["idx_threats_gsb_pending", "feeds/googleSafeBrowsing.ts", ["gsb_checked = 0", "FROM threats"]],
-        ["idx_threats_gsb_pending", "agents/flightControl.ts", ["gsb_checked = 0", "COUNT(*)"]],
         ["idx_threats_dbl_pending", "feeds/spamhausDbl.ts", ["dbl_checked = 0", "FROM threats"]],
         ["idx_threats_dbl_pending", "agents/flightControl.ts", ["dbl_checked = 0", "COUNT(*)"]],
         ["idx_threats_seclookup_pending", "feeds/seclookup.ts", ["seclookup_checked = 0", "FROM threats"]],
